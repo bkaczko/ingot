@@ -1,5 +1,8 @@
-import { MarkdownPostProcessorContext, MarkdownRenderChild, Notice, Plugin, TAbstractFile, TFile, debounce } from "obsidian";
-import { Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseTarget, readWorkbook } from "./xlsx";
+import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, debounce } from "obsidian";
+import type { EditorView } from "@codemirror/view";
+import { Workbook, readWorkbook } from "./xlsx";
+import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
+import { cellValuesInEditor, refreshCells } from "./live-preview";
 import { VIEW_TYPE_XLSX, XlsxView } from "./view";
 import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
@@ -44,14 +47,14 @@ export class WorkbookCache {
 	}
 }
 
-const CELL_PREFIX = "cell:";
-
 export default class IngotPlugin extends Plugin {
 	workbooks = new WorkbookCache(this);
 	links = new LinkIndex(this);
 	noteRefs = new NoteRefIndex(this);
 	/** Inline cell values currently on screen, so they can refresh when their workbook changes. */
 	private liveCells = new Set<LiveCell>();
+	/** Bumped when any workbook changes, so Live Preview redraws its cell values. */
+	cellVersion = 0;
 
 	async onload(): Promise<void> {
 		this.registerView(VIEW_TYPE_XLSX, (leaf) => new XlsxView(leaf, this));
@@ -74,6 +77,8 @@ export default class IngotPlugin extends Plugin {
 			});
 		});
 
+		this.registerEditorExtension(cellValuesInEditor(this));
+
 		// Hovering a link in the grid shows Obsidian's page preview (with the usual modifier-key setting).
 		this.registerHoverLinkSource(VIEW_TYPE_XLSX, { display: "Ingot spreadsheets", defaultMod: true });
 
@@ -81,6 +86,7 @@ export default class IngotPlugin extends Plugin {
 			if (!(f instanceof TFile) || f.extension !== "xlsx") return;
 			this.workbooks.forget(f.path);
 			for (const cell of this.liveCells) if (cell.file?.path === f.path) void cell.update();
+			this.refreshEditors();
 			void this.links.update(f);
 		};
 		// Notes that point at a workbook by name only find it once it exists, so re-check them when workbooks come and go.
@@ -134,68 +140,23 @@ export default class IngotPlugin extends Plugin {
 		}
 	}
 
+	/** Shows a `cell:` spec's value in an element; returns the workbook it read, if any. */
+	fillCell(el: HTMLElement, spec: string, sourcePath: string, isCurrent: () => boolean = () => true): Promise<TFile | null> {
+		return fillCell(this, el, spec, sourcePath, isCurrent);
+	}
+
+	private refreshEditors(): void {
+		this.cellVersion++;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (!(leaf.view instanceof MarkdownView)) return;
+			// editor.cm is Obsidian's CodeMirror view; it isn't in the public types.
+			const cm = (leaf.view.editor as unknown as { cm?: EditorView }).cm;
+			cm?.dispatch({ effects: refreshCells.of(null) });
+		});
+	}
+
 	track(cell: LiveCell, on: boolean): void {
 		if (on) this.liveCells.add(cell);
 		else this.liveCells.delete(cell);
-	}
-}
-
-class LiveCell extends MarkdownRenderChild {
-	file: TFile | null = null;
-	private valueEl: HTMLElement;
-	/** Updates can overlap when the file changes quickly; only the latest one may write. */
-	private generation = 0;
-
-	constructor(private plugin: IngotPlugin, codeEl: HTMLElement, private spec: string, private ctx: MarkdownPostProcessorContext) {
-		const span = createSpan({ cls: "ingot-cell" });
-		codeEl.replaceWith(span);
-		super(span);
-		this.valueEl = span;
-	}
-
-	onload(): void {
-		this.plugin.track(this, true);
-		void this.update();
-	}
-
-	onunload(): void {
-		this.plugin.track(this, false);
-	}
-
-	async update(): Promise<void> {
-		const gen = ++this.generation;
-		const hash = this.spec.indexOf("#");
-		const path = hash >= 0 ? this.spec.slice(0, hash) : this.spec;
-		const target = parseTarget(hash >= 0 ? this.spec.slice(hash + 1) : "");
-		this.file = this.plugin.app.metadataCache.getFirstLinkpathDest(path.trim(), this.ctx.sourcePath);
-		const el = this.valueEl;
-		const fail = (msg: string) => {
-			if (gen !== this.generation) return;
-			el.empty();
-			el.addClass("is-error");
-			el.setText(`⚠ ${this.spec}`);
-			el.setAttr("aria-label", msg);
-		};
-		if (!this.file) return fail(`No spreadsheet found at "${path}"`);
-		if (!target) return fail("Write it as `cell: file.xlsx#Sheet!B4`");
-		try {
-			const wb = await this.plugin.workbooks.get(this.file);
-			const sheet = findSheet(wb, target.sheet);
-			if (!sheet) return fail(`No sheet named "${target.sheet}"`);
-			const ref = `${indexToCol(target.start.col)}${target.start.row}`;
-			const cell = sheet.cells.get(ref);
-			if (gen !== this.generation) return;
-			if (cell && cell.value === null && cell.formula) return fail("This formula hasn't been calculated yet: open and save the file in Excel");
-			el.removeClass("is-error");
-			el.setText(cell?.text ?? "");
-			const label = labelText(cellLabels(sheet, ref));
-			el.setAttr("aria-label", `${label ? `${label}\n` : ""}${this.file.name} › ${sheet.name}!${ref}${cell?.formula ? `  =${cell.formula}` : ""}`);
-			el.onclick = (evt) => {
-				evt.preventDefault();
-				void this.plugin.app.workspace.openLinkText(`${this.file!.path}#${cellSubpath(sheet.name, ref)}`, this.ctx.sourcePath, evt.ctrlKey || evt.metaKey);
-			};
-		} catch (e) {
-			fail((e as Error).message);
-		}
 	}
 }
