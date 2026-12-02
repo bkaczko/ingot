@@ -1,0 +1,214 @@
+/* Spreadsheet view */
+.ingot-view {
+	display: flex;
+	flex-direction: column;
+	padding: 0 !important;
+}
+
+.ingot-bar {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+	padding: var(--size-4-1) var(--size-4-3);
+	border-bottom: 1px solid var(--background-modifier-border);
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+	min-height: 32px;
+}
+
+.ingot-cellinfo {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--size-4-1) var(--size-4-3);
+	width: 100%;
+}
+
+.ingot-ref {
+	font-weight: var(--font-semibold);
+	color: var(--text-normal);
+}
+
+.ingot-formula {
+	font-family: var(--font-monospace);
+}
+
+.ingot-grid-wrap {
+	flex: 1;
+	overflow: auto;
+}
+
+.ingot-grid {
+	border-collapse: collapse;
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+}
+
+.ingot-grid th,
+.ingot-grid td {
+	border: 1px solid var(--background-modifier-border);
+	padding: 2px 8px;
+	white-space: nowrap;
+	min-width: 64px;
+	max-width: 320px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.ingot-grid thead th {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+}
+
+.ingot-grid th {
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-weight: normal;
+	text-align: center;
+}
+
+.ingot-grid tbody th {
+	position: sticky;
+	left: 0;
+	z-index: 1;
+	min-width: 40px;
+}
+
+.ingot-grid .ingot-corner {
+	left: 0;
+	z-index: 3;
+}
+
+.ingot-grid td {
+	cursor: cell;
+}
+
+.ingot-grid td.ingot-num {
+	text-align: right;
+}
+
+.ingot-grid td.ingot-err {
+	color: var(--text-error);
+}
+
+.ingot-grid td.ingot-uncalculated {
+	color: var(--text-faint);
+	font-family: var(--font-monospace);
+}
+
+.ingot-grid td.is-highlighted {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+
+.ingot-tabs {
+	display: flex;
+	gap: 2px;
+	padding: var(--size-4-1) var(--size-4-2);
+	border-top: 1px solid var(--background-modifier-border);
+	overflow-x: auto;
+}
+
+.ingot-tab.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.ingot-truncated,
+.ingot-empty,
+.ingot-error {
+	padding: var(--size-4-3);
+	color: var(--text-muted);
+}
+
+.ingot-error {
+	color: var(--text-error);
+}
+
+/* `cell: file.xlsx#Sheet!B4` in notes */
+.ingot-cell {
+	font-variant-numeric: tabular-nums;
+	padding: 0 4px;
+	border-radius: var(--radius-s);
+	background: var(--background-modifier-hover);
+	cursor: pointer;
+}
+
+.ingot-cell.is-error {
+	color: var(--text-error);
+}
+
+/* Linked cells panel */
+.ingot-linked-cells {
+	padding: var(--size-4-3);
+	font-size: var(--font-ui-small);
+}
+
+.ingot-lc-title {
+	font-weight: var(--font-semibold);
+	margin-bottom: var(--size-4-2);
+}
+
+.ingot-muted {
+	color: var(--text-muted);
+}
+
+.ingot-lc-workbook {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	color: var(--text-muted);
+	margin: var(--size-4-2) 0 var(--size-4-1);
+}
+
+.ingot-lc-workbook svg {
+	width: 14px;
+	height: 14px;
+}
+
+.ingot-lc-item {
+	padding: var(--size-4-1) var(--size-4-2);
+	border-radius: var(--radius-s);
+	cursor: pointer;
+}
+
+.ingot-lc-item:hover {
+	background: var(--background-modifier-hover);
+}
+
+.ingot-lc-ref {
+	font-family: var(--font-monospace);
+	color: var(--text-accent);
+	margin-right: var(--size-4-2);
+}
+
+.ingot-lc-text {
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* Cell labels and cells that notes point at */
+.ingot-label {
+	color: var(--text-normal);
+}
+
+.ingot-mentions {
+	margin-left: auto;
+}
+
+.ingot-grid td.ingot-has-notes {
+	position: relative;
+}
+
+.ingot-grid td.ingot-has-notes::after {
+	content: "";
+	position: absolute;
+	top: 0;
+	right: 0;
+	border-style: solid;
+	border-width: 0 7px 7px 0;
+	border-color: transparent var(--interactive-accent) transparent transparent;
+}
