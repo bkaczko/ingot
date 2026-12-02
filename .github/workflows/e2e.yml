@@ -1,7 +1,8 @@
 name: End-to-end tests
 
 # Runs Ingot in real Obsidian (oldest supported and latest) and in the mobile layout at phone and tablet sizes.
-# Linux on every push; Windows and macOS weekly and on demand, since they use more of the free Actions minutes.
+# Linux runs everything on every push. Windows runs the desktop tests weekly and on demand (Windows minutes count
+# double). macOS is covered by running the suite locally; GitHub's macOS runners are 10x the minutes and often queued.
 on:
     push:
         branches: ['**']
@@ -16,7 +17,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'pull_request') && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+                os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'pull_request') && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         runs-on: ${{ matrix.os }}
         steps:
             - uses: actions/checkout@v6
@@ -27,6 +28,7 @@ jobs:
             - run: npm ci
             - run: npm run build
             - name: Install WebKit for the iPhone layout check
+              if: runner.os == 'Linux'
               run: npx playwright install --with-deps webkit
             - uses: actions/cache@v4
               with:
@@ -35,9 +37,11 @@ jobs:
             - name: Run tests (Linux, with a virtual display)
               if: runner.os == 'Linux'
               run: xvfb-run --auto-servernum npm run e2e
-            - name: Run tests
+            - name: Run desktop tests (the phone layout doesn't depend on the OS and runs on Linux)
               if: runner.os != 'Linux'
-              run: npm run e2e
+              run: npx wdio run ./wdio.conf.mts
+              env:
+                  E2E_ONLY: desktop,desktop-earliest
             - uses: actions/upload-artifact@v4
               if: failure()
               with:

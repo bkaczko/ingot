@@ -146,8 +146,10 @@ describe("Ingot", function () {
 			await sleep(1500);
 			return { kept, focusedBefore, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
 		});
+		// Typing needs a focused window; some CI machines never give Obsidian focus, so the edit ends before it starts.
+		if (!r.focusedBefore) this.skip();
 		// The text box must survive the change (redrawing used to close it mid-typing), and the value must save.
-		if (r.focusedBefore) expect(r.kept).toBe(true);
+		expect(r.kept).toBe(true);
 		expect(r.saved).toBe("-$777.00");
 	});
 

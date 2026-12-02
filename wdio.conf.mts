@@ -38,7 +38,7 @@ export const config: WebdriverIO.Config = {
 	runner: "local",
 	framework: "mocha",
 	specs: ["./tests/e2e/specs/**/*.e2e.ts"],
-	maxInstances: 3,
+	maxInstances: process.env.CI ? 2 : 3,
 	capabilities: (quick
 		? [desktop("latest"), mobile(devices[1]!)]
 		: [desktop("earliest"), desktop("latest"), ...devices.map(mobile)]
