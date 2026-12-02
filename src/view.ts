@@ -1,6 +1,7 @@
 import { FileView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
-import { Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, linksInText, parseTarget } from "./xlsx";
+import { Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseTarget } from "./xlsx";
 import type IngotPlugin from "./main";
+import { renderLinks } from "./cell-links";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -152,7 +153,7 @@ export class XlsxView extends FileView {
 						td.addClass("ingot-uncalculated");
 						td.setAttr("title", "Not calculated yet: open and save this file in Excel to see its value");
 					} else if (typeof cell.value === "string" && cell.value.includes("[[")) {
-						this.renderLinks(td, cell.value);
+						renderLinks(this.app, td, cell.value, this.file?.path ?? "", this, VIEW_TYPE_XLSX);
 					} else {
 						td.setText(cell.text);
 					}
@@ -166,28 +167,6 @@ export class XlsxView extends FileView {
 		if (sheet.rows > MAX_ROWS || sheet.cols > MAX_COLS) {
 			this.gridEl!.createDiv({ cls: "ingot-truncated", text: `Showing the first ${rows} rows and ${cols} columns.` });
 		}
-	}
-
-	/** Shows [[links]] in a text cell as clickable internal links, like in a note. */
-	private renderLinks(td: HTMLElement, text: string): void {
-		let pos = 0;
-		for (const l of linksInText(text)) {
-			if (l.index > pos) td.appendText(text.slice(pos, l.index));
-			const target = l.path + (l.subpath ?? "");
-			const exists = !!this.app.metadataCache.getFirstLinkpathDest(l.path, this.file?.path ?? "");
-			const a = td.createEl("a", { cls: "internal-link", text: l.alias ?? target, attr: { "data-href": target, href: target } });
-			if (!exists) a.addClass("is-unresolved");
-			a.onclick = (evt) => {
-				evt.preventDefault();
-				evt.stopPropagation();
-				void this.app.workspace.openLinkText(target, this.file?.path ?? "", evt.ctrlKey || evt.metaKey);
-			};
-			a.onmouseover = (evt) => {
-				this.app.workspace.trigger("hover-link", { event: evt, source: VIEW_TYPE_XLSX, hoverParent: this, targetEl: a, linktext: target, sourcePath: this.file?.path ?? "" });
-			};
-			pos = l.index + l.length;
-		}
-		if (pos < text.length) td.appendText(text.slice(pos));
 	}
 
 	/** Marks cells that notes point at; called again whenever a note's links change. */

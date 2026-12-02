@@ -3,12 +3,19 @@ import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
 import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
 import { cellValuesInEditor, refreshCells } from "./live-preview";
+import { EmbedContext, XlsxEmbed } from "./embed";
 import { VIEW_TYPE_XLSX, XlsxView } from "./view";
 import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
+
+interface EmbedRegistry {
+	registerExtension(ext: string, create: (ctx: EmbedContext, file: TFile, subpath: string) => XlsxEmbed): void;
+	unregisterExtension(ext: string): void;
+	isExtensionRegistered(ext: string): boolean;
+}
 
 /** Parsed workbooks kept in memory; older ones are dropped and re-read when needed. */
 const MAX_CACHED_WORKBOOKS = 8;
@@ -78,6 +85,7 @@ export default class IngotPlugin extends Plugin {
 		});
 
 		this.registerEditorExtension(cellValuesInEditor(this));
+		this.registerEmbeds();
 
 		// Hovering a link in the grid shows Obsidian's page preview (with the usual modifier-key setting).
 		this.registerHoverLinkSource(VIEW_TYPE_XLSX, { display: "Ingot spreadsheets", defaultMod: true });
@@ -121,6 +129,17 @@ export default class IngotPlugin extends Plugin {
 			void this.links.indexAll();
 			void this.noteRefs.indexAll();
 		});
+	}
+
+	/**
+	 * `![[file.xlsx#Sheet!A1:D10]]` as a table. Obsidian's embed registry isn't in its public API, so if it's missing or
+	 * another plugin already claims .xlsx embeds, embeds just keep Obsidian's default look.
+	 */
+	private registerEmbeds(): void {
+		const registry = (this.app as unknown as { embedRegistry?: EmbedRegistry }).embedRegistry;
+		if (!registry?.registerExtension || registry.isExtensionRegistered("xlsx")) return;
+		registry.registerExtension("xlsx", (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
+		this.register(() => registry.unregisterExtension("xlsx"));
 	}
 
 	async showLinkedCells(): Promise<void> {

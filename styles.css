@@ -212,3 +212,46 @@
 	border-width: 0 7px 7px 0;
 	border-color: transparent var(--interactive-accent) transparent transparent;
 }
+
+/* ![[file.xlsx#Sheet!A1:D10]] in notes */
+.ingot-embed {
+	font-size: var(--font-ui-small);
+	font-variant-numeric: tabular-nums;
+	overflow-x: auto;
+}
+
+.ingot-embed-title {
+	color: var(--text-muted);
+	margin-bottom: var(--size-4-1);
+	cursor: pointer;
+}
+
+.ingot-embed-title:hover {
+	color: var(--text-accent);
+}
+
+.ingot-embed-table {
+	border-collapse: collapse;
+	margin: 0;
+}
+
+.ingot-embed-table td {
+	border: 1px solid var(--background-modifier-border);
+	padding: 2px 8px;
+	white-space: nowrap;
+}
+
+.ingot-embed-table td.ingot-num {
+	text-align: right;
+}
+
+.ingot-embed-table td.ingot-uncalculated {
+	color: var(--text-faint);
+	font-family: var(--font-monospace);
+}
+
+.internal-embed.ingot-inline-embed,
+.internal-embed.ingot-inline-embed .ingot-embed {
+	display: inline;
+	font-size: inherit;
+}
