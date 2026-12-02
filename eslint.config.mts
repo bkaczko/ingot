@@ -18,6 +18,10 @@ export default defineConfig(
 		'scripts',
 		'.test-build',
 		'test-vault',
+		'wdio.conf.mts',
+		'wdio.android.conf.mts',
+		'.obsidian-cache',
+		'.e2e-output',
 	]),
 	{
 		languageOptions: {

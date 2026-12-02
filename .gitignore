@@ -29,3 +29,10 @@ spike/
 
 # local dev vault (plugin files are symlinked in)
 test-vault/
+
+# downloaded test spreadsheets (third-party licences)
+/corpus/
+
+# end-to-end test downloads and output
+.obsidian-cache/
+.e2e-output/

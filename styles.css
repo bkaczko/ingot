@@ -35,6 +35,7 @@
 
 .ingot-grid-wrap {
 	flex: 1;
+	min-height: 0;
 	overflow: auto;
 }
 
@@ -254,4 +255,45 @@
 .internal-embed.ingot-inline-embed .ingot-embed {
 	display: inline;
 	font-size: inherit;
+}
+
+/* Editing */
+.ingot-grid-wrap:focus {
+	outline: none;
+}
+
+.ingot-grid td.is-editing {
+	padding: 0;
+}
+
+.ingot-grid td .ingot-input {
+	width: 100%;
+	min-width: 120px;
+	height: 100%;
+	border: none;
+	border-radius: 0;
+	padding: 2px 8px;
+	font: inherit;
+	background: var(--background-primary);
+	box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
+
+/* On phones, Obsidian's floating toolbar covers the bottom of the view; keep the sheet tabs above it. */
+.is-phone .ingot-view .ingot-tabs {
+	padding-bottom: calc(var(--safe-area-inset-bottom, 0px) + 72px);
+}
+
+/* While typing on a phone the keyboard leaves little room; give all of it to the grid. */
+.is-phone .ingot-view.ingot-is-editing .ingot-tabs {
+	display: none;
+}
+
+.is-phone .ingot-view .ingot-grid-wrap {
+	min-height: 120px;
+}
+
+.ingot-notice-buttons {
+	display: flex;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-2);
 }

@@ -64,7 +64,8 @@ function formatPlain(value: number, section: string): string {
 		const [int, frac] = digits.split(".");
 		digits = (int ?? "").replace(/\B(?=(\d{3})+(?!\d))/g, ",") + (frac !== undefined ? "." + frac : "");
 	}
-	if (value < 0) digits = "-" + digits;
+	// Without a section of its own, a negative number gets its minus sign in front of everything: "-$1,240.33".
+	const negative = value < 0 && Number(digits.replace(/,/g, "")) !== 0;
 
 	// Rebuild: literal text before and after the digit block, with the number in the middle.
 	let out = "";
@@ -80,7 +81,7 @@ function formatPlain(value: number, section: string): string {
 		if ("$-+/():! ".includes(ch) || ch.charCodeAt(0) > 127) { out += ch; continue; }
 	}
 	if (!placed) out += digits;
-	return out.trim();
+	return (negative ? "-" : "") + out.trim();
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];

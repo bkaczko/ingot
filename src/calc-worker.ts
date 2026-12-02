@@ -1,0 +1,33 @@
+// Runs IronCalc off the main thread. Heavy workbooks can take seconds or minutes to recalculate; in a worker that can't
+// freeze Obsidian, and the plugin can stop it when it runs too long.
+import { Calculator } from "./calc";
+import type { CalcRequest, CalcResponse } from "./calc-client";
+import type { Cell, Sheet, Workbook } from "./xlsx";
+
+let calc: Calculator | null = null;
+
+function revive(wb: CalcRequest & { type: "load" }): Workbook {
+	return {
+		names: wb.names,
+		date1904: wb.date1904,
+		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
+	};
+}
+
+self.onmessage = (evt: MessageEvent<CalcRequest>) => {
+	const req = evt.data;
+	const reply = (r: Omit<CalcResponse, "id">) => self.postMessage({ id: req.id, ...r });
+	try {
+		if (req.type === "load") {
+			calc?.free();
+			calc = new Calculator(revive(req));
+			reply({ ok: true });
+		} else if (req.type === "set") {
+			if (!calc) throw new Error("No workbook loaded.");
+			calc.set(req.sheet, req.ref, req.input);
+			reply({ ok: true, value: calc.value(req.sheet, req.ref), isError: calc.isError(req.sheet, req.ref), changed: calc.changedFormulaCells() });
+		}
+	} catch (e) {
+		reply({ ok: false, error: (e as Error).message });
+	}
+};

@@ -2,7 +2,7 @@
 	"id": "ingot",
 	"name": "Ingot",
 	"version": "0.1.0",
-	"minAppVersion": "1.7.2",
+	"minAppVersion": "1.8.7",
 	"description": "Keep real Excel spreadsheets in your vault. Open .xlsx files, link to cells from notes, and show live cell values.",
 	"author": "Brogan Kaczkofsky",
 	"authorUrl": "https://github.com/bkaczko",

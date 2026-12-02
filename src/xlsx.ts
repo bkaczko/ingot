@@ -20,8 +20,17 @@ export interface Sheet {
 	cols: number;
 }
 
+export interface DefinedName {
+	name: string;
+	/** Index of the sheet the name belongs to; undefined for workbook-wide names. */
+	scope?: number;
+	formula: string;
+}
+
 export interface Workbook {
 	sheets: Sheet[];
+	names: DefinedName[];
+	date1904: boolean;
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -97,7 +106,7 @@ function all(doc: Document | Element, name: string): Element[] {
 }
 
 /** Resolves a relationship target against the folder of the part that owns it. Absolute targets ("/xl/...") are valid too. */
-function resolveTarget(fromPart: string, target: string): string {
+export function resolveTarget(fromPart: string, target: string): string {
 	if (target.startsWith("/")) return target.slice(1);
 	const parts = fromPart.split("/").slice(0, -1);
 	for (const seg of target.split("/")) {
@@ -107,17 +116,39 @@ function resolveTarget(fromPart: string, target: string): string {
 	return parts.join("/");
 }
 
-function relsPath(part: string): string {
+export function relsPath(part: string): string {
 	const i = part.lastIndexOf("/");
 	return `${part.slice(0, i + 1)}_rels/${part.slice(i + 1)}.rels`;
 }
 
-async function readText(zip: JSZip, path: string): Promise<string | null> {
-	const f = zip.file(path) ?? zip.file(decodeURIComponent(path));
-	return f ? f.async("string") : null;
+/**
+ * Zip entries by normalised name. Some writers use backslashes ("xl\\workbook.xml") or different letter case, which
+ * Excel accepts, so lookups ignore both.
+ */
+type Parts = Map<string, JSZip.JSZipObject>;
+
+function indexParts(zip: JSZip): Parts {
+	const parts: Parts = new Map();
+	zip.forEach((name, f) => {
+		if (!f.dir) parts.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), f);
+	});
+	return parts;
 }
 
-async function readRels(zip: JSZip, parseXml: ParseXml, part: string): Promise<Map<string, { type: string; target: string }>> {
+async function readText(parts: Parts, path: string): Promise<string | null> {
+	let f = parts.get(path.toLowerCase());
+	if (!f) {
+		try {
+			f = parts.get(decodeURIComponent(path).toLowerCase());
+		} catch {
+			// not percent-encoded
+		}
+	}
+	// Strip a UTF-8 byte-order mark: XML parsers reject anything before the <?xml declaration.
+	return f ? (await f.async("string")).replace(/^\uFEFF/, "") : null;
+}
+
+async function readRels(zip: Parts, parseXml: ParseXml, part: string): Promise<Map<string, { type: string; target: string }>> {
 	const out = new Map<string, { type: string; target: string }>();
 	const xml = await readText(zip, relsPath(part));
 	if (!xml) return out;
@@ -125,7 +156,7 @@ async function readRels(zip: JSZip, parseXml: ParseXml, part: string): Promise<M
 		const id = r.getAttribute("Id");
 		const target = r.getAttribute("Target");
 		if (!id || !target || r.getAttribute("TargetMode") === "External") continue;
-		out.set(id, { type: r.getAttribute("Type") ?? "", target: resolveTarget(part, target) });
+		out.set(id, { type: r.getAttribute("Type") ?? "", target: resolveTarget(part, target.replace(/\\/g, "/")) });
 	}
 	return out;
 }
@@ -134,14 +165,22 @@ function text(el: Element | undefined): string {
 	return el?.textContent ?? "";
 }
 
-/** Shared or inline rich text: concatenates every <t> under <si>/<is>, skipping phonetic runs. */
+/** Shared or inline rich text: concatenates every <t> under <si>/<is>, skipping phonetic (furigana) runs. */
 function richText(si: Element): string {
 	let s = "";
 	for (const t of all(si, "t")) {
-		if (t.parentNode && (t.parentNode as Element).localName === "rPh") continue;
-		s += t.textContent ?? "";
+		let inPhonetic = false;
+		for (let p = t.parentNode as Element | null; p && p !== si; p = p.parentNode as Element | null) {
+			if (p.localName === "rPh") inPhonetic = true;
+		}
+		if (!inPhonetic) s += t.textContent ?? "";
 	}
-	return s;
+	return unescapeText(s);
+}
+
+/** Excel writes characters XML can't hold as _xHHHH_ (and a literal "_x" as _x005F_x). */
+export function unescapeText(s: string): string {
+	return s.includes("_x") ? s.replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))) : s;
 }
 
 // ---------- styles ----------
@@ -170,7 +209,12 @@ function readStyles(doc: Document | null): string[] {
 // ---------- workbook ----------
 
 export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: ParseXml): Promise<Workbook> {
-	const zip = await JSZip.loadAsync(data);
+	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+	// Encrypted (password-protected) workbooks and old .xls files are OLE compound files, not zips.
+	if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
+		throw new Error("This workbook is password-protected or in the old .xls format, which Ingot can't open.");
+	}
+	const zip = indexParts(await JSZip.loadAsync(bytes));
 
 	const rootRels = await readRels(zip, parseXml, "");
 	const wbPart = [...rootRels.values()].find((r) => r.type.endsWith("/officeDocument"))?.target ?? "xl/workbook.xml";
@@ -201,7 +245,15 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const xml = await readText(zip, target.target);
 		sheets.push(readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904));
 	}
-	return { sheets };
+	const names: DefinedName[] = [];
+	for (const d of all(wb, "definedName")) {
+		const name = d.getAttribute("name") ?? "";
+		// Built-in names (print areas, filters) and hidden helper names aren't used in formulas.
+		if (!name || name.startsWith("_xlnm.") || !d.textContent) continue;
+		const local = d.getAttribute("localSheetId");
+		names.push({ name, scope: local === null ? undefined : Number(local), formula: d.textContent });
+	}
+	return { sheets, names, date1904 };
 }
 
 function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
@@ -248,12 +300,19 @@ function readCell(c: Element, shared: string[], formats: string[], date1904: boo
 	switch (t) {
 		case "s": value = v ? shared[Number(text(v))] ?? "" : null; break;
 		case "inlineStr": { const is = child(c, "is"); value = is ? richText(is) : null; break; }
-		case "str": value = text(v); break;
+		case "str": value = unescapeText(text(v)); break;
 		case "b": value = v ? text(v) === "1" : null; break;
 		case "e": value = text(v); error = true; break;
 		case "d": {
 			// ISO 8601 date (strict OOXML and some exporters); store it as a serial like other dates.
 			const iso = text(v);
+			const time = /^(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?$/.exec(iso);
+			if (time) {
+				// A time of day on its own is a fraction of a day.
+				value = (Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3] ?? 0)) / 86400;
+				if (fmt === "General") fmt = "hh:mm:ss";
+				break;
+			}
 			const ms = Date.parse(/Z|[+-]\d\d:?\d\d$/.test(iso) || !iso.includes("T") ? iso : `${iso}Z`);
 			if (iso === "") value = null;
 			else if (Number.isNaN(ms)) value = iso;
@@ -282,11 +341,12 @@ export function shiftFormula(formula: string, dRow: number, dCol: number): strin
 	if (!dRow && !dCol) return formula;
 	// Even-indexed parts are outside "string literals".
 	return formula.split('"').map((part, i) => i % 2 ? part : part.replace(
-		/(?<![A-Za-z0-9_.'])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(!'])/g,
-		(m, cAbs: string, col: string, rAbs: string, row: string) => {
+		// The first group stands in for a lookbehind, which iOS before 16.4 can't parse.
+		/(^|[^A-Za-z0-9_.'])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(!'])/g,
+		(m, before: string, cAbs: string, col: string, rAbs: string, row: string) => {
 			const c = cAbs ? colToIndex(col) : colToIndex(col) + dCol;
 			const r = rAbs ? Number(row) : Number(row) + dRow;
-			return c < 1 || r < 1 ? m : `${cAbs}${indexToCol(c)}${rAbs}${r}`;
+			return c < 1 || r < 1 ? m : `${before}${cAbs}${indexToCol(c)}${rAbs}${r}`;
 		})).join('"');
 }
 

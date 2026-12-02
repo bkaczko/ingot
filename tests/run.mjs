@@ -13,10 +13,10 @@ await build({
 	entryPoints: files.map((f) => join("tests", f)),
 	outdir: out,
 	bundle: true,
+	loader: { ".wasm": "binary" },
 	platform: "node",
 	format: "esm",
 	outExtension: { ".js": ".mjs" },
-	packages: "external",
 	logLevel: "warning",
 });
 const r = spawnSync(process.execPath, ["--test", ...files.map((f) => join(out, f.replace(/\.ts$/, ".mjs")))], { stdio: "inherit" });

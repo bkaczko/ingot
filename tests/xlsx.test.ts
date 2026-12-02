@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
-import { readWorkbook, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, shiftFormula } from "../src/xlsx";
+import { readWorkbook, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, shiftFormula, unescapeText } from "../src/xlsx";
 import { formatNumber } from "../src/format";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -82,4 +82,37 @@ test("shifts shared formulas like Excel fills them", () => {
 	assert.equal(shiftFormula("B$1*$A2", 1, 1), "C$1*$A3");
 	assert.equal(shiftFormula('IF(A1="B2",LOG10(A1),0)', 1, 0), 'IF(A2="B2",LOG10(A2),0)');
 	assert.equal(shiftFormula("'Net Worth'!B2+Budget!E10+'AB1'!C3", 1, 0), "'Net Worth'!B3+Budget!E11+'AB1'!C4");
+});
+
+test("tolerates backslash part names, byte-order marks and odd letter case", async () => {
+	const JSZip = (await import("jszip")).default;
+	const src = await JSZip.loadAsync(readFileSync("tests/fixtures/ironcalc-budget.xlsx"));
+	const out = new JSZip();
+	for (const [name, f] of Object.entries(src.files)) {
+		if (f.dir) continue;
+		const text = await f.async("string");
+		// Windows-style names in upper case, and a BOM before every XML declaration.
+		out.file(name.replace(/\//g, "\\").toUpperCase(), name.endsWith(".xml") || name.endsWith(".rels") ? "﻿" + text : text);
+	}
+	const wb = await readWorkbook(await out.generateAsync({ type: "uint8array" }), parseXml);
+	assert.equal(findSheet(wb, "Budget")?.cells.get("D2")?.value, 3000);
+});
+
+test("explains password-protected files", async () => {
+	const ole = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+	await assert.rejects(readWorkbook(ole, parseXml), /password-protected/);
+});
+
+test("puts the minus sign before currency symbols", () => {
+	assert.equal(formatNumber(-1240.33, '"$"#,##0.00'), "-$1,240.33");
+	assert.equal(formatNumber(-0.004, '"$"#,##0.00'), "$0.00");
+	assert.equal(formatNumber(-5, '"$"#,##0.00;("$"#,##0.00)'), "($5.00)");
+	assert.equal(formatNumber(-0.25, "0%"), "-25%");
+});
+
+test("decodes Excel's _xHHHH_ character escapes once", () => {
+	assert.equal(unescapeText("a_x0041_b"), "aAb");
+	assert.equal(unescapeText("a_x005F_x0041_b"), "a_x0041_b");
+	assert.equal(unescapeText("line_x000D_"), "line\r");
+	assert.equal(unescapeText("plain_text"), "plain_text");
 });

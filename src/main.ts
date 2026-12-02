@@ -1,9 +1,11 @@
-import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, debounce } from "obsidian";
+import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder, debounce } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
 import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
 import { cellValuesInEditor, refreshCells } from "./live-preview";
 import { EmbedContext, XlsxEmbed } from "./embed";
+import { WorkbookEditor } from "./editing";
+import { blankWorkbook } from "./new-workbook";
 import { VIEW_TYPE_XLSX, XlsxView } from "./view";
 import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
@@ -58,6 +60,7 @@ export default class IngotPlugin extends Plugin {
 	workbooks = new WorkbookCache(this);
 	links = new LinkIndex(this);
 	noteRefs = new NoteRefIndex(this);
+	editor = new WorkbookEditor(this);
 	/** Inline cell values currently on screen, so they can refresh when their workbook changes. */
 	private liveCells = new Set<LiveCell>();
 	/** Bumped when any workbook changes, so Live Preview redraws its cell values. */
@@ -68,6 +71,11 @@ export default class IngotPlugin extends Plugin {
 		this.registerView(VIEW_TYPE_LINKED_CELLS, (leaf) => new LinkedCellsView(leaf, this));
 		this.addCommand({ id: "show-linked-cells", name: "Show linked cells", callback: () => void this.showLinkedCells() });
 		this.addRibbonIcon("table", "Ingot: linked cells", () => void this.showLinkedCells());
+		this.addCommand({ id: "new-spreadsheet", name: "New spreadsheet", callback: () => void this.newSpreadsheet() });
+		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+			if (!(file instanceof TFolder)) return;
+			menu.addItem((item) => item.setTitle("New spreadsheet").setIcon("sheet").onClick(() => void this.newSpreadsheet(file)));
+		}));
 		try {
 			this.registerExtensions(["xlsx"], VIEW_TYPE_XLSX);
 		} catch {
@@ -140,6 +148,21 @@ export default class IngotPlugin extends Plugin {
 		if (!registry?.registerExtension || registry.isExtensionRegistered("xlsx")) return;
 		registry.registerExtension("xlsx", (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
 		this.register(() => registry.unregisterExtension("xlsx"));
+	}
+
+	/** Creates "Untitled spreadsheet.xlsx" (numbered if taken) where new notes go, or in the given folder, and opens it. */
+	async newSpreadsheet(folder?: TFolder): Promise<void> {
+		const parent = folder ?? this.app.fileManager.getNewFileParent(this.app.workspace.getActiveFile()?.path ?? "");
+		const base = parent.isRoot() ? "" : `${parent.path}/`;
+		let path = `${base}Untitled spreadsheet.xlsx`;
+		for (let n = 1; this.app.vault.getAbstractFileByPath(path); n++) path = `${base}Untitled spreadsheet ${n}.xlsx`;
+		const bytes = await blankWorkbook();
+		const file = await this.app.vault.createBinary(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+		await this.app.workspace.getLeaf(false).openFile(file);
+	}
+
+	onunload(): void {
+		this.editor.clear();
 	}
 
 	async showLinkedCells(): Promise<void> {

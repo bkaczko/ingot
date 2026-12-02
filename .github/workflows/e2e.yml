@@ -1,0 +1,45 @@
+name: End-to-end tests
+
+# Runs Ingot in real Obsidian (oldest supported and latest) and in the mobile layout at phone and tablet sizes.
+# Linux on every push; Windows and macOS weekly and on demand, since they use more of the free Actions minutes.
+on:
+    push:
+        branches: ['**']
+    pull_request:
+        branches: ['**']
+    schedule:
+        - cron: '0 6 * * 1'
+    workflow_dispatch:
+
+jobs:
+    e2e:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: ${{ github.event_name == 'push' || github.event_name == 'pull_request' ? fromJSON('["ubuntu-latest"]') : fromJSON('["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+        runs-on: ${{ matrix.os }}
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v6
+              with:
+                  node-version: 22.x
+                  cache: 'npm'
+            - run: npm ci
+            - run: npm run build
+            - name: Install WebKit for the iPhone layout check
+              run: npx playwright install --with-deps webkit
+            - uses: actions/cache@v4
+              with:
+                  path: .obsidian-cache
+                  key: obsidian-cache-${{ runner.os }}-${{ hashFiles('manifest.json') }}
+            - name: Run tests (Linux, with a virtual display)
+              if: runner.os == 'Linux'
+              run: xvfb-run --auto-servernum npm run e2e
+            - name: Run tests
+              if: runner.os != 'Linux'
+              run: npm run e2e
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: e2e-output-${{ matrix.os }}
+                  path: .e2e-output

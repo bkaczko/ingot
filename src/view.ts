@@ -1,7 +1,9 @@
-import { FileView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
-import { Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseTarget } from "./xlsx";
+import { FileView, Notice, Platform, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { Cell, Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
+import { fromFileFormula } from "./calc";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
+import { offerGraphAttachments } from "./graph-prompt";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -14,6 +16,11 @@ export class XlsxView extends FileView {
 	private sheetIndex = 0;
 	private highlight: string | null = null;
 	private gridEl: HTMLElement | null = null;
+	private infoEl: HTMLElement | null = null;
+	/** The cell being typed into, if any. */
+	private editing: { ref: string; input: HTMLInputElement; original: string } | null = null;
+	/** Put keyboard focus back on the grid after the next render (after a save re-renders it). */
+	private refocus = false;
 	/** Notes pointing at cells of the sheet on screen, keyed by cell reference. */
 	private marks = new Map<string, string[]>();
 
@@ -45,6 +52,7 @@ export class XlsxView extends FileView {
 
 	async onLoadFile(file: TFile): Promise<void> {
 		await this.reload(file);
+		void offerGraphAttachments(this.plugin);
 	}
 
 	async onUnloadFile(): Promise<void> {
@@ -76,6 +84,9 @@ export class XlsxView extends FileView {
 			if (this.file !== file) return;
 			this.workbook = wb;
 			this.sheetIndex = Math.min(this.sheetIndex, Math.max(0, this.workbook.sheets.length - 1));
+			// The file changed while a cell is being typed in (a sync, or another app): redrawing now would throw the
+			// typing away. Finishing the edit redraws with the new contents.
+			if (this.editing) return;
 			this.render();
 		} catch (e) {
 			if (this.file !== file) return;
@@ -113,11 +124,20 @@ export class XlsxView extends FileView {
 
 		const bar = this.contentEl.createDiv({ cls: "ingot-bar" });
 		const info = bar.createDiv({ cls: "ingot-cellinfo" });
-		info.setText("Select a cell to copy its link");
+		info.setText(Platform.isMobile ? "Tap a cell to select it, tap again to edit" : "Select a cell to edit it or copy its link");
+		this.infoEl = info;
+		this.editing = null;
 
-		this.gridEl = this.contentEl.createDiv({ cls: "ingot-grid-wrap" });
+		this.gridEl = this.contentEl.createDiv({ cls: "ingot-grid-wrap", attr: { tabindex: "0" } });
+		this.gridEl.addEventListener("keydown", (evt) => this.onKey(evt, sheet));
 		this.renderGrid(sheet, info);
 		this.applyMarks();
+		const selected = this.highlight ? this.cellEl(this.highlight) : null;
+		if (this.highlight && selected) this.select(sheet, this.highlight, selected, info);
+		if (this.refocus) {
+			this.refocus = false;
+			this.gridEl.focus({ preventScroll: true });
+		}
 
 		const tabs = this.contentEl.createDiv({ cls: "ingot-tabs" });
 		wb.sheets.forEach((s, i) => {
@@ -132,8 +152,9 @@ export class XlsxView extends FileView {
 	}
 
 	private renderGrid(sheet: Sheet, info: HTMLElement): void {
-		const rows = Math.min(Math.max(sheet.rows, 1), MAX_ROWS);
-		const cols = Math.min(Math.max(sheet.cols, 1), MAX_COLS);
+		// A margin of empty cells past the data, to type into.
+		const rows = Math.min(Math.max(sheet.rows + 20, 40), MAX_ROWS);
+		const cols = Math.min(Math.max(sheet.cols + 4, 12), MAX_COLS);
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
 		const head = table.createEl("thead").createEl("tr");
 		head.createEl("th", { cls: "ingot-corner" });
@@ -161,10 +182,15 @@ export class XlsxView extends FileView {
 					if (cell.error) td.addClass("ingot-err");
 				}
 				if (ref === this.highlight) td.addClass("is-highlighted");
-				td.onclick = () => this.select(sheet, ref, td, info);
+				td.onclick = () => {
+					// Phones have no keyboard to type into a selected cell, so a second tap edits it.
+					if (Platform.isMobile && this.highlight === ref && !this.editing) this.startEdit(sheet, ref);
+					else this.select(sheet, ref, td, info);
+				};
+				td.ondblclick = () => this.startEdit(sheet, ref);
 			}
 		}
-		if (sheet.rows > MAX_ROWS || sheet.cols > MAX_COLS) {
+		if (sheet.rows + 20 > MAX_ROWS || sheet.cols + 4 > MAX_COLS) {
 			this.gridEl!.createDiv({ cls: "ingot-truncated", text: `Showing the first ${rows} rows and ${cols} columns.` });
 		}
 	}
@@ -185,6 +211,113 @@ export class XlsxView extends FileView {
 			td.addClass("ingot-has-notes");
 			td.setAttr("aria-label", `Mentioned in ${notes.map((n) => n.replace(/^.*\//, "").replace(/\.md$/, "")).join(", ")}`);
 		}
+	}
+
+	private cellEl(ref: string): HTMLElement | null {
+		return this.gridEl?.querySelector<HTMLElement>(`td[data-ref="${ref}"]`) ?? null;
+	}
+
+	private onKey(evt: KeyboardEvent, sheet: Sheet): void {
+		if (this.editing || !this.file) return;
+		const mod = evt.metaKey || evt.ctrlKey;
+		if (mod && evt.key.toLowerCase() === "z") {
+			evt.preventDefault();
+			this.refocus = true;
+			void this.plugin.editor.undo(this.file).then((done) => {
+				if (!done) new Notice("Nothing to undo.");
+			});
+			return;
+		}
+		if (!this.highlight) return;
+		const moves: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], Tab: [0, evt.shiftKey ? -1 : 1] };
+		const move = moves[evt.key];
+		if (move) {
+			evt.preventDefault();
+			this.move(sheet, move[0], move[1]);
+		} else if (evt.key === "Enter" || evt.key === "F2") {
+			evt.preventDefault();
+			this.startEdit(sheet, this.highlight);
+		} else if (evt.key === "Backspace" || evt.key === "Delete") {
+			evt.preventDefault();
+			this.save(sheet, this.highlight, "");
+		} else if (evt.key.length === 1 && !mod && !evt.altKey) {
+			// Typing on a selected cell replaces its content, as in Excel.
+			evt.preventDefault();
+			this.startEdit(sheet, this.highlight, evt.key);
+		}
+	}
+
+	private move(sheet: Sheet, dRow: number, dCol: number): void {
+		const p = this.highlight ? parseA1(this.highlight) : null;
+		if (!p) return;
+		const ref = `${indexToCol(Math.max(1, p.col + dCol))}${Math.max(1, p.row + dRow)}`;
+		const td = this.cellEl(ref);
+		if (!td || !this.infoEl) return;
+		this.select(sheet, ref, td, this.infoEl);
+		td.scrollIntoView({ block: "nearest", inline: "nearest" });
+	}
+
+	/** Turns a cell into a text box. `initial` replaces the content (typing on a cell); otherwise it's kept for editing. */
+	private startEdit(sheet: Sheet, ref: string, initial?: string): void {
+		const td = this.cellEl(ref);
+		if (!td || !this.infoEl) return;
+		if (this.highlight !== ref) this.select(sheet, ref, td, this.infoEl);
+		const original = editText(sheet.cells.get(ref));
+		const input = createEl("input", { cls: "ingot-input", attr: { type: "text", spellcheck: "false" } });
+		input.value = initial ?? original;
+		td.empty();
+		td.addClass("is-editing");
+		td.appendChild(input);
+		this.editing = { ref, input, original };
+		this.contentEl.addClass("ingot-is-editing");
+		input.focus();
+		input.setSelectionRange(input.value.length, input.value.length);
+		// On phones the keyboard takes half the screen; once it's up, bring the cell being edited back into view.
+		const reveal = () => td.scrollIntoView({ block: "center", inline: "nearest" });
+		const viewport = window.visualViewport;
+		if (Platform.isMobile) {
+			viewport?.addEventListener("resize", reveal, { once: true });
+			window.setTimeout(reveal, 400);
+		}
+
+		const finish = (save: boolean, dRow = 0, dCol = 0) => {
+			if (this.editing?.input !== input) return;
+			this.editing = null;
+			this.contentEl.removeClass("ingot-is-editing");
+			viewport?.removeEventListener("resize", reveal);
+			td.removeClass("is-editing");
+			if (save && input.value !== original) {
+				td.setText(input.value); // shown until the saved file re-renders the grid
+				this.save(sheet, ref, input.value);
+			} else {
+				this.render();
+			}
+			this.gridEl?.focus({ preventScroll: true });
+			if (dRow || dCol) this.move(sheet, dRow, dCol);
+		};
+		input.addEventListener("keydown", (evt) => {
+			evt.stopPropagation();
+			if (evt.key === "Enter") {
+				evt.preventDefault();
+				finish(true, evt.shiftKey ? -1 : 1, 0);
+			} else if (evt.key === "Tab") {
+				evt.preventDefault();
+				finish(true, 0, evt.shiftKey ? -1 : 1);
+			} else if (evt.key === "Escape") {
+				evt.preventDefault();
+				finish(false);
+			}
+		});
+		input.addEventListener("blur", () => finish(true));
+	}
+
+	private save(sheet: Sheet, ref: string, input: string): void {
+		if (!this.file) return;
+		this.refocus = true;
+		this.plugin.editor.edit(this.file, sheet.name, ref, input).catch((e: Error) => {
+			new Notice(`Couldn't save ${sheet.name}!${ref}: ${e.message}`);
+			this.render();
+		});
 	}
 
 	private select(sheet: Sheet, ref: string, td: HTMLElement, info: HTMLElement): void {
@@ -221,4 +354,16 @@ export class XlsxView extends FileView {
 	private linkFor(sheet: Sheet, ref: string): string {
 		return `[[${this.file?.path ?? ""}#${cellSubpath(sheet.name, ref)}]]`;
 	}
+}
+
+/** What a cell looks like in its text box: the formula if it has one, otherwise its value as typed. */
+function editText(cell: Cell | undefined): string {
+	if (!cell) return "";
+	if (cell.formula) return `=${fromFileFormula(cell.formula)}`;
+	if (typeof cell.value === "boolean") return cell.value ? "TRUE" : "FALSE";
+	if (typeof cell.value === "number") {
+		// Dates and times are numbers underneath; editing them as shown ("2026-03-31") is friendlier than 46112.
+		return /[/:]|\d-\d|[A-Za-z]/.test(cell.text) && !/[$€£%]/.test(cell.text) ? cell.text : String(cell.value);
+	}
+	return cell.value ?? "";
 }

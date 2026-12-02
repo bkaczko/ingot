@@ -1,0 +1,10 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"moduleResolution": "bundler",
+		"types": ["@wdio/globals/types", "@wdio/mocha-framework", "@wdio/visual-service", "wdio-obsidian-service"],
+		"noEmit": true,
+		"lib": ["ES2022", "DOM", "DOM.Iterable"]
+	},
+	"include": ["specs/**/*.ts", "../../wdio.conf.mts", "../../wdio.android.conf.mts"]
+}

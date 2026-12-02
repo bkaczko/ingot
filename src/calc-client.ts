@@ -1,0 +1,83 @@
+import code from "worker:./calc-worker";
+import type { Recalculated } from "./calc";
+import type { CellValue, DefinedName, Workbook } from "./xlsx";
+
+type Request =
+	| { type: "load"; sheets: { name: string; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean }
+	| { type: "set"; sheet: string; ref: string; input: string };
+
+export type CalcRequest = Request & { id: number };
+
+export interface CalcResponse {
+	id: number;
+	ok: boolean;
+	error?: string;
+	value?: CellValue;
+	isError?: boolean;
+	changed?: Recalculated[];
+}
+
+export class CalcTimeout extends Error {}
+
+/** Longest Ingot waits for a recalculation before saving the edit without it. */
+const LIMIT_MS = 8000;
+
+let url: string | null = null;
+
+/** One workbook's calculator, in its own worker. */
+export class CalcClient {
+	private worker: Worker;
+	private nextId = 1;
+	private pending = new Map<number, { resolve: (r: CalcResponse) => void; reject: (e: Error) => void }>();
+	dead = false;
+
+	constructor() {
+		url ??= URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+		this.worker = new Worker(url);
+		this.worker.onmessage = (evt: MessageEvent<CalcResponse>) => {
+			const p = this.pending.get(evt.data.id);
+			this.pending.delete(evt.data.id);
+			if (!p) return;
+			if (evt.data.ok) p.resolve(evt.data);
+			else p.reject(new Error(evt.data.error ?? "Calculation failed."));
+		};
+		this.worker.onerror = (evt) => this.fail(new Error(evt.message || "The calculation engine stopped."));
+	}
+
+	load(wb: Workbook): Promise<CalcResponse> {
+		return this.send({
+			type: "load",
+			names: wb.names,
+			date1904: wb.date1904,
+			sheets: wb.sheets.map((s) => ({ name: s.name, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
+		});
+	}
+
+	set(sheet: string, ref: string, input: string): Promise<CalcResponse> {
+		return this.send({ type: "set", sheet, ref, input });
+	}
+
+	terminate(): void {
+		this.fail(new Error("Stopped."));
+	}
+
+	private send(req: Request): Promise<CalcResponse> {
+		if (this.dead) return Promise.reject(new Error("The calculation engine stopped."));
+		const id = this.nextId++;
+		return new Promise((resolve, reject) => {
+			const timer = window.setTimeout(() => this.fail(new CalcTimeout("Recalculating this workbook takes too long.")), LIMIT_MS);
+			this.pending.set(id, {
+				resolve: (r) => { window.clearTimeout(timer); resolve(r); },
+				reject: (e) => { window.clearTimeout(timer); reject(e); },
+			});
+			this.worker.postMessage({ ...req, id });
+		});
+	}
+
+	private fail(err: Error): void {
+		this.dead = true;
+		this.worker.terminate();
+		for (const p of this.pending.values()) p.reject(err);
+		this.pending.clear();
+	}
+}

@@ -10,12 +10,31 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = process.argv[2] === 'production';
 
+// `import code from "worker:./calc-worker"` gives the bundled worker script as a string, so it can be started from a
+// Blob URL: plugins ship as a single main.js.
+const inlineWorker = {
+	name: 'inline-worker',
+	setup(build) {
+		build.onResolve({ filter: /^worker:/ }, (args) => ({ path: new URL(args.path.slice(7) + '.ts', `file://${args.resolveDir}/`).pathname, namespace: 'worker' }));
+		build.onLoad({ filter: /.*/, namespace: 'worker' }, async (args) => {
+			const out = await esbuild.build({
+				entryPoints: [args.path], bundle: true, write: false, format: 'iife', target: 'es2021', minify: prod,
+				loader: { '.wasm': 'binary' }, logLevel: 'silent',
+			});
+			return { contents: out.outputFiles[0].text, loader: 'text', watchFiles: [args.path] };
+		});
+	},
+};
+
 const context = await esbuild.context({
 	banner: {
 		js: banner,
 	},
 	entryPoints: ['src/main.ts'],
 	bundle: true,
+	// IronCalc's calculation engine, bundled into the calculation worker inside main.js.
+	loader: { '.wasm': 'binary' },
+	plugins: [inlineWorker],
 	external: [
 		'obsidian',
 		'electron',
