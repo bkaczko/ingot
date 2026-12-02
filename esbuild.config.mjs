@@ -1,3 +1,4 @@
+import path from 'path';
 import esbuild from 'esbuild';
 import process from 'process';
 import { builtinModules } from 'node:module';
@@ -15,7 +16,7 @@ const prod = process.argv[2] === 'production';
 const inlineWorker = {
 	name: 'inline-worker',
 	setup(build) {
-		build.onResolve({ filter: /^worker:/ }, (args) => ({ path: new URL(args.path.slice(7) + '.ts', `file://${args.resolveDir}/`).pathname, namespace: 'worker' }));
+		build.onResolve({ filter: /^worker:/ }, (args) => ({ path: path.join(args.resolveDir, args.path.slice(7) + '.ts'), namespace: 'worker' }));
 		build.onLoad({ filter: /.*/, namespace: 'worker' }, async (args) => {
 			const out = await esbuild.build({
 				entryPoints: [args.path], bundle: true, write: false, format: 'iife', target: 'es2021', minify: prod,

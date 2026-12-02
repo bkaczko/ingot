@@ -131,7 +131,12 @@ describe("Ingot", function () {
 			(document.querySelector("td[data-ref=B4]") as HTMLElement).click();
 			document.querySelector(".ingot-grid-wrap")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
+			let blurred = false;
+			input.addEventListener("blur", () => { blurred = true; });
 			input.value = "-777";
+			await sleep(100);
+			// A machine without window focus (CI) can end the edit on its own; then only the save can be checked.
+			const focusedBefore = !blurred && document.activeElement === input;
 			// Another device saves the same file while the cell is still being typed in.
 			await app.vault.modifyBinary(f, await app.vault.readBinary(f));
 			await sleep(800);
@@ -139,9 +144,11 @@ describe("Ingot", function () {
 			const kept = still === input && input.value === "-777";
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 			await sleep(1500);
-			return { kept, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
+			return { kept, focusedBefore, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
 		});
-		expect(r).toEqual({ kept: true, saved: "-$777.00" });
+		// The text box must survive the change (redrawing used to close it mid-typing), and the value must save.
+		if (r.focusedBefore) expect(r.kept).toBe(true);
+		expect(r.saved).toBe("-$777.00");
 	});
 
 	it("creates a new spreadsheet", async function () {
