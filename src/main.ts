@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder, debounce } from "obsidian";
+import { MarkdownView, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder, debounce } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
 import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
@@ -10,6 +10,7 @@ import { VIEW_TYPE_XLSX, XlsxView } from "./view";
 import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
+import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
@@ -72,7 +73,32 @@ export default class IngotPlugin extends Plugin {
 		this.addCommand({ id: "show-linked-cells", name: "Show linked cells", callback: () => void this.showLinkedCells() });
 		this.addRibbonIcon("table", "Ingot: linked cells", () => void this.showLinkedCells());
 		this.addCommand({ id: "new-spreadsheet", name: "New spreadsheet", callback: () => void this.newSpreadsheet() });
+		this.registerView(VIEW_TYPE_GRAPH, (leaf) => new FormulaGraphView(leaf, this));
+		this.addCommand({
+			id: "show-formula-graph",
+			name: "Show formula graph",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (file?.extension !== "xlsx") return false;
+				if (!checking) void this.showGraph(file);
+				return true;
+			},
+		});
+		this.addCommand({
+			id: "trace-cell",
+			name: "Trace selected cell",
+			checkCallback: (checking) => {
+				const view = this.app.workspace.getActiveViewOfType(XlsxView);
+				const cell = view?.selectedCell();
+				if (!view?.file || !cell) return false;
+				if (!checking) void this.showGraph(view.file, cell);
+				return true;
+			},
+		});
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+			if (file instanceof TFile && file.extension === "xlsx") {
+				menu.addItem((item) => item.setTitle("Show formula graph").setIcon("waypoints").onClick(() => void this.showGraph(file)));
+			}
 			if (!(file instanceof TFolder)) return;
 			menu.addItem((item) => item.setTitle("New spreadsheet").setIcon("sheet").onClick(() => void this.newSpreadsheet(file)));
 		}));
@@ -173,6 +199,23 @@ export default class IngotPlugin extends Plugin {
 			await leaf.setViewState({ type: VIEW_TYPE_LINKED_CELLS, active: true });
 		}
 		await workspace.revealLeaf(leaf);
+	}
+
+	/**
+	 * Opens the formula graph of a workbook, beside it on desktop or in a new tab on phones; with a cell, traces what feeds
+	 * it and what it feeds. Reuses a graph already showing that workbook.
+	 */
+	async showGraph(file: TFile, cell?: { sheet: string; ref: string }): Promise<void> {
+		const { workspace } = this.app;
+		let leaf = workspace.getLeavesOfType(VIEW_TYPE_GRAPH).find((l) => l.view instanceof FormulaGraphView && l.view.getState().file === file.path);
+		if (!leaf) {
+			leaf = Platform.isMobile ? workspace.getLeaf("tab") : workspace.getLeaf("split", "vertical");
+			await leaf.setViewState({ type: VIEW_TYPE_GRAPH, state: { file: file.path }, active: true });
+		}
+		await workspace.revealLeaf(leaf);
+		if (cell && leaf.view instanceof FormulaGraphView && !leaf.view.traceCell(cell.sheet, cell.ref)) {
+			new Notice(`No formula reads ${cell.sheet}!${cell.ref}, and it has no formula of its own.`);
+		}
 	}
 
 	/** Re-marks the cells notes point at in every open spreadsheet. */

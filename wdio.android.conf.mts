@@ -1,6 +1,6 @@
 // The same end-to-end tests in the real Obsidian Android app, on an Android emulator named "obsidian_test".
 // Needs the Android SDK (emulator, platform-tools, an arm64 or x86_64 system image) and JAVA_HOME/ANDROID_HOME set.
-// Run: npm run build && npm run e2e:android
+// Run: npm run build && npm run e2e:android. The emulator runs without a window.
 import * as path from "path";
 
 export const config: WebdriverIO.Config = {
@@ -16,6 +16,8 @@ export const config: WebdriverIO.Config = {
 		"appium:avd": "obsidian_test",
 		"appium:noReset": true,
 		"appium:avdLaunchTimeout": 240000,
+		// No emulator window: the tests drive it directly, and a window would pop up over whatever you're doing.
+		"appium:avdArgs": "-no-window -no-audio -no-boot-anim",
 		"wdio:obsidianOptions": { plugins: ["."], vault: "tests/e2e/vault" },
 		"ingot:device": "android",
 	}],

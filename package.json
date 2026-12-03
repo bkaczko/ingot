@@ -18,7 +18,8 @@
 		"e2e": "wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:quick": "E2E_QUICK=1 wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:webkit": "node tests/webkit/layout.mjs",
-		"e2e:android": "wdio run ./wdio.android.conf.mts"
+		"e2e:android": "wdio run ./wdio.android.conf.mts",
+		"eval:graph": "node scripts/run-ts.mjs scripts/graph-corpus.ts"
 	},
 	"keywords": [
 		"obsidian",
@@ -32,6 +33,7 @@
 		"@codemirror/state": "^6.7.6",
 		"@codemirror/view": "^6.43.13",
 		"@eslint/js": "^9.39.4",
+		"@types/d3-force": "^3.0.10",
 		"@types/mocha": "^10.0.10",
 		"@types/node": "^22.15.17",
 		"@wdio/appium-service": "^10.1.1",
@@ -43,6 +45,7 @@
 		"@xmldom/xmldom": "^0.9.8",
 		"appium": "^3.9.1",
 		"appium-uiautomator2-driver": "^8.7.3",
+		"d3-force": "^3.0.1",
 		"esbuild": "0.25.5",
 		"eslint": "^9.39.4",
 		"eslint-plugin-obsidianmd": "^0.6.0",

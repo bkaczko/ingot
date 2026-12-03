@@ -10,6 +10,8 @@ export interface Cell {
 	text: string;
 	formula?: string;
 	error?: boolean;
+	/** For an array formula (a dynamic array that spills, or an old Ctrl+Shift+Enter one): the range its results fill. */
+	spill?: string;
 }
 
 export interface Sheet {
@@ -27,10 +29,22 @@ export interface DefinedName {
 	formula: string;
 }
 
+/** An Excel table (Insert › Table), which formulas can refer to by name: Sales[Amount]. */
+export interface TableDef {
+	name: string;
+	sheet: string;
+	/** The whole table, headers and totals included: "A1:D20". */
+	ref: string;
+	columns: string[];
+	headerRows: number;
+	totalsRows: number;
+}
+
 export interface Workbook {
 	sheets: Sheet[];
 	names: DefinedName[];
 	date1904: boolean;
+	tables?: TableDef[];
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -237,6 +251,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	}
 
 	const sheets: Sheet[] = [];
+	const tables: TableDef[] = [];
 	for (const s of all(wb, "sheet")) {
 		const name = s.getAttribute("name") ?? `Sheet${sheets.length + 1}`;
 		const rid = s.getAttributeNS(NS_REL, "id") ?? s.getAttribute("r:id");
@@ -244,6 +259,20 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
 		sheets.push(readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904));
+		for (const r of (await readRels(zip, parseXml, target.target)).values()) {
+			if (!r.type.endsWith("/table")) continue;
+			const t = await readText(zip, r.target);
+			const table = t ? all(parseXml(t), "table")[0] : undefined;
+			const tableName = table?.getAttribute("displayName") ?? table?.getAttribute("name");
+			const ref = table?.getAttribute("ref");
+			if (!table || !tableName || !ref) continue;
+			tables.push({
+				name: tableName, sheet: name, ref,
+				columns: all(table, "tableColumn").map((c) => unescapeText(c.getAttribute("name") ?? "")),
+				headerRows: Number(table.getAttribute("headerRowCount") ?? 1),
+				totalsRows: Number(table.getAttribute("totalsRowCount") ?? 0),
+			});
+		}
 	}
 	const names: DefinedName[] = [];
 	for (const d of all(wb, "definedName")) {
@@ -253,7 +282,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const local = d.getAttribute("localSheetId");
 		names.push({ name, scope: local === null ? undefined : Number(local), formula: d.textContent });
 	}
-	return { sheets, names, date1904 };
+	return { sheets, names, date1904, tables };
 }
 
 function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
@@ -333,7 +362,9 @@ function readCell(c: Element, shared: string[], formats: string[], date1904: boo
 	if (typeof value === "number") display = formatNumber(value, fmt, date1904);
 	else if (typeof value === "boolean") display = value ? "TRUE" : "FALSE";
 	else display = value ?? "";
-	return { value, text: display, formula, error: error || undefined };
+	const arrayRef = f?.getAttribute("t") === "array" ? f.getAttribute("ref") : null;
+	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
+	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}) };
 }
 
 /** Moves the relative references in a formula, as Excel does when it fills a shared formula down or across. */

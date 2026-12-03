@@ -7,7 +7,7 @@ import * as path from "path";
 const cacheDir = path.resolve(".obsidian-cache");
 const quick = !!process.env.E2E_QUICK;
 /** E2E_ONLY=desktop-earliest,iphone-se runs just those. */
-const only = process.env.E2E_ONLY?.split(",");
+const only = process.env.E2E_ONLY ? process.env.E2E_ONLY.split(",") : undefined;
 const screenshots = process.platform === "darwin" && !process.env.CI;
 
 const plugin = { plugins: ["."], vault: "tests/e2e/vault" };

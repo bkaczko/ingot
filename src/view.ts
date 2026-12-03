@@ -45,6 +45,9 @@ export class XlsxView extends FileView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.addAction("waypoints", "Show formula graph", () => {
+			if (this.file) void this.plugin.showGraph(this.file);
+		});
 		this.registerEvent(this.app.vault.on("modify", (f) => {
 			if (this.file && f.path === this.file.path) void this.reload(this.file);
 		}));
@@ -337,6 +340,13 @@ export class XlsxView extends FileView {
 			await navigator.clipboard.writeText(link);
 			new Notice(`Copied ${link}`);
 		};
+		if (cell) {
+			const trace = info.createEl("button", { cls: "ingot-trace clickable-icon", attr: { "aria-label": "Trace what feeds this cell and what it feeds" } });
+			setIcon(trace, "waypoints");
+			trace.onclick = () => {
+				if (this.file) void this.plugin.showGraph(this.file, { sheet: sheet.name, ref });
+			};
+		}
 		const notes = this.marks.get(ref);
 		if (notes?.length) {
 			const wrap = info.createSpan({ cls: "ingot-mentions", text: "Mentioned in " });
@@ -349,6 +359,12 @@ export class XlsxView extends FileView {
 				};
 			});
 		}
+	}
+
+	/** The selected cell, for "Trace selected cell". */
+	selectedCell(): { sheet: string; ref: string } | null {
+		const sheet = this.workbook?.sheets[this.sheetIndex];
+		return sheet && this.highlight ? { sheet: sheet.name, ref: this.highlight } : null;
 	}
 
 	private linkFor(sheet: Sheet, ref: string): string {

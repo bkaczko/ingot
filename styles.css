@@ -297,3 +297,163 @@
 	gap: var(--size-4-2);
 	margin-top: var(--size-4-2);
 }
+
+/* Formula graph */
+.workspace-leaf-content[data-type="ingot-formula-graph"] .ingot-graph-view {
+	display: flex;
+	flex-direction: column;
+	padding: 0;
+	overflow: hidden;
+}
+
+.ingot-graph-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--size-4-2);
+	padding: var(--size-4-2) var(--size-4-3);
+	border-bottom: 1px solid var(--background-modifier-border);
+	font-size: var(--font-ui-small);
+}
+
+.ingot-graph-title {
+	color: var(--text-muted);
+}
+
+.ingot-graph-depth {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	color: var(--text-muted);
+}
+
+.ingot-graph-depth input {
+	width: 90px;
+}
+
+.ingot-graph-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+	margin-left: auto;
+	max-height: 4.5em;
+	overflow-y: auto;
+}
+
+.ingot-graph-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	color: var(--text-muted);
+}
+
+.ingot-graph-chip::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--chip-color);
+}
+
+.ingot-graph-canvas {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+	touch-action: none;
+}
+
+.ingot-graph-canvas canvas {
+	display: block;
+	cursor: grab;
+}
+
+.ingot-graph-empty {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-faint);
+}
+
+.ingot-graph-info {
+	padding: var(--size-4-2) var(--size-4-3);
+	border-top: 1px solid var(--background-modifier-border);
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+	max-height: 40%;
+	overflow-y: auto;
+}
+
+.ingot-graph-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: var(--size-4-2);
+}
+
+.ingot-graph-name {
+	color: var(--text-normal);
+	font-weight: var(--font-semibold);
+}
+
+.ingot-graph-where,
+.ingot-graph-meta {
+	color: var(--text-muted);
+}
+
+.ingot-graph-info .ingot-formula {
+	display: block;
+	margin: var(--size-4-1) 0;
+	font-family: var(--font-monospace);
+	color: var(--text-normal);
+	word-break: break-all;
+}
+
+.ingot-graph-note {
+	color: var(--color-orange);
+}
+
+.ingot-graph-warning {
+	color: var(--text-error);
+}
+
+.ingot-graph-actions {
+	display: flex;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-2);
+}
+
+.ingot-graph-actions:empty {
+	display: none;
+}
+
+/* Keep the selected node's details and buttons above the phone's floating toolbar. */
+.is-phone .ingot-graph-info {
+	padding-bottom: calc(var(--safe-area-inset-bottom, 0px) + 72px);
+}
+
+.ingot-graph-probe {
+	display: none;
+}
+
+.ingot-graph-levels {
+	display: inline-flex;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	overflow: hidden;
+}
+
+.ingot-graph-levels button {
+	border-radius: 0;
+	box-shadow: none;
+	padding: 0 var(--size-4-2);
+	height: auto;
+	font-size: var(--font-ui-small);
+	background: transparent;
+}
+
+.ingot-graph-levels button.is-active {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
