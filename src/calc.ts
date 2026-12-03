@@ -92,10 +92,18 @@ export class Calculator {
 
 	/** Sets a cell as if typed: "12", "hello", "=A1*2". */
 	set(sheet: string, ref: string, input: string): void {
+		this.setMany(sheet, [{ ref, input }]);
+	}
+
+	/** Sets several cells, then recalculates once. An empty input clears the cell. */
+	setMany(sheet: string, inputs: { ref: string; input: string }[]): void {
 		const i = this.sheet(sheet);
-		const p = parseA1(ref);
-		if (!p) throw new Error(`"${ref}" isn't a cell reference.`);
-		this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${fromFileFormula(input.slice(1))}` : input);
+		for (const { ref, input } of inputs) {
+			const p = parseA1(ref);
+			if (!p) throw new Error(`"${ref}" isn't a cell reference.`);
+			if (input === "") this.model.setUserInput(i, p.row, p.col, "");
+			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${fromFileFormula(input.slice(1))}` : input);
+		}
 		this.model.evaluate();
 	}
 

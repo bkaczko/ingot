@@ -16,6 +16,8 @@ export interface CellEdit {
 	formula?: string;
 	/** Only update the saved result of the formula already in the cell (after a recalculation); the formula is kept as is. */
 	resultOnly?: boolean;
+	/** Give the cell this format from the file's style list (0 for none); left as it is when not given. */
+	style?: number;
 }
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -140,9 +142,13 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 		if (oldF?.getAttribute("t") === "shared" && oldF.getAttribute("ref")) expandSharedFormula(doc, sheetData, oldF.getAttribute("si") ?? "");
 		if (oldF || e.formula) formulas = true;
 
-		// Keep the style (s) and other attributes; replace type and content.
+		// Keep the style (s) and other attributes, unless the edit brings its own; replace type and content.
 		for (const n of Array.from(c.childNodes)) c.removeChild(n);
 		c.removeAttribute("t");
+		if (e.style !== undefined) {
+			if (e.style > 0) c.setAttribute("s", String(e.style));
+			else c.removeAttribute("s");
+		}
 		if (e.formula) {
 			const f = doc.createElementNS(NS_MAIN, "f");
 			f.textContent = e.formula;

@@ -1,0 +1,136 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import JSZip from "jszip";
+import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
+import { moveFormula, shiftFormula, shiftRefBody, shiftSqref } from "../src/refs";
+import { parseTsv, toTsv } from "../src/clipboard";
+import { shiftStructure, StructureError } from "../src/structure";
+import { readWorkbook } from "../src/xlsx";
+
+const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+
+test("a pasted formula's relative references move with it; absolute ones stay", () => {
+	assert.equal(moveFormula("SUM(B4:D4)*$A$1+B$2+$C3", 2, 1), "SUM(C6:E6)*$A$1+C$2+$C5");
+	assert.equal(moveFormula("'Net Worth'!B7+\"B7\"", 1, 0), "'Net Worth'!B8+\"B7\"");
+	assert.equal(moveFormula("A1", -1, 0), "#REF!");
+	assert.equal(moveFormula("SUM(A:A)+SUM(3:3)", 2, 2), "SUM(C:C)+SUM(5:5)");
+});
+
+test("inserting rows moves references below the insert and grows ranges across it", () => {
+	const s = { sheet: "Data", axis: "row" as const, at: 5, count: 2 };
+	assert.equal(shiftFormula("A4+A5+SUM(A2:A10)+SUM(A5:A6)+A:A", "Data", s), "A4+A7+SUM(A2:A12)+SUM(A7:A8)+A:A");
+	assert.equal(shiftFormula("Data!B5+Other!B5", "Other", s), "Data!B7+Other!B5");
+	assert.equal(shiftFormula("'data'!$B$5", "Other", s), "'data'!$B$7");
+});
+
+test("deleting rows shrinks ranges, and references to deleted cells become #REF!", () => {
+	const s = { sheet: "S", axis: "row" as const, at: 3, count: -2 }; // rows 3 and 4
+	assert.equal(shiftFormula("A2+A3+A5+SUM(A1:A10)+SUM(A3:A4)+SUM(A4:A6)", "S", s), "A2+#REF!+A3+SUM(A1:A8)+SUM(#REF!)+SUM(A3:A4)");
+	assert.equal(shiftRefBody("2:5", "row", 3, -2), "2:3");
+	assert.equal(shiftSqref("A1:B2 A3:A4 C6", { axis: "row", at: 3, count: -2 }), "A1:B2 C4");
+});
+
+test("columns shift like rows", () => {
+	const s = { sheet: "S", axis: "col" as const, at: 2, count: 1 };
+	assert.equal(shiftFormula("A1+B1+SUM(A1:C1)+B:B+3:3", "S", s), "A1+C1+SUM(A1:D1)+C:C+3:3");
+});
+
+test("tab-separated text survives a round trip, quotes and line breaks included", () => {
+	const rows = [["a", "b\tc"], ["line\nbreak", "say \"hi\""], ["", "x"]];
+	assert.deepEqual(parseTsv(toTsv(rows)), rows);
+	assert.deepEqual(parseTsv("1\t2\r\n3\t4\r\n"), [["1", "2"], ["3", "4"]]);
+});
+
+const NS = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"`;
+
+/** Two sheets: Data (values, a merge, a validation, a conditional format, a frozen header) and Report (formulas into Data). */
+async function book(): Promise<Uint8Array> {
+	const zip = new JSZip();
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Report" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="Rate">Data!$B$6</definedName></definedNames></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`);
+	const rows = [1, 2, 3, 4, 5, 6].map((r) => `<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><v>${r * 10}</v></c><c r="C${r}"><f>A${r}*B${r}</f><v>${r * r * 10}</v></c></row>`).join("");
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${NS}><dimension ref="A1:C7"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols><col min="2" max="3" width="14" customWidth="1"/></cols><sheetData>${rows}<row r="7"><c r="C7"><f>SUM(C1:C6)</f><v>910</v></c></row></sheetData><mergeCells count="2"><mergeCell ref="D2:E3"/><mergeCell ref="D5:D6"/></mergeCells><conditionalFormatting sqref="C1:C6"><cfRule type="expression" priority="1"><formula>C1&gt;$B$6</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="whole" sqref="A1:A6"><formula1>0</formula1></dataValidation></dataValidations></worksheet>`);
+	zip.file("xl/worksheets/sheet2.xml", `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1"><c r="A1"><f>Data!C7</f><v>910</v></c><c r="B1"><f>SUM(Data!B2:B5)</f><v>140</v></c><c r="C1"><f>Data!A4*Rate</f><v>240</v></c></row></sheetData></worksheet>`);
+	return zip.generateAsync({ type: "uint8array" });
+}
+
+const xml = async (data: Uint8Array, part: string) => (await JSZip.loadAsync(data)).file(part)!.async("string");
+
+test("inserting rows moves cells, formulas on every sheet, names, merges, formats and the frozen header", async () => {
+	const after = await shiftStructure(await book(), { sheet: "Data", axis: "row", at: 4, count: 2 }, parseXml, serialize);
+	const wb = await readWorkbook(after, parseXml);
+	const data = wb.sheets[0]!, report = wb.sheets[1]!;
+	assert.equal(data.cells.get("A3")?.value, 3);
+	assert.equal(data.cells.get("A4"), undefined);
+	assert.equal(data.cells.get("A6")?.value, 4);
+	assert.equal(data.cells.get("C6")?.formula, "A6*B6");
+	assert.equal(data.cells.get("C9")?.formula, "SUM(C1:C8)");
+	assert.equal(report.cells.get("A1")?.formula, "Data!C9");
+	assert.equal(report.cells.get("B1")?.formula, "SUM(Data!B2:B7)");
+	assert.equal(report.cells.get("C1")?.formula, "Data!A6*Rate");
+	assert.equal(wb.names[0]?.formula, "Data!$B$8");
+	const sheet = await xml(after, "xl/worksheets/sheet1.xml");
+	assert.match(sheet, /<dimension ref="A1:C9"\/>/);
+	assert.match(sheet, /<mergeCell ref="D2:E3"\/>/);
+	assert.match(sheet, /<mergeCell ref="D7:D8"\/>/);
+	assert.match(sheet, /sqref="C1:C8"/);
+	assert.match(sheet, /<formula>C1&gt;\$B\$8<\/formula>/);
+	assert.match(sheet, /sqref="A1:A8"/);
+	assert.match(sheet, /ySplit="1"/);
+	assert.match(await xml(after, "xl/workbook.xml"), /fullCalcOnLoad="1"/);
+});
+
+test("deleting rows closes the gap; references into it become #REF!, merges inside it go", async () => {
+	const after = await shiftStructure(await book(), { sheet: "Data", axis: "row", at: 4, count: -2 }, parseXml, serialize);
+	const wb = await readWorkbook(after, parseXml);
+	const data = wb.sheets[0]!, report = wb.sheets[1]!;
+	assert.equal(data.cells.get("A4")?.value, 6);
+	assert.equal(data.cells.get("C5")?.formula, "SUM(C1:C4)");
+	assert.equal(report.cells.get("B1")?.formula, "SUM(Data!B2:B3)");
+	assert.equal(report.cells.get("C1")?.formula, "Data!#REF!*Rate");
+	assert.equal(wb.names[0]?.formula, "Data!$B$4");
+	const sheet = await xml(after, "xl/worksheets/sheet1.xml");
+	assert.match(sheet, /<mergeCells count="1"><mergeCell ref="D2:E3"\/><\/mergeCells>/);
+});
+
+test("inserting a column moves widths and formulas", async () => {
+	const after = await shiftStructure(await book(), { sheet: "Data", axis: "col", at: 2, count: 1 }, parseXml, serialize);
+	const wb = await readWorkbook(after, parseXml);
+	assert.equal(wb.sheets[0]!.cells.get("D3")?.formula, "A3*C3");
+	assert.equal(wb.sheets[1]!.cells.get("B1")?.formula, "SUM(Data!C2:C5)");
+	assert.match(await xml(after, "xl/worksheets/sheet1.xml"), /<col min="3" max="4"/);
+});
+
+test("refuses to split an array formula", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	const s = (await zip.file("xl/worksheets/sheet2.xml")!.async("string")).replace('<c r="C1">', '<c r="D1"><f t="array" ref="D1:D3">Data!A1:A3</f><v>1</v></c><c r="C1">');
+	zip.file("xl/worksheets/sheet2.xml", s);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	await assert.rejects(shiftStructure(data, { sheet: "Report", axis: "row", at: 2, count: 1 }, parseXml, serialize), StructureError);
+});
+
+test("refuses to separate a data table from its inputs and formulas", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	// A one-row data table in E5:I5; its formula sits in D5, just left of the block.
+	const s = (await zip.file("xl/worksheets/sheet2.xml")!.async("string")).replace("</sheetData>", '<row r="5"><c r="D5"><f>Data!C7</f><v>910</v></c><c r="E5"><f t="dataTable" ref="E5:I5" dt2D="0" dtr="1" r1="B2"/><v>1</v></c></row></sheetData>');
+	zip.file("xl/worksheets/sheet2.xml", s);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	await assert.rejects(shiftStructure(data, { sheet: "Report", axis: "col", at: 5, count: 1 }, parseXml, serialize), StructureError);
+	await shiftStructure(data, { sheet: "Report", axis: "col", at: 4, count: 1 }, parseXml, serialize); // before it all: fine
+});
+
+test("refuses to add or remove a column inside a pivot table's source, but moves the source past an insert", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	zip.file("xl/pivotCache/pivotCacheDefinition1.xml", `<?xml version="1.0"?><pivotCacheDefinition ${NS}><cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource></pivotCacheDefinition>`);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	await assert.rejects(shiftStructure(data, { sheet: "Data", axis: "col", at: 2, count: 1 }, parseXml, serialize), StructureError);
+	await assert.rejects(shiftStructure(data, { sheet: "Data", axis: "col", at: 3, count: -1 }, parseXml, serialize), StructureError);
+	const rows = await shiftStructure(data, { sheet: "Data", axis: "row", at: 3, count: 2 }, parseXml, serialize);
+	assert.match(await xml(rows, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="A1:C8"/);
+	const moved = await shiftStructure(data, { sheet: "Data", axis: "col", at: 1, count: 1 }, parseXml, serialize);
+	assert.match(await xml(moved, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="B1:D6"/);
+});

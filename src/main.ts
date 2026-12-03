@@ -137,6 +137,7 @@ export default class IngotPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => {
 			this.workbooks.forget(oldPath);
 			if (oldPath.endsWith(".xlsx")) {
+				this.editor.rename(oldPath, f.path);
 				this.links.remove(oldPath);
 				rescanNotes();
 			}
@@ -147,6 +148,7 @@ export default class IngotPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("delete", (f) => {
 			if (f.path.endsWith(".xlsx")) {
 				this.workbooks.forget(f.path);
+				this.editor.drop(f.path);
 				this.links.remove(f.path);
 				rescanNotes();
 			}

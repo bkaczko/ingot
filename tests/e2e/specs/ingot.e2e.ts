@@ -2,6 +2,21 @@
 // Runs on every configured device; the vault is reset before each test.
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
+import JSZip from "jszip";
+
+/** A workbook with one sheet, "Ledger", of `rows` rows: a row number and an amount. */
+async function longBook(rows: number): Promise<Uint8Array> {
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets><sheet name="Ledger" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+	const body: string[] = [];
+	for (let r = 1; r <= rows; r++) body.push(`<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><v>${(r * 7) % 1000}</v></c></row>`);
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${body.join("")}</sheetData></worksheet>`);
+	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
 
 describe("Ingot", function () {
 	before(async function () {
@@ -142,12 +157,14 @@ describe("Ingot", function () {
 			await sleep(800);
 			const still = document.querySelector<HTMLInputElement>(".ingot-input");
 			const kept = still === input && input.value === "-777";
+			// Losing window focus mid-test (another test window took it) ends the edit too, which isn't what's checked here.
+			const lostFocus = blurred && !document.hasFocus();
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 			await sleep(1500);
-			return { kept, focusedBefore, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
+			return { kept, focusedBefore, lostFocus, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
 		});
 		// Typing needs a focused window; some CI machines never give Obsidian focus, so the edit ends before it starts.
-		if (!r.focusedBefore) this.skip();
+		if (!r.focusedBefore || r.lostFocus) this.skip();
 		// The text box must survive the change (redrawing used to close it mid-typing), and the value must save.
 		expect(r.kept).toBe(true);
 		expect(r.saved).toBe("-$777.00");
@@ -162,6 +179,188 @@ describe("Ingot", function () {
 		});
 		expect(r.path).toMatch(/\.xlsx$/);
 		expect(r.grid).toBe(true);
+	});
+
+	it("scrolls a sheet of 30,000 rows, jumps to a far cell, and keeps its place after a save", async function () {
+		const book = Buffer.from(await longBook(30_000)).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const f = await app.vault.createBinary("Finance/Ledger.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Ledger.xlsx#Ledger!B25000", "", false);
+			await sleep(1500);
+			const grid = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const drawn = () => grid.querySelectorAll("tbody tr:not(.ingot-spacer)").length;
+			const bar = () => (document.querySelector(".workspace-leaf.mod-active .ingot-cellinfo") as HTMLElement).innerText;
+			const jumped = { selected: grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref, bar: bar(), drawn: drawn() };
+			// Arrow keys walk past the rows drawn so far.
+			for (let i = 0; i < 80; i++) grid.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+			await sleep(100);
+			const walked = grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref;
+			// To the bottom: the last row is there, just past the data.
+			grid.scrollTop = grid.scrollHeight;
+			await sleep(300);
+			const ths = [...grid.querySelectorAll<HTMLElement>("tbody tr:not(.ingot-spacer) th")].map((e) => Number(e.innerText));
+			const bottom = { last: Math.max(...ths), drawn: drawn() };
+			// Type into a far cell: once saved, the grid stays where it was.
+			(grid.querySelector("td[data-ref=B29990]") as HTMLElement).click();
+			grid.dispatchEvent(new KeyboardEvent("keydown", { key: "7", bubbles: true }));
+			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
+			input.value = "42";
+			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			await sleep(2500);
+			const g2 = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const saved = {
+				value: (await p.workbooks.get(f)).sheets[0].cells.get("B29990")?.text,
+				shown: g2.querySelector<HTMLElement>("td[data-ref=B29990]")?.innerText,
+				selected: g2.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref,
+			};
+			return { jumped, walked, bottom, saved };
+		}, book);
+		expect(r.jumped.selected).toBe("B25000");
+		expect(r.jumped.bar).toContain("Ledger!B25000");
+		expect(r.jumped.drawn).toBeLessThan(300);
+		expect(r.walked).toBe("B25080");
+		expect(r.bottom.last).toBe(30_020);
+		expect(r.bottom.drawn).toBeLessThan(300);
+		expect(r.saved).toEqual({ value: "42", shown: "42", selected: "B29991" });
+	});
+
+	it("selects a range, copies it, pastes it with formulas moved, fills down, clears, and undoes and redoes", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await sleep(800);
+			// Each save redraws the grid, so look it up every time.
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const bar = () => (document.querySelector(".workspace-leaf.mod-active .ingot-cellinfo") as HTMLElement).innerText;
+			const key = (k: string, o: KeyboardEventInit = {}) => grid().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...o }));
+			const sheet = async () => (await p.workbooks.get(f)).sheets[0];
+			// Drag from E4 to F5 with the mouse.
+			td("E4").dispatchEvent(new PointerEvent("pointerdown", { pointerType: "mouse", button: 0, bubbles: true }));
+			td("F5").dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+			window.dispatchEvent(new PointerEvent("pointerup", { pointerType: "mouse" }));
+			const dragged = { bar: bar(), shaded: [...grid().querySelectorAll<HTMLElement>(".is-in-range")].map((e) => e.dataset.ref) };
+			// Copy it, and paste three columns right: the formulas should point three columns right too.
+			const copy = new ClipboardEvent("copy", { clipboardData: new DataTransfer(), bubbles: true });
+			grid().dispatchEvent(copy);
+			const text = copy.clipboardData!.getData("text/plain");
+			const html = copy.clipboardData!.getData("text/html");
+			td("H4").click();
+			const paste = new DataTransfer();
+			paste.setData("text/plain", text);
+			grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: paste, bubbles: true }));
+			await sleep(1500);
+			let s = await sheet();
+			const pasted = { H4: s.cells.get("H4")?.formula, I5: s.cells.get("I5")?.formula, H4value: s.cells.get("H4")?.text };
+			// Text from another app comes in as typed.
+			td("K2").click();
+			const other = new DataTransfer();
+			other.setData("text/plain", "1\t2\n3\t=K2+L2\n");
+			grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: other, bubbles: true }));
+			await sleep(1500);
+			s = await sheet();
+			const outside = { K2: s.cells.get("K2")?.value, L3: s.cells.get("L3")?.value };
+			// Shift+arrows stretch the selection; Ctrl+D fills the top row down through it.
+			td("K2").click();
+			grid().focus();
+			key("ArrowDown", { shiftKey: true });
+			key("ArrowDown", { shiftKey: true });
+			key("d", { ctrlKey: true });
+			await sleep(1500);
+			s = await sheet();
+			const filled = { K3: s.cells.get("K3")?.value, K4: s.cells.get("K4")?.value };
+			// Delete empties the whole selection.
+			key("Backspace");
+			await sleep(1500);
+			s = await sheet();
+			const cleared = ["K2", "K3", "K4"].map((ref) => s.cells.get(ref)?.value ?? null);
+			key("z", { ctrlKey: true });
+			await sleep(1200);
+			const undone = (await sheet()).cells.get("K4")?.value;
+			key("z", { ctrlKey: true, shiftKey: true });
+			await sleep(1200);
+			const redone = (await sheet()).cells.get("K4")?.value ?? null;
+			return { dragged, text, html: html.includes("<table>"), pasted, outside, filled, cleared, undone, redone };
+		});
+		expect(r.dragged.bar).toContain("Budget!E4:F5");
+		expect(r.dragged.bar).toContain("Sum");
+		expect(r.dragged.shaded.sort()).toEqual(["E4", "E5", "F4", "F5"]);
+		expect(r.text.split("\n")).toHaveLength(2);
+		expect(r.html).toBe(true);
+		expect(r.pasted.H4).toBe("SUM(E4:G4)");
+		expect(r.pasted.I5).toBe("AVERAGE(E5:G5)");
+		// Formats come along: the totals are currency.
+		expect(r.pasted.H4value).toMatch(/^-\$[\d,]+\.\d\d$/);
+		expect(r.outside).toEqual({ K2: 1, L3: 3 });
+		expect(r.filled).toEqual({ K3: 1, K4: 1 });
+		expect(r.cleared).toEqual([null, null, null]);
+		expect(r.undone).toBe(1);
+		expect(r.redone).toBeNull();
+	});
+
+	it("inserts and deletes rows and columns from the cell menu, freezes the top rows, and finds and replaces", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await sleep(800);
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const sheet = async () => (await p.workbooks.get(f)).sheets[0];
+			const menu = async (ref: string, title: string) => {
+				td(ref).click();
+				td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 50, clientY: 50 }));
+				await sleep(200);
+				const items = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")];
+				const titles = items.map((i) => i.innerText.trim());
+				const item = items.find((i) => i.innerText.trim() === title);
+				if (!item) {
+					document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+					throw new Error(`No menu item "${title}" in ${titles.join(", ")}`);
+				}
+				item.click();
+				await sleep(1500);
+			};
+			// E4 is SUM(B4:D4) and E10 adds up column E.
+			await menu("B5", "Insert row above");
+			let s = await sheet();
+			const inserted = { E5: s.cells.get("E5")?.formula ?? null, E6: s.cells.get("E6")?.formula, E11: s.cells.get("E11")?.formula };
+			await menu("C6", "Delete column C");
+			s = await sheet();
+			const deleted = { D6: s.cells.get("D6")?.formula, D11: s.cells.get("D11")?.formula };
+			// Freeze the header row, then scroll: it stays in view.
+			await menu("A2", "Freeze row above");
+			s = await sheet();
+			const frozenRow = grid().querySelector("thead tr.ingot-frozen-row th")?.textContent;
+			// Find (Ctrl+F) across sheets, then replace.
+			grid().focus();
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			await sleep(200);
+			const input = document.querySelector<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")!;
+			input.value = "groceries";
+			input.dispatchEvent(new Event("input"));
+			await sleep(200);
+			const found = { count: (document.querySelector(".workspace-leaf.mod-active .ingot-find-count") as HTMLElement).innerText, selected: grid().querySelector<HTMLElement>(".is-highlighted")?.dataset.ref };
+			const replaceWith = document.querySelectorAll<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")[1]!;
+			replaceWith.value = "Food";
+			[...document.querySelectorAll<HTMLButtonElement>(".workspace-leaf.mod-active .ingot-find button")].find((b) => b.innerText === "Replace all")!.click();
+			await sleep(1500);
+			s = await sheet();
+			const replaced = [...s.cells.values()].filter((c: any) => typeof c.value === "string" && /food/i.test(c.value)).length;
+			const left = [...s.cells.values()].filter((c: any) => typeof c.value === "string" && /groceries/i.test(c.value)).length;
+			return { inserted, deleted, frozen: s.frozen, frozenRow, found, replaced, left };
+		});
+		expect(r.inserted).toEqual({ E5: null, E6: "SUM(B6:D6)", E11: "SUM(E2:E9)" });
+		expect(r.deleted).toEqual({ D6: "SUM(B6:C6)", D11: "SUM(D2:D9)" });
+		expect(r.frozen).toEqual({ rows: 1, cols: 0 });
+		expect(r.frozenRow).toBe("1");
+		expect(r.found.count).toMatch(/^1 of \d+$/);
+		expect(r.found.selected).toBe("A4");
+		expect(r.replaced).toBeGreaterThan(0);
+		expect(r.left).toBe(0);
 	});
 
 	it("raised no uncaught errors", async function () {

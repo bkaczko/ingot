@@ -24,8 +24,9 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 			reply({ ok: true });
 		} else if (req.type === "set") {
 			if (!calc) throw new Error("No workbook loaded.");
-			calc.set(req.sheet, req.ref, req.input);
-			reply({ ok: true, value: calc.value(req.sheet, req.ref), isError: calc.isError(req.sheet, req.ref), changed: calc.changedFormulaCells() });
+			calc.setMany(req.sheet, req.inputs);
+			const values = req.inputs.map(({ ref }) => ({ value: calc!.value(req.sheet, ref), isError: calc!.isError(req.sheet, ref) }));
+			reply({ ok: true, values, changed: calc.changedFormulaCells() });
 		}
 	} catch (e) {
 		reply({ ok: false, error: (e as Error).message });

@@ -1,0 +1,23 @@
+name: Bug report
+description: Something in Ingot doesn't work as it should
+labels: [bug]
+body:
+    - type: textarea
+      id: what
+      attributes:
+          label: What happened
+          description: What you did, what you expected, and what happened instead.
+      validations:
+          required: true
+    - type: textarea
+      id: file
+      attributes:
+          label: A file that shows it
+          description: If you can, attach a small .xlsx (with nothing private in it) where this happens.
+    - type: input
+      id: versions
+      attributes:
+          label: Versions
+          description: Ingot version, Obsidian version, and your device (e.g. Ingot 0.2.0, Obsidian 1.9.10, macOS 15 / iPhone 15 / Android 14).
+      validations:
+          required: true

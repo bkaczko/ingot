@@ -1,44 +1,80 @@
 # Ingot
 
-See how a spreadsheet works. Ingot draws the formulas of an Excel workbook as a graph, like Obsidian's graph view: what feeds each number, what it feeds, and the typed-in numbers that should probably live in one cell. It also opens and edits `.xlsx` files in your vault and links their cells to your notes.
+See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook's formulas as a graph, like Obsidian's graph view: what feeds each number, what it feeds, and the numbers typed into formulas that should probably live in one cell. It also opens, edits and links `.xlsx` files, so your notes and your spreadsheets stay in one place.
 
 ![A budget workbook open in Obsidian, showing the selected cell's labels, its formula and the note that mentions it](images/screenshot.png)
 
 ## Features
 
-- **Formula graph:** "Ingot: Show formula graph", or the graph button on a spreadsheet. Cells filled with the same formula (a column filled down, a row filled across) are one node, so a model with thousands of formulas draws as a few dozen. It reads like the model does: typed-in values first, flowing to the results, colored by sheet. Select a node for its formula; double-click it, or "Open in sheet", to go to its cells.
-- **Big workbooks:** a workbook with many formulas on several sheets opens one node per sheet, joined where one sheet reads another. Select a sheet to see what it reads and feeds, then "Show its formulas" for its blocks. Switch between Sheets and Blocks at the top.
-- **What it follows:** cell and range references across sheets, whole columns and rows, named ranges, Excel tables (`Sales[Amount]`, `[@Qty]`), spilled ranges (`A1#`), references across several sheets (`Jan:Mar!B4`) and `INDIRECT` of fixed text.
-- **Trace a cell:** select a cell and press the trace button (or run "Ingot: Trace selected cell") to see only what feeds it and what it feeds, a set number of steps each way.
-- **Repeated numbers:** a number typed into two or more formulas, such as a tax rate written as `0.0725` in several places, shows as an orange diamond. Formulas that pick their cells while calculating (`INDIRECT`, `OFFSET`, table columns) get a dashed red ring, since some of what feeds them can't be drawn.
-- **Spreadsheet view:** sheet tabs, number formats, and the selected cell's labels and formula, e.g. `Budget!F4  Groceries · Avg/mo  =AVERAGE(B4:D4)`.
-- **Editing:** type into a cell, or press Enter to edit it. Formulas recalculate as you go, and undo works as in a spreadsheet. "Ingot: New spreadsheet" creates a blank `.xlsx`.
-- **Cell links:** `[[Finance/Budget.xlsx#Budget!E10]]` opens the workbook at that cell. The link button copies a cell's link.
-- **Live values:** `` `cell: Finance/Budget.xlsx#Budget!E10` `` shows the cell's value in a note, in Reading view and Live Preview, and updates when the file changes. Quote sheet names with spaces: `'Net Worth'!B7`.
-- **Tables in notes:** `![[Finance/Budget.xlsx#Budget!A1:F11]]` shows that range as a table; a single cell shows just its value.
-- **Note links in cells:** `[[Groceries plan]]` typed into a cell opens the note and appears in graph view (with the Attachments filter on).
-- **Linked cells panel:** the cells that link to the open note. Run "Ingot: Show linked cells".
-- **Marked cells:** cells that notes link to have a corner mark. Selecting one lists those notes.
+### Formula graph
 
-Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc). A formula using a function IronCalc doesn't support keeps the value Excel last saved, and the file asks Excel to recalculate it on open. Formatting, charts and comments are kept but can't be edited in Ingot yet.
+- **See the whole model:** run "Ingot: Show formula graph", or press the graph button on a spreadsheet. Cells filled with the same formula (a column filled down, a row filled across) become one node, so a model with thousands of formulas draws as a few dozen.
+- **Big workbooks:** a workbook with many formulas on several sheets opens as one node per sheet, joined where one sheet reads another. Pick a sheet, then "Show its formulas".
+- **Trace a cell:** select a cell and press the trace button (or "Ingot: Trace selected cell") to see only what feeds it and what it feeds.
+- **Typed-in numbers:** a number typed into several formulas, such as a tax rate written as `0.0725` in five places, shows as an orange diamond. Formulas that pick their cells while calculating (`INDIRECT`, `OFFSET`) get a dashed ring, since some of what feeds them can't be drawn.
+- **What it follows:** references across sheets, whole columns and rows, named ranges, Excel tables (`Sales[Amount]`, `[@Qty]`), spilled ranges (`A1#`), references across several sheets (`Jan:Mar!B4`) and `INDIRECT` of fixed text.
+
+### Spreadsheets
+
+- **Open and edit `.xlsx` files** with sheet tabs, number formats and frozen header rows. Formulas recalculate as you type.
+- **Work like a spreadsheet:** select ranges with the mouse or Shift+arrows, copy and paste (with Excel, Google Sheets and Numbers too), fill down and right, insert and delete rows and columns, freeze panes, undo and redo.
+- **Find and replace** across every sheet.
+- **Long sheets** with tens of thousands of rows scroll smoothly.
+- **Your file stays yours:** Ingot saves only what you change. Formatting, charts, comments and everything else in the file are kept as they were.
+
+### Links between notes and cells
+
+- **Cell links:** `[[Finance/Budget.xlsx#Budget!E10]]` opens the workbook at that cell. The link button copies a cell's link.
+- **Live values:** `` `cell: Finance/Budget.xlsx#Budget!E10` `` shows the cell's value in a note and updates when the file changes.
+- **Tables in notes:** `![[Finance/Budget.xlsx#Budget!A1:F11]]` shows that range as a table.
+- **Notes in cells:** `[[Groceries plan]]` typed into a cell links to the note, and shows up in graph view.
+- **Backlinks for cells:** "Ingot: Show linked cells" lists the cells that link to the open note, and cells that notes mention get a corner mark.
+
+## Keyboard
+
+| Keys | Does |
+| --- | --- |
+| Arrows, Tab | Move |
+| Shift+arrows, Shift+click, drag | Select a range |
+| Enter, F2, or start typing | Edit the cell |
+| Delete, Backspace | Clear the selection |
+| Mod+C, Mod+X, Mod+V | Copy, cut, paste |
+| Mod+D, Mod+R | Fill down, fill right |
+| Mod+A | Select all |
+| Mod+F | Find and replace |
+| Mod+Z, Mod+Shift+Z | Undo, redo |
+
+Mod is Cmd on macOS and Ctrl elsewhere. Right-click a cell (or use the ⋯ button above the grid) for copy, paste, insert, delete and freeze. On a phone or tablet, tap a cell to select it and tap again to edit.
 
 ## Installation
 
-Download `main.js`, `manifest.json` and `styles.css` from the latest release into `<vault>/.obsidian/plugins/ingot/`, then turn on Ingot under Settings → Community plugins.
+**From Obsidian:** Settings → Community plugins → Browse, search for "Ingot", then Install and Enable. *(Not listed yet.)*
 
-## Development
+**Beta versions:** install [BRAT](https://github.com/TfTHacker/obsidian42-brat), then add `bkaczko/ingot` as a beta plugin.
 
-```bash
-npm install
-npm run dev     # rebuild on change
-npm test
-npm run build   # type-check and production build
-```
+**By hand:** download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`, then turn on Ingot under Settings → Community plugins.
 
-`scripts/e2e-docker.sh` runs the same tests in a Linux container, so no Obsidian windows open on your screen (needs Docker). `npm run e2e` runs Ingot in real Obsidian (the oldest supported version and the latest) and in the mobile layout at phone and tablet sizes, including with the on-screen keyboard open. Phone runs use Obsidian's mobile emulation in Chrome, and each phone layout is then laid out again in WebKit, the engine Obsidian uses on iPhone and iPad. `npm run e2e:android` runs the same tests in the real Obsidian Android app on an emulator without a window (see `wdio.android.conf.mts`), including taps, drags and pinches made through Android's own touch input. Check on a real iPhone before a release.
+Ingot works on desktop and mobile.
 
-`npm run eval`, `npm run roundtrip`, `npm run eval:calc`, `npm run eval:graph`, `npm run eval:scan` and `npm run check:libreoffice` check the reader, the save, the calculations, the formula graph (against a slow cell-by-cell check), the fast sheet reader (against the XML document reader) and how LibreOffice opens saved files against a folder of real-world `.xlsx` files (`corpus/`, not included; see `scripts/`).
+## Limitations
+
+- Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc). A formula using a function IronCalc doesn't support keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
+- Ingot doesn't edit formatting, charts or comments yet. They're kept as they are.
+- `.xlsx` only. `.xlsm`, `.xls`, `.csv` and `.ods` files aren't opened.
+- Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a table's columns, or on a sheet with a pivot table. Do those in Excel.
+
+## Privacy
+
+Ingot works entirely on your device. It makes no network requests, collects nothing, and changes a file only when you edit it. Each edit can be undone.
+
+## Support
+
+Found a bug or want a feature? [Open an issue](https://github.com/bkaczko/ingot/issues). For a bug, a small `.xlsx` that shows it helps a lot.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and how the code is laid out.
 
 ## License
 
-MIT
+[MIT](LICENSE)

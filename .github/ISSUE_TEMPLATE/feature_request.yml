@@ -1,0 +1,11 @@
+name: Feature request
+description: Something Ingot could do
+labels: [enhancement]
+body:
+    - type: textarea
+      id: what
+      attributes:
+          label: What you'd like
+          description: What you want to do, and what gets in the way today.
+      validations:
+          required: true

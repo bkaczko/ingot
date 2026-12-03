@@ -38,7 +38,9 @@ export const config: WebdriverIO.Config = {
 	runner: "local",
 	framework: "mocha",
 	specs: ["./tests/e2e/specs/**/*.e2e.ts"],
-	maxInstances: process.env.CI ? 2 : 3,
+	// Obsidian windows sharing one screen take focus from each other, which ends a cell edit mid-test; E2E_INSTANCES=1
+	// (the Docker script's default) runs one at a time.
+	maxInstances: Number(process.env.E2E_INSTANCES) || (process.env.CI ? 2 : 3),
 	capabilities: (quick
 		? [desktop("latest"), mobile(devices[1]!)]
 		: [desktop("earliest"), desktop("latest"), ...devices.map(mobile)]

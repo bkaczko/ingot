@@ -37,6 +37,9 @@
 	flex: 1;
 	min-height: 0;
 	overflow: auto;
+	/* Keeps a cell scrolled into view clear of the pinned header rows and columns. */
+	scroll-padding-top: var(--ingot-head, 0);
+	scroll-padding-left: var(--ingot-side, 0);
 }
 
 .ingot-grid {
@@ -56,9 +59,9 @@
 	text-overflow: ellipsis;
 }
 
-.ingot-grid thead th {
+.ingot-grid thead tr > * {
 	position: sticky;
-	top: 0;
+	top: var(--ingot-top, 0);
 	z-index: 2;
 }
 
@@ -456,4 +459,115 @@
 .ingot-graph-levels button.is-active {
 	background: var(--interactive-accent);
 	color: var(--text-on-accent);
+}
+
+.ingot-grid.is-windowed {
+	table-layout: fixed;
+}
+
+.ingot-grid.is-windowed th,
+.ingot-grid.is-windowed td {
+	min-width: 0;
+	max-width: none;
+}
+
+.ingot-grid tr.ingot-spacer td {
+	padding: 0;
+	border: none;
+	cursor: default;
+}
+
+.ingot-grid tr.ingot-spacer.is-empty {
+	display: none;
+}
+
+/* Tints are images so they layer over a frozen cell's solid background. */
+.ingot-grid td.is-in-range {
+	background-image: linear-gradient(hsla(var(--interactive-accent-hsl), 0.15), hsla(var(--interactive-accent-hsl), 0.15));
+}
+
+.ingot-grid thead th,
+.ingot-grid tbody th {
+	cursor: pointer;
+	user-select: none;
+}
+
+.ingot-grid td {
+	user-select: none;
+}
+
+.ingot-stats {
+	font-variant-numeric: tabular-nums;
+}
+
+.ingot-more {
+	margin-left: auto;
+	flex: none;
+}
+
+.ingot-grid td .ingot-input {
+	user-select: text;
+	-webkit-user-select: text;
+}
+
+.ingot-find {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-4-1);
+	padding: var(--size-4-1) var(--size-4-3);
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.ingot-find-row {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-2);
+}
+
+.ingot-find-input {
+	flex: 1;
+	min-width: 0;
+	max-width: 320px;
+}
+
+.ingot-find-count {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	white-space: nowrap;
+}
+
+.ingot-grid td.is-match {
+	background-image: linear-gradient(rgba(var(--color-yellow-rgb), 0.3), rgba(var(--color-yellow-rgb), 0.3));
+}
+
+/* Frozen rows and columns (View › Freeze Panes in the file) */
+.ingot-frozen-row > td {
+	background-color: var(--background-primary);
+}
+
+.ingot-grid thead tr.ingot-frozen-row > th {
+	left: 0;
+	z-index: 3;
+}
+
+.ingot-grid .is-frozen-col {
+	position: sticky;
+	left: var(--ingot-left, 0);
+	z-index: 1;
+}
+
+.ingot-grid td.is-frozen-col {
+	background-color: var(--background-primary);
+}
+
+.ingot-grid thead .is-frozen-col {
+	z-index: 3;
+}
+
+.ingot-grid tr.is-last-frozen > * {
+	border-bottom: 2px solid var(--background-modifier-border-hover);
+}
+
+.ingot-grid .is-last-frozen-col {
+	border-right: 2px solid var(--background-modifier-border-hover);
 }

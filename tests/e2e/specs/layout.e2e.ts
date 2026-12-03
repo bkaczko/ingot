@@ -1,6 +1,6 @@
 // The spreadsheet view's layout at phone and tablet sizes: nothing hidden under Obsidian's toolbar, and the cell being
 // edited stays visible once the on-screen keyboard takes its share of the screen. Desktop runs skip these.
-import { mkdirSync, writeFileSync } from "fs";
+import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 
@@ -106,9 +106,16 @@ describe("Layout on phones and tablets", function () {
 			return r.wrap.height > r.room * 0.9 && r.input.top >= r.wrap.top && r.input.bottom <= Math.min(r.wrap.bottom, r.height);
 		}, { timeout: 3000, interval: 100 }).catch(() => undefined);
 		await browser.pause(500); // let Ingot's own scroll to the edited cell (400ms after editing starts) finish
+		r = await measure();
+		// A window without focus (some CI machines, or two test windows taking it from each other) ends the edit on its
+		// own, and the sheet tabs come back; there's no edit left to lay out, here or in WebKit.
+		if (!(await browser.execute(() => document.hasFocus())) && !r.focused) {
+			rmSync(`.e2e-output/webkit/${device()}-editing.html`, { force: true });
+			rmSync(`.e2e-output/webkit/${device()}-editing.json`, { force: true });
+			this.skip();
+		}
 		await snapshot("editing");
-		// A window without focus (some CI machines) can't hold a focused text box; the layout checks still apply.
-		if (await browser.execute(() => document.hasFocus())) expect(r.focused).toBe(true);
+		expect(r.focused).toBe(true);
 		// The keyboard leaves little room: the grid should get nearly all of it, not share it with the sheet tabs.
 		expect(r.wrap.height).toBeGreaterThan(r.room * 0.9);
 		expect(r.input.top).toBeGreaterThanOrEqual(r.wrap.top);

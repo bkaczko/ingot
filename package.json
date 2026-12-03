@@ -15,6 +15,7 @@
 		"roundtrip": "node scripts/run-ts.mjs scripts/roundtrip-corpus.ts",
 		"eval:calc": "node scripts/run-ts.mjs scripts/eval-calc.ts",
 		"check:libreoffice": "node scripts/run-ts.mjs scripts/libreoffice-check.ts",
+		"check:structure": "node scripts/run-ts.mjs scripts/structure-check.ts",
 		"e2e": "wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:quick": "E2E_QUICK=1 wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:webkit": "node tests/webkit/layout.mjs",

@@ -12,7 +12,7 @@ docker run --rm \
 	-v "$PWD/.e2e-output":/work/.e2e-output \
 	-v ingot-e2e-node-modules:/work/node_modules \
 	-v ingot-e2e-obsidian-cache:/work/.obsidian-cache \
-	-e E2E_ONLY="${E2E_ONLY:-}" -e CI=1 \
+	-e E2E_ONLY="${E2E_ONLY:-}" -e E2E_INSTANCES="${E2E_INSTANCES:-1}" -e CI=1 \
 	ingot-e2e bash -c '
 set -e
 cd /src

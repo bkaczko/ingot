@@ -21,23 +21,53 @@ export class WorkbookEditor {
 	/** Workbooks whose recalculation timed out this session; edits to them skip it. */
 	private tooSlow = new Set<string>();
 	private undoStack = new Map<string, Uint8Array[]>();
+	private redoStack = new Map<string, Uint8Array[]>();
 	private queue: Promise<unknown> = Promise.resolve();
 
 	constructor(private plugin: IngotPlugin) {}
 
 	/** Sets a cell as if typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear it. */
 	edit(file: TFile, sheet: string, ref: string, input: string): Promise<void> {
-		return this.enqueue(() => this.apply(file, sheet, ref, input));
+		return this.editMany(file, sheet, [{ ref, input }]);
+	}
+
+	/** Sets several cells of one sheet as if typed (a paste, a cleared range, a fill), as one save and one undo step. */
+	editMany(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
+		return this.enqueue(() => this.apply(file, sheet, inputs));
 	}
 
 	undo(file: TFile): Promise<boolean> {
+		return this.enqueue(() => this.restore(file, this.undoStack, this.redoStack));
+	}
+
+	redo(file: TFile): Promise<boolean> {
+		return this.enqueue(() => this.restore(file, this.redoStack, this.undoStack));
+	}
+
+	/** Puts back the file saved on top of `from`, keeping the current one on `to` so the step can be reversed. */
+	private async restore(file: TFile, from: Map<string, Uint8Array[]>, to: Map<string, Uint8Array[]>): Promise<boolean> {
+		const prev = from.get(file.path)?.pop();
+		if (!prev) return false;
+		push(to, file.path, new Uint8Array(await this.plugin.app.vault.readBinary(file)));
+		this.forget(file.path);
+		await this.plugin.app.vault.modifyBinary(file, toArrayBuffer(prev));
+		return true;
+	}
+
+	/** Saves a whole new copy of a file (a structural change such as inserted rows) as one undo step. */
+	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>): Promise<void> {
 		return this.enqueue(async () => {
-			const prev = this.undoStack.get(file.path)?.pop();
-			if (!prev) return false;
+			const before = new Uint8Array(await this.plugin.app.vault.readBinary(file));
+			const after = await make(before);
 			this.forget(file.path);
-			await this.plugin.app.vault.modifyBinary(file, toArrayBuffer(prev));
-			return true;
+			this.saved(file.path, before);
+			await this.plugin.app.vault.modifyBinary(file, toArrayBuffer(after));
 		});
+	}
+
+	private saved(path: string, before: Uint8Array): void {
+		push(this.undoStack, path, before);
+		this.redoStack.delete(path);
 	}
 
 	forget(path: string): void {
@@ -45,9 +75,27 @@ export class WorkbookEditor {
 		this.calcs.delete(path);
 	}
 
+	/** Lets go of everything kept for a deleted file: its recalculation worker and its undo steps. */
+	drop(path: string): void {
+		this.forget(path);
+		this.undoStack.delete(path);
+		this.redoStack.delete(path);
+	}
+
+	/** Carries a renamed file's undo steps over to its new path. */
+	rename(oldPath: string, path: string): void {
+		this.forget(oldPath);
+		for (const stack of [this.undoStack, this.redoStack]) {
+			const steps = stack.get(oldPath);
+			stack.delete(oldPath);
+			if (steps) stack.set(path, steps);
+		}
+	}
+
 	clear(): void {
 		for (const path of [...this.calcs.keys()]) this.forget(path);
 		this.undoStack.clear();
+		this.redoStack.clear();
 	}
 
 	private enqueue<T>(job: () => Promise<T>): Promise<T> {
@@ -56,16 +104,17 @@ export class WorkbookEditor {
 		return run;
 	}
 
-	private async apply(file: TFile, sheet: string, ref: string, input: string): Promise<void> {
-		if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
+	private async apply(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
+		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
 		const before = new Uint8Array(await vault.readBinary(file));
 		const wb = await this.plugin.workbooks.get(file);
 		const target = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
 		if (!target) throw new Error(`No sheet named "${sheet}".`);
-		const old = target.cells.get(ref);
-		const trimmed = input.trim();
-		if (trimmed === "" && !old) return; // clearing an empty cell
+		// Clearing a cell that's already empty changes nothing.
+		const todo = inputs.map((i) => ({ ...i, input: i.input.trim() })).filter((i) => i.input !== "" || target.cells.has(i.ref) || !!i.style);
+		if (!todo.length) return;
+		const typed = new Set(todo.map((i) => i.ref));
 
 		const edits: CellEdit[] = [];
 		let recalculated = false;
@@ -80,9 +129,17 @@ export class WorkbookEditor {
 					this.calcs.set(file.path, entry);
 					await entry.client.load(wb);
 				}
-				const r = await entry.client.set(target.name, ref, input);
-				edits.push(editFor(target.name, ref, trimmed, r.value ?? null, !!r.isError));
-				const results = resultEdits(r.changed ?? [], wb, (s, cell) => s === target.name && cell === ref);
+				const r = await entry.client.set(target.name, todo.map(({ ref, input }) => ({ ref, input })));
+				let unknown = false;
+				todo.forEach((t, i) => {
+					const v = r.values?.[i];
+					const e = { ...editFor(target.name, t.ref, t.input, v?.value ?? null, !!v?.isError), ...(t.style !== undefined ? { style: t.style } : {}) };
+					unknown ||= e.formula !== undefined && e.value === null && !!v?.isError;
+					edits.push(e);
+				});
+				// A formula IronCalc can't calculate: saved without a result, and the spreadsheet app fills it in.
+				if (unknown) new Notice("Ingot can't calculate a formula here yet. It's saved, and your spreadsheet app will calculate it when it next opens the file.");
+				const results = resultEdits(r.changed ?? [], wb, (s, cell) => s === target.name && typed.has(cell));
 				edits.push(...results.edits);
 				stale = results.stale;
 				recalculated = true;
@@ -97,7 +154,7 @@ export class WorkbookEditor {
 				}
 			}
 		}
-		if (!recalculated) edits.push(editFor(target.name, ref, trimmed, parseTyped(trimmed), false));
+		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t.ref, t.input, parseTyped(t.input), false), ...(t.style !== undefined ? { style: t.style } : {}) });
 
 		let after: Uint8Array;
 		try {
@@ -106,23 +163,33 @@ export class WorkbookEditor {
 			this.forget(file.path); // the calculator already took the edit
 			throw e;
 		}
-		const stack = this.undoStack.get(file.path) ?? [];
-		stack.push(before);
-		if (stack.length > UNDO_DEPTH) stack.shift();
-		this.undoStack.set(file.path, stack);
+		this.saved(file.path, before);
 		await vault.modifyBinary(file, toArrayBuffer(after));
 		const entry = this.calcs.get(file.path);
 		if (entry) entry.mtime = file.stat.mtime;
 	}
 }
 
+export interface CellInput {
+	ref: string;
+	/** As typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear. */
+	input: string;
+	/** A format from the file's style list to give the cell (pasting cells copied in the same workbook). */
+	style?: number;
+}
+
+function push(stacks: Map<string, Uint8Array[]>, path: string, bytes: Uint8Array): void {
+	const stack = stacks.get(path) ?? [];
+	stack.push(bytes);
+	if (stack.length > UNDO_DEPTH) stack.shift();
+	stacks.set(path, stack);
+}
+
 /** The edit for the typed cell itself. */
 function editFor(sheet: string, ref: string, typed: string, value: CellValue, isError: boolean): CellEdit {
 	if (typed === "") return { sheet, ref, value: null };
 	if (!typed.startsWith("=")) return { sheet, ref, value };
-	// A formula IronCalc can't calculate: save it without a result, and the spreadsheet app fills it in.
 	const unknown = isError && isEngineGap(value, null);
-	if (unknown) new Notice("Ingot can't calculate this formula yet. It's saved, and your spreadsheet app will calculate it when it next opens the file.");
 	return { sheet, ref, formula: toFileFormula(typed.slice(1)), value: unknown ? null : value };
 }
 

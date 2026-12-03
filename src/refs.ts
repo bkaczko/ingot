@@ -1,0 +1,171 @@
+// Rewrites the cell references inside formulas: moving a pasted formula along with its cells, and keeping formulas
+// pointing at the same data when rows or columns are inserted or deleted.
+import { colToIndex, indexToCol } from "./xlsx";
+
+export const MAX_ROW = 1048576;
+export const MAX_COL = 16384;
+
+const SHEET = String.raw`(?:'((?:[^']|'')+)'|(\[\d+\][^\s!'"(),;=<>+\-*/^&]*|[A-Za-z_][\w.]*(?::[A-Za-z_][\w.]*)?))!`;
+const CELL = String.raw`\$?[A-Z]{1,3}\$?\d+`;
+/** One token at a time, left to right: a string, a reference (with or without its sheet), a name or function, a number. */
+export const TOKEN = new RegExp(
+	String.raw`("(?:[^"]|"")*")` +
+		String.raw`|(?:${SHEET})?(${CELL}(?::${CELL})?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w(.!\[])` +
+		String.raw`|([A-Za-z_\\][\w.]*)(\s*[([])?` +
+		String.raw`|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+)`,
+	"g",
+);
+
+/** A reference's ends. Whole columns (A:C) have no rows; whole rows (2:4) have no columns. */
+export interface RefParts {
+	r1?: number;
+	c1?: number;
+	r2?: number;
+	c2?: number;
+	abs: { r1: boolean; c1: boolean; r2: boolean; c2: boolean };
+	/** Written as one cell (A1), not a range. */
+	single: boolean;
+}
+
+export function parseRefBody(body: string): RefParts | null {
+	const [a, b] = body.split(":") as [string, string?];
+	const cell = /^(\$?)([A-Z]{1,3})(\$?)(\d+)$/;
+	const ma = cell.exec(a);
+	if (ma && b === undefined) {
+		const r = Number(ma[4]), c = colToIndex(ma[2]!);
+		return { r1: r, c1: c, r2: r, c2: c, abs: { r1: !!ma[3], c1: !!ma[1], r2: !!ma[3], c2: !!ma[1] }, single: true };
+	}
+	if (b === undefined) return null;
+	const mb = cell.exec(b);
+	if (ma && mb) {
+		return {
+			r1: Number(ma[4]), c1: colToIndex(ma[2]!), r2: Number(mb[4]), c2: colToIndex(mb[2]!),
+			abs: { r1: !!ma[3], c1: !!ma[1], r2: !!mb[3], c2: !!mb[1] }, single: false,
+		};
+	}
+	const col = /^(\$?)([A-Z]{1,3})$/, row = /^(\$?)(\d+)$/;
+	const ca = col.exec(a), cb = col.exec(b);
+	if (ca && cb) return { c1: colToIndex(ca[2]!), c2: colToIndex(cb[2]!), abs: { r1: false, c1: !!ca[1], r2: false, c2: !!cb[1] }, single: false };
+	const ra = row.exec(a), rb = row.exec(b);
+	if (ra && rb) return { r1: Number(ra[2]), r2: Number(rb[2]), abs: { r1: !!ra[1], c1: false, r2: !!rb[1], c2: false }, single: false };
+	return null;
+}
+
+export function refBodyText(p: RefParts): string {
+	const col = (c: number, abs: boolean) => `${abs ? "$" : ""}${indexToCol(c)}`;
+	const row = (r: number, abs: boolean) => `${abs ? "$" : ""}${r}`;
+	if (p.r1 === undefined) return `${col(p.c1!, p.abs.c1)}:${col(p.c2!, p.abs.c2)}`;
+	if (p.c1 === undefined) return `${row(p.r1, p.abs.r1)}:${row(p.r2!, p.abs.r2)}`;
+	const a = `${col(p.c1, p.abs.c1)}${row(p.r1, p.abs.r1)}`;
+	return p.single ? a : `${a}:${col(p.c2!, p.abs.c2)}${row(p.r2!, p.abs.r2)}`;
+}
+
+export interface RefToken {
+	/** The sheet as written, without quotes; undefined for the formula's own sheet. Includes ":" for 3D references. */
+	sheet?: string;
+	/** "'Net Worth'!" or "Budget!" or "". */
+	prefix: string;
+	body: string;
+}
+
+/** Calls `fn` for each reference in a formula (not inside strings) and puts back what it returns. */
+export function mapRefs(formula: string, fn: (t: RefToken) => string): string {
+	let out = "";
+	let last = 0;
+	for (const m of formula.matchAll(TOKEN)) {
+		const [whole, , quoted, bare, ref] = m;
+		if (ref === undefined) continue;
+		out += formula.slice(last, m.index);
+		last = m.index + whole.length;
+		const sheet = quoted !== undefined ? quoted.replace(/''/g, "'") : bare;
+		out += fn({ sheet, prefix: whole.slice(0, whole.length - ref.length), body: ref });
+	}
+	return out + formula.slice(last);
+}
+
+/** A formula copied `dRow` rows down and `dCol` columns right: its relative references move with it, as in Excel. */
+export function moveFormula(formula: string, dRow: number, dCol: number): string {
+	if (!dRow && !dCol) return formula;
+	return mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		if (!p || t.prefix.startsWith("[")) return t.prefix + t.body;
+		const r = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dRow);
+		const c = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dCol);
+		const q: RefParts = { ...p, r1: r(p.r1, p.abs.r1), r2: r(p.r2, p.abs.r2), c1: c(p.c1, p.abs.c1), c2: c(p.c2, p.abs.c2) };
+		const bad = [q.r1, q.r2].some((n) => n !== undefined && (n < 1 || n > MAX_ROW)) || [q.c1, q.c2].some((n) => n !== undefined && (n < 1 || n > MAX_COL));
+		return bad ? `${t.prefix}#REF!` : t.prefix + refBodyText(q);
+	});
+}
+
+/** Rows (or columns) inserted or deleted on one sheet: `count` of them, starting at `at` (1-based). */
+export interface Shift {
+	sheet: string;
+	axis: "row" | "col";
+	at: number;
+	/** Positive inserts, negative deletes. */
+	count: number;
+}
+
+/**
+ * Where a span of rows or columns (lo..hi) ends up after a shift, or null when every one of them was deleted. A span
+ * that reaches across an insert grows to take it in; one that reaches into a delete shrinks, as in Excel.
+ */
+export function shiftSpan(lo: number, hi: number, at: number, count: number): [number, number] | null {
+	if (count > 0) return [lo >= at ? lo + count : lo, hi >= at ? hi + count : hi];
+	const end = at - count - 1; // last deleted
+	const n = -count;
+	if (lo >= at && hi <= end) return null;
+	const nlo = lo < at ? lo : lo > end ? lo - n : at;
+	const nhi = hi < at ? hi : hi > end ? hi - n : at - 1;
+	return [nlo, nhi];
+}
+
+/** A reference body ("A1:B4", "C:C") after a shift on its own sheet, or "#REF!" when what it pointed at is gone. */
+export function shiftRefBody(body: string, axis: "row" | "col", at: number, count: number): string {
+	const p = parseRefBody(body);
+	if (!p) return body;
+	const [lo, hi] = axis === "row" ? [p.r1, p.r2] : [p.c1, p.c2];
+	if (lo === undefined || hi === undefined) return body; // whole columns don't move when rows do, and the other way round
+	const moved = shiftSpan(Math.min(lo, hi), Math.max(lo, hi), at, count);
+	if (!moved) return "#REF!";
+	if (moved[1] < moved[0]) return "#REF!";
+	const max = axis === "row" ? MAX_ROW : MAX_COL;
+	if (moved[0] > max) return "#REF!";
+	const [a, b] = [moved[0], Math.min(moved[1], max)];
+	const q = axis === "row" ? { ...p, r1: a, r2: b } : { ...p, c1: a, c2: b };
+	if (p.single && a !== b) return body; // can't happen for a single cell; keep it as written
+	return refBodyText(q);
+}
+
+/** A formula on sheet `own` after a shift: references into the shifted sheet move with their cells. */
+export function shiftFormula(formula: string, own: string, s: Shift): string {
+	const target = s.sheet.toLowerCase();
+	return mapRefs(formula, (t) => {
+		if (t.prefix.startsWith("[") || t.sheet?.includes(":")) return t.prefix + t.body;
+		const sheet = t.sheet ?? own;
+		if (sheet.toLowerCase() !== target) return t.prefix + t.body;
+		const body = shiftRefBody(t.body, s.axis, s.at, s.count);
+		return t.prefix + body;
+	});
+}
+
+/** A cell address ("B7") after a shift, or null when its row or column was deleted. */
+export function shiftCell(ref: string, s: Pick<Shift, "axis" | "at" | "count">): string | null {
+	const m = /^([A-Z]+)(\d+)$/.exec(ref);
+	if (!m) return ref;
+	let c = colToIndex(m[1]!), r = Number(m[2]);
+	const moved = shiftSpan(s.axis === "row" ? r : c, s.axis === "row" ? r : c, s.at, s.count);
+	if (!moved) return null;
+	if (s.axis === "row") r = moved[0];
+	else c = moved[0];
+	if (r > MAX_ROW || c > MAX_COL) return null;
+	return `${indexToCol(c)}${r}`;
+}
+
+/** A range or list of ranges as in sqref="A1:B2 D4" after a shift; ranges entirely deleted drop out. */
+export function shiftSqref(sqref: string, s: Pick<Shift, "axis" | "at" | "count">): string {
+	return sqref.split(/\s+/).filter(Boolean).map((r) => {
+		const body = shiftRefBody(r, s.axis, s.at, s.count);
+		return body === "#REF!" ? null : body;
+	}).filter((r): r is string => r !== null).join(" ");
+}

@@ -36,3 +36,4 @@ test-vault/
 # end-to-end test downloads and output
 .obsidian-cache/
 .e2e-output/
+.structure-check

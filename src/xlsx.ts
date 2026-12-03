@@ -12,6 +12,8 @@ export interface Cell {
 	error?: boolean;
 	/** For an array formula (a dynamic array that spills, or an old Ctrl+Shift+Enter one): the range its results fill. */
 	spill?: string;
+	/** The cell's format in the file's style list, when it has one. */
+	style?: number;
 }
 
 export interface Sheet {
@@ -20,6 +22,8 @@ export interface Sheet {
 	cells: Map<string, Cell>;
 	rows: number;
 	cols: number;
+	/** Rows and columns frozen at the top and left (View › Freeze Panes), when there are any. */
+	frozen?: { rows: number; cols: number };
 }
 
 export interface DefinedName {
@@ -260,7 +264,10 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const target = rid ? rels.get(rid) : undefined;
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
-		sheets.push((xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904));
+		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904);
+		const frozen = xml !== null ? frozenPanes(xml) : null;
+		if (frozen) sheet.frozen = frozen;
+		sheets.push(sheet);
 		for (const r of (await readRels(zip, parseXml, target.target)).values()) {
 			if (!r.type.endsWith("/table")) continue;
 			const t = await readText(zip, r.target);
@@ -368,6 +375,18 @@ class SheetBuilder {
 		this.sheet.rows = Math.max(this.sheet.rows, rowNum);
 		this.sheet.cols = Math.max(this.sheet.cols, colNum);
 	}
+}
+
+/** Frozen rows and columns, from the first sheet view's pane (which comes before the cells). */
+export function frozenPanes(xml: string): { rows: number; cols: number } | null {
+	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
+	const head = end < 0 ? xml : xml.slice(0, end);
+	const pane = /<(?:\w+:)?pane\b([^>]*)>/.exec(head);
+	if (!pane) return null;
+	const attr = (n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(pane[1]!)?.[1];
+	if (!/^frozen/.test(attr("state") ?? "")) return null;
+	const rows = Math.max(0, Math.floor(Number(attr("ySplit") ?? 0))), cols = Math.max(0, Math.floor(Number(attr("xSplit") ?? 0)));
+	return rows || cols ? { rows, cols } : null;
 }
 
 function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
@@ -578,7 +597,8 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	else display = value ?? "";
 	const arrayRef = raw.f?.t === "array" ? raw.f.ref : null;
 	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
-	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}) };
+	const style = raw.s && raw.s !== "0" ? Number(raw.s) : undefined;
+	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(style ? { style } : {}) };
 }
 
 /** Moves the relative references in a formula, as Excel does when it fills a shared formula down or across. */

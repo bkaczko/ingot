@@ -4,7 +4,7 @@ import type { CellValue, DefinedName, Workbook } from "./xlsx";
 
 type Request =
 	| { type: "load"; sheets: { name: string; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean }
-	| { type: "set"; sheet: string; ref: string; input: string };
+	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] };
 
 export type CalcRequest = Request & { id: number };
 
@@ -12,8 +12,8 @@ export interface CalcResponse {
 	id: number;
 	ok: boolean;
 	error?: string;
-	value?: CellValue;
-	isError?: boolean;
+	/** Each set cell's new value, in the order given. */
+	values?: { value: CellValue; isError: boolean }[];
 	changed?: Recalculated[];
 }
 
@@ -53,8 +53,8 @@ export class CalcClient {
 		});
 	}
 
-	set(sheet: string, ref: string, input: string): Promise<CalcResponse> {
-		return this.send({ type: "set", sheet, ref, input });
+	set(sheet: string, inputs: { ref: string; input: string }[]): Promise<CalcResponse> {
+		return this.send({ type: "set", sheet, inputs });
 	}
 
 	terminate(): void {
