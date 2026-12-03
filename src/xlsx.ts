@@ -222,7 +222,9 @@ function readStyles(doc: Document | null): string[] {
 
 // ---------- workbook ----------
 
-export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: ParseXml): Promise<Workbook> {
+/** fast: false reads every sheet through parseXml, as the scanner's reference. */
+export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: ParseXml, options: { fast?: boolean } = {}): Promise<Workbook> {
+	const fast = options.fast ?? true;
 	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
 	// Encrypted (password-protected) workbooks and old .xls files are OLE compound files, not zips.
 	if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
@@ -258,7 +260,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const target = rid ? rels.get(rid) : undefined;
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
-		sheets.push(readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904));
+		sheets.push((xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904));
 		for (const r of (await readRels(zip, parseXml, target.target)).values()) {
 			if (!r.type.endsWith("/table")) continue;
 			const t = await readText(zip, r.target);
@@ -285,56 +287,268 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	return { sheets, names, date1904, tables };
 }
 
-function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
-	const sheet: Sheet = { name, cells: new Map(), rows: 0, cols: 0 };
-	if (!doc) return sheet;
-	const data = all(doc, "sheetData")[0];
-	if (!data) return sheet;
-	let rowNum = 0;
-	/** Shared formulas: the first cell holds the text, later cells only an index into this map. */
-	const sharedFormulas = new Map<string, { formula: string; row: number; col: number }>();
-	for (const row of children(data, "row")) {
-		rowNum = Number(row.getAttribute("r") ?? rowNum + 1);
-		let colNum = 0;
-		for (const c of children(row, "c")) {
-			const pos = parseA1(c.getAttribute("r") ?? "");
-			colNum = pos ? pos.col : colNum + 1;
-			const cell = readCell(c, shared, formats, date1904, (f) => {
-				if (f.getAttribute("t") !== "shared") return undefined;
-				const si = f.getAttribute("si") ?? "";
-				if (f.textContent) {
-					sharedFormulas.set(si, { formula: f.textContent, row: rowNum, col: colNum });
-					return f.textContent;
-				}
-				const master = sharedFormulas.get(si);
-				return master ? shiftFormula(master.formula, rowNum - master.row, colNum - master.col) : undefined;
-			});
-			if (!cell) continue;
-			sheet.cells.set(`${indexToCol(colNum)}${rowNum}`, cell);
-			sheet.rows = Math.max(sheet.rows, rowNum);
-			sheet.cols = Math.max(sheet.cols, colNum);
-		}
+/** parseA1 for the plain "AB12" Excel writes in r attributes, without a regex; anything else goes to parseA1. */
+function quickA1(ref: string): { row: number; col: number } | null {
+	let col = 0, i = 0;
+	const n = ref.length;
+	for (; i < n && i < 3; i++) {
+		const ch = ref.charCodeAt(i);
+		if (ch >= 65 && ch <= 90) col = col * 26 + ch - 64;
+		else break;
 	}
-	return sheet;
+	if (i === 0 || i === n) return parseA1(ref);
+	let row = 0;
+	for (let j = i; j < n; j++) {
+		const ch = ref.charCodeAt(j);
+		if (ch < 48 || ch > 57) return parseA1(ref);
+		row = row * 10 + ch - 48;
+	}
+	return { row, col };
 }
 
-function readCell(c: Element, shared: string[], formats: string[], date1904: boolean, sharedFormula: (f: Element) => string | undefined): Cell | null {
-	const t = c.getAttribute("t") ?? "n";
-	const v = child(c, "v");
-	const f = child(c, "f");
-	const formula = f ? sharedFormula(f) ?? (f.textContent || undefined) : undefined;
+/** What a <c> element holds, taken apart: the same whether it came from a parsed document or the fast scanner. */
+interface RawCell {
+	/** The cell's r, t and s attributes, null when missing. */
+	r: string | null;
+	t: string | null;
+	s: string | null;
+	/** Text of the first <v>, null when there's no <v>. */
+	v: string | null;
+	/** The first <f>: its text and attributes. */
+	f: { text: string; t: string | null; si: string | null; ref: string | null } | null;
+	/** Rich text of the first <is>, null when there's no <is>. */
+	is: string | null;
+}
+
+/** Turns raw <c> elements into the sheet's cells, in document order; rows come with their r attribute. */
+class SheetBuilder {
+	sheet: Sheet;
+	private rowNum = 0;
+	private colNum = 0;
+	/** Shared formulas: the first cell holds the text, later cells only an index into this map. */
+	private sharedFormulas = new Map<string, { formula: string; row: number; col: number }>();
+
+	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean) {
+		this.sheet = { name, cells: new Map(), rows: 0, cols: 0 };
+	}
+
+	row(r: string | null): void {
+		this.rowNum = Number(r ?? this.rowNum + 1);
+		this.colNum = 0;
+	}
+
+	/** A cell that can't hold anything (no value, no formula): only moves the column along. */
+	skip(r: string | null): void {
+		const pos = r === null ? null : quickA1(r);
+		this.colNum = pos ? pos.col : this.colNum + 1;
+	}
+
+	cell(raw: RawCell): void {
+		const pos = raw.r === null ? null : quickA1(raw.r);
+		this.colNum = pos ? pos.col : this.colNum + 1;
+		const rowNum = this.rowNum, colNum = this.colNum;
+		let formula: string | undefined;
+		const f = raw.f;
+		if (f) {
+			if (f.t === "shared") {
+				const si = f.si ?? "";
+				if (f.text) {
+					this.sharedFormulas.set(si, { formula: f.text, row: rowNum, col: colNum });
+					formula = f.text;
+				} else {
+					const master = this.sharedFormulas.get(si);
+					if (master) formula = shiftFormula(master.formula, rowNum - master.row, colNum - master.col);
+				}
+			}
+			formula ??= f.text || undefined;
+		}
+		const cell = makeCell(raw, formula, this.shared, this.formats, this.date1904);
+		if (!cell) return;
+		this.sheet.cells.set(`${indexToCol(colNum)}${rowNum}`, cell);
+		this.sheet.rows = Math.max(this.sheet.rows, rowNum);
+		this.sheet.cols = Math.max(this.sheet.cols, colNum);
+	}
+}
+
+function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
+	const b = new SheetBuilder(name, shared, formats, date1904);
+	if (!doc) return b.sheet;
+	const data = all(doc, "sheetData")[0];
+	if (!data) return b.sheet;
+	for (const row of children(data, "row")) {
+		b.row(row.getAttribute("r"));
+		for (const c of children(row, "c")) {
+			const v = child(c, "v"), f = child(c, "f"), is = child(c, "is");
+			b.cell({
+				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"),
+				v: v ? text(v) : null,
+				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref") } : null,
+				is: is ? richText(is) : null,
+			});
+		}
+	}
+	return b.sheet;
+}
+
+const ENTITY = /&(?:#x([0-9A-Fa-f]+)|#(\d+)|(lt|gt|amp|quot|apos));/g;
+const NAMED: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
+const decode = (s: string) => s.includes("&") ? s.replace(ENTITY, (_, hex?: string, dec?: string, name?: string) =>
+	name ? NAMED[name]! : String.fromCodePoint(hex ? parseInt(hex, 16) : Number(dec))) : s;
+const TAG = /<(\/?)([^\s<>/!?]+)((?:\s+[^\s=<>/]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/y;
+const ATTR = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const local = (name: string) => name.slice(name.indexOf(":") + 1);
+
+/**
+ * Reads a worksheet's cells straight from its XML text, without building a document: several times faster on big
+ * sheets. Gives exactly what readSheet gives; returns null for anything it isn't sure of (a DOCTYPE, malformed tags),
+ * and the document reader takes over.
+ */
+export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean): Sheet | null {
+	if (xml.includes("<!DOCTYPE")) return null; // custom entities
+	if (xml.includes("\r")) xml = xml.replace(/\r\n?/g, "\n");
+	const b = new SheetBuilder(name, shared, formats, date1904);
+	/** One attribute's value. The usual form, name="value" after a space, is found directly; anything else is parsed in full. */
+	const attr = (src: string, name: string): string | null => {
+		if (!src) return null;
+		if (src.includes("'") || src.includes("\t") || src.includes("\n") || src.includes(" =") || src.includes("= ")) return attrs(src).get(name) ?? null;
+		const k = src.indexOf(` ${name}="`);
+		if (k < 0) return null;
+		const from = k + name.length + 3;
+		return decode(src.slice(from, src.indexOf('"', from)));
+	};
+	const attrs = (src: string) => {
+		const out = new Map<string, string>();
+		if (!src) return out;
+		ATTR.lastIndex = 0;
+		for (let m; (m = ATTR.exec(src));) out.set(m[1]!, decode((m[2] ?? m[3]!).replace(/[\t\n]/g, " ")));
+		return out;
+	};
+
+	// Element names from the root down; null above sheetData, then counted from it.
+	const stack: string[] = [];
+	let dataDepth = -1; // stack depth of <sheetData>, once found
+	let done = false;
+	let cell: RawCell | null = null;
+	/** Where text goes: the first <v>, the first <f>, or a <t> inside the first <is> (not under <rPh>). */
+	let into: "v" | "f" | "t" | null = null;
+	let intoDepth = 0;
+	let isDepth = -1, phonetic = 0;
+	let vText = "", fText = "", isText = "";
+	let fAttrs: Map<string, string> | null = null;
+	let hasV = false, hasF = false, hasIs = false;
+	const append = (t: string) => {
+		if (into === "v") vText += t;
+		else if (into === "f") fText += t;
+		else if (into === "t" && !phonetic) isText += t;
+	};
+
+	let i = 0;
+	const n = xml.length;
+	while (i < n && !done) {
+		const lt = xml.indexOf("<", i);
+		if (lt < 0) break;
+		if (into && lt > i) append(decode(xml.slice(i, lt)));
+		if (xml.startsWith("<!--", lt)) {
+			const e = xml.indexOf("-->", lt + 4);
+			if (e < 0) return null;
+			i = e + 3;
+			continue;
+		}
+		if (xml.startsWith("<![CDATA[", lt)) {
+			const e = xml.indexOf("]]>", lt + 9);
+			if (e < 0) return null;
+			if (into) append(xml.slice(lt + 9, e));
+			i = e + 3;
+			continue;
+		}
+		if (xml.startsWith("<?", lt)) {
+			const e = xml.indexOf("?>", lt + 2);
+			if (e < 0) return null;
+			i = e + 2;
+			continue;
+		}
+		TAG.lastIndex = lt;
+		const m = TAG.exec(xml);
+		if (!m) return null;
+		i = TAG.lastIndex;
+		const closing = m[1] === "/", selfClosing = m[4] === "/";
+		const tag = local(m[2]!);
+		if (closing) {
+			const open = stack.pop();
+			if (open === undefined || local(open) !== tag || open !== m[2]) return null;
+			const depth = stack.length; // depth of the element just closed
+			if (into && depth === intoDepth) into = null;
+			if (tag === "rPh" && phonetic) phonetic--;
+			if (depth === isDepth) isDepth = -1;
+			if (dataDepth >= 0) {
+				if (depth === dataDepth + 2 && tag === "c" && cell) {
+					cell.v = hasV ? vText : null;
+					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null } : null;
+					cell.is = hasIs ? unescapeText(isText) : null;
+					b.cell(cell);
+					cell = null;
+				}
+				if (depth === dataDepth) done = true;
+			}
+			continue;
+		}
+		const depth = stack.length; // depth of this new element
+		const parent = depth ? local(stack[depth - 1]!) : "";
+		if (dataDepth < 0 && tag === "sheetData") dataDepth = depth;
+		else if (dataDepth >= 0) {
+			if (depth === dataDepth + 1 && tag === "row") b.row(attr(m[3]!, "r"));
+			else if (depth === dataDepth + 2 && tag === "c" && parent === "row") {
+				const src = m[3]!;
+				const t = attr(src, "t");
+				// An empty cell that's only formatted, the commonest kind in big sheets, holds nothing to read.
+				if (selfClosing && (t === null || t === "n" || t === "s" || t === "b" || t === "d")) {
+					b.skip(attr(src, "r"));
+					continue;
+				}
+				cell = { r: attr(src, "r"), t, s: attr(src, "s"), v: null, f: null, is: null };
+				vText = fText = isText = "";
+				hasV = hasF = hasIs = false;
+				fAttrs = null;
+			} else if (cell && depth === dataDepth + 3) {
+				if (tag === "v" && !hasV) { hasV = true; into = "v"; intoDepth = depth; }
+				else if (tag === "f" && !hasF) { hasF = true; fAttrs = attrs(m[3]!); into = "f"; intoDepth = depth; }
+				else if (tag === "is" && !hasIs) { hasIs = true; isDepth = depth; }
+			} else if (cell && isDepth >= 0 && depth > isDepth) {
+				if (tag === "rPh") phonetic++;
+				else if (tag === "t" && !into) { into = "t"; intoDepth = depth; }
+			}
+		}
+		if (selfClosing) {
+			// Opened and closed at once: undo what opening did that a close would undo.
+			if (dataDepth === depth) done = true;
+			if (into && intoDepth === depth) into = null;
+			if (tag === "rPh" && phonetic) phonetic--;
+			if (isDepth === depth) isDepth = -1;
+			if (cell && dataDepth >= 0 && depth === dataDepth + 2 && tag === "c") {
+				b.cell(cell);
+				cell = null;
+			}
+		} else stack.push(m[2]!);
+	}
+	if (dataDepth >= 0 && !done) return null; // cut off before </sheetData>
+	return b.sheet;
+}
+
+function makeCell(raw: RawCell, formula: string | undefined, shared: string[], formats: string[], date1904: boolean): Cell | null {
+	const t = raw.t ?? "n";
+	const v = raw.v;
 	let value: CellValue = null;
 	let error = false;
-	let fmt = formats[Number(c.getAttribute("s") ?? 0)] ?? "General";
+	let fmt = formats[Number(raw.s ?? 0)] ?? "General";
 	switch (t) {
-		case "s": value = v ? shared[Number(text(v))] ?? "" : null; break;
-		case "inlineStr": { const is = child(c, "is"); value = is ? richText(is) : null; break; }
-		case "str": value = unescapeText(text(v)); break;
-		case "b": value = v ? text(v) === "1" : null; break;
-		case "e": value = text(v); error = true; break;
+		case "s": value = v !== null ? shared[Number(v)] ?? "" : null; break;
+		case "inlineStr": value = raw.is; break;
+		case "str": value = unescapeText(v ?? ""); break;
+		case "b": value = v !== null ? v === "1" : null; break;
+		case "e": value = v ?? ""; error = true; break;
 		case "d": {
 			// ISO 8601 date (strict OOXML and some exporters); store it as a serial like other dates.
-			const iso = text(v);
+			const iso = v ?? "";
 			const time = /^(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?$/.exec(iso);
 			if (time) {
 				// A time of day on its own is a fraction of a day.
@@ -352,9 +566,9 @@ function readCell(c: Element, shared: string[], formats: string[], date1904: boo
 			break;
 		}
 		default: {
-			const raw = text(v);
-			const n = Number(raw);
-			value = raw === "" ? null : Number.isNaN(n) ? raw : n;
+			const raw2 = v ?? "";
+			const n = Number(raw2);
+			value = raw2 === "" ? null : Number.isNaN(n) ? raw2 : n;
 		}
 	}
 	if (value === null && !formula) return null;
@@ -362,7 +576,7 @@ function readCell(c: Element, shared: string[], formats: string[], date1904: boo
 	if (typeof value === "number") display = formatNumber(value, fmt, date1904);
 	else if (typeof value === "boolean") display = value ? "TRUE" : "FALSE";
 	else display = value ?? "";
-	const arrayRef = f?.getAttribute("t") === "array" ? f.getAttribute("ref") : null;
+	const arrayRef = raw.f?.t === "array" ? raw.f.ref : null;
 	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
 	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}) };
 }

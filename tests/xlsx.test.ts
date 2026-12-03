@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
-import { readWorkbook, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, shiftFormula, unescapeText } from "../src/xlsx";
+import { readWorkbook, scanSheet, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, shiftFormula, unescapeText } from "../src/xlsx";
 import { formatNumber } from "../src/format";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -116,3 +116,42 @@ test("decodes Excel's _xHHHH_ character escapes once", () => {
 	assert.equal(unescapeText("line_x000D_"), "line\r");
 	assert.equal(unescapeText("plain_text"), "plain_text");
 });
+
+// ---------- the fast sheet scanner gives exactly what the document reader gives ----------
+
+async function bookWith(sheetXml: string): Promise<Uint8Array> {
+	const { default: JSZip } = await import("jszip");
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>`);
+	zip.file("xl/sharedStrings.xml", `<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>zero</t></si><si><t>one</t></si></sst>`);
+	zip.file("xl/worksheets/sheet1.xml", sheetXml);
+	return zip.generateAsync({ type: "uint8array" });
+}
+
+const NS = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
+const SCANNER_CASES: Record<string, string> = {
+	"plain values and types": `<worksheet ${NS}><sheetData><row r="1"><c r="A1"><v>1.5</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="b"><v>1</v></c><c r="D1" t="e"><v>#DIV/0!</v></c><c r="E1" t="str"><v>a_x000a_b</v></c></row></sheetData></worksheet>`,
+	"no r attributes": `<worksheet ${NS}><sheetData><row><c><v>1</v></c><c><v>2</v></c></row><row><c><v>3</v></c></row></sheetData></worksheet>`,
+	"prefixed elements": `<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="2"><x:c r="B2"><x:f>A1*2</x:f><x:v>4</x:v></x:c></x:row></x:sheetData></x:worksheet>`,
+	"entities, CDATA and comments": `<worksheet ${NS}><sheetData><!-- a <c> in a comment --><row r="1"><c r="A1" t="str"><f>"a&amp;b"&amp;"&lt;&#65;&#x42;"</f><v><![CDATA[a&b<AB]]></v></c></row></sheetData></worksheet>`,
+	"inline rich text with phonetic runs": `<worksheet ${NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><r><t>漢</t></r><rPh sb="0" eb="1"><t>かん</t></rPh><r><t xml:space="preserve"> 字 </t></r></is></c></row></sheetData></worksheet>`,
+	"shared and array formulas": `<worksheet ${NS}><sheetData><row r="1"><c r="B1"><f t="shared" ref="B1:B3" si="0">A1+$A$1</f><v>2</v></c><c r="C1"><f t="array" ref="C1:C2">A1:A2*2</f><v>2</v></c></row><row r="2"><c r="B2"><f t="shared" si="0"/><v>3</v></c><c r="C2"><v>4</v></c></row><row r="3"><c r="B3"><f t="shared" si="0"></f><v>4</v></c></row></sheetData></worksheet>`,
+	"self-closing and empty elements": `<worksheet ${NS}><sheetData><row r="1"/><row r="2"><c r="A2" s="0"/><c r="B2"><v/></c><c r="C2" t="inlineStr"><is/></c><c r="D2" t="s"><v>0</v></c></row></sheetData></worksheet>`,
+	"line breaks and attribute whitespace": `<worksheet ${NS}>\r\n<sheetData>\r\n<row r = '1'>\r\n<c r="A1" t="str"><v>line one\r\nline two</v></c></row></sheetData></worksheet>`,
+	"a sheet with no data": `<worksheet ${NS}><sheetData/></worksheet>`,
+	"stray elements around cells": `<worksheet ${NS}><sheetData><row r="1"><c r="A1"><v>1</v><extLst><v>99</v></extLst></c><extLst><c r="Z9"><v>7</v></c></extLst></row></sheetData><extLst/></worksheet>`,
+};
+
+for (const [name, xml] of Object.entries(SCANNER_CASES)) {
+	test(`the fast sheet scanner matches the document reader: ${name}`, async () => {
+		const data = await bookWith(xml);
+		const fast = await readWorkbook(data, parseXml);
+		const slow = await readWorkbook(data, parseXml, { fast: false });
+		assert.deepEqual(fast.sheets, slow.sheets);
+		assert.ok(scanSheet("S", xml, ["zero", "one"], [], false), "the scanner should read this itself, not hand it back");
+		if (name !== "a sheet with no data") assert.ok(slow.sheets[0]!.cells.size > 0, "the case should have cells");
+	});
+}

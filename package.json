@@ -19,7 +19,8 @@
 		"e2e:quick": "E2E_QUICK=1 wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:webkit": "node tests/webkit/layout.mjs",
 		"e2e:android": "wdio run ./wdio.android.conf.mts",
-		"eval:graph": "node scripts/run-ts.mjs scripts/graph-corpus.ts"
+		"eval:graph": "node scripts/run-ts.mjs scripts/graph-corpus.ts",
+		"eval:scan": "node scripts/run-ts.mjs scripts/scan-check.ts corpus"
 	},
 	"keywords": [
 		"obsidian",

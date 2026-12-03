@@ -37,7 +37,7 @@ npm run build   # type-check and production build
 
 `scripts/e2e-docker.sh` runs the same tests in a Linux container, so no Obsidian windows open on your screen (needs Docker). `npm run e2e` runs Ingot in real Obsidian (the oldest supported version and the latest) and in the mobile layout at phone and tablet sizes, including with the on-screen keyboard open. Phone runs use Obsidian's mobile emulation in Chrome, and each phone layout is then laid out again in WebKit, the engine Obsidian uses on iPhone and iPad. `npm run e2e:android` runs the same tests in the real Obsidian Android app on an emulator without a window (see `wdio.android.conf.mts`), including taps, drags and pinches made through Android's own touch input. Check on a real iPhone before a release.
 
-`npm run eval`, `npm run roundtrip`, `npm run eval:calc`, `npm run eval:graph` and `npm run check:libreoffice` check the reader, the save, the calculations, the formula graph (against a slow cell-by-cell check) and how LibreOffice opens saved files against a folder of real-world `.xlsx` files (`corpus/`, not included; see `scripts/`).
+`npm run eval`, `npm run roundtrip`, `npm run eval:calc`, `npm run eval:graph`, `npm run eval:scan` and `npm run check:libreoffice` check the reader, the save, the calculations, the formula graph (against a slow cell-by-cell check), the fast sheet reader (against the XML document reader) and how LibreOffice opens saved files against a folder of real-world `.xlsx` files (`corpus/`, not included; see `scripts/`).
 
 ## License
 
