@@ -8,16 +8,20 @@ import { readWorkbook } from "./xlsx";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
-export const SHEET_EXTENSIONS = ["xlsx", "csv", "tsv"];
+/** Workbooks, opened and saved as they are. An .xlsm file's macros are kept but never run. */
+export const WORKBOOK_EXTENSIONS = ["xlsx", "xlsm"];
+/** Text files, read into a one-sheet workbook and saved back as text. */
+export const CSV_EXTENSIONS = ["csv", "tsv"];
+export const SHEET_EXTENSIONS = [...WORKBOOK_EXTENSIONS, ...CSV_EXTENSIONS];
 
 /** A file Ingot opens: a workbook or a CSV file. */
 export function isSheetFile(f: TAbstractFile | null | undefined): f is TFile {
 	return f instanceof TFile && SHEET_EXTENSIONS.includes(f.extension.toLowerCase());
 }
 
-export const isSheetPath = (path: string): boolean => /\.(xlsx|csv|tsv)$/i.test(path);
+export const isSheetPath = (path: string): boolean => SHEET_EXTENSIONS.includes(path.slice(path.lastIndexOf(".") + 1).toLowerCase());
 
-export const isCsv = (file: TFile): boolean => file.extension.toLowerCase() !== "xlsx";
+export const isCsv = (file: TFile): boolean => CSV_EXTENSIONS.includes(file.extension.toLowerCase());
 
 /** The file as .xlsx bytes. */
 export async function readSheetFile(vault: Vault, file: TFile): Promise<Uint8Array> {

@@ -1,0 +1,210 @@
+// Adds, changes and deletes a cell's note (Excel's "New Note"). A note is stored twice: its text in the sheet's
+// comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) are
+// left to Excel. Every other part of the file is copied as it was.
+import { parseA1, relsPath, resolveTarget } from "./xlsx";
+import type { ParseXml } from "./xlsx";
+import type { SerializeXml } from "./xlsx-write";
+import { insertInOrder, openPackage, save } from "./styles";
+import type { Pkg } from "./styles";
+
+const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
+const NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types";
+const REL_COMMENTS = `${NS_REL}/comments`;
+const REL_VML = `${NS_REL}/vmlDrawing`;
+const CT_COMMENTS = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
+const CT_VML = "application/vnd.openxmlformats-officedocument.vmlDrawing";
+
+/** The order of a worksheet's parts, to put <legacyDrawing> where Excel expects it. */
+const SHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection",
+	"protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
+	"conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks",
+	"colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF",
+	"drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
+
+/** Sets a cell's note to `text`, or deletes it when `text` is null. */
+export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, text: string | null, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const at = parseA1(ref);
+	if (!at) throw new Error(`Not a cell: ${ref}`);
+	ref = ref.toUpperCase();
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
+	const relsName = relsPath(sheetPart);
+	const relsXml = await pkg.read(relsName);
+	const rels = parseXml(relsXml ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
+	const relList = Array.from(rels.getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External");
+	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+	let relsChanged = false;
+
+	// A threaded comment's note is only a copy for older Excel; changing it would part it from the thread.
+	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
+		const xml = await pkg.read(target(r));
+		if (xml && Array.from(parseXml(xml).getElementsByTagNameNS("*", "threadedComment")).some((c) => c.getAttribute("ref")?.toUpperCase() === ref)) {
+			throw new Error("This cell has a threaded comment. Reply to it or delete it in Excel.");
+		}
+	}
+
+	// The text.
+	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
+	const commentsPath = commentsRel ? target(commentsRel) : freePath(pkg, "xl/comments", ".xml");
+	let commentsXml = commentsRel ? await pkg.read(commentsPath) : null;
+	if (!commentsXml) {
+		if (text === null) return data instanceof Uint8Array ? data : new Uint8Array(data);
+		commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="${NS_MAIN}"><authors/><commentList/></comments>`;
+		if (!commentsRel) {
+			addRel(rels, REL_COMMENTS, relativeTarget(sheetPart, commentsPath));
+			relsChanged = true;
+		}
+		await addContentType(pkg, parseXml, serialize, commentsPath, CT_COMMENTS);
+	}
+	const doc = parseXml(commentsXml);
+	const root = doc.documentElement;
+	const list = child(root, "commentList") ?? root.appendChild(doc.createElementNS(NS_MAIN, "commentList"));
+	const existing = children(list, "comment").find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
+	if (text === null) {
+		if (existing) list.removeChild(existing);
+	} else {
+		const comment = existing ?? list.appendChild(doc.createElementNS(NS_MAIN, "comment"));
+		if (!existing) {
+			comment.setAttribute("ref", ref);
+			comment.setAttribute("authorId", String(authorId(doc, root)));
+		}
+		for (const c of children(comment, "text")) comment.removeChild(c);
+		const body = doc.createElementNS(NS_MAIN, "text");
+		const t = doc.createElementNS(NS_MAIN, "t");
+		t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+		t.textContent = escapeText(text);
+		body.appendChild(t);
+		comment.insertBefore(body, comment.firstChild);
+	}
+	pkg.zip.file(pkg.find(commentsPath) ?? commentsPath, serialize(doc));
+
+	// The box Excel draws, in the drawing <legacyDrawing> names (a header or footer picture has a VML drawing too).
+	const sheetDoc = parseXml((await pkg.read(sheetZip))!);
+	const sheetRoot = sheetDoc.documentElement;
+	const legacy = child(sheetRoot, "legacyDrawing");
+	const legacyId = legacy?.getAttributeNS(NS_REL, "id") ?? legacy?.getAttribute("r:id");
+	const vmlRel = relList.find((r) => r.getAttribute("Id") === legacyId && r.getAttribute("Type") === REL_VML);
+	const vmlPath = vmlRel ? target(vmlRel) : freePath(pkg, "xl/drawings/vmlDrawing", ".vml");
+	let vml = (vmlRel ? await pkg.read(vmlPath) : null) ?? VML_EMPTY;
+	vml = vml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => isNoteAt(shape, at.row - 1, at.col - 1) ? "" : shape);
+	if (text !== null) {
+		if (!/o:spt="202"/.test(vml)) vml = vml.replace(/<\/xml>\s*$/, `${VML_SHAPETYPE}</xml>`);
+		vml = vml.replace(/<\/xml>\s*$/, `${noteShape(vml, at.row - 1, at.col - 1)}</xml>`);
+	}
+	if (vmlRel || text !== null) pkg.zip.file(pkg.find(vmlPath) ?? vmlPath, vml);
+	if (!vmlRel && text !== null) {
+		const id = addRel(rels, REL_VML, relativeTarget(sheetPart, vmlPath));
+		relsChanged = true;
+		await addContentType(pkg, parseXml, serialize, vmlPath, CT_VML, "vml");
+		for (const old of children(sheetRoot, "legacyDrawing")) sheetRoot.removeChild(old);
+		const ld = sheetDoc.createElementNS(NS_MAIN, "legacyDrawing");
+		ld.setAttributeNS(NS_REL, "r:id", id);
+		insertInOrder(sheetRoot, ld, SHEET_ORDER);
+		pkg.zip.file(sheetZip, serialize(sheetDoc));
+	}
+	if (relsChanged) pkg.zip.file(pkg.find(relsName) ?? relsName, serialize(rels));
+	return save(pkg.zip);
+}
+
+/** The id of the empty author Ingot's notes use (Obsidian has no user name to give), added if it isn't listed. */
+function authorId(doc: Document, root: Element): number {
+	let authors = child(root, "authors");
+	if (!authors) {
+		authors = doc.createElementNS(NS_MAIN, "authors");
+		root.insertBefore(authors, root.firstChild);
+	}
+	const list = children(authors, "author");
+	const i = list.findIndex((a) => !a.textContent);
+	if (i >= 0) return i;
+	authors.appendChild(doc.createElementNS(NS_MAIN, "author"));
+	return list.length;
+}
+
+/** Whether a VML shape is the note box of a cell (0-based row and column). */
+function isNoteAt(shape: string, row: number, col: number): boolean {
+	return /ObjectType="Note"/.test(shape) && new RegExp(`<x:Row>\\s*${row}\\s*</x:Row>`).test(shape) && new RegExp(`<x:Column>\\s*${col}\\s*</x:Column>`).test(shape);
+}
+
+/** A hidden note box beside the cell, as Excel draws a new note. Its id follows the drawing's others. */
+function noteShape(vml: string, row: number, col: number): string {
+	let max = 1024;
+	for (const m of vml.matchAll(/_x0000_s(\d+)/g)) max = Math.max(max, Number(m[1]));
+	return `<v:shape id="_x0000_s${max + 1}" type="#_x0000_t202" style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:1;visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">`
+		+ '<v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/>'
+		+ '<v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox>'
+		+ `<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>${col + 1}, 15, ${Math.max(0, row - 1)}, 10, ${col + 3}, 15, ${row + 3}, 4</x:Anchor>`
+		+ `<x:AutoFill>False</x:AutoFill><x:Row>${row}</x:Row><x:Column>${col}</x:Column></x:ClientData></v:shape>`;
+}
+
+const VML_SHAPETYPE = '<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">'
+	+ '<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>';
+
+const VML_EMPTY = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">'
+	+ '<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout></xml>';
+
+/** Excel writes characters XML can't hold (control characters other than tab and newline) as _xHHHH_, and "_x" as "_x005F_x". */
+function escapeText(s: string): string {
+	return s.replace(/_x(?=[0-9A-Fa-f]{4}_)/g, "_x005F_x").replace(/\r\n?/g, "\n")
+		// eslint-disable-next-line no-control-regex -- these are the characters being escaped
+		.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
+}
+
+/** "xl/comments1.xml", or the next number not taken. */
+function freePath(pkg: Pkg, stem: string, ext: string): string {
+	for (let n = 1; ; n++) if (!pkg.find(`${stem}${n}${ext}`)) return `${stem}${n}${ext}`;
+}
+
+/** A target relative to the part that names it: "../comments1.xml" from "xl/worksheets/sheet1.xml". */
+function relativeTarget(from: string, to: string): string {
+	const a = from.split("/").slice(0, -1), b = to.split("/");
+	let i = 0;
+	while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
+	return [...Array<string>(a.length - i).fill(".."), ...b.slice(i)].join("/");
+}
+
+/** Adds a relationship and returns its id. */
+function addRel(rels: Document, type: string, target: string): string {
+	const ids = new Set(Array.from(rels.getElementsByTagNameNS("*", "Relationship")).map((r) => r.getAttribute("Id")));
+	let n = 1;
+	while (ids.has(`rId${n}`)) n++;
+	const rel = rels.createElementNS(NS_PKG_REL, "Relationship");
+	rel.setAttribute("Id", `rId${n}`);
+	rel.setAttribute("Type", type);
+	rel.setAttribute("Target", target);
+	rels.documentElement.appendChild(rel);
+	return `rId${n}`;
+}
+
+/** Lists a new part's type in [Content_Types].xml: by its extension when given (VML), else by its name. */
+async function addContentType(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml, path: string, type: string, extension?: string): Promise<void> {
+	const name = pkg.find("[Content_Types].xml");
+	const xml = await pkg.read("[Content_Types].xml");
+	if (!name || !xml) return;
+	const doc = parseXml(xml);
+	if (extension) {
+		if (Array.from(doc.getElementsByTagNameNS("*", "Default")).some((d) => d.getAttribute("Extension")?.toLowerCase() === extension)) return;
+		const d = doc.createElementNS(NS_CT, "Default");
+		d.setAttribute("Extension", extension);
+		d.setAttribute("ContentType", type);
+		doc.documentElement.insertBefore(d, doc.documentElement.firstChild);
+	} else {
+		const part = `/${path}`;
+		if (Array.from(doc.getElementsByTagNameNS("*", "Override")).some((o) => o.getAttribute("PartName")?.toLowerCase() === part.toLowerCase())) return;
+		const o = doc.createElementNS(NS_CT, "Override");
+		o.setAttribute("PartName", part);
+		o.setAttribute("ContentType", type);
+		doc.documentElement.appendChild(o);
+	}
+	pkg.zip.file(name, serialize(doc));
+}
+
+function children(el: Element, name: string): Element[] {
+	const out: Element[] = [];
+	for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 1 && (n as Element).localName === name) out.push(n as Element);
+	return out;
+}
+
+const child = (el: Element, name: string): Element | undefined => children(el, name)[0];

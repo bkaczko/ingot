@@ -18,6 +18,10 @@
 - Sheets of any length: only the rows on screen are drawn.
 - Big sheets open faster.
 - Formula graph.
+- Open and edit `.xlsm` files; their macros are kept and never run.
+- Fonts: shown as in the file, and set from the format menu.
+- Diagonal borders: shown, and set from the format menu.
+- Comments: shown with a red corner and above the grid, and added, edited and deleted from the cell menu. Threaded comments show with their replies.
 
 ## 0.1.0
 

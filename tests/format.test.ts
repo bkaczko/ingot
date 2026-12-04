@@ -202,3 +202,54 @@ test("rows whose height the file doesn't set by hand, or that are hidden, keep f
 		assert.deepEqual([...(sheet.heights ?? [])], [[4, 8]], `fast: ${fast}`);
 	}
 });
+
+test("font names: set, read back, and back to the usual font", async () => {
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 1, c1: 1, r2: 1, c2: 2 }, { font: "Georgia", bold: true }, parseXml, serialize);
+	let a1 = await styleOf(data, "Budget", "A1");
+	const usual = a1.style.baseFont;
+	assert.ok(usual && usual !== "Georgia");
+	assert.equal(a1.style.font, "Georgia");
+	assert.equal(a1.style.bold, true);
+	const font = (await parts(data)).get("xl/styles.xml")!.match(/<font>(?:(?!<\/font>).)*Georgia(?:(?!<\/font>).)*<\/font>/)?.[0] ?? "";
+	assert.doesNotMatch(font, /<scheme/, "a theme font would override the new name");
+	// The fixture's red font has <b/> after <name>; Excel wants b, i, …, sz, color, name, so a copy is put in order.
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	zip.file("xl/worksheets/sheet1.xml", (await zip.file("xl/worksheets/sheet1.xml")!.async("string")).replace('<c r="B2" s="2"', '<c r="B2" s="1"'));
+	const red = await applyFormat(await zip.generateAsync({ type: "uint8array" }), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { italic: true }, parseXml, serialize);
+	const fonts = (await parts(red)).get("xl/styles.xml")!.match(/<font>(?:(?!<\/font>).)*<\/font>/g)!;
+	assert.equal(fonts.length, 3);
+	assert.match(fonts[2], /^<font><b\/><i\/><sz val="11"\/><color rgb="FFFF0000"\/><name val="Inter"\/><family val="2"\/><scheme val="minor"\/><\/font>$/);
+	data = await applyFormat(data, "Budget", { r1: 1, c1: 1, r2: 1, c2: 1 }, { font: null }, parseXml, serialize);
+	a1 = await styleOf(data, "Budget", "A1");
+	assert.equal(a1.style.font, undefined);
+	assert.equal(a1.style.bold, true, "other font settings stay");
+	assert.equal((await styleOf(data, "Budget", "B1")).style.font, "Georgia");
+});
+
+test("diagonal borders: each direction, both, kept beside the edges, and taken away", async () => {
+	const rect = { r1: 2, c1: 1, r2: 2, c2: 1 };
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", rect, { borders: "all" }, parseXml, serialize);
+	data = await applyFormat(data, "Budget", rect, { borders: "diagonal-down" }, parseXml, serialize);
+	let s = (await styleOf(data, "Budget", "A2")).style;
+	assert.deepEqual(s.diagonal, { down: true, line: { style: "thin" } });
+	assert.equal(s.border?.top?.style, "thin", "edges stay");
+	data = await applyFormat(data, "Budget", rect, { borders: "diagonal-up" }, parseXml, serialize);
+	s = (await styleOf(data, "Budget", "A2")).style;
+	assert.deepEqual(s.diagonal, { up: true, down: true, line: { style: "thin" } });
+	assert.match((await parts(data)).get("xl/styles.xml")!, /<border diagonal(?:Up|Down)="1" diagonal(?:Up|Down)="1"><left style="thin">.*?<\/right><top style="thin">.*?<\/bottom><diagonal style="thin"><color indexed="64"\/><\/diagonal><\/border>/, "in Excel's order");
+	data = await applyFormat(data, "Budget", rect, { borders: "none" }, parseXml, serialize);
+	s = (await styleOf(data, "Budget", "A2")).style;
+	assert.equal(s.diagonal, undefined);
+	assert.equal(s.border, undefined);
+});
+
+test("reads diagonal lines only where a direction is on", () => {
+	const styles = parseXml(`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+		<fonts><font><sz val="11"/><name val="Aptos"/></font><font><sz val="11"/><name val="Courier New"/></font></fonts>
+		<borders><border><diagonal style="thin"/></border><border diagonalUp="true"><diagonal style="dashed"><color rgb="FF0000FF"/></diagonal></border></borders>
+		<cellXfs><xf/><xf fontId="1" borderId="1"/></cellXfs>
+	</styleSheet>`);
+	const s = readStyleSheet(styles, null);
+	assert.deepEqual(s[0], { fmt: "General", baseSize: 11, baseFont: "Aptos" }, "a diagonal style with neither direction on draws nothing");
+	assert.deepEqual(s[1], { fmt: "General", baseSize: 11, baseFont: "Aptos", font: "Courier New", diagonal: { up: true, line: { style: "dashed", color: "#0000ff" } } });
+});

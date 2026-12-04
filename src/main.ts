@@ -11,7 +11,7 @@ import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
-import { convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
+import { CSV_EXTENSIONS, SHEET_EXTENSIONS, convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
@@ -131,8 +131,8 @@ export default class IngotPlugin extends Plugin {
 		} catch {
 			new Notice("Ingot: another plugin already opens .xlsx files. Disable it to open spreadsheets with Ingot.");
 		}
-		// CSV files too, unless another plugin (a CSV editor) already opens them.
-		for (const ext of ["csv", "tsv"]) {
+		// Macro workbooks and CSV files too, unless another plugin (a CSV editor) already opens them.
+		for (const ext of ["xlsm", ...CSV_EXTENSIONS]) {
 			try {
 				this.registerExtensions([ext], VIEW_TYPE_XLSX);
 			} catch {
@@ -206,7 +206,7 @@ export default class IngotPlugin extends Plugin {
 	private registerEmbeds(): void {
 		const registry = (this.app as unknown as { embedRegistry?: EmbedRegistry }).embedRegistry;
 		if (!registry?.registerExtension) return;
-		for (const ext of ["xlsx", "csv", "tsv"]) {
+		for (const ext of SHEET_EXTENSIONS) {
 			if (registry.isExtensionRegistered(ext)) continue;
 			registry.registerExtension(ext, (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
 			this.register(() => registry.unregisterExtension(ext));

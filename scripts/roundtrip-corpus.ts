@@ -1,4 +1,4 @@
-// Edits every readable .xlsx under corpus/ and checks the save: the edits read back, every other cell keeps its value,
+// Edits every readable .xlsx and .xlsm under corpus/ and checks the save: the edits read back, every other cell keeps its value,
 // and every other part of the file is unchanged. Edited copies go to <folder>/_roundtrip for opening in other apps.
 // Run: npm run roundtrip [folder]
 import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
@@ -22,7 +22,7 @@ function* walk(dir: string): Generator<string> {
 		const st = lstatSync(p);
 		if (st.isSymbolicLink()) continue;
 		if (st.isDirectory()) yield* walk(p);
-		else if (name.toLowerCase().endsWith(".xlsx")) yield p;
+		else if (/\.xls[xm]$/i.test(name)) yield p;
 	}
 }
 

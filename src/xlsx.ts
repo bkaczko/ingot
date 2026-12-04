@@ -33,6 +33,16 @@ export interface Sheet {
 	blank?: Map<string, number>;
 	/** Row heights in pixels the file sets by hand (customHeight), by row number; other rows fit their contents. */
 	heights?: Map<number, number>;
+	/** Comments, by cell reference. */
+	comments?: Map<string, CellComment>;
+}
+
+/** A cell's comment: an Excel note, or a threaded comment with its replies. */
+export interface CellComment {
+	text: string;
+	author?: string;
+	/** A threaded comment (Excel 365), shown with its replies; Ingot leaves these to Excel to change. */
+	thread?: { author?: string; text: string }[];
 }
 
 export interface DefinedName {
@@ -238,7 +248,13 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 
 	let shared: string[] = [];
 	let stylesXml: string | null = null, themeXml: string | null = null;
+	/** People who wrote threaded comments, by id. */
+	const people = new Map<string, string>();
 	for (const r of rels.values()) {
+		if (r.type.endsWith("/person")) {
+			const xml = await readText(zip, r.target);
+			for (const p of xml ? all(parseXml(xml), "person") : []) people.set(p.getAttribute("id") ?? "", p.getAttribute("displayName") ?? "");
+		}
 		if (r.type.endsWith("/sharedStrings")) {
 			const xml = await readText(zip, r.target);
 			if (xml) shared = all(parseXml(xml), "si").map(richText);
@@ -268,7 +284,10 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
 		}
 		sheets.push(sheet);
-		for (const r of (await readRels(zip, parseXml, target.target)).values()) {
+		const sheetRels = [...(await readRels(zip, parseXml, target.target)).values()];
+		const comments = await readComments(zip, parseXml, sheetRels, people);
+		if (comments.size) sheet.comments = comments;
+		for (const r of sheetRels) {
 			if (!r.type.endsWith("/table")) continue;
 			const t = await readText(zip, r.target);
 			const table = t ? all(parseXml(t), "table")[0] : undefined;
@@ -292,6 +311,45 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		names.push({ name, scope: local === null ? undefined : Number(local), formula: d.textContent });
 	}
 	return { sheets, names, date1904, tables, styles };
+}
+
+/** A sheet's notes and threaded comments. Excel also writes a note for each threaded comment, for older versions; the thread wins. */
+async function readComments(zip: Parts, parseXml: ParseXml, rels: { type: string; target: string }[], people: Map<string, string>): Promise<Map<string, CellComment>> {
+	const out = new Map<string, CellComment>();
+	for (const r of rels.filter((x) => x.type.endsWith("/comments"))) {
+		const xml = await readText(zip, r.target);
+		if (!xml) continue;
+		const doc = parseXml(xml);
+		const authors = all(doc, "author").map((a) => a.textContent ?? "");
+		for (const c of all(doc, "comment")) {
+			const ref = c.getAttribute("ref")?.toUpperCase();
+			const body = children(c, "text")[0];
+			if (!ref || !body) continue;
+			const comment: CellComment = { text: richText(body) };
+			const author = authors[Number(c.getAttribute("authorId") ?? -1)];
+			if (author) comment.author = author;
+			out.set(ref, comment);
+		}
+	}
+	for (const r of rels.filter((x) => x.type.endsWith("/threadedComment"))) {
+		const xml = await readText(zip, r.target);
+		if (!xml) continue;
+		const roots = new Map<string, string>();
+		for (const c of all(parseXml(xml), "threadedComment")) {
+			const ref = c.getAttribute("ref")?.toUpperCase();
+			const parent = c.getAttribute("parentId");
+			const at = ref ?? (parent ? roots.get(parent) : undefined);
+			if (!at) continue;
+			if (!parent) roots.set(c.getAttribute("id") ?? "", at);
+			const entry: { author?: string; text: string } = { text: text(children(c, "text")[0]) };
+			const author = people.get(c.getAttribute("personId") ?? "");
+			if (author) entry.author = author;
+			const cur = out.get(at);
+			if (cur?.thread && parent) cur.thread.push(entry);
+			else out.set(at, { ...entry, thread: [entry] });
+		}
+	}
+	return out;
 }
 
 /** parseA1 for the plain "AB12" Excel writes in r attributes, without a regex; anything else goes to parseA1. */

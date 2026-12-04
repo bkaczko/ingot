@@ -109,3 +109,21 @@ test("rejects unknown sheets and array formulas", async () => {
 	}
 	await applyEdits(array, [{ sheet: "Budget", ref: "D5", value: 1 }], parseXml, serialize);
 });
+
+test("keeps an .xlsm file's macros and its macro-enabled workbook type", async () => {
+	// A macro workbook is an .xlsx package with a vbaProject.bin part and a different workbook content type.
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const vba = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 1, 2, 3, 4]);
+	zip.file("xl/vbaProject.bin", vba);
+	const ct = (await zip.file("[Content_Types].xml")!.async("string"))
+		.replace("spreadsheetml.sheet.main+xml", "ms-excel.sheet.macroEnabled.main+xml")
+		.replace("</Types>", '<Default Extension="bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>');
+	zip.file("[Content_Types].xml", ct);
+	const before = await zip.generateAsync({ type: "uint8array" });
+
+	const after = await applyEdits(before, [{ sheet: "Budget", ref: "B2", value: 1700 }], parseXml, serialize);
+	assert.equal(findSheet(await readWorkbook(after, parseXml), "Budget")!.cells.get("B2")?.value, 1700);
+	const out = await JSZip.loadAsync(after);
+	assert.deepEqual(await out.file("xl/vbaProject.bin")!.async("uint8array"), vba, "macros kept byte for byte");
+	assert.equal(await out.file("[Content_Types].xml")!.async("string"), ct, "still a macro-enabled workbook");
+});

@@ -22,7 +22,13 @@ export interface CellStyle {
 	size?: number;
 	/** The workbook's usual font size in points, to show `size` relative to it. */
 	baseSize: number;
+	/** Font name, when it isn't the workbook's usual font. */
+	font?: string;
+	/** The workbook's usual font name. */
+	baseFont?: string;
 	border?: Borders;
+	/** A line corner to corner: `down` from top left to bottom right, `up` from bottom left to top right. */
+	diagonal?: { up?: true; down?: true; line: BorderLine };
 }
 
 export type Side = "top" | "right" | "bottom" | "left";
@@ -31,7 +37,7 @@ export interface BorderLine { style: string; color?: string }
 export type Borders = Partial<Record<Side, BorderLine>>;
 
 /** Border buttons, as Excel's Borders menu has them. */
-export type BorderPreset = "all" | "outside" | "thick-outside" | "top" | "bottom" | "left" | "right" | "thick-bottom" | "double-bottom" | "top-double-bottom" | "none";
+export type BorderPreset = "all" | "outside" | "thick-outside" | "top" | "bottom" | "left" | "right" | "thick-bottom" | "double-bottom" | "top-double-bottom" | "diagonal-down" | "diagonal-up" | "none";
 
 /** A change to the selected cells' format. Fields left out stay as they are. */
 export interface FormatChange {
@@ -48,6 +54,8 @@ export interface FormatChange {
 	numFmt?: string;
 	/** Font size in points, or null for the workbook's usual size. */
 	size?: number | null;
+	/** Font name, or null for the workbook's usual font. */
+	font?: string | null;
 	/** Borders around or inside the range. */
 	borders?: BorderPreset;
 	/** Back to the workbook's default format. */
@@ -157,6 +165,7 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 	const fills = fillsEl ? children(fillsEl, "fill") : [];
 	const borders = bordersEl ? children(bordersEl, "border") : [];
 	const baseSize = fontSize(fonts[0]) ?? 11;
+	const baseFont = fontName(fonts[0]);
 	const xfsEl = children(doc.documentElement, "cellXfs")[0] ?? all(doc, "cellXfs")[0];
 	if (!xfsEl) return [];
 	const fontCache = new Map<number, Partial<CellStyle>>(), fillCache = new Map<number, string | undefined>();
@@ -179,6 +188,8 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 			if (color) f.color = color;
 			const size = fontSize(el);
 			if (size && size !== baseSize) f.size = size;
+			const name = fontName(el);
+			if (name && name !== baseFont) f.font = name;
 		}
 		fontCache.set(i, f);
 		return f;
@@ -195,6 +206,25 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 		if (!css && gradient) css = cssColor(all(gradient, "color")[0], colors, "fill");
 		fillCache.set(i, css);
 		return css;
+	};
+	const diagonalCache = new Map<number, CellStyle["diagonal"]>();
+	const diagonal = (i: number): CellStyle["diagonal"] => {
+		if (diagonalCache.has(i)) return diagonalCache.get(i);
+		const el = borders[i];
+		const d = el ? children(el, "diagonal")[0] : undefined;
+		const style = d?.getAttribute("style");
+		const flag = (name: string) => el?.getAttribute(name) === "1" || el?.getAttribute(name) === "true";
+		let out: CellStyle["diagonal"];
+		if (d && style && style !== "none" && (flag("diagonalUp") || flag("diagonalDown"))) {
+			const line: BorderLine = { style };
+			const color = cssColor(children(d, "color")[0], colors, "text");
+			if (color) line.color = color;
+			out = { line };
+			if (flag("diagonalUp")) out.up = true;
+			if (flag("diagonalDown")) out.down = true;
+		}
+		diagonalCache.set(i, out);
+		return out;
 	};
 	const borderCache = new Map<number, Borders | undefined>();
 	const border = (i: number): Borders | undefined => {
@@ -216,10 +246,13 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 	return children(xfsEl, "xf").map((xf) => {
 		const id = Number(xf.getAttribute("numFmtId") ?? 0);
 		const s: CellStyle = { fmt: custom.get(id) ?? BUILTIN_FORMATS[id] ?? "General", baseSize, ...font(Number(xf.getAttribute("fontId") ?? 0)) };
+		if (baseFont) s.baseFont = baseFont;
 		const f = fill(Number(xf.getAttribute("fillId") ?? 0));
 		if (f) s.fill = f;
 		const b = border(Number(xf.getAttribute("borderId") ?? 0));
 		if (b) s.border = b;
+		const d = diagonal(Number(xf.getAttribute("borderId") ?? 0));
+		if (d) s.diagonal = d;
 		const al = children(xf, "alignment")[0];
 		const h = al?.getAttribute("horizontal");
 		if (h === "left" || h === "right" || h === "center") s.align = h;
@@ -230,6 +263,10 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 }
 
 const SIDE_NAMES: Record<string, Side> = { left: "left", start: "left", right: "right", end: "right", top: "top", bottom: "bottom" };
+
+function fontName(el: Element | undefined): string | undefined {
+	return (el ? children(el, "name")[0]?.getAttribute("val") : null) || undefined;
+}
 
 function fontSize(el: Element | undefined): number | undefined {
 	const v = Number(el ? children(el, "sz")[0]?.getAttribute("val") : NaN);
@@ -312,7 +349,7 @@ function splitSections(code: string): string[] {
 
 export interface Rect { r1: number; c1: number; r2: number; c2: number }
 
-interface Pkg {
+export interface Pkg {
 	zip: JSZip;
 	find: (path: string) => string | undefined;
 	read: (path: string) => Promise<string | null>;
@@ -320,7 +357,7 @@ interface Pkg {
 	sheetPath: (name: string) => Promise<string>;
 }
 
-async function open(data: ArrayBuffer | Uint8Array, parseXml: ParseXml): Promise<Pkg> {
+export async function openPackage(data: ArrayBuffer | Uint8Array, parseXml: ParseXml): Promise<Pkg> {
 	const zip = await JSZip.loadAsync(data);
 	const find = (path: string) => {
 		const want = path.toLowerCase();
@@ -355,11 +392,11 @@ async function open(data: ArrayBuffer | Uint8Array, parseXml: ParseXml): Promise
 	return { zip, find, read, wbPath, sheetPath };
 }
 
-const save = (zip: JSZip) => zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+export const save = (zip: JSZip) => zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 
 /** Changes the format of a range of cells on one sheet. */
 export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: string, rect: Rect, change: FormatChange, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	const pkg = await open(data, parseXml);
+	const pkg = await openPackage(data, parseXml);
 	const { zip } = pkg;
 	const stylesPath = await ensureStyles(pkg, parseXml, serialize);
 	const styles = parseXml((await pkg.read(stylesPath))!);
@@ -381,7 +418,8 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 	return save(zip);
 }
 
-type SideChange = Partial<Record<Side, BorderLine | null>>;
+/** Border edges to change; `diagonalUp` and `diagonalDown` share one line style, as in Excel. */
+type SideChange = Partial<Record<Side | "diagonalUp" | "diagonalDown", BorderLine | null>>;
 
 /** The edges a border button changes on one cell of the range: a line, null to take it away, or left out to keep it. */
 export function bordersAt(preset: BorderPreset, rect: Rect, r: number, c: number): SideChange | undefined {
@@ -389,7 +427,9 @@ export function bordersAt(preset: BorderPreset, rect: Rect, r: number, c: number
 	const top = r === rect.r1, bottom = r === rect.r2, left = c === rect.c1, right = c === rect.c2;
 	switch (preset) {
 		case "all": return { top: thin, right: thin, bottom: thin, left: thin };
-		case "none": return { top: null, right: null, bottom: null, left: null };
+		case "none": return { top: null, right: null, bottom: null, left: null, diagonalUp: null, diagonalDown: null };
+		case "diagonal-down": return { diagonalDown: thin };
+		case "diagonal-up": return { diagonalUp: thin };
 		case "outside":
 		case "thick-outside": {
 			const line = preset === "outside" ? thin : { style: "medium" };
@@ -415,7 +455,7 @@ export function bordersAt(preset: BorderPreset, rect: Rect, r: number, c: number
 
 /** Sets the height of some rows of one sheet, in pixels, or null to have them fit their contents again. */
 export async function setRowHeights(data: ArrayBuffer | Uint8Array, sheetName: string, rows: number[], px: number | null, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	const pkg = await open(data, parseXml);
+	const pkg = await openPackage(data, parseXml);
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
 	const els = rowElements(doc);
@@ -473,7 +513,7 @@ function rowElements(doc: Document): { get: (r: number) => Element | undefined; 
 
 /** Sets the width of some columns of one sheet, in pixels. */
 export async function setColumnWidths(data: ArrayBuffer | Uint8Array, sheetName: string, cols: number[], px: number, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	const pkg = await open(data, parseXml);
+	const pkg = await openPackage(data, parseXml);
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
 	const ws = doc.documentElement;
@@ -630,7 +670,7 @@ class StyleBook {
 		const base = children(xfs, "xf")[s] ?? children(xfs, "xf")[0];
 		const xf = base ? (base.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "xf");
 		for (const a of ["numFmtId", "fontId", "fillId", "borderId"]) if (!xf.getAttribute(a)) xf.setAttribute(a, "0");
-		if (change.bold !== undefined || change.italic !== undefined || change.underline !== undefined || change.strike !== undefined || change.color !== undefined || change.size !== undefined) {
+		if (change.bold !== undefined || change.italic !== undefined || change.underline !== undefined || change.strike !== undefined || change.color !== undefined || change.size !== undefined || change.font !== undefined) {
 			const fonts = this.list("fonts");
 			const old = children(fonts, "font")[Number(xf.getAttribute("fontId"))] ?? children(fonts, "font")[0];
 			const font = old ? (old.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "font");
@@ -660,6 +700,19 @@ class StyleBook {
 				}
 				sz.setAttribute("val", change.size === null ? base : String(change.size));
 			}
+			if (change.font !== undefined) {
+				// The name, family and theme font (<scheme>) go together: a theme font would override a new name.
+				for (const name of ["name", "family", "scheme"]) for (const c of children(font, name)) font.removeChild(c);
+				const usual = children(fonts, "font")[0];
+				if (change.font === null && usual) {
+					for (const name of ["name", "family", "scheme"]) for (const c of children(usual, name)) insertInOrder(font, c.cloneNode(true) as Element, FONT_ORDER);
+				} else if (change.font !== null) {
+					const name = this.doc.createElementNS(NS_MAIN, "name");
+					name.setAttribute("val", change.font);
+					insertInOrder(font, name, FONT_ORDER);
+				}
+			}
+			sortChildren(font, FONT_ORDER);
 			xf.setAttribute("fontId", String(this.add(fonts, font)));
 			xf.setAttribute("applyFont", "1");
 		}
@@ -684,7 +737,31 @@ class StyleBook {
 			const list = this.list("borders");
 			const old = children(list, "border")[Number(xf.getAttribute("borderId"))] ?? children(list, "border")[0];
 			const border = old ? (old.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "border");
-			for (const [side, line] of Object.entries(sides) as [Side, BorderLine | null][]) {
+			const { diagonalUp, diagonalDown, ...edges } = sides;
+			if (diagonalUp !== undefined || diagonalDown !== undefined) {
+				const on = (name: string) => border.getAttribute(name) === "1" || border.getAttribute(name) === "true";
+				const up = diagonalUp === undefined ? on("diagonalUp") : !!diagonalUp;
+				const down = diagonalDown === undefined ? on("diagonalDown") : !!diagonalDown;
+				const line = diagonalUp ?? diagonalDown;
+				for (const [name, set] of [["diagonalUp", up], ["diagonalDown", down]] as const) {
+					if (set) border.setAttribute(name, "1");
+					else border.removeAttribute(name);
+				}
+				// A new line, or none left: the diagonal line is rewritten. Turning one direction off keeps the other's line.
+				if ((!up && !down) || line) {
+					for (const c of children(border, "diagonal")) border.removeChild(c);
+					const el = this.doc.createElementNS(NS_MAIN, "diagonal");
+					if (line && (up || down)) {
+						el.setAttribute("style", line.style);
+						const color = this.doc.createElementNS(NS_MAIN, "color");
+						if (line.color) color.setAttribute("rgb", argb(line.color));
+						else color.setAttribute("indexed", "64");
+						el.appendChild(color);
+					}
+					insertInOrder(border, el, BORDER_ORDER);
+				}
+			}
+			for (const [side, line] of Object.entries(edges) as [Side, BorderLine | null][]) {
 				for (const c of children(border)) if (SIDE_NAMES[c.localName] === side) border.removeChild(c);
 				const el = this.doc.createElementNS(NS_MAIN, side);
 				if (line) {
@@ -700,6 +777,7 @@ class StyleBook {
 			for (const name of ["left", "right", "top", "bottom", "diagonal"]) {
 				if (!children(border).some((c) => c.localName === name || (name === "left" && c.localName === "start") || (name === "right" && c.localName === "end"))) insertInOrder(border, this.doc.createElementNS(NS_MAIN, name), BORDER_ORDER);
 			}
+			sortChildren(border, BORDER_ORDER);
 			xf.setAttribute("borderId", String(this.add(list, border)));
 			xf.setAttribute("applyBorder", "1");
 		}
@@ -789,7 +867,7 @@ function key(el: Element): string {
 
 const argb = (css: string) => `FF${css.replace(/^#/, "").toUpperCase()}`;
 
-function insertInOrder(parent: Element, el: Element, order: string[]): void {
+export function insertInOrder(parent: Element, el: Element, order: string[]): void {
 	const idx = order.indexOf(el.localName);
 	for (const c of children(parent)) {
 		const i = order.indexOf(c.localName);
@@ -799,6 +877,14 @@ function insertInOrder(parent: Element, el: Element, order: string[]): void {
 		}
 	}
 	parent.appendChild(el);
+}
+
+/** Puts `parent`'s children in the order Excel's schema wants, since a copied font or border may have them out of order. Unknown ones go last. */
+function sortChildren(parent: Element, order: string[]): void {
+	const rank = (e: Element) => (order.includes(e.localName) ? order.indexOf(e.localName) : order.length);
+	const sorted = children(parent).map((e, i) => ({ e, i })).sort((a, b) => rank(a.e) - rank(b.e) || a.i - b.i);
+	if (sorted.every(({ i }, k) => i === k)) return;
+	for (const { e } of sorted) parent.appendChild(e);
 }
 
 function children(el: Element, name?: string): Element[] {

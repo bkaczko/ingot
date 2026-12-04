@@ -1,5 +1,5 @@
 import { FileView, Menu, Notice, Platform, Scope, TFile, WorkspaceLeaf, setIcon } from "obsidian";
-import { Cell, Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
+import { Cell, CellComment, Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
 import { fromFileFormula } from "./calc";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
 import type { CellInput } from "./editing";
@@ -9,7 +9,9 @@ import { FindBar, Match, replaceAll } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
-import { SHEET_EXTENSIONS } from "./files";
+import { SHEET_EXTENSIONS, isCsv } from "./files";
+import { setComment } from "./comments";
+import { CommentModal } from "./comment-modal";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
@@ -522,6 +524,9 @@ export class XlsxView extends FileView {
 		td.removeClass("ingot-uncalculated", "ingot-num", "ingot-err");
 		td.removeAttribute("title");
 		paintStyle(td, this.styleOf(sheet, td.dataset.ref ?? "", cell));
+		const comment = sheet.comments?.get(td.dataset.ref ?? "");
+		td.toggleClass("ingot-commented", !!comment);
+		if (comment) td.setAttr("title", commentText(comment));
 		if (!cell) return;
 		if (cell.value === null && cell.formula) {
 			td.setText(`=${cell.formula}`);
@@ -859,6 +864,11 @@ export class XlsxView extends FileView {
 				if (this.file) void this.plugin.showGraph(this.file, { sheet: sheet.name, ref });
 			};
 		}
+		const comment = sheet.comments?.get(ref);
+		if (comment) {
+			const el = info.createSpan({ cls: "ingot-comment", text: commentText(comment) });
+			setIcon(el.createSpan({ cls: "ingot-comment-icon", prepend: true }), "message-square");
+		}
 		const notes = this.marks.get(ref);
 		if (notes?.length) {
 			const wrap = info.createSpan({ cls: "ingot-mentions", text: "Mentioned in " });
@@ -1132,6 +1142,13 @@ export class XlsxView extends FileView {
 		if (sel.r2 > sel.r1) item("Fill down", "arrow-down-to-line", () => this.fillSelection(sheet, true));
 		if (sel.c2 > sel.c1) item("Fill right", "arrow-right-to-line", () => this.fillSelection(sheet, false));
 		if (this.canFormat()) item("Format…", "paintbrush", () => this.openFormatMenu(sheet, evt));
+		const ref = this.highlight;
+		const comment = ref ? sheet.comments?.get(ref) : undefined;
+		// A .csv file can't hold comments, and threaded comments are changed in Excel.
+		if (ref && this.canFormat() && !comment?.thread) {
+			item(comment ? "Edit comment" : "Add comment", "message-square", () => new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null)).open());
+			if (comment) item("Delete comment", "message-square-x", () => void this.comment(sheet, ref, null));
+		}
 		this.structureItems(menu, sheet, sel);
 		menu.addSeparator();
 		if (this.highlight) item("Copy link to cell", "link", () => void navigator.clipboard.writeText(this.linkFor(sheet, this.highlight!)).then(() => new Notice("Copied the cell's link.")));
@@ -1185,9 +1202,9 @@ export class XlsxView extends FileView {
 		}
 	}
 
-	/** Formatting and column widths are saved in .xlsx files; a .csv file holds only values. */
+	/** Formatting and column widths are saved in workbooks; a .csv file holds only values. */
 	private canFormat(): boolean {
-		return this.file?.extension === "xlsx";
+		return !!this.file && !isCsv(this.file);
 	}
 
 	/** A cell's format from the workbook's style list. */
@@ -1226,6 +1243,17 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => applyFormat(before, sheet.name, rect, change, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't format: ${(e as Error).message}`);
+		}
+	}
+
+	/** Sets a cell's comment, or deletes it when `text` is null. */
+	private async comment(sheet: Sheet, ref: string, text: string | null): Promise<void> {
+		if (!this.file) return;
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, (before) => setComment(before, sheet.name, ref, text, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't change the comment: ${(e as Error).message}`);
 		}
 	}
 
@@ -1268,6 +1296,14 @@ export class XlsxView extends FileView {
 			const base = cur?.baseSize ?? this.workbook?.styles?.[0]?.baseSize ?? 11;
 			const now = cur?.size ?? base;
 			this.openPicker(evt, FONT_SIZES.map((pt) => ({ title: pt === base ? `${pt} (usual)` : String(pt), checked: now === pt, run: () => void this.format(sheet, { size: pt === base ? null : pt }) })));
+		});
+		item("Font…", "type", () => {
+			const styles = this.workbook?.styles ?? [];
+			const base = cur?.baseFont ?? styles[0]?.baseFont ?? "Calibri";
+			const now = cur?.font ?? base;
+			// The workbook's own fonts first, then common ones.
+			const names = [...new Set([base, ...styles.map((s) => s.font).filter((f): f is string => !!f), ...FONT_NAMES])];
+			this.openPicker(evt, names.map((name) => ({ title: name === base ? `${name} (usual)` : name, checked: now === name, run: () => void this.format(sheet, { font: name === base ? null : name }) })));
 		});
 		menu.addSeparator();
 		item("Clear formatting", "eraser", () => void this.format(sheet, { clear: true }));
@@ -1545,8 +1581,18 @@ function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 	}
 	st.color = color;
 	st.fontSize = s?.size && s.baseSize ? `${Math.round((s.size / s.baseSize) * 1000) / 1000}em` : "";
+	// A font the device doesn't have falls back to the theme's.
+	st.fontFamily = s?.font ? `"${s.font.replace(/["\\]/g, "")}", var(--font-text)` : "";
+	if (s?.diagonal) {
+		const { up, down, line } = s.diagonal;
+		const [width] = BORDER_LINES[line.style] ?? [1];
+		const color = lineColor(line, td, !!s.fill);
+		// A corner-to-corner gradient whose middle stripe is the line: "to top right" runs it from top left to bottom right.
+		const stripe = (dir: string) => `linear-gradient(${dir}, transparent calc(50% - ${width / 2}px), ${color} calc(50% - ${width / 2}px), ${color} calc(50% + ${width / 2}px), transparent calc(50% + ${width / 2}px))`;
+		st.setProperty("--ingot-diagonal", [down ? stripe("to top right") : "", up ? stripe("to bottom right") : ""].filter(Boolean).join(", "));
+	} else st.removeProperty("--ingot-diagonal");
 	const sides = ["top", "right", "bottom", "left"] as const;
-	td.toggleClass("ingot-bordered", !!s?.border);
+	td.toggleClass("ingot-bordered", !!s?.border || !!s?.diagonal);
 	for (const side of sides) {
 		const line = s?.border?.[side];
 		if (line) st.setProperty(`--ingot-b-${side}`, borderCss(line, td, !!s?.fill));
@@ -1554,25 +1600,38 @@ function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 	}
 }
 
+/** A comment as one text: a thread's entries each on their own line with who wrote them. */
+function commentText(c: CellComment): string {
+	if (!c.thread) return c.text;
+	return c.thread.map((t) => (t.author ? `${t.author}: ${t.text}` : t.text)).join("\n");
+}
+
 /** One border edge as CSS. A black line on a dark theme (or white on a light one) shows in the theme's text colour. */
 function borderCss(line: BorderLine, td: HTMLElement, filled: boolean): string {
 	const [width, style] = BORDER_LINES[line.style] ?? [1, "solid"];
-	let color = line.color ?? "var(--text-normal)";
+	return `${width}px ${style} ${lineColor(line, td, filled)}`;
+}
+
+function lineColor(line: BorderLine, td: HTMLElement, filled: boolean): string {
 	if (line.color && !filled) {
 		const l = luminance(line.color), dark = td.doc.body.hasClass("theme-dark");
-		if ((dark && l < 0.12) || (!dark && l > 0.85)) color = "var(--text-normal)";
+		if ((dark && l < 0.12) || (!dark && l > 0.85)) return "var(--text-normal)";
 	}
-	return `${width}px ${style} ${color}`;
+	return line.color ?? "var(--text-normal)";
 }
 
 const BORDERS: [string, BorderPreset][] = [
 	["All borders", "all"], ["Outside borders", "outside"], ["Thick outside borders", "thick-outside"],
 	["Top border", "top"], ["Bottom border", "bottom"], ["Left border", "left"], ["Right border", "right"],
 	["Thick bottom border", "thick-bottom"], ["Double bottom border", "double-bottom"], ["Top and double bottom border", "top-double-bottom"],
+	["Diagonal down border", "diagonal-down"], ["Diagonal up border", "diagonal-up"],
 	["No border", "none"],
 ];
 
 const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36];
+
+/** Fonts offered besides the workbook's own: Excel's defaults and fonts most computers have. */
+const FONT_NAMES = ["Aptos", "Calibri", "Arial", "Helvetica", "Verdana", "Tahoma", "Times New Roman", "Georgia", "Cambria", "Courier New"];
 
 const BORDER_LINES: Record<string, [number, string]> = {
 	hair: [1, "solid"], thin: [1, "solid"], medium: [2, "solid"], thick: [3, "solid"], double: [3, "double"],

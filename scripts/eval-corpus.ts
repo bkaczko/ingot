@@ -1,4 +1,4 @@
-// Reads every .xlsx under corpus/ (or the folder given) and reports what the reader can't handle.
+// Reads every .xlsx and .xlsm under corpus/ (or the folder given) and reports what the reader can't handle.
 // Run: npm run eval [folder]
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from "fs";
 import { join, relative } from "path";
@@ -15,7 +15,7 @@ function* walk(dir: string): Generator<string> {
 		const st = lstatSync(p);
 		if (st.isSymbolicLink()) continue;
 		if (st.isDirectory()) yield* walk(p);
-		else if (name.toLowerCase().endsWith(".xlsx")) yield p;
+		else if (/\.xls[xm]$/i.test(name)) yield p;
 	}
 }
 

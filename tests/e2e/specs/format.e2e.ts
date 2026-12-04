@@ -104,6 +104,86 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.cleared).toEqual({ bold: null, fill: null });
 	});
 
+	it("changes the font, draws a diagonal border, and adds, edits and deletes a comment", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
+			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
+			const sheet = async () => (await p.workbooks.get(f)).sheets[0];
+			const style = async (ref: string) => {
+				const wb = await p.workbooks.get(f);
+				const s = wb.sheets[0];
+				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
+			};
+			const items = () => [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim());
+			const choose = async (title: string) => {
+				await sleep(300);
+				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
+				if (!item) throw new Error(`No menu item "${title}" in ${items().join(", ")}`);
+				item.click();
+			};
+			const cellMenu = (ref: string) => {
+				// On a phone a second tap on the selected cell edits it, so tap only to select.
+				if ((app.workspace as any).activeLeaf.view.highlight !== ref) td(ref).click();
+				td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+			};
+			const writeComment = async (text: string) => {
+				await sleep(300);
+				const area = document.querySelector<HTMLTextAreaElement>(".modal textarea.ingot-comment-input")!;
+				area.value = text;
+				document.querySelector<HTMLElement>(".modal button.mod-cta")!.click();
+				await sleep(1500);
+			};
+
+			// Format… › Font… › Georgia.
+			cellMenu("B4");
+			await choose("Format…");
+			await choose("Font…");
+			await choose("Georgia");
+			await sleep(1500);
+			const font = { file: (await style("B4")).font ?? null, shown: getComputedStyle(td("B4")).fontFamily };
+
+			// Format… › Borders… › Diagonal down border.
+			cellMenu("C5");
+			await choose("Format…");
+			await choose("Borders…");
+			await choose("Diagonal down border");
+			await sleep(1500);
+			const diagonal = { file: (await style("C5")).diagonal ?? null, shown: getComputedStyle(td("C5"), "::before").backgroundImage };
+
+			// Add a comment, then edit it, then delete it.
+			cellMenu("D4");
+			const fresh = items();
+			await choose("Add comment");
+			await writeComment("Check with the landlord");
+			const added = { file: (await sheet()).comments?.get("D4")?.text ?? null, marked: td("D4").classList.contains("ingot-commented"), shown: leaf().querySelector<HTMLElement>(".ingot-comment")?.innerText ?? null };
+			cellMenu("D4");
+			const commented = items();
+			await choose("Edit comment");
+			await writeComment("Check with the landlord before March");
+			const edited = (await sheet()).comments?.get("D4")?.text ?? null;
+			cellMenu("D4");
+			await choose("Delete comment");
+			await sleep(1500);
+			const deleted = { file: (await sheet()).comments?.get("D4") ?? null, marked: td("D4").classList.contains("ingot-commented") };
+			return { font, diagonal, fresh: fresh.includes("Add comment") && !fresh.includes("Delete comment"), commented: commented.includes("Edit comment") && commented.includes("Delete comment"), added, edited, deleted, errors: (window as any).__ingotErrors };
+		});
+		expect(r.font.file).toBe("Georgia");
+		expect(r.font.shown).toMatch(/^"?Georgia"?,/);
+		expect(r.diagonal.file).toMatchObject({ down: true });
+		expect(r.diagonal.shown).toContain("linear-gradient");
+		expect(r.fresh).toBe(true);
+		expect(r.commented).toBe(true);
+		expect(r.added).toEqual({ file: "Check with the landlord", marked: true, shown: "Check with the landlord" });
+		expect(r.edited).toBe("Check with the landlord before March");
+		expect(r.deleted).toEqual({ file: null, marked: false });
+		expect(r.errors).toEqual([]);
+	});
+
 	it("resizes a column by dragging its edge, and saves the width", async function () {
 		if (!device().startsWith("desktop")) this.skip();
 		await browser.executeObsidian(async ({ app }) => {

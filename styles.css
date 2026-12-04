@@ -645,8 +645,9 @@
 	font-size: min(var(--font-ui-small), max(6px, calc(var(--ingot-row-h) - 3px)));
 }
 
-/* Cell borders from the file, drawn inside the cell so the grid's own lines can't cover them. */
-.ingot-grid tbody td.ingot-bordered:not(.is-frozen-col) {
+/* Cell borders (and diagonal lines) from the file, drawn inside the cell so the grid's own lines and the selection's tint can't cover them. */
+.ingot-grid tbody td.ingot-bordered:not(.is-frozen-col),
+.ingot-grid tbody td.ingot-commented:not(.is-frozen-col) {
 	position: relative;
 }
 
@@ -659,4 +660,35 @@
 	border-right: var(--ingot-b-right, none);
 	border-bottom: var(--ingot-b-bottom, none);
 	border-left: var(--ingot-b-left, none);
+	background-image: var(--ingot-diagonal, none);
+}
+
+/* A comment: a red corner, as in Excel, drawn with the cell's border layer. */
+.ingot-grid td.ingot-commented::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	background-image: linear-gradient(225deg, var(--color-red) 0 5px, transparent 5px), var(--ingot-diagonal, linear-gradient(transparent, transparent));
+}
+
+.ingot-comment {
+	display: inline-flex;
+	align-items: center;
+	gap: var(--size-2-2);
+	max-width: 40ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text-muted);
+}
+
+.ingot-comment-icon {
+	display: inline-flex;
+	flex-shrink: 0;
+}
+
+.ingot-comment-input {
+	width: 100%;
+	resize: vertical;
 }

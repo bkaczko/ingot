@@ -58,6 +58,7 @@ The LibreOffice checks need LibreOffice in `/Applications`.
 | `src/view.ts` | The spreadsheet view |
 | `src/find.ts`, `src/clipboard.ts` | Find and replace; copy and paste formats |
 | `src/styles.ts` | Reads cell formats and borders; changes them, column widths and row heights |
+| `src/comments.ts`, `src/comment-modal.ts` | Adds, changes and deletes cell comments (Excel's notes) |
 | `src/csv.ts`, `src/files.ts` | CSV files: read into a workbook, saved back as CSV, converted to .xlsx |
 | `src/graph.ts`, `src/graph-view.ts` | The formula graph and its view |
 
