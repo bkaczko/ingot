@@ -119,11 +119,16 @@ describe("Formatting, column widths and CSV files", function () {
 			.move({ origin: "pointer", x: 40, y: 0, duration: 100 })
 			.move({ origin: "pointer", x: 40, y: 0, duration: 100 })
 			.up().perform();
-		await browser.pause(1500);
+		// Wait for the save: slow on a busy test machine.
 		const saved = await browser.executeObsidian(async ({ app }) => {
 			const p = (app as any).plugins.plugins.ingot;
-			const wb = await p.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
-			return wb.sheets[0].widths?.get(3) ?? null;
+			for (let t = 0; t < 10000; t += 250) {
+				await sleep(250);
+				const wb = await p.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
+				const w = wb.sheets[0].widths?.get(3);
+				if (w !== undefined) return w as number;
+			}
+			return null;
 		});
 		const after = (await $(head).getSize()).width;
 		expect(Math.abs(saved - (start + 80))).toBeLessThanOrEqual(3);
@@ -232,17 +237,24 @@ describe("Formatting, column widths and CSV files", function () {
 			const thin = grid().querySelector<HTMLElement>("tr[data-row='3975']")?.getBoundingClientRect().height ?? 99;
 			// At the very bottom, the last row ends where the grid does: the spacers add up.
 			grid().scrollTop = grid().scrollHeight;
-			await sleep(600);
-			const drawn = grid().querySelectorAll<HTMLElement>("tbody tr[data-row]");
-			const lastRow = drawn[drawn.length - 1];
+			// Wait for the rows at the bottom to be drawn: slow on a busy test machine.
+			const lastDrawn = () => {
+				const drawn = grid().querySelectorAll<HTMLElement>("tbody tr[data-row]");
+				return drawn[drawn.length - 1];
+			};
+			await until(() => visible(lastDrawn() ?? null) ? lastDrawn() : null);
+			await sleep(300);
+			const lastRow = lastDrawn();
 			const last = Number(lastRow?.dataset.row ?? 0);
 			const gap = lastRow ? Math.abs(grid().getBoundingClientRect().bottom - lastRow.getBoundingClientRect().bottom) : -1;
 			// Partway up, the row drawn just under the column letters is the one the rows' heights add up to.
 			grid().scrollTop = 40_000;
-			await sleep(600);
 			const g = grid().getBoundingClientRect();
 			const head = (grid().querySelector("thead th") as HTMLElement).getBoundingClientRect().bottom;
-			const at = document.elementFromPoint(g.left + 80, head + 4)?.closest("tr") as HTMLElement | null;
+			const rowUnderHead = () => (document.elementFromPoint(g.left + 80, head + 4)?.closest("tr[data-row]") as HTMLElement | null);
+			await until(rowUnderHead);
+			await sleep(300);
+			const at = rowUnderHead();
 			const plain = grid().querySelector<HTMLElement>("tbody tr[data-row]:not(.ingot-sized)")!.getBoundingClientRect().height;
 			let expected = 1;
 			for (let y = 0; ; expected++) {
