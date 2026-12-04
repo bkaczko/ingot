@@ -1,7 +1,7 @@
 {
 	"name": "obsidian-ingot",
 	"version": "0.1.0",
-	"description": "Keep real Excel spreadsheets in your vault. Open .xlsx and .csv files, link to cells from notes, and show live cell values.",
+	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas, and trace them in a formula graph. Link to cells and show live cell values and tables in your notes, on desktop and mobile.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {

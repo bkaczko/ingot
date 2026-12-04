@@ -8,6 +8,8 @@ See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook'
 
 ### Formula graph
 
+![A rental property model beside its formula graph: the assumptions at the top feed rent, costs and debt service, which flow down through net operating income and cash flow to the after-tax results](images/graph.png)
+
 - **See the whole model:** run "Ingot: Show formula graph", or press the graph button on a spreadsheet. Cells filled with the same formula (a column filled down, a row filled across) become one node, so a model with thousands of formulas draws as a few dozen.
 - **Big workbooks:** a workbook with many formulas on several sheets opens as one node per sheet, joined where one sheet reads another. Pick a sheet, then "Show its formulas".
 - **Trace a cell:** select a cell and press the trace button (or "Ingot: Trace selected cell") to see only what feeds it and what it feeds.

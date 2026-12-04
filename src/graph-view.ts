@@ -66,6 +66,8 @@ export class FormulaGraphView extends ItemView {
 	private down = false;
 	private colors = { edge: "", text: "", muted: "", accent: "", bg: "", warn: "", error: "", font: "" };
 	private sheetColor = new Map<string, string>();
+	/** Which side of its node each label went last time it was drawn. */
+	private labelSide = new Map<string, number>();
 
 	constructor(leaf: WorkspaceLeaf, private plugin: IngotPlugin) {
 		super(leaf);
@@ -240,7 +242,7 @@ export class FormulaGraphView extends ItemView {
 			.force("x", forceX<SimNode>((n) => anchor(n.node).x).strength(down ? 0.06 : 0.5))
 			.force("y", forceY<SimNode>((n) => anchor(n.node).y).strength(down ? 0.5 : 0.06))
 			// Room for the label under each node, so names don't print over each other.
-			.force("collide", forceCollide<SimNode>((n) => (many ? n.r + 4 : Math.max(n.r + 18, Math.min(70, shortName(n.node).length * 3.4)))))
+			.force("collide", forceCollide<SimNode>((n) => (many ? n.r + 4 : Math.max(n.r + 18, Math.min(90, shortName(n.node).length * 3.8 + 6)))))
 			.stop();
 		// A new picture settles most of the way before its first frame, so it opens in place instead of flying apart and
 		// can be fitted to the screen. A rebuild after a save starts from where the nodes were and just animates.
@@ -433,15 +435,47 @@ export class FormulaGraphView extends ItemView {
 		// The selection and its neighbors always show their labels.
 		// Labels fade in as you zoom, like Obsidian's graph; a small graph always shows them.
 		const fade = this.simNodes.length <= 60 ? 1 : Math.min(1, Math.max(0, (view.k - 0.6) / 0.4));
-		ctx.font = `${12 / Math.max(view.k, 0.5)}px ${colors.font}`;
-		ctx.textAlign = "center";
+		const size = 12 / Math.max(view.k, 0.5);
+		ctx.font = `${size}px ${colors.font}`;
+		ctx.textAlign = "left";
 		ctx.textBaseline = "top";
 		ctx.fillStyle = colors.text;
-		for (const n of this.simNodes) {
+		// Each label goes where it covers no other label or node: under its node if there's room, else above, right or
+		// left. One with no room is left out (selecting its node shows it). The selection, its neighbors and bigger nodes
+		// get the first pick, and a label keeps its side while the picture moves, so labels don't jump about.
+		const w = canvas.width / ratio / view.k, h = canvas.height / ratio / view.k;
+		const x0 = -view.x / view.k, y0 = -view.y / view.k;
+		const shown = this.simNodes.filter((n) => n.x! > x0 - 200 && n.x! < x0 + w + 200 && n.y! > y0 - 60 && n.y! < y0 + h + 60);
+		const boxes = new LabelBoxes(size * 8);
+		for (const n of shown) boxes.add({ x0: n.x! - n.r, y0: n.y! - n.r, x1: n.x! + n.r, y1: n.y! + n.r });
+		const rank = (n: SimNode) => (n === sel ? 1e6 : near.has(n.id) ? 1e5 : n.r);
+		const lineH = size * 1.2, gap = 3, pad = size * 0.15;
+		for (const n of shown.sort((a, b) => rank(b) - rank(a))) {
 			const a = sel ? (near.has(n.id) ? 1 : fade * 0.15) : fade;
 			if (a <= 0.01) continue;
+			const text = shortName(n.node);
+			const tw = ctx.measureText(text).width;
+			const x = n.x!, y = n.y!, r = n.r;
+			const spots = [
+				{ x0: x - tw / 2, y0: y + r + gap }, // under
+				{ x0: x - tw / 2, y0: y - r - gap - lineH }, // above
+				{ x0: x + r + gap, y0: y - lineH / 2 }, // right
+				{ x0: x - r - gap - tw, y0: y - lineH / 2 }, // left
+			].map((s) => ({ ...s, x1: s.x0 + tw, y1: s.y0 + lineH }));
+			const last = this.labelSide.get(n.id) ?? 0;
+			const order = [last, ...[0, 1, 2, 3].filter((i) => i !== last)];
+			const fits = (b: Box) => !boxes.hits({ x0: b.x0 - pad, y0: b.y0 - pad, x1: b.x1 + pad, y1: b.y1 + pad });
+			let side = order.find((i) => fits(spots[i]!));
+			if (side === undefined) {
+				// The selection and its neighbors are always labelled, even if it means overlapping.
+				if (!near.has(n.id)) continue;
+				side = 0;
+			}
+			this.labelSide.set(n.id, side);
+			const b = spots[side]!;
+			boxes.add(b);
 			ctx.globalAlpha = a;
-			ctx.fillText(shortName(n.node), n.x!, n.y! + n.r + 3);
+			ctx.fillText(text, b.x0, b.y0);
 		}
 		ctx.globalAlpha = 1;
 	}
@@ -698,6 +732,37 @@ export class FormulaGraphView extends ItemView {
 /** "Budget!B2:B40". */
 function displayName(n: GraphNode): string {
 	return n.kind === "block" || n.kind === "input" ? `${n.sheet}!${n.range}` : n.kind === "sheet" ? n.sheet : n.range;
+}
+
+interface Box { x0: number; y0: number; x1: number; y1: number }
+
+/** Rectangles already drawn, in a grid so checking a new one only looks at those nearby. */
+class LabelBoxes {
+	private cells = new Map<string, Box[]>();
+	constructor(private size: number) {}
+
+	private keys(b: Box): string[] {
+		const out: string[] = [];
+		for (let i = Math.floor(b.x0 / this.size); i <= Math.floor(b.x1 / this.size); i++) {
+			for (let j = Math.floor(b.y0 / this.size); j <= Math.floor(b.y1 / this.size); j++) out.push(`${i},${j}`);
+		}
+		return out;
+	}
+
+	add(b: Box): void {
+		for (const k of this.keys(b)) {
+			const list = this.cells.get(k);
+			if (list) list.push(b);
+			else this.cells.set(k, [b]);
+		}
+	}
+
+	hits(b: Box): boolean {
+		for (const k of this.keys(b)) {
+			for (const o of this.cells.get(k) ?? []) if (b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1) return true;
+		}
+		return false;
+	}
 }
 
 /** What's written under a node: its label if it has one, else where it is. */

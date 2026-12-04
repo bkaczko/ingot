@@ -3,7 +3,7 @@
 	"name": "Ingot",
 	"version": "0.1.0",
 	"minAppVersion": "1.8.7",
-	"description": "See how a spreadsheet works: draw an Excel workbook's formulas as a graph. Open, edit and link .xlsx and .csv files, with live cell values in your notes.",
+	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas, and trace them in a formula graph. Link to cells and show live cell values and tables in your notes, on desktop and mobile.",
 	"author": "Brogan Kaczkofsky",
 	"authorUrl": "https://github.com/bkaczko",
 	"isDesktopOnly": false
