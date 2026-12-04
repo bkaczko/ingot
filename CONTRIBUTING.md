@@ -68,3 +68,5 @@ The LibreOffice checks need LibreOffice in `/Applications`.
 3. Write the release notes, then publish.
 
 Tags are the bare version (`0.2.0`), with no `v`, as Obsidian expects.
+
+After adding or updating a package that ends up in `main.js`, run `node scripts/notices.mjs` to rewrite `THIRD-PARTY-NOTICES.md`.

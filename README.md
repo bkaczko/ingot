@@ -83,4 +83,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and how the code is
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Ingot includes IronCalc, d3-force and JSZip, each under its own licence: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
