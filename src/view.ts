@@ -136,6 +136,10 @@ export class XlsxView extends FileView {
 	private painted: HTMLElement[] = [];
 	/** A mouse drag selecting a range is under way. */
 	private dragging = false;
+	/** The cell a mouse press or a finger's tap already acted on, so the click that follows doesn't act on it again. */
+	private pressed: string | null = null;
+	/** Where a finger went down on a cell, to tell a tap from a scroll. */
+	private touch: { ref: string; x: number; y: number; t: number } | null = null;
 	/** Rows and columns in the grid, including the empty margin. */
 	private size = { rows: 0, cols: 0 };
 	/** Frozen rows and columns of the sheet on screen, and where each frozen column is pinned from the left. */
@@ -560,24 +564,48 @@ export class XlsxView extends FileView {
 				td.addClass("is-in-range");
 				this.painted.push(td);
 			}
+			// Phones have no keyboard to type into a selected cell, so a second tap edits it.
+			const tap = () => {
+				if (Platform.isMobile && this.highlight === ref && !this.extent && !this.editing) this.startEdit(this.live(sheet), ref);
+				else this.select(this.live(sheet), ref, td, info);
+			};
 			td.addEventListener("pointerdown", (evt) => {
-				// A mouse selects as the button goes down and drags out a range; a finger selects on tap, below.
-				if (evt.pointerType !== "mouse" || evt.button !== 0 || this.editing?.ref === ref) return;
+				this.pressed = null;
+				this.touch = null;
+				// A finger taps: it's handled as it lifts, below, unless it moved (a scroll).
+				if (evt.pointerType !== "mouse") {
+					this.touch = { ref, x: evt.clientX, y: evt.clientY, t: evt.timeStamp };
+					return;
+				}
+				// A mouse selects as the button goes down and drags out a range.
+				if (evt.button !== 0 || this.editing?.ref === ref) return;
+				this.pressed = ref;
 				if (evt.shiftKey && this.highlight) this.extendTo(this.live(sheet), ref);
 				else {
 					this.select(this.live(sheet), ref, td, info);
 					this.dragging = true;
 				}
 			});
+			// The tap is taken as the finger lifts rather than from the click that usually follows: Obsidian on an iPhone
+			// doesn't always send that click.
+			td.addEventListener("pointerup", (evt) => {
+				const t = this.touch;
+				this.touch = null;
+				if (!t || t.ref !== ref || evt.pointerType === "mouse") return;
+				if (Math.hypot(evt.clientX - t.x, evt.clientY - t.y) > 10 || evt.timeStamp - t.t > 600) return;
+				this.pressed = ref;
+				tap();
+			});
+			td.addEventListener("pointercancel", () => { this.touch = null; });
 			td.addEventListener("pointerenter", () => {
 				if (this.dragging) this.extendTo(this.live(sheet), ref);
 			});
-			td.onclick = (evt) => {
-				// The mouse already selected as its button went down.
-				if (evt.pointerType === "mouse") return;
-				// Phones have no keyboard to type into a selected cell, so a second tap edits it.
-				if (Platform.isMobile && this.highlight === ref && !this.extent && !this.editing) this.startEdit(this.live(sheet), ref);
-				else this.select(this.live(sheet), ref, td, info);
+			td.onclick = () => {
+				// The mouse (or a finger, above) already acted on this cell.
+				const pressed = this.pressed;
+				this.pressed = null;
+				if (pressed === ref) return;
+				tap();
 			};
 			td.oncontextmenu = (evt) => {
 				const p = { r1: r, c1: c, r2: r, c2: c };
