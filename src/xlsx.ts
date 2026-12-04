@@ -1,6 +1,7 @@
 // Read-only xlsx reader. Shows the values Excel last saved (it doesn't calculate formulas) and never rewrites the file.
 import JSZip from "jszip";
 import { formatNumber } from "./format";
+import { CellStyle, ptToPx, readStyleSheet, sheetColumns } from "./styles";
 
 export type CellValue = string | number | boolean | null;
 
@@ -24,6 +25,14 @@ export interface Sheet {
 	cols: number;
 	/** Rows and columns frozen at the top and left (View › Freeze Panes), when there are any. */
 	frozen?: { rows: number; cols: number };
+	/** Column widths in pixels set in the file, by column number (1 for A); columns without one aren't listed. */
+	widths?: Map<number, number>;
+	/** The sheet's default column width in pixels, when the file sets one. */
+	defaultWidth?: number;
+	/** Empty cells that are filled with a colour: their format, by reference. */
+	blank?: Map<string, number>;
+	/** Row heights in pixels the file sets by hand (customHeight), by row number; other rows fit their contents. */
+	heights?: Map<number, number>;
 }
 
 export interface DefinedName {
@@ -49,6 +58,10 @@ export interface Workbook {
 	names: DefinedName[];
 	date1904: boolean;
 	tables?: TableDef[];
+	/** The file's cell formats, by the index cells refer to. */
+	styles?: CellStyle[];
+	/** Read from a .csv or .tsv file: one sheet, named after the file. */
+	csv?: boolean;
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -203,27 +216,6 @@ export function unescapeText(s: string): string {
 
 // ---------- styles ----------
 
-const BUILTIN_FORMATS: Record<number, string> = {
-	0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%", 11: "0.00E+00",
-	14: "yyyy-mm-dd", 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM",
-	20: "h:mm", 21: "h:mm:ss", 22: "yyyy-mm-dd h:mm", 37: "#,##0 ;(#,##0)", 38: "#,##0 ;[Red](#,##0)",
-	39: "#,##0.00;(#,##0.00)", 40: "#,##0.00;[Red](#,##0.00)", 45: "mm:ss", 46: "[h]:mm:ss", 47: "mmss.0", 48: "##0.0E+0", 49: "@",
-};
-
-function readStyles(doc: Document | null): string[] {
-	if (!doc) return [];
-	const custom = new Map<number, string>();
-	// Only <numFmts> under the stylesheet root; <dxf> (conditional formats) has its own numFmt elements.
-	const numFmts = all(doc, "numFmts")[0];
-	for (const nf of numFmts ? children(numFmts, "numFmt") : []) custom.set(Number(nf.getAttribute("numFmtId")), nf.getAttribute("formatCode") ?? "General");
-	const xfsEl = all(doc, "cellXfs")[0];
-	if (!xfsEl) return [];
-	return children(xfsEl, "xf").map((xf) => {
-		const id = Number(xf.getAttribute("numFmtId") ?? 0);
-		return custom.get(id) ?? BUILTIN_FORMATS[id] ?? "General";
-	});
-}
-
 // ---------- workbook ----------
 
 /** fast: false reads every sheet through parseXml, as the scanner's reference. */
@@ -245,16 +237,19 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	const rels = await readRels(zip, parseXml, wbPart);
 
 	let shared: string[] = [];
-	let formats: string[] = [];
+	let stylesXml: string | null = null, themeXml: string | null = null;
 	for (const r of rels.values()) {
 		if (r.type.endsWith("/sharedStrings")) {
 			const xml = await readText(zip, r.target);
 			if (xml) shared = all(parseXml(xml), "si").map(richText);
-		} else if (r.type.endsWith("/styles")) {
-			const xml = await readText(zip, r.target);
-			formats = readStyles(xml ? parseXml(xml) : null);
-		}
+		} else if (r.type.endsWith("/styles")) stylesXml = await readText(zip, r.target);
+		else if (r.type.endsWith("/theme")) themeXml = await readText(zip, r.target);
 	}
+	const styles = readStyleSheet(stylesXml ? parseXml(stylesXml) : null, themeXml ? parseXml(themeXml) : null);
+	const formats = styles.map((s) => s.fmt);
+	// Empty cells only matter when they show something: a fill.
+	const visible = new Set<number>();
+	styles.forEach((s, i) => { if (s.fill) visible.add(i); });
 
 	const sheets: Sheet[] = [];
 	const tables: TableDef[] = [];
@@ -264,9 +259,14 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const target = rid ? rels.get(rid) : undefined;
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
-		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904);
+		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible);
 		const frozen = xml !== null ? frozenPanes(xml) : null;
 		if (frozen) sheet.frozen = frozen;
+		if (xml !== null) {
+			const cols = sheetColumns(xml);
+			if (cols.widths.size) sheet.widths = cols.widths;
+			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
+		}
 		sheets.push(sheet);
 		for (const r of (await readRels(zip, parseXml, target.target)).values()) {
 			if (!r.type.endsWith("/table")) continue;
@@ -291,7 +291,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const local = d.getAttribute("localSheetId");
 		names.push({ name, scope: local === null ? undefined : Number(local), formula: d.textContent });
 	}
-	return { sheets, names, date1904, tables };
+	return { sheets, names, date1904, tables, styles };
 }
 
 /** parseA1 for the plain "AB12" Excel writes in r attributes, without a regex; anything else goes to parseA1. */
@@ -335,19 +335,31 @@ class SheetBuilder {
 	/** Shared formulas: the first cell holds the text, later cells only an index into this map. */
 	private sharedFormulas = new Map<string, { formula: string; row: number; col: number }>();
 
-	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean) {
+	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean, private visible: Set<number>) {
 		this.sheet = { name, cells: new Map(), rows: 0, cols: 0 };
 	}
 
-	row(r: string | null): void {
+	row(r: string | null, ht: string | null = null, custom: string | null = null, hidden: string | null = null): void {
 		this.rowNum = Number(r ?? this.rowNum + 1);
 		this.colNum = 0;
+		if (ht !== null && (custom === "1" || custom === "true") && hidden !== "1" && hidden !== "true") {
+			const pt = Number(ht);
+			if (pt >= 0 && Number.isFinite(pt)) (this.sheet.heights ??= new Map()).set(this.rowNum, ptToPx(pt));
+		}
 	}
 
 	/** A cell that can't hold anything (no value, no formula): only moves the column along. */
-	skip(r: string | null): void {
+	skip(r: string | null, s: string | null = null): void {
 		const pos = r === null ? null : quickA1(r);
 		this.colNum = pos ? pos.col : this.colNum + 1;
+		if (s !== null) this.blank(s);
+	}
+
+	/** Remembers an empty cell's fill. */
+	private blank(s: string | null): void {
+		const style = Number(s ?? 0);
+		if (!style || !this.visible.has(style)) return;
+		(this.sheet.blank ??= new Map()).set(`${indexToCol(this.colNum)}${this.rowNum}`, style);
 	}
 
 	cell(raw: RawCell): void {
@@ -370,7 +382,10 @@ class SheetBuilder {
 			formula ??= f.text || undefined;
 		}
 		const cell = makeCell(raw, formula, this.shared, this.formats, this.date1904);
-		if (!cell) return;
+		if (!cell) {
+			this.blank(raw.s);
+			return;
+		}
 		this.sheet.cells.set(`${indexToCol(colNum)}${rowNum}`, cell);
 		this.sheet.rows = Math.max(this.sheet.rows, rowNum);
 		this.sheet.cols = Math.max(this.sheet.cols, colNum);
@@ -389,13 +404,13 @@ export function frozenPanes(xml: string): { rows: number; cols: number } | null 
 	return rows || cols ? { rows, cols } : null;
 }
 
-function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean): Sheet {
-	const b = new SheetBuilder(name, shared, formats, date1904);
+function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>()): Sheet {
+	const b = new SheetBuilder(name, shared, formats, date1904, visible);
 	if (!doc) return b.sheet;
 	const data = all(doc, "sheetData")[0];
 	if (!data) return b.sheet;
 	for (const row of children(data, "row")) {
-		b.row(row.getAttribute("r"));
+		b.row(row.getAttribute("r"), row.getAttribute("ht"), row.getAttribute("customHeight"), row.getAttribute("hidden"));
 		for (const c of children(row, "c")) {
 			const v = child(c, "v"), f = child(c, "f"), is = child(c, "is");
 			b.cell({
@@ -422,10 +437,10 @@ const local = (name: string) => name.slice(name.indexOf(":") + 1);
  * sheets. Gives exactly what readSheet gives; returns null for anything it isn't sure of (a DOCTYPE, malformed tags),
  * and the document reader takes over.
  */
-export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean): Sheet | null {
+export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>()): Sheet | null {
 	if (xml.includes("<!DOCTYPE")) return null; // custom entities
 	if (xml.includes("\r")) xml = xml.replace(/\r\n?/g, "\n");
-	const b = new SheetBuilder(name, shared, formats, date1904);
+	const b = new SheetBuilder(name, shared, formats, date1904, visible);
 	/** One attribute's value. The usual form, name="value" after a space, is found directly; anything else is parsed in full. */
 	const attr = (src: string, name: string): string | null => {
 		if (!src) return null;
@@ -515,13 +530,13 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 		const parent = depth ? local(stack[depth - 1]!) : "";
 		if (dataDepth < 0 && tag === "sheetData") dataDepth = depth;
 		else if (dataDepth >= 0) {
-			if (depth === dataDepth + 1 && tag === "row") b.row(attr(m[3]!, "r"));
+			if (depth === dataDepth + 1 && tag === "row") b.row(attr(m[3]!, "r"), attr(m[3]!, "ht"), attr(m[3]!, "customHeight"), attr(m[3]!, "hidden"));
 			else if (depth === dataDepth + 2 && tag === "c" && parent === "row") {
 				const src = m[3]!;
 				const t = attr(src, "t");
 				// An empty cell that's only formatted, the commonest kind in big sheets, holds nothing to read.
 				if (selfClosing && (t === null || t === "n" || t === "s" || t === "b" || t === "d")) {
-					b.skip(attr(src, "r"));
+					b.skip(attr(src, "r"), visible.size ? attr(src, "s") : null);
 					continue;
 				}
 				cell = { r: attr(src, "r"), t, s: attr(src, "s"), v: null, f: null, is: null };
@@ -624,7 +639,8 @@ export function cellSubpath(sheet: string, ref: string): string {
 export function findSheet(wb: Workbook, name?: string): Sheet | undefined {
 	if (!name) return wb.sheets[0];
 	const lower = name.toLowerCase();
-	return wb.sheets.find((s) => s.name.toLowerCase() === lower);
+	// A CSV file's one sheet is named after the file, so a link written before the file was renamed still finds it.
+	return wb.sheets.find((s) => s.name.toLowerCase() === lower) ?? (wb.csv ? wb.sheets[0] : undefined);
 }
 
 // ---------- links inside cells ----------

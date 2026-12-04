@@ -40,6 +40,7 @@ These run over a folder of real-world `.xlsx` files (`corpus/`, not included; se
 | `npm run roundtrip` | saving an edit keeps everything else in the file |
 | `npm run check:libreoffice` | LibreOffice opens Ingot's saved files and agrees with its results |
 | `npm run check:structure` | inserting and deleting rows and columns matches LibreOffice doing the same, cell for cell |
+| `npm run check:format` | LibreOffice reads the formats, borders, column widths and row heights Ingot saves |
 
 The LibreOffice checks need LibreOffice in `/Applications`.
 
@@ -56,6 +57,8 @@ The LibreOffice checks need LibreOffice in `/Applications`.
 | `src/editing.ts` | Edits, undo and redo |
 | `src/view.ts` | The spreadsheet view |
 | `src/find.ts`, `src/clipboard.ts` | Find and replace; copy and paste formats |
+| `src/styles.ts` | Reads cell formats and borders; changes them, column widths and row heights |
+| `src/csv.ts`, `src/files.ts` | CSV files: read into a workbook, saved back as CSV, converted to .xlsx |
 | `src/graph.ts`, `src/graph-view.ts` | The formula graph and its view |
 
 ## Releasing

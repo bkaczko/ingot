@@ -461,16 +461,6 @@
 	color: var(--text-on-accent);
 }
 
-.ingot-grid.is-windowed {
-	table-layout: fixed;
-}
-
-.ingot-grid.is-windowed th,
-.ingot-grid.is-windowed td {
-	min-width: 0;
-	max-width: none;
-}
-
 .ingot-grid tr.ingot-spacer td {
 	padding: 0;
 	border: none;
@@ -570,4 +560,103 @@
 
 .ingot-grid .is-last-frozen-col {
 	border-right: 2px solid var(--background-modifier-border-hover);
+}
+
+/* Columns with set widths (from the file, or dragged): the widths hold however long the text is. */
+.ingot-grid.is-fixed {
+	table-layout: fixed;
+}
+
+.ingot-grid.is-fixed th,
+.ingot-grid.is-fixed td {
+	min-width: 0;
+	max-width: none;
+}
+
+/* Cell formats from the file */
+.ingot-grid td.ingot-wrap {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+/* A long sheet's rows are drawn only near the screen, placed by their heights, so wrapped text stays on one line there. */
+.ingot-grid.is-windowed td.ingot-wrap {
+	white-space: nowrap;
+}
+
+.ingot-format {
+	margin-left: auto;
+	flex: none;
+}
+
+.ingot-format + .ingot-more {
+	margin-left: 0;
+}
+
+/* Drag a column letter's right edge to resize the column. */
+.ingot-col-grip {
+	position: absolute;
+	top: 0;
+	right: 0;
+	width: 6px;
+	height: 100%;
+	cursor: col-resize;
+	z-index: 1;
+	touch-action: none;
+}
+
+.is-mobile .ingot-col-grip {
+	width: 14px;
+}
+
+.ingot-col-grip:hover,
+.ingot-col-grip.is-dragging,
+.ingot-row-grip:hover,
+.ingot-row-grip.is-dragging {
+	background: hsla(var(--interactive-accent-hsl), 0.4);
+}
+
+/* Drag a row number's bottom edge to resize the row. */
+.ingot-row-grip {
+	position: absolute;
+	left: 0;
+	bottom: 0;
+	width: 100%;
+	height: 5px;
+	cursor: row-resize;
+	z-index: 1;
+	touch-action: none;
+}
+
+.is-mobile .ingot-row-grip {
+	height: 10px;
+}
+
+/* Rows with a height from the file, or dragged: text sits at the bottom, as in Excel. */
+.ingot-grid tr.ingot-sized > td {
+	vertical-align: bottom;
+}
+
+.ingot-grid tr.ingot-short > td,
+.ingot-grid tr.ingot-short > th {
+	padding-top: 0;
+	padding-bottom: 0;
+	line-height: 1;
+	font-size: min(var(--font-ui-small), max(6px, calc(var(--ingot-row-h) - 3px)));
+}
+
+/* Cell borders from the file, drawn inside the cell so the grid's own lines can't cover them. */
+.ingot-grid tbody td.ingot-bordered:not(.is-frozen-col) {
+	position: relative;
+}
+
+.ingot-grid td.ingot-bordered::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	border-top: var(--ingot-b-top, none);
+	border-right: var(--ingot-b-right, none);
+	border-bottom: var(--ingot-b-bottom, none);
+	border-left: var(--ingot-b-left, none);
 }

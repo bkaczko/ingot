@@ -1,7 +1,7 @@
 {
 	"name": "obsidian-ingot",
 	"version": "0.1.0",
-	"description": "Keep real Excel spreadsheets in your vault. Open .xlsx files, link to cells from notes, and show live cell values.",
+	"description": "Keep real Excel spreadsheets in your vault. Open .xlsx and .csv files, link to cells from notes, and show live cell values.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
@@ -16,6 +16,7 @@
 		"eval:calc": "node scripts/run-ts.mjs scripts/eval-calc.ts",
 		"check:libreoffice": "node scripts/run-ts.mjs scripts/libreoffice-check.ts",
 		"check:structure": "node scripts/run-ts.mjs scripts/structure-check.ts",
+		"check:format": "node scripts/run-ts.mjs scripts/format-check.ts",
 		"e2e": "wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:quick": "E2E_QUICK=1 wdio run ./wdio.conf.mts && node tests/webkit/layout.mjs",
 		"e2e:webkit": "node tests/webkit/layout.mjs",

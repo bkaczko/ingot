@@ -1,6 +1,7 @@
 import { TFile, debounce } from "obsidian";
 import { CellLink, cellLinks } from "./xlsx";
 import type IngotPlugin from "./main";
+import { isSheetFile } from "./files";
 
 /**
  * Feeds [[links]] typed inside spreadsheet cells into Obsidian's link index (metadataCache.resolvedLinks), the same place
@@ -17,7 +18,7 @@ export class LinkIndex {
 
 	async indexAll(): Promise<void> {
 		for (const f of this.plugin.app.vault.getFiles()) {
-			if (f.extension === "xlsx") await this.read(f);
+			if (isSheetFile(f)) await this.read(f);
 		}
 		this.apply(true);
 	}

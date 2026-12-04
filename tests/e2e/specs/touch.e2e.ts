@@ -37,6 +37,27 @@ async function touch(actions: Parameters<typeof browser.performActions>[0]): Pro
 	await browser.pause(700);
 }
 
+/** Where the page's top left sits on the device screen, in device pixels. Obsidian's page sits in the outermost WebView,
+ * which can take a moment to show up in Android's view tree. */
+async function webOrigin(): Promise<{ x: number; y: number }> {
+	const web = await browser.getContext();
+	await browser.switchContext("NATIVE_APP");
+	try {
+		for (let i = 0; ; i++) {
+			const views = await browser.$$("//android.webkit.WebView");
+			const id = views.length ? await views[0]!.elementId : undefined;
+			if (id) {
+				const rect = await browser.getElementRect(id);
+				return { x: rect.x, y: rect.y };
+			}
+			if (i >= 20) throw new Error("Obsidian's WebView isn't in Android's view tree");
+			await browser.pause(500);
+		}
+	} finally {
+		await browser.switchContext(web as string);
+	}
+}
+
 describe("Touch on the formula graph (Android)", function () {
 	/** Where the page's top left sits on the device screen, in device pixels. */
 	let origin = { x: 0, y: 0 };
@@ -51,16 +72,7 @@ describe("Touch on the formula graph (Android)", function () {
 			await sleep(2500);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 		});
-		const web = await browser.getContext();
-		await browser.switchContext("NATIVE_APP");
-		try {
-			// Obsidian's page sits in the outermost WebView.
-			const views = await browser.$$("//android.webkit.WebView");
-			const rect = await browser.getElementRect(await views[0]!.elementId);
-			origin = { x: rect.x, y: rect.y };
-		} finally {
-			await browser.switchContext(web as string);
-		}
+		origin = await webOrigin();
 	});
 
 	const toDevice = (s: Scene, worldX: number, worldY: number) => ({
@@ -128,5 +140,73 @@ describe("Touch on the formula graph (Android)", function () {
 		await browser.pause(1500); // let the layout settle: the node shouldn't spring back
 		const moved = (await scene()).nodes.find((x) => x.id === "Summary!B4")!;
 		expect(Math.hypot(moved.x - n.x, moved.y - n.y)).toBeGreaterThan(20);
+	});
+});
+
+describe("Touch on the grid (Android)", function () {
+	before(async function () {
+		if (device() !== "android") this.skip();
+	});
+
+	it("dragging a column letter's edge with a finger resizes the column", async function () {
+		await obsidianPage.resetVault();
+		const where = await browser.executeObsidian(async ({ app }) => {
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
+			await sleep(1200);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const th = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid thead tr:first-child th:nth-child(4)")!;
+			const grip = th.querySelector<HTMLElement>(".ingot-col-grip")!.getBoundingClientRect();
+			return { x: grip.left + grip.width / 2, y: grip.top + grip.height / 2, width: th.getBoundingClientRect().width, ratio: window.devicePixelRatio };
+		});
+		const origin = await webOrigin();
+		const from = { x: Math.round(origin.x + where.x * where.ratio), y: Math.round(origin.y + where.y * where.ratio) };
+		await touch([{
+			type: "pointer", id: "f1", parameters: { pointerType: "touch" },
+			actions: [
+				{ type: "pointerMove", duration: 0, x: from.x, y: from.y },
+				{ type: "pointerDown", button: 0 },
+				{ type: "pause", duration: 100 },
+				{ type: "pointerMove", duration: 300, x: from.x + Math.round(60 * where.ratio), y: from.y },
+				{ type: "pointerUp", button: 0 },
+			],
+		}]);
+		await browser.pause(1500);
+		const saved = await browser.executeObsidian(async ({ app }) => {
+			const wb = await (app as any).plugins.plugins.ingot.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
+			return (wb.sheets[0].widths?.get(3) ?? null) as number | null;
+		});
+		expect(saved).not.toBeNull();
+		expect(Math.abs(saved! - (where.width + 60))).toBeLessThanOrEqual(4);
+	});
+
+	it("dragging a row number's edge with a finger resizes the row", async function () {
+		await obsidianPage.resetVault();
+		const where = await browser.executeObsidian(async ({ app }) => {
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
+			await sleep(1200);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const th = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid tbody tr[data-row='3'] > th")!;
+			const grip = th.querySelector<HTMLElement>(".ingot-row-grip")!.getBoundingClientRect();
+			return { x: grip.left + grip.width / 2, y: grip.top + grip.height / 2, height: th.getBoundingClientRect().height, ratio: window.devicePixelRatio };
+		});
+		const origin = await webOrigin();
+		const from = { x: Math.round(origin.x + where.x * where.ratio), y: Math.round(origin.y + where.y * where.ratio) };
+		await touch([{
+			type: "pointer", id: "f1", parameters: { pointerType: "touch" },
+			actions: [
+				{ type: "pointerMove", duration: 0, x: from.x, y: from.y },
+				{ type: "pointerDown", button: 0 },
+				{ type: "pause", duration: 100 },
+				{ type: "pointerMove", duration: 300, x: from.x, y: from.y + Math.round(30 * where.ratio) },
+				{ type: "pointerUp", button: 0 },
+			],
+		}]);
+		await browser.pause(1500);
+		const saved = await browser.executeObsidian(async ({ app }) => {
+			const wb = await (app as any).plugins.plugins.ingot.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
+			return (wb.sheets[0].heights?.get(3) ?? null) as number | null;
+		});
+		expect(saved).not.toBeNull();
+		expect(Math.abs(saved! - (where.height + 30))).toBeLessThanOrEqual(4);
 	});
 });

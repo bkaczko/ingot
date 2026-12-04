@@ -4,6 +4,7 @@ import { CalcClient, CalcTimeout } from "./calc-client";
 import { CellEdit, applyEdits } from "./xlsx-write";
 import { CellValue, parseA1 } from "./xlsx";
 import type IngotPlugin from "./main";
+import { isCsv, readSheetFile, writeSheetFile } from "./files";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
@@ -12,7 +13,7 @@ const serialize = (doc: Document): string => new XMLSerializer().serializeToStri
 const UNDO_DEPTH = 20;
 
 /**
- * Applies cell edits to .xlsx files: recalculates with IronCalc in a worker, then saves only the changed cells. Edits to
+ * Applies cell edits to .xlsx (and .csv) files: recalculates with IronCalc in a worker, then saves only the changed cells. Edits to
  * the same file run one at a time, in order. A workbook too heavy to recalculate in time is still edited; the file then
  * asks the spreadsheet app to recalculate when it opens it.
  */
@@ -48,20 +49,20 @@ export class WorkbookEditor {
 	private async restore(file: TFile, from: Map<string, Uint8Array[]>, to: Map<string, Uint8Array[]>): Promise<boolean> {
 		const prev = from.get(file.path)?.pop();
 		if (!prev) return false;
-		push(to, file.path, new Uint8Array(await this.plugin.app.vault.readBinary(file)));
+		push(to, file.path, await readSheetFile(this.plugin.app.vault, file));
 		this.forget(file.path);
-		await this.plugin.app.vault.modifyBinary(file, toArrayBuffer(prev));
+		await writeSheetFile(this.plugin.app.vault, file, prev);
 		return true;
 	}
 
 	/** Saves a whole new copy of a file (a structural change such as inserted rows) as one undo step. */
 	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>): Promise<void> {
 		return this.enqueue(async () => {
-			const before = new Uint8Array(await this.plugin.app.vault.readBinary(file));
+			const before = await readSheetFile(this.plugin.app.vault, file);
 			const after = await make(before);
 			this.forget(file.path);
 			this.saved(file.path, before);
-			await this.plugin.app.vault.modifyBinary(file, toArrayBuffer(after));
+			await writeSheetFile(this.plugin.app.vault, file, after);
 		});
 	}
 
@@ -107,7 +108,7 @@ export class WorkbookEditor {
 	private async apply(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
 		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
-		const before = new Uint8Array(await vault.readBinary(file));
+		const before = await readSheetFile(vault, file);
 		const wb = await this.plugin.workbooks.get(file);
 		const target = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
 		if (!target) throw new Error(`No sheet named "${sheet}".`);
@@ -115,6 +116,8 @@ export class WorkbookEditor {
 		const todo = inputs.map((i) => ({ ...i, input: i.input.trim() })).filter((i) => i.input !== "" || target.cells.has(i.ref) || !!i.style);
 		if (!todo.length) return;
 		const typed = new Set(todo.map((i) => i.ref));
+		// A CSV file's cells have no formats; the decimals a number was read with ("12.50") don't carry over to what's typed.
+		const styleFor = (t: CellInput) => (t.style !== undefined ? { style: t.style } : isCsv(file) ? { style: 0 } : {});
 
 		const edits: CellEdit[] = [];
 		let recalculated = false;
@@ -133,7 +136,7 @@ export class WorkbookEditor {
 				let unknown = false;
 				todo.forEach((t, i) => {
 					const v = r.values?.[i];
-					const e = { ...editFor(target.name, t.ref, t.input, v?.value ?? null, !!v?.isError), ...(t.style !== undefined ? { style: t.style } : {}) };
+					const e = { ...editFor(target.name, t.ref, t.input, v?.value ?? null, !!v?.isError), ...styleFor(t) };
 					unknown ||= e.formula !== undefined && e.value === null && !!v?.isError;
 					edits.push(e);
 				});
@@ -154,7 +157,7 @@ export class WorkbookEditor {
 				}
 			}
 		}
-		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t.ref, t.input, parseTyped(t.input), false), ...(t.style !== undefined ? { style: t.style } : {}) });
+		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t.ref, t.input, parseTyped(t.input), false), ...styleFor(t) });
 
 		let after: Uint8Array;
 		try {
@@ -164,7 +167,7 @@ export class WorkbookEditor {
 			throw e;
 		}
 		this.saved(file.path, before);
-		await vault.modifyBinary(file, toArrayBuffer(after));
+		await writeSheetFile(vault, file, after);
 		const entry = this.calcs.get(file.path);
 		if (entry) entry.mtime = file.stat.mtime;
 	}
@@ -199,8 +202,4 @@ function parseTyped(typed: string): CellValue {
 	if (/^-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(typed)) return Number(typed.replace(/,/g, ""));
 	if (/^(true|false)$/i.test(typed)) return typed.toLowerCase() === "true";
 	return typed;
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-	return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }

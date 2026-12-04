@@ -9,6 +9,12 @@
 - Frozen rows and columns, and Freeze / Unfreeze from the cell menu.
 - Find and replace across sheets.
 - Redo.
+- Cell formats show as in Excel: bold, italic, underline, strikethrough, text and fill colours, alignment and wrapped text.
+- Format cells: from the format button, the cell menu, or Mod+B, Mod+I and Mod+U. Number formats, with more and fewer decimals.
+- Column widths from the file; drag a column letter's edge to resize it, or double-click the edge to fit the contents.
+- Borders and font sizes show as in Excel, and can be set from the format menu (all, outside, thick, bottom, double bottom and more).
+- Row heights from the file; drag a row number's edge to resize the row, or double-click the edge to fit the contents again.
+- Open and edit `.csv` and `.tsv` files. Saves keep the file's delimiter, line endings, encoding and number text. Convert to .xlsx saves a copy that can keep formatting.
 - Sheets of any length: only the rows on screen are drawn.
 - Big sheets open faster.
 - Formula graph.

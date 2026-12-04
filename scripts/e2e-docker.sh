@@ -16,7 +16,7 @@ docker run --rm \
 	ingot-e2e bash -c '
 set -e
 cd /src
-tar --exclude=./node_modules --exclude=./.obsidian-cache --exclude=./.e2e-output --exclude=./corpus --exclude=./test-vault --exclude=./spike --exclude=./.git -cf - . | (cd /work && tar xf -)
+tar --exclude=./node_modules --exclude=./.obsidian-cache --exclude=./.e2e-output --exclude=./corpus --exclude=./test-vault --exclude=./spike --exclude=./.git --exclude=./.format-check --exclude=./.structure-check --exclude=./.test-build -cf - . | (cd /work && tar xf -)
 cd /work
 npm install --no-audit --no-fund --silent >/dev/null 2>&1
 npm run build >/dev/null 2>&1

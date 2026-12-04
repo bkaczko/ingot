@@ -9,6 +9,8 @@ import { FindBar, Match, replaceAll } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
+import { SHEET_EXTENSIONS } from "./files";
+import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -20,6 +22,33 @@ const MAX_ROWS = 1_048_576;
 const WINDOW_AT = 1000;
 /** Rows drawn above and below the ones in view, so a fast scroll doesn't show blank space. */
 const OVERSCAN = 30;
+
+const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
+const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
+
+/** Number formats offered in the format menu, with what 1234.5 looks like in each. */
+const NUMBER_FORMATS: [string, string][] = [
+	["General", "General"],
+	["Number (1,234.50)", "#,##0.00"],
+	["Whole number (1,235)", "#,##0"],
+	["Currency ($1,234.50)", "\"$\"#,##0.00"],
+	["Percent (12%)", "0%"],
+	["Percent (12.34%)", "0.00%"],
+	["Date (2026-03-31)", "yyyy-mm-dd"],
+	["Date and time (2026-03-31 14:30)", "yyyy-mm-dd h:mm"],
+	["Time (14:30)", "h:mm"],
+	["Scientific (1.23E+03)", "0.00E+00"],
+	["Text", "@"],
+];
+
+const TEXT_COLORS: [string, string][] = [
+	["Red", "#ff0000"], ["Dark red", "#c00000"], ["Orange", "#ed7d31"], ["Green", "#00b050"], ["Dark green", "#006100"],
+	["Blue", "#0070c0"], ["Purple", "#7030a0"], ["Gray", "#808080"],
+];
+const FILL_COLORS: [string, string][] = [
+	["Light yellow", "#fff2cc"], ["Yellow", "#ffff00"], ["Light green", "#e2efda"], ["Light blue", "#ddebf7"],
+	["Light orange", "#fce4d6"], ["Light red", "#ffc7ce"], ["Light gray", "#ededed"], ["Gray", "#bfbfbf"],
+];
 
 interface Rect {
 	r1: number;
@@ -41,6 +70,50 @@ interface RowWindow {
 	measured: boolean;
 	first: number;
 	last: number;
+	at: RowOffsets;
+}
+
+/** Below this height (pixels), a row's cells lose their padding so the row can be as short as the file says. */
+const SHORT_ROW = 18;
+
+/** How tall a row with a height set in the file is drawn, when the grid's usual row is `rowH` pixels. */
+const shownHeight = (h: number, rowH: number): number => (h < SHORT_ROW ? h : Math.max(h, rowH));
+
+/** Where the rows of a long sheet sit, for drawing only those near the screen: most are one height, some set their own. */
+class RowOffsets {
+	private rows: number[] = [];
+	private extra: number[] = [];
+
+	constructor(heights: Map<number, number> | undefined, private base: number, readonly rowH: number) {
+		let sum = 0;
+		for (const r of [...(heights?.keys() ?? [])].filter((r) => r > base).sort((a, b) => a - b)) {
+			sum += shownHeight(heights!.get(r)!, rowH) - rowH;
+			this.rows.push(r);
+			this.extra.push(sum);
+		}
+	}
+
+	/** From the top of the first row under the frozen ones to the top of row `r`. */
+	top(r: number): number {
+		let lo = 0, hi = this.rows.length;
+		while (lo < hi) {
+			const m = (lo + hi) >> 1;
+			if (this.rows[m]! < r) lo = m + 1;
+			else hi = m;
+		}
+		return (r - this.base - 1) * this.rowH + (lo ? this.extra[lo - 1]! : 0);
+	}
+
+	/** The row at `y` pixels below the first row under the frozen ones. */
+	rowAt(y: number, last: number): number {
+		let lo = this.base + 1, hi = last;
+		while (lo < hi) {
+			const m = (lo + hi + 1) >> 1;
+			if (this.top(m) <= y) lo = m;
+			else hi = m - 1;
+		}
+		return lo;
+	}
 }
 
 export class XlsxView extends FileView {
@@ -68,6 +141,8 @@ export class XlsxView extends FileView {
 	/** Frozen rows and columns of the sheet on screen, and where each frozen column is pinned from the left. */
 	private frozen = { rows: 0, cols: 0 };
 	private frozenLefts: number[] = [];
+	/** The sheet's column widths as drawn, to tell whether a reload needs a full redraw. */
+	private widthKey = "";
 	/** The find bar, while open; its query survives redraws. */
 	private find: FindBar | null = null;
 	private findQuery: string | null = null;
@@ -93,7 +168,7 @@ export class XlsxView extends FileView {
 	}
 
 	canAcceptExtension(extension: string): boolean {
-		return extension === "xlsx";
+		return SHEET_EXTENSIONS.includes(extension.toLowerCase());
 	}
 
 	onResize(): void {
@@ -121,6 +196,9 @@ export class XlsxView extends FileView {
 			return false;
 		});
 		this.scope.register(["Mod"], "a", onGrid((sheet) => this.selectRect(sheet, { r1: 1, c1: 1, r2: this.size.rows, c2: this.size.cols })));
+		this.scope.register(["Mod"], "b", onGrid((sheet) => this.toggleFormat(sheet, "bold")));
+		this.scope.register(["Mod"], "i", onGrid((sheet) => this.toggleFormat(sheet, "italic")));
+		this.scope.register(["Mod"], "u", onGrid((sheet) => this.toggleFormat(sheet, "underline")));
 	}
 
 	async onOpen(): Promise<void> {
@@ -214,7 +292,8 @@ export class XlsxView extends FileView {
 		if (frozen.rows !== this.frozen.rows || frozen.cols !== this.frozen.cols) return false;
 		const tabs = Array.from(this.contentEl.querySelectorAll<HTMLElement>(".ingot-tab")).map((t) => t.textContent);
 		if (tabs.length !== wb.sheets.length || wb.sheets.some((s, i) => s.name !== tabs[i])) return false;
-		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet.cells.get(td.dataset.ref!)));
+		if (widthKey(sheet) !== this.widthKey) return false;
+		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!)));
 		if (this.window) this.window.sheet = sheet;
 		this.applyMarks();
 		this.find?.refresh();
@@ -247,6 +326,11 @@ export class XlsxView extends FileView {
 
 		const bar = this.contentEl.createDiv({ cls: "ingot-bar" });
 		const info = bar.createDiv({ cls: "ingot-cellinfo" });
+		if (this.canFormat()) {
+			const format = bar.createEl("button", { cls: "ingot-format clickable-icon", attr: { "aria-label": "Format cells" } });
+			setIcon(format, "paintbrush");
+			format.onclick = (evt) => this.openFormatMenu(this.live(sheet), evt);
+		}
 		const more = bar.createEl("button", { cls: "ingot-more clickable-icon", attr: { "aria-label": "Cell actions" } });
 		setIcon(more, "more-horizontal");
 		more.onclick = (evt) => this.openMenu(sheet, evt);
@@ -331,9 +415,12 @@ export class XlsxView extends FileView {
 		const cols = Math.min(Math.max(sheet.cols + 4, 12), MAX_COLS);
 		const windowed = rows > WINDOW_AT;
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
-		if (windowed) {
-			// Rows come and go as the grid scrolls, so columns get fixed widths instead of fitting the rows on screen.
-			table.addClass("is-windowed");
+		if (windowed) table.addClass("is-windowed");
+		this.widthKey = widthKey(sheet);
+		// Rows of a long sheet come and go as the grid scrolls, so its columns get fixed widths instead of fitting the
+		// rows on screen; so do a sheet's columns when the file sets their widths.
+		if (windowed || sheet.widths?.size) {
+			table.addClass("is-fixed");
 			const widths = [Math.max(48, String(rows).length * 9 + 18), ...columnWidths(sheet, cols)];
 			const group = table.createEl("colgroup");
 			for (const w of widths) group.createEl("col", { attr: { style: `width: ${w}px` } });
@@ -349,6 +436,7 @@ export class XlsxView extends FileView {
 		for (let c = 1; c <= cols; c++) {
 			const th = head.createEl("th", { text: indexToCol(c) });
 			th.onclick = (evt) => this.selectRect(this.live(sheet), { r1: 1, c1: c, r2: rows, c2: c }, evt.shiftKey);
+			if (this.canFormat()) this.addGrip(th, c);
 			th.oncontextmenu = (evt) => {
 				if (!this.covers({ r1: 1, c1: c, r2: rows, c2: c })) this.selectRect(this.live(sheet), { r1: 1, c1: c, r2: rows, c2: c });
 				this.openMenu(this.live(sheet), evt);
@@ -371,12 +459,14 @@ export class XlsxView extends FileView {
 				return tr;
 			};
 			const top = spacer(), bottom = spacer();
-			const sample = this.rowEl(sheet, info, this.frozen.rows + 1, cols);
+			let plain = this.frozen.rows + 1;
+			while (sheet.heights?.has(plain) && plain < rows) plain++;
+			const sample = this.rowEl(sheet, info, plain, cols);
 			body.insertBefore(sample, bottom);
 			const rowH = sample.getBoundingClientRect().height;
 			sample.remove();
 			// A tab in the background hasn't been laid out; measure again once it has.
-			this.window = { sheet, info, rows, cols, body, top, bottom, rowH: rowH || 24, headH: thead.getBoundingClientRect().height, first: 0, last: -1, measured: rowH > 0 };
+			this.window = { sheet, info, rows, cols, body, top, bottom, rowH: rowH || 24, headH: thead.getBoundingClientRect().height, first: 0, last: -1, measured: rowH > 0, at: new RowOffsets(sheet.heights, this.frozen.rows, rowH || 24) };
 			this.fill();
 		}
 		if (sheet.cols + 4 > MAX_COLS) {
@@ -422,11 +512,12 @@ export class XlsxView extends FileView {
 
 	private pending = false;
 
-	/** A cell's contents and the classes that come from them. */
-	private paintCell(td: HTMLElement, cell: Cell | undefined): void {
+	/** A cell's contents and format, and the classes that come from them. */
+	private paintCell(td: HTMLElement, sheet: Sheet, cell: Cell | undefined): void {
 		td.empty();
 		td.removeClass("ingot-uncalculated", "ingot-num", "ingot-err");
 		td.removeAttribute("title");
+		paintStyle(td, this.styleOf(sheet, td.dataset.ref ?? "", cell));
 		if (!cell) return;
 		if (cell.value === null && cell.formula) {
 			td.setText(`=${cell.formula}`);
@@ -447,8 +538,11 @@ export class XlsxView extends FileView {
 	}
 
 	private rowEl(sheet: Sheet, info: HTMLElement, r: number, cols: number): HTMLElement {
-		const tr = createEl("tr");
+		const tr = createEl("tr", { attr: { "data-row": String(r) } });
+		const h = sheet.heights?.get(r);
+		if (h !== undefined) setRowHeight(tr, h);
 		const rowHead = tr.createEl("th", { text: String(r) });
+		if (this.canFormat()) this.addRowGrip(rowHead, r);
 		rowHead.onclick = (evt) => this.selectRect(this.live(sheet), { r1: r, c1: 1, r2: r, c2: this.size.cols }, evt.shiftKey);
 		rowHead.oncontextmenu = (evt) => {
 			if (!this.covers({ r1: r, c1: 1, r2: r, c2: this.size.cols })) this.selectRect(this.live(sheet), { r1: r, c1: 1, r2: r, c2: this.size.cols });
@@ -459,7 +553,7 @@ export class XlsxView extends FileView {
 			const ref = `${indexToCol(c)}${r}`;
 			const cell = sheet.cells.get(ref);
 			const td = tr.createEl("td", { attr: { "data-ref": ref } });
-			this.paintCell(td, cell);
+			this.paintCell(td, sheet, cell);
 			if (ref === this.highlight) td.addClass("is-highlighted");
 			if (this.matched.has(ref)) td.addClass("is-match");
 			if (range && r >= range.r1 && r <= range.r2 && c >= range.c1 && c <= range.c2) {
@@ -502,15 +596,16 @@ export class XlsxView extends FileView {
 		// Dropping the row being typed into would lose the typing; it's redrawn when the edit ends.
 		if (!w || !grid || this.editing) return;
 		if (!w.measured && grid.clientHeight) {
-			const row = w.top.nextElementSibling;
+			let row = w.top.nextElementSibling as HTMLElement | null;
+			while (row && row !== w.bottom && w.sheet.heights?.has(Number(row.dataset.row))) row = row.nextElementSibling as HTMLElement | null;
 			const h = row && row !== w.bottom ? row.getBoundingClientRect().height : 0;
-			if (h) Object.assign(w, { rowH: h, headH: (grid.querySelector("thead") as HTMLElement).getBoundingClientRect().height, measured: true, first: 0 });
+			if (h) Object.assign(w, { rowH: h, headH: (grid.querySelector("thead") as HTMLElement).getBoundingClientRect().height, measured: true, first: 0, at: new RowOffsets(w.sheet.heights, this.frozen.rows, h) });
 		}
 		// The body starts right after the frozen rows, which (with the column letters) cover its top as it scrolls.
 		const base = this.frozen.rows;
-		const firstInView = base + Math.floor(Math.max(0, grid.scrollTop) / w.rowH) + 1;
-		const inView = Math.ceil((grid.clientHeight || 800) / w.rowH);
-		const first = Math.max(base + 1, firstInView - OVERSCAN), last = Math.min(w.rows, firstInView + inView + OVERSCAN);
+		const y = Math.max(0, grid.scrollTop);
+		const firstInView = w.at.rowAt(y, w.rows), lastInView = w.at.rowAt(y + (grid.clientHeight || 800), w.rows);
+		const first = Math.max(base + 1, firstInView - OVERSCAN), last = Math.min(w.rows, lastInView + OVERSCAN);
 		if (first === w.first && last === w.last) return;
 		// Only touch rows at the edges: taking every row out and putting it back costs a full relayout each time,
 		// which on phones takes long enough, and memory enough, to get the page killed.
@@ -531,8 +626,8 @@ export class XlsxView extends FileView {
 		}
 		w.first = first;
 		w.last = last;
-		(w.top.firstElementChild as HTMLElement).style.height = `${(first - base - 1) * w.rowH}px`;
-		(w.bottom.firstElementChild as HTMLElement).style.height = `${(w.rows - last) * w.rowH}px`;
+		(w.top.firstElementChild as HTMLElement).style.height = `${w.at.top(first)}px`;
+		(w.bottom.firstElementChild as HTMLElement).style.height = `${w.at.top(w.rows + 1) - w.at.top(last + 1)}px`;
 		w.top.toggleClass("is-empty", first === base + 1);
 		w.bottom.toggleClass("is-empty", last === w.rows);
 		this.paintMarks();
@@ -543,10 +638,10 @@ export class XlsxView extends FileView {
 	private reveal(row: number, block: "center" | "nearest" = "nearest"): void {
 		const w = this.window, grid = this.gridEl;
 		if (!w || !grid || row <= this.frozen.rows) return;
-		const y = w.headH + (row - this.frozen.rows - 1) * w.rowH;
+		const y = w.headH + w.at.top(row), h = w.at.top(row + 1) - w.at.top(row);
 		if (block === "center") grid.scrollTop = Math.max(0, y - grid.clientHeight / 2);
 		else if (y < grid.scrollTop + w.headH) grid.scrollTop = y - w.headH;
-		else if (y + w.rowH > grid.scrollTop + grid.clientHeight) grid.scrollTop = y + w.rowH - grid.clientHeight;
+		else if (y + h > grid.scrollTop + grid.clientHeight) grid.scrollTop = y + h - grid.clientHeight;
 		this.fill();
 	}
 
@@ -1008,6 +1103,7 @@ export class XlsxView extends FileView {
 		item("Clear", "eraser", () => this.clearSelection(sheet));
 		if (sel.r2 > sel.r1) item("Fill down", "arrow-down-to-line", () => this.fillSelection(sheet, true));
 		if (sel.c2 > sel.c1) item("Fill right", "arrow-right-to-line", () => this.fillSelection(sheet, false));
+		if (this.canFormat()) item("Format…", "paintbrush", () => this.openFormatMenu(sheet, evt));
 		this.structureItems(menu, sheet, sel);
 		menu.addSeparator();
 		if (this.highlight) item("Copy link to cell", "link", () => void navigator.clipboard.writeText(this.linkFor(sheet, this.highlight!)).then(() => new Notice("Copied the cell's link.")));
@@ -1058,6 +1154,233 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, (xml) => new DOMParser().parseFromString(xml, "text/xml"), (doc) => new XMLSerializer().serializeToString(doc)));
 		} catch (e) {
 			new Notice(e instanceof StructureError ? e.message : `Couldn't change ${sheet.name}: ${(e as Error).message}`);
+		}
+	}
+
+	/** Formatting and column widths are saved in .xlsx files; a .csv file holds only values. */
+	private canFormat(): boolean {
+		return this.file?.extension === "xlsx";
+	}
+
+	/** A cell's format from the workbook's style list. */
+	private styleOf(sheet: Sheet, ref: string, cell?: Cell): CellStyle | undefined {
+		const s = (cell ?? sheet.cells.get(ref))?.style ?? sheet.blank?.get(ref);
+		return s === undefined ? undefined : this.workbook?.styles?.[s];
+	}
+
+	/** The selected cells to format. A whole row or column is formatted as far as the sheet's data goes. */
+	private formatRect(sheet: Sheet): Rect | null {
+		const sel = this.selection();
+		if (!sel) return null;
+		const r2 = sel.r1 === 1 && sel.r2 >= this.size.rows ? Math.max(sheet.rows, 1) : sel.r2;
+		const c2 = sel.c1 === 1 && sel.c2 >= this.size.cols ? Math.max(sheet.cols, 1) : sel.c2;
+		return { r1: sel.r1, c1: sel.c1, r2: Math.max(r2, sel.r1), c2: Math.max(c2, sel.c1) };
+	}
+
+	private toggleFormat(sheet: Sheet, what: "bold" | "italic" | "underline" | "strike"): void {
+		if (!this.canFormat()) {
+			new Notice("A .csv file holds only values, so it can't keep formatting. To format it, convert it to .xlsx from the file's menu.");
+			return;
+		}
+		const on = !this.styleOf(sheet, this.highlight ?? "")?.[what];
+		void this.format(sheet, { [what]: on });
+	}
+
+	/** Changes the selected cells' format in the file, as one undo step. */
+	private async format(sheet: Sheet, change: FormatChange): Promise<void> {
+		const rect = this.formatRect(sheet);
+		if (!this.file || !rect) {
+			new Notice("Select a cell first.");
+			return;
+		}
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, (before) => applyFormat(before, sheet.name, rect, change, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't format: ${(e as Error).message}`);
+		}
+	}
+
+	private openFormatMenu(sheet: Sheet, evt: MouseEvent): void {
+		evt.preventDefault();
+		if (!this.selection()) {
+			new Notice("Select a cell first.");
+			return;
+		}
+		const cur = this.styleOf(sheet, this.highlight ?? "");
+		const menu = new Menu();
+		const item = (title: string, icon: string, run: () => void, checked?: boolean) => menu.addItem((i) => {
+			i.setTitle(title).setIcon(icon).onClick(run);
+			if (checked !== undefined) i.setChecked(checked);
+		});
+		item("Bold", "bold", () => void this.format(sheet, { bold: !cur?.bold }), !!cur?.bold);
+		item("Italic", "italic", () => void this.format(sheet, { italic: !cur?.italic }), !!cur?.italic);
+		item("Underline", "underline", () => void this.format(sheet, { underline: !cur?.underline }), !!cur?.underline);
+		item("Strikethrough", "strikethrough", () => void this.format(sheet, { strike: !cur?.strike }), !!cur?.strike);
+		menu.addSeparator();
+		item("Align left", "align-left", () => void this.format(sheet, { align: cur?.align === "left" ? null : "left" }), cur?.align === "left");
+		item("Align center", "align-center", () => void this.format(sheet, { align: cur?.align === "center" ? null : "center" }), cur?.align === "center");
+		item("Align right", "align-right", () => void this.format(sheet, { align: cur?.align === "right" ? null : "right" }), cur?.align === "right");
+		item("Wrap text", "wrap-text", () => void this.format(sheet, { wrap: !cur?.wrap }), !!cur?.wrap);
+		menu.addSeparator();
+		item("Number format…", "hash", () => this.openPicker(evt, NUMBER_FORMATS.map(([t, f]) => ({ title: t, checked: (cur?.fmt ?? "General") === f, run: () => void this.format(sheet, { numFmt: f }) }))));
+		item("More decimals", "plus", () => void this.format(sheet, { numFmt: adjustDecimals(cur?.fmt ?? "General", 1) }));
+		item("Fewer decimals", "minus", () => void this.format(sheet, { numFmt: adjustDecimals(cur?.fmt ?? "General", -1) }));
+		menu.addSeparator();
+		item("Text color…", "baseline", () => this.openPicker(evt, [
+			{ title: "Automatic", checked: !cur?.color, run: () => void this.format(sheet, { color: null }) },
+			...TEXT_COLORS.map(([t, c]) => ({ title: t, color: c, checked: cur?.color === c, run: () => void this.format(sheet, { color: c }) })),
+		]));
+		item("Fill color…", "paint-bucket", () => this.openPicker(evt, [
+			{ title: "No fill", checked: !cur?.fill, run: () => void this.format(sheet, { fill: null }) },
+			...FILL_COLORS.map(([t, c]) => ({ title: t, color: c, checked: cur?.fill === c, run: () => void this.format(sheet, { fill: c }) })),
+		]));
+		item("Borders…", "square-dashed", () => this.openPicker(evt, BORDERS.map(([t, b]) => ({ title: t, checked: false, run: () => void this.format(sheet, { borders: b }) }))));
+		item("Font size…", "a-large-small", () => {
+			const base = cur?.baseSize ?? this.workbook?.styles?.[0]?.baseSize ?? 11;
+			const now = cur?.size ?? base;
+			this.openPicker(evt, FONT_SIZES.map((pt) => ({ title: pt === base ? `${pt} (usual)` : String(pt), checked: now === pt, run: () => void this.format(sheet, { size: pt === base ? null : pt }) })));
+		});
+		menu.addSeparator();
+		item("Clear formatting", "eraser", () => void this.format(sheet, { clear: true }));
+		menu.showAtMouseEvent(evt);
+	}
+
+	/** A second menu at the same place, for choosing a number format or colour. */
+	private openPicker(evt: MouseEvent, choices: { title: string; checked: boolean; color?: string; run: () => void }[]): void {
+		const menu = new Menu();
+		for (const c of choices) {
+			menu.addItem((i) => {
+				i.setTitle(c.title).setChecked(c.checked).onClick(c.run);
+				if (c.color) {
+					i.setIcon("square");
+					// The swatch: the menu item's icon, coloured in. Its element isn't in Obsidian's API, so this is best effort.
+					const icon = (i as unknown as { iconEl?: HTMLElement }).iconEl;
+					icon?.setCssProps({ color: c.color, fill: c.color });
+				}
+			});
+		}
+		window.setTimeout(() => menu.showAtMouseEvent(evt), 0);
+	}
+
+	/** A handle on a column letter's right edge: drag it to change the column's width, double-click to fit the contents. */
+	private addGrip(th: HTMLElement, c: number): void {
+		const grip = th.createDiv({ cls: "ingot-col-grip", attr: { "aria-label": `Resize column ${indexToCol(c)}` } });
+		grip.addEventListener("click", (evt) => evt.stopPropagation());
+		grip.addEventListener("pointerdown", (evt) => {
+			if (evt.button !== 0) return;
+			evt.preventDefault();
+			evt.stopPropagation();
+			const table = th.closest("table");
+			const sheet = this.currentSheet();
+			if (!table || !sheet) return;
+			const cols = this.fixColumns(table);
+			const col = cols[c];
+			if (!col) return;
+			const startX = evt.clientX, start = th.getBoundingClientRect().width;
+			let width = start;
+			grip.setPointerCapture(evt.pointerId);
+			grip.addClass("is-dragging");
+			const move = (e: PointerEvent) => {
+				width = Math.max(16, Math.round(start + e.clientX - startX));
+				col.style.width = `${width}px`;
+				table.style.width = `${cols.reduce((a, el) => a + parseFloat(el.style.width || "0"), 0)}px`;
+			};
+			const end = () => {
+				grip.removeEventListener("pointermove", move);
+				grip.removeEventListener("pointerup", end);
+				grip.removeEventListener("pointercancel", end);
+				grip.removeClass("is-dragging");
+				this.pinFrozen();
+				if (Math.abs(width - start) >= 2) void this.resizeColumns(sheet, c, width);
+			};
+			grip.addEventListener("pointermove", move);
+			grip.addEventListener("pointerup", end);
+			grip.addEventListener("pointercancel", end);
+		});
+		grip.addEventListener("dblclick", (evt) => {
+			evt.stopPropagation();
+			const sheet = this.currentSheet();
+			if (sheet) void this.resizeColumns(sheet, c, fitWidth(sheet, c));
+		});
+	}
+
+	/** A handle on a row number's bottom edge: drag it to change the row's height, double-click to fit the contents. */
+	private addRowGrip(th: HTMLElement, r: number): void {
+		const grip = th.createDiv({ cls: "ingot-row-grip", attr: { "aria-label": `Resize row ${r}` } });
+		grip.addEventListener("click", (evt) => evt.stopPropagation());
+		grip.addEventListener("pointerdown", (evt) => {
+			if (evt.button !== 0) return;
+			evt.preventDefault();
+			evt.stopPropagation();
+			const tr = th.parentElement;
+			const sheet = this.currentSheet();
+			if (!tr || !sheet) return;
+			const startY = evt.clientY, start = Math.round(tr.getBoundingClientRect().height);
+			let height = start;
+			grip.setPointerCapture(evt.pointerId);
+			grip.addClass("is-dragging");
+			const move = (e: PointerEvent) => {
+				height = Math.max(4, Math.round(start + e.clientY - startY));
+				setRowHeight(tr, height);
+			};
+			const end = () => {
+				grip.removeEventListener("pointermove", move);
+				grip.removeEventListener("pointerup", end);
+				grip.removeEventListener("pointercancel", end);
+				grip.removeClass("is-dragging");
+				this.pinFrozen();
+				if (Math.abs(height - start) >= 2) void this.resizeRows(sheet, r, height);
+			};
+			grip.addEventListener("pointermove", move);
+			grip.addEventListener("pointerup", end);
+			grip.addEventListener("pointercancel", end);
+		});
+		grip.addEventListener("dblclick", (evt) => {
+			evt.stopPropagation();
+			const sheet = this.currentSheet();
+			if (sheet) void this.resizeRows(sheet, r, null);
+		});
+	}
+
+	/** Saves a row's height (null: fit the contents); when the row is one of several selected whole rows, all of them get it. */
+	private async resizeRows(sheet: Sheet, r: number, px: number | null): Promise<void> {
+		if (!this.file) return;
+		const sel = this.selection();
+		const rows = sel && sel.c1 === 1 && sel.c2 >= this.size.cols && r >= sel.r1 && r <= sel.r2 ? Array.from({ length: sel.r2 - sel.r1 + 1 }, (_, i) => sel.r1 + i) : [r];
+		try {
+			await this.plugin.editor.replace(this.file, (before) => setRowHeights(before, sheet.name, rows, px, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't resize: ${(e as Error).message}`);
+			this.render();
+		}
+	}
+
+	/** Gives the grid fixed column widths, as laid out now, so one column can be dragged wider. Returns the columns. */
+	private fixColumns(table: HTMLTableElement): HTMLElement[] {
+		let group = table.querySelector("colgroup");
+		if (!group) {
+			const heads = Array.from(table.querySelectorAll<HTMLElement>("thead tr:first-child > th"));
+			const widths = heads.map((h) => Math.round(h.getBoundingClientRect().width));
+			group = createEl("colgroup");
+			for (const w of widths) group.createEl("col", { attr: { style: `width: ${w}px` } });
+			table.prepend(group);
+			table.style.width = `${widths.reduce((a, b) => a + b, 0)}px`;
+			table.addClass("is-fixed");
+		}
+		return Array.from(group.children) as HTMLElement[];
+	}
+
+	/** Saves a column's width; when the column is one of several selected whole columns, all of them get it. */
+	private async resizeColumns(sheet: Sheet, c: number, px: number): Promise<void> {
+		if (!this.file) return;
+		const sel = this.selection();
+		const cols = sel && sel.r1 === 1 && sel.r2 >= this.size.rows && c >= sel.c1 && c <= sel.c2 ? Array.from({ length: sel.c2 - sel.c1 + 1 }, (_, i) => sel.c1 + i) : [c];
+		try {
+			await this.plugin.editor.replace(this.file, (before) => setColumnWidths(before, sheet.name, cols, px, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't resize: ${(e as Error).message}`);
+			this.render();
 		}
 	}
 
@@ -1132,20 +1455,106 @@ export class XlsxView extends FileView {
 	}
 }
 
-/** Column widths for a long sheet, guessed from the longest text in each column, within the grid's usual 64–320 pixels. */
+/**
+ * Column widths in pixels: as the file sets them, otherwise the sheet's default width, otherwise guessed from the
+ * longest text in each column, within the grid's usual 64–320 pixels.
+ */
 const widthCache = new WeakMap<Sheet, number[]>();
 
 function columnWidths(sheet: Sheet, cols: number): number[] {
 	const cached = widthCache.get(sheet);
 	if (cached?.length === cols) return cached;
+	const longest = textLengths(sheet, cols);
+	const widths = longest.slice(1).map((n, i) => sheet.widths?.get(i + 1) ?? sheet.defaultWidth ?? Math.min(320, Math.max(64, n * 7 + 18)));
+	widthCache.set(sheet, widths);
+	return widths;
+}
+
+/** The longest text in each column, in characters, indexed from 1. */
+function textLengths(sheet: Sheet, cols: number): number[] {
 	const longest = new Array<number>(cols + 1).fill(0);
 	for (const [ref, cell] of sheet.cells) {
 		const c = parseA1(ref)?.col ?? 0;
 		if (c <= cols) longest[c] = Math.max(longest[c]!, (cell.value === null && cell.formula ? cell.formula.length + 1 : cell.text.length));
 	}
-	const widths = longest.slice(1).map((n) => Math.min(320, Math.max(64, n * 7 + 18)));
-	widthCache.set(sheet, widths);
-	return widths;
+	return longest;
+}
+
+/** A width that fits a column's longest text, for double-clicking its edge. */
+function fitWidth(sheet: Sheet, c: number): number {
+	return Math.min(640, Math.max(40, (textLengths(sheet, c)[c] ?? 0) * 7 + 20));
+}
+
+/** What the file says about a sheet's column widths and row heights, to tell when they change. */
+function widthKey(sheet: Sheet): string {
+	return `${sheet.defaultWidth ?? ""}|${sheet.widths ? [...sheet.widths].join(";") : ""}|${sheet.heights ? [...sheet.heights].join(";") : ""}`;
+}
+
+/** Draws a row at a height in pixels; a short one loses its cells' padding so it can be that short. */
+function setRowHeight(tr: HTMLElement, h: number): void {
+	tr.style.height = `${h}px`;
+	tr.addClass("ingot-sized");
+	tr.toggleClass("ingot-short", h < SHORT_ROW);
+	tr.style.setProperty("--ingot-row-h", `${h}px`);
+}
+
+/** Shows a cell's format: font, colours and alignment. Colours that would vanish against the theme are left out. */
+function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
+	const st = td.style;
+	st.fontWeight = s?.bold ? "bold" : "";
+	st.fontStyle = s?.italic ? "italic" : "";
+	st.textDecoration = [s?.underline ? "underline" : "", s?.strike ? "line-through" : ""].filter(Boolean).join(" ");
+	st.textAlign = s?.align ?? "";
+	td.toggleClass("ingot-wrap", !!s?.wrap);
+	st.backgroundColor = s?.fill ?? "";
+	td.toggleClass("ingot-filled", !!s?.fill);
+	let color = s?.color ?? "";
+	if (s?.fill) color ||= luminance(s.fill) > 0.4 ? "#000000" : "#ffffff";
+	else if (color) {
+		// Black text in a dark theme, or white text in a light one, can't be read without its fill.
+		const l = luminance(color), dark = td.doc.body.hasClass("theme-dark");
+		if ((dark && l < 0.12) || (!dark && l > 0.85)) color = "";
+	}
+	st.color = color;
+	st.fontSize = s?.size && s.baseSize ? `${Math.round((s.size / s.baseSize) * 1000) / 1000}em` : "";
+	const sides = ["top", "right", "bottom", "left"] as const;
+	td.toggleClass("ingot-bordered", !!s?.border);
+	for (const side of sides) {
+		const line = s?.border?.[side];
+		if (line) st.setProperty(`--ingot-b-${side}`, borderCss(line, td, !!s?.fill));
+		else st.removeProperty(`--ingot-b-${side}`);
+	}
+}
+
+/** One border edge as CSS. A black line on a dark theme (or white on a light one) shows in the theme's text colour. */
+function borderCss(line: BorderLine, td: HTMLElement, filled: boolean): string {
+	const [width, style] = BORDER_LINES[line.style] ?? [1, "solid"];
+	let color = line.color ?? "var(--text-normal)";
+	if (line.color && !filled) {
+		const l = luminance(line.color), dark = td.doc.body.hasClass("theme-dark");
+		if ((dark && l < 0.12) || (!dark && l > 0.85)) color = "var(--text-normal)";
+	}
+	return `${width}px ${style} ${color}`;
+}
+
+const BORDERS: [string, BorderPreset][] = [
+	["All borders", "all"], ["Outside borders", "outside"], ["Thick outside borders", "thick-outside"],
+	["Top border", "top"], ["Bottom border", "bottom"], ["Left border", "left"], ["Right border", "right"],
+	["Thick bottom border", "thick-bottom"], ["Double bottom border", "double-bottom"], ["Top and double bottom border", "top-double-bottom"],
+	["No border", "none"],
+];
+
+const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36];
+
+const BORDER_LINES: Record<string, [number, string]> = {
+	hair: [1, "solid"], thin: [1, "solid"], medium: [2, "solid"], thick: [3, "solid"], double: [3, "double"],
+	dashed: [1, "dashed"], dotted: [1, "dotted"], dashDot: [1, "dashed"], dashDotDot: [1, "dashed"],
+	mediumDashed: [2, "dashed"], mediumDashDot: [2, "dashed"], mediumDashDotDot: [2, "dashed"], slantDashDot: [2, "dashed"],
+};
+
+function luminance(hex: string): number {
+	const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
 /** What a cell looks like in its text box: the formula if it has one, otherwise its value as typed. */

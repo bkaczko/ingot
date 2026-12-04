@@ -11,6 +11,7 @@ import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
+import { convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
 
 const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
@@ -49,7 +50,7 @@ export class WorkbookCache {
 
 	/** Parses without caching, for one-off reads such as indexing every workbook at startup. */
 	read(file: TFile): Promise<Workbook> {
-		return this.plugin.app.vault.readBinary(file).then((data) => readWorkbook(data, parseXml));
+		return readSheetFile(this.plugin.app.vault, file).then((data) => readWorkbook(data, parseXml)).then((wb) => (isCsv(file) ? { ...wb, csv: true } : wb));
 	}
 
 	forget(path: string): void {
@@ -67,6 +68,18 @@ export default class IngotPlugin extends Plugin {
 	/** Bumped when any workbook changes, so Live Preview redraws its cell values. */
 	cellVersion = 0;
 
+	/** Saves a copy of a CSV file as .xlsx, which can keep formatting, and opens it in place of the CSV file. */
+	async convertToXlsx(file: TFile): Promise<void> {
+		try {
+			const copy = await convertToXlsx(this.app.vault, file);
+			const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).find((l) => (l.view as XlsxView).file === file) ?? this.app.workspace.getLeaf(false);
+			await leaf.openFile(copy);
+			new Notice(`Saved a copy as ${copy.name}. ${file.name} is unchanged.`);
+		} catch (e) {
+			new Notice(`Couldn't convert ${file.name}: ${(e as Error).message}`);
+		}
+	}
+
 	async onload(): Promise<void> {
 		this.registerView(VIEW_TYPE_XLSX, (leaf) => new XlsxView(leaf, this));
 		this.registerView(VIEW_TYPE_LINKED_CELLS, (leaf) => new LinkedCellsView(leaf, this));
@@ -79,7 +92,7 @@ export default class IngotPlugin extends Plugin {
 			name: "Show formula graph",
 			checkCallback: (checking) => {
 				const file = this.app.workspace.getActiveFile();
-				if (file?.extension !== "xlsx") return false;
+				if (!isSheetFile(file)) return false;
 				if (!checking) void this.showGraph(file);
 				return true;
 			},
@@ -95,9 +108,20 @@ export default class IngotPlugin extends Plugin {
 				return true;
 			},
 		});
+		this.addCommand({
+			id: "convert-to-xlsx",
+			name: "Convert CSV file to .xlsx",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!isSheetFile(file) || !isCsv(file)) return false;
+				if (!checking) void this.convertToXlsx(file);
+				return true;
+			},
+		});
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
-			if (file instanceof TFile && file.extension === "xlsx") {
+			if (isSheetFile(file)) {
 				menu.addItem((item) => item.setTitle("Show formula graph").setIcon("waypoints").onClick(() => void this.showGraph(file)));
+				if (isCsv(file)) menu.addItem((item) => item.setTitle("Convert to .xlsx").setIcon("file-spreadsheet").onClick(() => void this.convertToXlsx(file)));
 			}
 			if (!(file instanceof TFolder)) return;
 			menu.addItem((item) => item.setTitle("New spreadsheet").setIcon("sheet").onClick(() => void this.newSpreadsheet(file)));
@@ -106,6 +130,14 @@ export default class IngotPlugin extends Plugin {
 			this.registerExtensions(["xlsx"], VIEW_TYPE_XLSX);
 		} catch {
 			new Notice("Ingot: another plugin already opens .xlsx files. Disable it to open spreadsheets with Ingot.");
+		}
+		// CSV files too, unless another plugin (a CSV editor) already opens them.
+		for (const ext of ["csv", "tsv"]) {
+			try {
+				this.registerExtensions([ext], VIEW_TYPE_XLSX);
+			} catch {
+				// Left to the other plugin.
+			}
 		}
 
 		// `cell: budget.xlsx#Budget!D2` in a note shows that cell's current value.
@@ -125,7 +157,7 @@ export default class IngotPlugin extends Plugin {
 		this.registerHoverLinkSource(VIEW_TYPE_XLSX, { display: "Ingot spreadsheets", defaultMod: true });
 
 		const refresh = (f: TAbstractFile) => {
-			if (!(f instanceof TFile) || f.extension !== "xlsx") return;
+			if (!isSheetFile(f)) return;
 			this.workbooks.forget(f.path);
 			for (const cell of this.liveCells) if (cell.file?.path === f.path) void cell.update();
 			this.refreshEditors();
@@ -136,7 +168,7 @@ export default class IngotPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("modify", refresh));
 		this.registerEvent(this.app.vault.on("rename", (f, oldPath) => {
 			this.workbooks.forget(oldPath);
-			if (oldPath.endsWith(".xlsx")) {
+			if (isSheetPath(oldPath)) {
 				this.editor.rename(oldPath, f.path);
 				this.links.remove(oldPath);
 				rescanNotes();
@@ -146,7 +178,7 @@ export default class IngotPlugin extends Plugin {
 			if (f instanceof TFile && f.extension === "md") void this.noteRefs.scan(f);
 		}));
 		this.registerEvent(this.app.vault.on("delete", (f) => {
-			if (f.path.endsWith(".xlsx")) {
+			if (isSheetPath(f.path)) {
 				this.workbooks.forget(f.path);
 				this.editor.drop(f.path);
 				this.links.remove(f.path);
@@ -160,7 +192,7 @@ export default class IngotPlugin extends Plugin {
 			// Registered here because "create" also fires for every existing file while the vault loads.
 			this.registerEvent(this.app.vault.on("create", (f) => {
 				refresh(f);
-				if (f instanceof TFile && f.extension === "xlsx") rescanNotes();
+				if (isSheetFile(f)) rescanNotes();
 			}));
 			void this.links.indexAll();
 			void this.noteRefs.indexAll();
@@ -173,9 +205,12 @@ export default class IngotPlugin extends Plugin {
 	 */
 	private registerEmbeds(): void {
 		const registry = (this.app as unknown as { embedRegistry?: EmbedRegistry }).embedRegistry;
-		if (!registry?.registerExtension || registry.isExtensionRegistered("xlsx")) return;
-		registry.registerExtension("xlsx", (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
-		this.register(() => registry.unregisterExtension("xlsx"));
+		if (!registry?.registerExtension) return;
+		for (const ext of ["xlsx", "csv", "tsv"]) {
+			if (registry.isExtensionRegistered(ext)) continue;
+			registry.registerExtension(ext, (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
+			this.register(() => registry.unregisterExtension(ext));
+		}
 	}
 
 	/** Creates "Untitled spreadsheet.xlsx" (numbered if taken) where new notes go, or in the given folder, and opens it. */

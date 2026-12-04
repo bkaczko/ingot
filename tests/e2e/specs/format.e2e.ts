@@ -1,0 +1,322 @@
+// Formatting cells, resizing columns, and .csv files, in a real Obsidian. Runs on every configured device; dragging a
+// column's edge with a mouse runs on desktop only (touch.e2e.ts drags it with a finger on Android).
+import { browser, expect } from "@wdio/globals";
+import { obsidianPage } from "wdio-obsidian-service";
+import JSZip from "jszip";
+
+/** A long sheet (drawn a stretch at a time) where every 10th row is tall and every 25th is a thin spacer. */
+async function tallRows(rows: number): Promise<Uint8Array> {
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets><sheet name="Tall" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+	const body: string[] = [];
+	for (let r = 1; r <= rows; r++) {
+		const ht = r % 25 === 0 ? ' ht="6" customHeight="1"' : r % 10 === 0 ? ' ht="45" customHeight="1"' : "";
+		body.push(r % 25 === 0 ? `<row r="${r}"${ht}/>` : `<row r="${r}"${ht}><c r="A${r}"><v>${r}</v></c></row>`);
+	}
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${body.join("")}</sheetData></worksheet>`);
+	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+const device = () => String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop");
+
+describe("Formatting, column widths and CSV files", function () {
+	before(async function () {
+		await browser.executeObsidian(() => {
+			const w = window as any;
+			w.__ingotErrors = [];
+			window.addEventListener("error", (e) => w.__ingotErrors.push(String(e.message)));
+			window.addEventListener("unhandledrejection", (e) => w.__ingotErrors.push(String(e.reason)));
+		});
+		await browser.executeObsidian(async ({ plugins }) => { await (plugins as any).ingot.saveData({ askedAboutGraph: true }); });
+	});
+
+	beforeEach(async function () {
+		await obsidianPage.resetVault();
+	});
+
+	it("formats cells from the keyboard and the format menu, and undoes", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const key = (k: string, o: KeyboardEventInit = {}) => grid().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...o }));
+			const style = async (ref: string) => {
+				const wb = await p.workbooks.get(f);
+				const s = wb.sheets[0];
+				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
+			};
+			const choose = async (title: string) => {
+				await sleep(300);
+				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
+				if (!item) throw new Error(`No menu item "${title}" in ${[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim()).join(", ")}`);
+				item.click();
+			};
+			const formatButton = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-format")!;
+
+			// Select B4:C5 and press Ctrl+B.
+			td("B4").click();
+			grid().focus();
+			key("ArrowDown", { shiftKey: true });
+			key("ArrowRight", { shiftKey: true });
+			key("b", { ctrlKey: true });
+			await sleep(1500);
+			const bold = { file: (await style("C5")).bold, shown: getComputedStyle(td("C5")).fontWeight, outside: (await style("D4")).bold ?? null };
+
+			// Fill colour from the format button's menu.
+			formatButton().click();
+			await choose("Fill color…");
+			await choose("Light yellow");
+			await sleep(1500);
+			const fill = { file: (await style("B4")).fill, shown: getComputedStyle(td("B4")).backgroundColor };
+
+			// A number format, then undo it.
+			const before = td("B4").innerText;
+			formatButton().click();
+			await choose("Number format…");
+			await choose("Percent (12%)");
+			await sleep(1500);
+			const percent = td("B4").innerText;
+			grid().focus();
+			key("z", { ctrlKey: true });
+			await sleep(1500);
+			const undone = td("B4").innerText;
+
+			// Right-click › Format… › Clear formatting.
+			td("B4").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+			await choose("Format…");
+			await choose("Clear formatting");
+			await sleep(1500);
+			const cleared = await style("B4");
+			return { bold, fill, before, percent, undone, cleared: { bold: cleared?.bold ?? null, fill: cleared?.fill ?? null } };
+		});
+		expect(r.bold).toEqual({ file: true, shown: "700", outside: null });
+		expect(r.fill).toEqual({ file: "#fff2cc", shown: "rgb(255, 242, 204)" });
+		expect(r.percent).toMatch(/%$/);
+		expect(r.undone).toBe(r.before);
+		expect(r.cleared).toEqual({ bold: null, fill: null });
+	});
+
+	it("resizes a column by dragging its edge, and saves the width", async function () {
+		if (!device().startsWith("desktop")) this.skip();
+		await browser.executeObsidian(async ({ app }) => {
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+		});
+		const head = ".workspace-leaf.mod-active .ingot-grid thead tr:first-child th:nth-child(4)";
+		const start = (await $(head).getSize()).width;
+		const grip = await $(`${head} .ingot-col-grip`);
+		await browser.action("pointer", { parameters: { pointerType: "mouse" } })
+			.move({ origin: grip }).down().pause(50)
+			.move({ origin: "pointer", x: 40, y: 0, duration: 100 })
+			.move({ origin: "pointer", x: 40, y: 0, duration: 100 })
+			.up().perform();
+		await browser.pause(1500);
+		const saved = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const wb = await p.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
+			return wb.sheets[0].widths?.get(3) ?? null;
+		});
+		const after = (await $(head).getSize()).width;
+		expect(Math.abs(saved - (start + 80))).toBeLessThanOrEqual(3);
+		expect(Math.abs(after - saved)).toBeLessThanOrEqual(2);
+		// Clicking the edge doesn't select the column.
+		expect(await $$(".workspace-leaf.mod-active .is-in-range").length).toBe(0);
+	});
+
+	it("adds borders and changes the font size from the format menu", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A2", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const key = (k: string, o: KeyboardEventInit = {}) => grid().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...o }));
+			const choose = async (title: string) => {
+				await sleep(300);
+				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
+				if (!item) throw new Error(`No menu item "${title}"`);
+				item.click();
+			};
+			const formatButton = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-format")!;
+			const style = async (ref: string) => {
+				const wb = await p.workbooks.get(f);
+				const s = wb.sheets[0];
+				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
+			};
+			td("A2").click();
+			grid().focus();
+			key("ArrowDown", { shiftKey: true });
+			key("ArrowRight", { shiftKey: true });
+			const sizeBefore = parseFloat(getComputedStyle(td("A2")).fontSize);
+			formatButton().click();
+			await choose("Borders…");
+			await choose("Outside borders");
+			await sleep(1500);
+			// A 1px line comes out a little thinner on a high-density screen, where it's rounded to whole device pixels.
+			const edge = (ref: string, side: string) => parseFloat(getComputedStyle(td(ref), "::before").getPropertyValue(`border-${side}-width`)) > 0.5;
+			const borders = { file: (await style("A2")).border, top: edge("A2", "top"), left: edge("A2", "left"), inner: edge("A2", "bottom"), corner: edge("B3", "bottom") };
+			formatButton().click();
+			await choose("Font size…");
+			await choose("16");
+			await sleep(1500);
+			return { borders, size: (await style("B3")).size, sizeBefore, sizeAfter: parseFloat(getComputedStyle(td("B3")).fontSize) };
+		});
+		expect(r.borders.file).toEqual({ top: { style: "thin" }, left: { style: "thin" } });
+		expect([r.borders.top, r.borders.left, r.borders.inner, r.borders.corner]).toEqual([true, true, false, true]);
+		expect(r.size).toBe(16);
+		expect(r.sizeAfter).toBeGreaterThan(r.sizeBefore * 1.3);
+	});
+
+	it("resizes a row by dragging its number's edge, and saves the height", async function () {
+		if (!device().startsWith("desktop")) this.skip();
+		await browser.executeObsidian(async ({ app }) => {
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+		});
+		const head = ".workspace-leaf.mod-active .ingot-grid tbody tr[data-row='3'] > th";
+		const start = (await $(head).getSize()).height;
+		const grip = await $(`${head} .ingot-row-grip`);
+		await browser.action("pointer", { parameters: { pointerType: "mouse" } })
+			.move({ origin: grip }).down().pause(50)
+			.move({ origin: "pointer", x: 0, y: 15, duration: 100 })
+			.move({ origin: "pointer", x: 0, y: 15, duration: 100 })
+			.up().perform();
+		await browser.pause(1500);
+		const saved = await browser.executeObsidian(async ({ app }) => {
+			const wb = await (app as any).plugins.plugins.ingot.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
+			return (wb.sheets[0].heights?.get(3) ?? null) as number | null;
+		});
+		const after = (await $(head).getSize()).height;
+		expect(saved).not.toBeNull();
+		expect(Math.abs(saved! - (start + 30))).toBeLessThanOrEqual(3);
+		expect(Math.abs(after - saved!)).toBeLessThanOrEqual(2);
+		expect(await $$(".workspace-leaf.mod-active .is-in-range").length).toBe(0);
+	});
+
+	it("places the rows of a long sheet by their heights", async function () {
+		const book = Buffer.from(await tallRows(5000)).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			if (!app.vault.getAbstractFileByPath("Finance/Tall.xlsx")) await app.vault.createBinary("Finance/Tall.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Tall.xlsx#Tall!A3999", "", false);
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const until = async <T>(get: () => T | null | undefined, ms = 8000): Promise<T | null> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await sleep(100);
+				}
+				return null;
+			};
+			const visible = (el: HTMLElement | null) => {
+				if (!el) return false;
+				const g = grid().getBoundingClientRect(), b = el.getBoundingClientRect();
+				return b.top >= g.top - 1 && b.bottom <= g.bottom + 1;
+			};
+			const target = await until(() => grid().querySelector<HTMLElement>("td[data-ref=A3999]"));
+			await sleep(500);
+			const jumped = visible(target);
+			const tall = grid().querySelector<HTMLElement>("tr[data-row='3990']")?.getBoundingClientRect().height ?? 0;
+			const thin = grid().querySelector<HTMLElement>("tr[data-row='3975']")?.getBoundingClientRect().height ?? 99;
+			// At the very bottom, the last row ends where the grid does: the spacers add up.
+			grid().scrollTop = grid().scrollHeight;
+			await sleep(600);
+			const drawn = grid().querySelectorAll<HTMLElement>("tbody tr[data-row]");
+			const lastRow = drawn[drawn.length - 1];
+			const last = Number(lastRow?.dataset.row ?? 0);
+			const gap = lastRow ? Math.abs(grid().getBoundingClientRect().bottom - lastRow.getBoundingClientRect().bottom) : -1;
+			// Partway up, the row drawn just under the column letters is the one the rows' heights add up to.
+			grid().scrollTop = 40_000;
+			await sleep(600);
+			const g = grid().getBoundingClientRect();
+			const head = (grid().querySelector("thead th") as HTMLElement).getBoundingClientRect().bottom;
+			const at = document.elementFromPoint(g.left + 80, head + 4)?.closest("tr") as HTMLElement | null;
+			const plain = grid().querySelector<HTMLElement>("tbody tr[data-row]:not(.ingot-sized)")!.getBoundingClientRect().height;
+			let expected = 1;
+			for (let y = 0; ; expected++) {
+				const h = expected % 25 === 0 ? 8 : expected % 10 === 0 ? 60 : plain;
+				if (y + h > grid().scrollTop + 4) break;
+				y += h;
+			}
+			return { jumped, tall, thin, gap, last, atRow: Number(at?.dataset.row ?? 0), expected };
+		}, book);
+		expect(r.jumped).toBe(true);
+		expect(Math.abs(r.tall - 60)).toBeLessThanOrEqual(1);
+		expect(r.thin).toBeLessThanOrEqual(9);
+		expect(r.last).toBe(5019); // the last row with data (4999) and 20 empty ones to type into
+		expect(r.gap).toBeGreaterThanOrEqual(0);
+		expect(r.gap).toBeLessThanOrEqual(30);
+		expect(Math.abs(r.atRow - r.expected)).toBeLessThanOrEqual(1);
+	});
+
+	it("opens a CSV file, calculates its formulas, and saves an edit as CSV", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const text = "﻿Name;Amount;Code\r\nAna;1,5;007\r\nBo;12.50;x\r\nTotal;=SUM(B2:B3);\r\n";
+			await app.vault.createFolder("Data");
+			const file = await app.vault.create("Data/people.csv", text);
+			await app.workspace.openLinkText("Data/people.csv#people!B3", "", false);
+			await sleep(1000);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const shown = { B3: td("B3").innerText, B4: td("B4").innerText, C2: td("C2").innerText, tab: (document.querySelector(".workspace-leaf.mod-active .ingot-tab") as HTMLElement).innerText };
+			const formatButton = !!document.querySelector(".workspace-leaf.mod-active .ingot-format");
+			const grips = document.querySelectorAll(".workspace-leaf.mod-active .ingot-col-grip").length;
+			// Type 20 into B3.
+			td("B3").click();
+			grid().focus();
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true }));
+			const input = document.querySelector<HTMLInputElement>(".workspace-leaf.mod-active .ingot-input")!;
+			input.value = "20";
+			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			// Wait for the total to be calculated again: slow on a phone.
+			for (let i = 0; i < 40 && td("B4").innerText !== "20"; i++) await sleep(250);
+			await sleep(500);
+			// Read the bytes: Obsidian's text read drops the byte order mark.
+			const saved = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await app.vault.readBinary(file));
+			const total = td("B4").innerText;
+			// Ctrl+B says a CSV file can't keep formatting.
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
+			await sleep(200);
+			const notice = [...document.querySelectorAll<HTMLElement>(".notice")].map((n) => n.innerText).join(" ");
+			const wb = await p.workbooks.get(file);
+			// Convert it: a copy as .xlsx opens in its place, and the CSV file stays as it was.
+			(app as any).commands.executeCommandById("ingot:convert-to-xlsx");
+			await sleep(2000);
+			const active = app.workspace.getActiveFile();
+			const copy = active ? await p.workbooks.get(active) : null;
+			const converted = {
+				path: active?.path ?? "", B4: copy?.sheets[0].cells.get("B4")?.value ?? null, formula: copy?.sheets[0].cells.get("B4")?.formula ?? null,
+				format: !!document.querySelector(".workspace-leaf.mod-active .ingot-format"),
+				csvSame: new TextDecoder("utf-8", { ignoreBOM: true }).decode(await app.vault.readBinary(file)) === saved,
+			};
+			return { shown, formatButton, grips, saved, total, notice, sheet: wb.sheets[0].name, converted };
+		});
+		expect(r.shown).toEqual({ B3: "12.50", B4: "12.5", C2: "007", tab: "people" });
+		expect(r.formatButton).toBe(false);
+		expect(r.grips).toBe(0);
+		expect(r.saved).toBe("﻿Name;Amount;Code\r\nAna;1,5;007\r\nBo;20;x\r\nTotal;=SUM(B2:B3);\r\n");
+		expect(r.total).toBe("20");
+		expect(r.notice).toContain("can't keep formatting");
+		expect(r.sheet).toBe("people");
+		expect(r.converted).toEqual({ path: "Data/people.xlsx", B4: 20, formula: "SUM(B2:B3)", format: true, csvSame: true });
+	});
+
+	it("raised no uncaught errors", async function () {
+		const errors = await browser.executeObsidian(() => (window as any).__ingotErrors as string[]);
+		expect(errors).toEqual([]);
+	});
+});

@@ -37,3 +37,4 @@ test-vault/
 .obsidian-cache/
 .e2e-output/
 .structure-check
+.format-check

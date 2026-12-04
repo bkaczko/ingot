@@ -186,9 +186,19 @@ describe("Ingot", function () {
 		const r = await browser.executeObsidian(async ({ app }, book) => {
 			const p = (app as any).plugins.plugins.ingot;
 			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
-			const f = await app.vault.createBinary("Finance/Ledger.xlsx", bytes.buffer);
+			// WebDriver may run this again after a hiccup, so the file may already be there.
+			const f = app.vault.getAbstractFileByPath("Finance/Ledger.xlsx") ?? await app.vault.createBinary("Finance/Ledger.xlsx", bytes.buffer);
 			await app.workspace.openLinkText("Finance/Ledger.xlsx#Ledger!B25000", "", false);
-			await sleep(1500);
+			/** Waits for something to appear: slow machines (CI runners) draw rows later than a fixed pause allows. */
+			const until = async <T>(get: () => T | null | undefined, ms = 8000): Promise<T | null> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await sleep(100);
+				}
+				return null;
+			};
+			await until(() => document.querySelector(".workspace-leaf.mod-active .ingot-grid-wrap .is-highlighted"));
 			const grid = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const drawn = () => grid.querySelectorAll("tbody tr:not(.ingot-spacer)").length;
 			const bar = () => (document.querySelector(".workspace-leaf.mod-active .ingot-cellinfo") as HTMLElement).innerText;
@@ -199,11 +209,11 @@ describe("Ingot", function () {
 			const walked = grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref;
 			// To the bottom: the last row is there, just past the data.
 			grid.scrollTop = grid.scrollHeight;
-			await sleep(300);
+			await until(() => grid.querySelector("td[data-ref=B30020]"));
 			const ths = [...grid.querySelectorAll<HTMLElement>("tbody tr:not(.ingot-spacer) th")].map((e) => Number(e.innerText));
 			const bottom = { last: Math.max(...ths), drawn: drawn() };
 			// Type into a far cell: once saved, the grid stays where it was.
-			(grid.querySelector("td[data-ref=B29990]") as HTMLElement).click();
+			(await until(() => grid.querySelector<HTMLElement>("td[data-ref=B29990]")))!.click();
 			grid.dispatchEvent(new KeyboardEvent("keydown", { key: "7", bubbles: true }));
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
 			input.value = "42";

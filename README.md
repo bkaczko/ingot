@@ -16,9 +16,11 @@ See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook'
 
 ### Spreadsheets
 
-- **Open and edit `.xlsx` files** with sheet tabs, number formats and frozen header rows. Formulas recalculate as you type.
+- **Open and edit `.xlsx` files** with sheet tabs, cell formats, borders, column widths, row heights and frozen header rows. Formulas recalculate as you type.
 - **Work like a spreadsheet:** select ranges with the mouse or Shift+arrows, copy and paste (with Excel, Google Sheets and Numbers too), fill down and right, insert and delete rows and columns, freeze panes, undo and redo.
+- **Format cells:** bold, italic, underline, font size, text and fill colours, borders, alignment, wrapped text and number formats, from the format button or the cell menu. Drag a column letter's or row number's edge to resize it.
 - **Find and replace** across every sheet.
+- **CSV files:** `.csv` and `.tsv` files open as a sheet. Saving keeps the file's delimiter, line endings and encoding, and the text of every value you didn't change stays as it was. To format one, convert it to `.xlsx` from the file's menu: Ingot saves a copy and leaves the CSV file alone.
 - **Long sheets** with tens of thousands of rows scroll smoothly.
 - **Your file stays yours:** Ingot saves only what you change. Formatting, charts, comments and everything else in the file are kept as they were.
 
@@ -40,6 +42,7 @@ See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook'
 | Delete, Backspace | Clear the selection |
 | Mod+C, Mod+X, Mod+V | Copy, cut, paste |
 | Mod+D, Mod+R | Fill down, fill right |
+| Mod+B, Mod+I, Mod+U | Bold, italic, underline |
 | Mod+A | Select all |
 | Mod+F | Find and replace |
 | Mod+Z, Mod+Shift+Z | Undo, redo |
@@ -59,8 +62,9 @@ Ingot works on desktop and mobile.
 ## Limitations
 
 - Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc). A formula using a function IronCalc doesn't support keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
-- Ingot doesn't edit formatting, charts or comments yet. They're kept as they are.
-- `.xlsx` only. `.xlsm`, `.xls`, `.csv` and `.ods` files aren't opened.
+- Ingot doesn't change font names, diagonal borders, charts or comments. They're kept as they are.
+- `.xlsm`, `.xls` and `.ods` files aren't opened.
+- A `.csv` file holds only values, so it can't keep formatting or column widths. Formulas typed into it are saved as text that starts with `=`, which Excel and Ingot calculate when they open the file.
 - Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a table's columns, or on a sheet with a pivot table. Do those in Excel.
 
 ## Privacy

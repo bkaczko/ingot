@@ -1,0 +1,204 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "fs";
+import JSZip from "jszip";
+import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
+import { findSheet, readWorkbook } from "../src/xlsx";
+import { adjustDecimals, applyFormat, ptToPx, pxToPt, readStyleSheet, setColumnWidths, setRowHeights } from "../src/styles";
+import { csvToXlsx } from "../src/csv";
+
+const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+const fixture = (name: string) => readFileSync(`tests/fixtures/${name}`);
+
+async function parts(data: Uint8Array | Buffer): Promise<Map<string, string>> {
+	const zip = await JSZip.loadAsync(data);
+	const out = new Map<string, string>();
+	for (const [name, f] of Object.entries(zip.files)) if (!f.dir) out.set(name, await f.async("string"));
+	return out;
+}
+
+const styleOf = async (data: Uint8Array, sheet: string, ref: string) => {
+	const wb = await readWorkbook(data, parseXml);
+	const s = findSheet(wb, sheet)!;
+	const i = s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0;
+	return { style: wb.styles![i]!, cell: s.cells.get(ref), sheet: s };
+};
+
+test("bold, italic and colours apply to a range and keep each cell's number format", async () => {
+	const before = fixture("ironcalc-budget.xlsx");
+	let data = await applyFormat(before, "Budget", { r1: 2, c1: 1, r2: 3, c2: 2 }, { bold: true, color: "#c00000" }, parseXml, serialize);
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { italic: true, fill: "#fff2cc", align: "center" }, parseXml, serialize);
+	const b2 = await styleOf(data, "Budget", "B2");
+	assert.equal(b2.style.bold, true);
+	assert.equal(b2.style.italic, true);
+	assert.equal(b2.style.color, "#c00000");
+	assert.equal(b2.style.fill, "#fff2cc");
+	assert.equal(b2.style.align, "center");
+	assert.equal(b2.cell?.text, "$1,500.00", "the number format stays");
+	const a3 = await styleOf(data, "Budget", "A3");
+	assert.equal(a3.style.bold, true);
+	assert.equal(a3.style.italic, undefined);
+	assert.equal((await styleOf(data, "Budget", "A4")).style.bold, undefined, "cells outside the range are untouched");
+
+	// Only the worksheet and the style list change.
+	const p0 = await parts(before), p1 = await parts(data);
+	assert.deepEqual([...p0.keys()].filter((k) => p0.get(k) !== p1.get(k)).sort(), ["xl/styles.xml", "xl/worksheets/sheet1.xml"]);
+
+	// Turning bold off again, and clearing.
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 1, r2: 3, c2: 2 }, { bold: false }, parseXml, serialize);
+	assert.equal((await styleOf(data, "Budget", "B2")).style.bold, undefined);
+	assert.equal((await styleOf(data, "Budget", "B2")).style.italic, true);
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { clear: true }, parseXml, serialize);
+	const cleared = await styleOf(data, "Budget", "B2");
+	assert.equal(cleared.cell?.style, undefined);
+	assert.equal(cleared.cell?.text, "1500");
+});
+
+test("reuses fonts and formats already in the list instead of adding copies", async () => {
+	const once = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 2, c1: 1, r2: 2, c2: 1 }, { bold: true }, parseXml, serialize);
+	const twice = await applyFormat(once, "Budget", { r1: 5, c1: 1, r2: 5, c2: 1 }, { bold: true }, parseXml, serialize);
+	const count = async (d: Uint8Array) => {
+		const xml = (await parts(d)).get("xl/styles.xml")!;
+		return [(xml.match(/<font>|<font /g) ?? []).length, (xml.match(/<xf /g) ?? []).length];
+	};
+	assert.deepEqual(await count(twice), await count(once));
+});
+
+test("number formats: built in, custom, and more or fewer decimals", async () => {
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { numFmt: "0.00%" }, parseXml, serialize);
+	assert.equal((await styleOf(data, "Budget", "B2")).cell?.text, "150000.00%");
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { numFmt: "#,##0.000" }, parseXml, serialize);
+	assert.equal((await styleOf(data, "Budget", "B2")).cell?.text, "1,500.000");
+	assert.match((await parts(data)).get("xl/styles.xml")!, /numFmtId="(1[6-9]\d|[2-9]\d\d)" formatCode="#,##0.000"/);
+
+	assert.equal(adjustDecimals("General", 1), "0.0");
+	assert.equal(adjustDecimals("General", -1), "0");
+	assert.equal(adjustDecimals("#,##0", 1), "#,##0.0");
+	assert.equal(adjustDecimals("#,##0.00", -1), "#,##0.0");
+	assert.equal(adjustDecimals("0.0", -1), "0");
+	assert.equal(adjustDecimals("0%", 1), "0.0%");
+	assert.equal(adjustDecimals("\"$\"#,##0.00;(\"$\"#,##0.00)", 1), "\"$\"#,##0.000;(\"$\"#,##0.000)");
+	assert.equal(adjustDecimals("[$€-407]#,##0.00", -1), "[$€-407]#,##0.0");
+	assert.equal(adjustDecimals("yyyy-mm-dd", 1), "yyyy-mm-dd");
+});
+
+test("filling empty cells creates them, and the reader keeps their fill", async () => {
+	const data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 20, c1: 4, r2: 21, c2: 5 }, { fill: "#ddebf7" }, parseXml, serialize);
+	const r = await styleOf(data, "Budget", "E21");
+	assert.equal(r.style.fill, "#ddebf7");
+	assert.equal(r.cell, undefined, "still empty");
+	assert.equal(r.sheet.rows < 20, true, "an empty filled cell doesn't grow the sheet");
+	const slow = findSheet(await readWorkbook(data, parseXml, { fast: false }), "Budget")!;
+	assert.deepEqual([...slow.blank!], [...r.sheet.blank!], "both readers agree");
+});
+
+test("formats a workbook that has no style list", async () => {
+	const zip = await JSZip.loadAsync(await csvToXlsx([["a", "1"]], "S"));
+	zip.remove("xl/styles.xml");
+	const rels = (await zip.file("xl/_rels/workbook.xml.rels")!.async("string")).replace(/<Relationship Id="rId2"[^>]*\/>/, "");
+	zip.file("xl/_rels/workbook.xml.rels", rels);
+	const bare = await zip.generateAsync({ type: "uint8array" });
+	const data = await applyFormat(bare, "S", { r1: 1, c1: 1, r2: 1, c2: 2 }, { bold: true }, parseXml, serialize);
+	assert.equal((await styleOf(data, "S", "B1")).style.bold, true);
+	const p = await parts(data);
+	assert.match(p.get("[Content_Types].xml")!, /styles\+xml/);
+	assert.match(p.get("xl/_rels/workbook.xml.rels")!, /\/styles"/);
+});
+
+test("column widths: set one, split a range, and read them back in pixels", async () => {
+	let data = await setColumnWidths(fixture("ironcalc-budget.xlsx"), "Budget", [2], 100, parseXml, serialize);
+	let sheet = findSheet(await readWorkbook(data, parseXml), "Budget")!;
+	assert.equal(sheet.widths?.get(2), 100);
+	data = await setColumnWidths(data, "Budget", [1, 2, 3, 4, 5], 80, parseXml, serialize);
+	data = await setColumnWidths(data, "Budget", [3], 150, parseXml, serialize);
+	sheet = findSheet(await readWorkbook(data, parseXml), "Budget")!;
+	assert.deepEqual([1, 2, 3, 4, 5].map((c) => sheet.widths?.get(c)), [80, 80, 150, 80, 80]);
+	const xml = (await parts(data)).get("xl/worksheets/sheet1.xml")!;
+	assert.ok(xml.indexOf("<cols>") < xml.indexOf("<sheetData"), "cols come before the cells");
+});
+
+test("reads theme colours, tints and indexed colours", () => {
+	const styles = parseXml(`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+		<fonts><font/><font><b/><color theme="4"/></font><font><color theme="1"/></font><font><i/><color indexed="10"/></font></fonts>
+		<fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
+			<fill><patternFill patternType="solid"><fgColor theme="4" tint="0.79998168889431442"/></patternFill></fill>
+			<fill><patternFill patternType="solid"><fgColor theme="0"/></patternFill></fill></fills>
+		<cellXfs><xf/><xf fontId="1" fillId="2"/><xf fontId="2" fillId="3"><alignment horizontal="right" wrapText="1"/></xf><xf fontId="3"/></cellXfs>
+	</styleSheet>`);
+	const s = readStyleSheet(styles, null);
+	assert.deepEqual(s[1], { fmt: "General", baseSize: 11, bold: true, color: "#4472c4", fill: "#dae3f3" });
+	assert.deepEqual(s[2], { fmt: "General", baseSize: 11, align: "right", wrap: true }, "the theme's usual text and background stay automatic");
+	assert.deepEqual(s[3], { fmt: "General", baseSize: 11, italic: true, color: "#ff0000" });
+});
+
+test("borders: each button sets the right edges, and they read back", async () => {
+	const rect = { r1: 2, c1: 1, r2: 4, c2: 3 };
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", rect, { borders: "outside" }, parseXml, serialize);
+	const edges = async (ref: string) => {
+		const b = (await styleOf(data, "Budget", ref)).style.border ?? {};
+		return Object.fromEntries(Object.entries(b).map(([k, v]) => [k, v!.style]));
+	};
+	assert.deepEqual(await edges("A2"), { top: "thin", left: "thin" });
+	assert.deepEqual(await edges("B3"), {}, "the middle has none");
+	assert.deepEqual(await edges("C4"), { bottom: "thin", right: "thin" });
+	data = await applyFormat(data, "Budget", { r1: 4, c1: 1, r2: 4, c2: 3 }, { borders: "top-double-bottom" }, parseXml, serialize);
+	assert.deepEqual(await edges("C4"), { top: "thin", bottom: "double", right: "thin" }, "edges not changed are kept");
+	data = await applyFormat(data, "Budget", rect, { borders: "all" }, parseXml, serialize);
+	assert.deepEqual(await edges("B3"), { top: "thin", right: "thin", bottom: "thin", left: "thin" });
+	data = await applyFormat(data, "Budget", rect, { borders: "none" }, parseXml, serialize);
+	assert.deepEqual(await edges("C4"), {});
+	const styles = (await parts(data)).get("xl/styles.xml")!;
+	assert.match(styles, /<border><left\/><right\/><top\/><bottom\/><diagonal\/><\/border>/, "a border with every edge listed, as Excel writes them");
+});
+
+test("reads border colours and styles, including start and end", () => {
+	const styles = parseXml(`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+		<fonts><font><sz val="10"/></font><font><sz val="14"/><b/></font></fonts>
+		<borders><border/><border><start style="medium"><color rgb="FFFF0000"/></start><end/><top style="none"/><bottom style="dashed"><color indexed="64"/></bottom></border></borders>
+		<cellXfs><xf/><xf fontId="1" borderId="1"/></cellXfs>
+	</styleSheet>`);
+	const s = readStyleSheet(styles, null);
+	assert.deepEqual(s[1], { fmt: "General", baseSize: 10, bold: true, size: 14, border: { left: { style: "medium", color: "#ff0000" }, bottom: { style: "dashed" } } });
+	assert.equal(s[0]!.size, undefined, "the usual size isn't listed");
+});
+
+test("font size: set, read back, and back to the usual size", async () => {
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 1, c1: 1, r2: 1, c2: 2 }, { size: 16, bold: true }, parseXml, serialize);
+	let a1 = await styleOf(data, "Budget", "A1");
+	assert.equal(a1.style.size, 16);
+	assert.equal(a1.style.bold, true);
+	data = await applyFormat(data, "Budget", { r1: 1, c1: 1, r2: 1, c2: 1 }, { size: null }, parseXml, serialize);
+	a1 = await styleOf(data, "Budget", "A1");
+	assert.equal(a1.style.size, undefined);
+	assert.equal(a1.style.bold, true, "other font settings stay");
+});
+
+test("row heights: set, read back by both readers, and fit again", async () => {
+	let data = await setRowHeights(fixture("ironcalc-budget.xlsx"), "Budget", [2, 3, 60], 40, parseXml, serialize);
+	for (const fast of [true, false]) {
+		const sheet = findSheet(await readWorkbook(data, parseXml, { fast }), "Budget")!;
+		assert.deepEqual([...sheet.heights!].sort((a, b) => a[0] - b[0]), [[2, 40], [3, 40], [60, 40]], `fast: ${fast}`);
+	}
+	const xml = (await parts(data)).get("xl/worksheets/sheet1.xml")!;
+	assert.match(xml, /<row r="60" ht="30" customHeight="1"\/>/, "a new row for an empty one, in points");
+	const rows = [...xml.matchAll(/<row r="(\d+)"/g)].map((m) => Number(m[1]));
+	assert.deepEqual(rows, [...rows].sort((a, b) => a - b), "rows stay in order");
+	data = await setRowHeights(data, "Budget", [3], null, parseXml, serialize);
+	const sheet = findSheet(await readWorkbook(data, parseXml), "Budget")!;
+	assert.deepEqual([...sheet.heights!.keys()].sort((a, b) => a - b), [2, 60]);
+	assert.equal(ptToPx(pxToPt(37)), 37);
+});
+
+test("rows whose height the file doesn't set by hand, or that are hidden, keep fitting their contents", async () => {
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const path = "xl/worksheets/sheet1.xml";
+	let xml = await zip.file(path)!.async("string");
+	xml = xml.replace(/<row r="2"/, '<row r="2" ht="30"').replace(/<row r="3"/, '<row r="3" ht="30" customHeight="1" hidden="1"').replace(/<row r="4"/, '<row r="4" ht="6" customHeight="true"');
+	zip.file(path, xml);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	for (const fast of [true, false]) {
+		const sheet = findSheet(await readWorkbook(data, parseXml, { fast }), "Budget")!;
+		assert.deepEqual([...(sheet.heights ?? [])], [[4, 8]], `fast: ${fast}`);
+	}
+});
