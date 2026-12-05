@@ -1,6 +1,7 @@
 // Read-only xlsx reader. Shows the values Excel last saved (it doesn't calculate formulas) and never rewrites the file.
 import JSZip from "jszip";
 import { formatNumber } from "./format";
+import { Protection, readProtection } from "./protection";
 import { CellStyle, ptToPx, readStyleSheet, sheetColumns } from "./styles";
 
 export type CellValue = string | number | boolean | null;
@@ -35,6 +36,8 @@ export interface Sheet {
 	heights?: Map<number, number>;
 	/** Comments, by cell reference. */
 	comments?: Map<string, CellComment>;
+	/** Set when the sheet is protected (Review › Protect Sheet). */
+	protection?: Protection;
 }
 
 /** A cell's comment: an Excel note, or a threaded comment with its replies. */
@@ -282,6 +285,8 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			const cols = sheetColumns(xml);
 			if (cols.widths.size) sheet.widths = cols.widths;
 			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
+			const protection = readProtection(xml);
+			if (protection) sheet.protection = protection;
 		}
 		sheets.push(sheet);
 		const sheetRels = [...(await readRels(zip, parseXml, target.target)).values()];

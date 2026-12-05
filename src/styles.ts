@@ -29,6 +29,8 @@ export interface CellStyle {
 	border?: Borders;
 	/** A line corner to corner: `down` from top left to bottom right, `up` from bottom left to top right. */
 	diagonal?: { up?: true; down?: true; line: BorderLine };
+	/** Can be changed on a protected sheet (Format Cells › Protection › Locked turned off). */
+	unlocked?: true;
 }
 
 export type Side = "top" | "right" | "bottom" | "left";
@@ -258,6 +260,8 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 		if (h === "left" || h === "right" || h === "center") s.align = h;
 		else if (h === "centerContinuous" || h === "distributed" || h === "justify") s.align = h === "centerContinuous" ? "center" : "left";
 		if (al?.getAttribute("wrapText") === "1" || al?.getAttribute("wrapText") === "true") s.wrap = true;
+		const locked = children(xf, "protection")[0]?.getAttribute("locked");
+		if (locked === "0" || locked === "false") s.unlocked = true;
 		return s;
 	});
 }

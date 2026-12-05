@@ -16,26 +16,8 @@ function init(): void {
 /** Shows numbers with 17 significant digits so they can be read back without rounding. */
 const EXACT = "0.0000000000000000E+00";
 
-/** Functions Excel added after 2007 are stored with this prefix in files, which IronCalc doesn't expect. */
-const FUTURE_PREFIX = /_xlfn\.(?:_xlws\.)?|_xlws\./gi;
-
-const FUTURE_FUNCTIONS = [
-	"AGGREGATE", "BITAND", "BITOR", "BITXOR", "CEILING.MATH", "CONCAT", "DAYS", "FILTER", "FLOOR.MATH", "FORECAST.LINEAR",
-	"IFNA", "IFS", "ISOWEEKNUM", "LET", "MAXIFS", "MINIFS", "RANDARRAY", "SEQUENCE", "SHEET", "SHEETS", "SORT", "SORTBY",
-	"STDEV.P", "STDEV.S", "SWITCH", "TEXTJOIN", "UNIQUE", "VAR.P", "VAR.S", "XLOOKUP", "XMATCH", "XOR", "LAMBDA",
-	"TEXTBEFORE", "TEXTAFTER", "TEXTSPLIT", "VSTACK", "HSTACK", "TOCOL", "TOROW", "TAKE", "DROP", "CHOOSECOLS", "CHOOSEROWS",
-];
-// The first group stands in for a lookbehind, which iOS before 16.4 can't parse.
-const NEEDS_PREFIX = new RegExp(`(^|[^A-Za-z0-9_.])(${FUTURE_FUNCTIONS.map((f) => f.replace(".", "\\.")).join("|")})\\(`, "gi");
-
-/** Formula text as stored in a file: newer functions need Excel's "_xlfn." prefix or Excel shows #NAME?. */
-export function toFileFormula(formula: string): string {
-	return formula.split('"').map((part, i) => i % 2 ? part : part.replace(NEEDS_PREFIX, (m, before: string, name: string) => `${before}_xlfn.${name.toUpperCase()}(`)).join('"');
-}
-
-export function fromFileFormula(formula: string): string {
-	return formula.split('"').map((part, i) => i % 2 ? part : part.replace(FUTURE_PREFIX, "")).join('"');
-}
+import { fromFileFormula } from "./file-formula";
+export { fromFileFormula, toFileFormula } from "./file-formula";
 
 export interface Recalculated {
 	sheet: string;

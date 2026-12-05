@@ -123,6 +123,40 @@ test("refuses to separate a data table from its inputs and formulas", async () =
 	await shiftStructure(data, { sheet: "Report", axis: "col", at: 4, count: 1 }, parseXml, serialize); // before it all: fine
 });
 
+test("an insert drops empty formatted rows and cells off the sheet's end, but refuses to push data off it", async () => {
+	const edge = async (last: string) => {
+		const zip = await JSZip.loadAsync(await book());
+		const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+		zip.file("xl/worksheets/sheet1.xml", sheet.replace("</sheetData>", `<row r="1048575" ht="12.8"/><row r="1048576" ht="12.8">${last}</row></sheetData>`));
+		return zip.generateAsync({ type: "uint8array" });
+	};
+	const out = await shiftStructure(await edge('<c r="B1048576" s="0"/>'), { sheet: "Data", axis: "row", at: 2, count: 1 }, parseXml, serialize);
+	const rows = [...(await xml(out, "xl/worksheets/sheet1.xml")).matchAll(/<row r="(\d+)"/g)].map((m) => Number(m[1]));
+	assert.equal(Math.max(...rows), 1048576, "the old last row went; the one before it moved down to the end");
+	assert.doesNotMatch(await xml(out, "xl/worksheets/sheet1.xml"), /B1048577/);
+	await assert.rejects(shiftStructure(await edge('<c r="B1048576"><v>1</v></c>'), { sheet: "Data", axis: "row", at: 2, count: 1 }, parseXml, serialize), /no room/);
+});
+
+test("a pivot table moves with its sheet's cells; only changes that cut through it, or its filters above, are refused", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	zip.file("xl/worksheets/_rels/sheet2.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/pivotTable" Target="../pivotTables/pivotTable1.xml"/></Relationships>`);
+	// The pivot fills D6:F10, with one filter in D4:E4 and a blank row 5.
+	zip.file("xl/pivotTables/pivotTable1.xml", `<?xml version="1.0"?><pivotTableDefinition ${NS} name="Sales pivot"><location ref="D6:F10" firstHeaderRow="1" firstDataRow="1" firstDataCol="1" rowPageCount="1" colPageCount="1"/></pivotTableDefinition>`);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const run = (axis: "row" | "col", at: number, count: number) => shiftStructure(data, { sheet: "Report", axis, at, count }, parseXml, serialize);
+	const loc = async (d: Uint8Array) => /<location ref="([^"]+)"/.exec(await xml(d, "xl/pivotTables/pivotTable1.xml"))![1];
+	assert.equal(await loc(await run("row", 2, 2)), "D8:F12", "rows inserted above move it down");
+	assert.equal(await loc(await run("row", 1, -2)), "D4:F8", "rows deleted above move it up");
+	assert.equal(await loc(await run("row", 11, 3)), "D6:F10", "rows below leave it");
+	assert.equal(await loc(await run("col", 2, -1)), "C6:E10", "a column deleted to its left moves it left");
+	assert.equal(await loc(await run("col", 7, 1)), "D6:F10");
+	assert.equal(await loc(await run("row", 4, 1)), "D7:F11", "inserting right above its filters is fine");
+	for (const [axis, at, count] of [["row", 5, 1], ["row", 7, 1], ["row", 10, -1], ["row", 3, -2], ["col", 5, 1], ["col", 6, -1], ["col", 3, -2]] as const) {
+		await assert.rejects(run(axis, at, count), (e: Error) => e instanceof StructureError && /pivot table Sales pivot/.test(e.message), `${axis} ${at} ${count}`);
+	}
+});
+
 test("refuses to add or remove a column inside a pivot table's source, but moves the source past an insert", async () => {
 	const zip = await JSZip.loadAsync(await book());
 	zip.file("xl/pivotCache/pivotCacheDefinition1.xml", `<?xml version="1.0"?><pivotCacheDefinition ${NS}><cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource></pivotCacheDefinition>`);

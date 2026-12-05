@@ -12,6 +12,7 @@ import { offerGraphAttachments } from "./graph-prompt";
 import { SHEET_EXTENSIONS, isCsv } from "./files";
 import { setComment } from "./comments";
 import { CommentModal } from "./comment-modal";
+import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
@@ -773,6 +774,7 @@ export class XlsxView extends FileView {
 
 	/** Turns a cell into a text box. `initial` replaces the content (typing on a cell); otherwise it's kept for editing. */
 	private startEdit(sheet: Sheet, ref: string, initial?: string): void {
+		if (this.refuseLocked(sheet, [ref])) return;
 		const td = this.cellEl(ref);
 		if (!td || !this.infoEl) return;
 		if (this.highlight !== ref) this.select(sheet, ref, td, this.infoEl);
@@ -827,6 +829,10 @@ export class XlsxView extends FileView {
 
 	private save(sheet: Sheet, ref: string, input: string): void {
 		if (!this.file) return;
+		if (this.refuseLocked(sheet, [ref])) {
+			this.render();
+			return;
+		}
 		this.refocus = true;
 		this.plugin.editor.edit(this.file, sheet.name, ref, input).catch((e: Error) => {
 			new Notice(`Couldn't save ${sheet.name}!${ref}: ${e.message}`);
@@ -1071,6 +1077,9 @@ export class XlsxView extends FileView {
 		}
 		const sameSheet = !own?.cut || own.sheet === sheet.name;
 		this.selectRect(sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 });
+		// Cutting from locked cells is refused before anything is pasted, so a refused cut doesn't turn into a copy.
+		const from = own && this.workbook?.sheets.find((x) => x.name === own.sheet);
+		if (!sameSheet && from && this.refuseLocked(from, left.map((i) => i.ref))) return;
 		await this.saveMany(sheet, [...(sameSheet ? left : []), ...pasted.values()]);
 		if (!sameSheet && this.file && own) await this.plugin.editor.editMany(this.file, own.sheet, left).catch((e: Error) => new Notice(`Couldn't empty the cut cells: ${e.message}`));
 	}
@@ -1117,8 +1126,38 @@ export class XlsxView extends FileView {
 		void this.saveMany(sheet, inputs);
 	}
 
+	/** On a protected sheet, the first locked cell among `refs`, which Excel wouldn't let anyone change. */
+	private lockedCell(sheet: Sheet, refs: string[]): string | undefined {
+		const p = sheet.protection;
+		if (!p) return undefined;
+		const styles = this.workbook?.styles ?? [];
+		return refs.find((ref) => {
+			const pos = parseA1(ref);
+			const style = sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? (pos ? emptyCellStyle(p, pos.row, pos.col) : 0);
+			return !styles[style]?.unlocked;
+		});
+	}
+
+	/** Refuses, with a notice, to change locked cells on a protected sheet. */
+	private refuseLocked(sheet: Sheet, refs: string[]): boolean {
+		const ref = this.lockedCell(sheet, refs);
+		if (ref) new Notice(`${ref} is locked on a protected sheet. Unprotect the sheet in Excel to change it.`);
+		return !!ref;
+	}
+
+	/** Refuses, with a notice, a change a protected sheet doesn't allow. */
+	private refuseProtected(sheet: Sheet, what: Allowance, doing: string): boolean {
+		if (!sheet.protection || sheet.protection.allowed.has(what)) return false;
+		new Notice(`This sheet is protected. Unprotect it in Excel to ${doing}.`);
+		return true;
+	}
+
 	private saveMany(sheet: Sheet, inputs: CellInput[]): Promise<void> {
 		if (!this.file || !inputs.length) return Promise.resolve();
+		if (this.refuseLocked(sheet, inputs.map((i) => i.ref))) {
+			this.render();
+			return Promise.resolve();
+		}
 		this.refocus = true;
 		return this.plugin.editor.editMany(this.file, sheet.name, inputs).catch((e: Error) => {
 			new Notice(`Couldn't save: ${e.message}`);
@@ -1146,7 +1185,9 @@ export class XlsxView extends FileView {
 		const comment = ref ? sheet.comments?.get(ref) : undefined;
 		// A .csv file can't hold comments, and threaded comments are changed in Excel.
 		if (ref && this.canFormat() && !comment?.thread) {
-			item(comment ? "Edit comment" : "Add comment", "message-square", () => new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null)).open());
+			item(comment ? "Edit comment" : "Add comment", "message-square", () => {
+				if (!this.refuseProtected(sheet, "objects", "change comments")) new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null)).open();
+			});
 			if (comment) item("Delete comment", "message-square-x", () => void this.comment(sheet, ref, null));
 		}
 		this.structureItems(menu, sheet, sel);
@@ -1194,6 +1235,26 @@ export class XlsxView extends FileView {
 	/** Inserts or deletes rows or columns in the file, as one undo step. */
 	private async restructure(sheet: Sheet, shift: Shift): Promise<void> {
 		if (!this.file) return;
+		const p = sheet.protection;
+		if (p) {
+			const what = shift.axis === "row" ? "rows" : "columns";
+			const allowance: Allowance = `${shift.count > 0 ? "insert" : "delete"}${shift.axis === "row" ? "Rows" : "Columns"}`;
+			if (this.refuseProtected(sheet, allowance, `${shift.count > 0 ? "insert" : "delete"} ${what}`)) return;
+			// Excel deletes a row or column of a protected sheet only when every cell in it is unlocked.
+			if (shift.count < 0) {
+				const styles = this.workbook?.styles ?? [];
+				const unlocked = (style: number) => !!styles[style]?.unlocked;
+				for (let n = shift.at; n < shift.at - shift.count; n++) {
+					const cells = [...sheet.cells.entries(), ...(sheet.blank?.entries() ?? [])]
+						.filter(([ref]) => { const pos = parseA1(ref); return pos && (shift.axis === "row" ? pos.row : pos.col) === n; })
+						.map(([, v]) => (typeof v === "number" ? v : v.style ?? 0));
+					if (!wholeLineUnlocked(p, shift.axis, n, cells, unlocked)) {
+						new Notice(`This sheet is protected and ${shift.axis === "row" ? "row" : "column"} ${shift.axis === "row" ? n : indexToCol(n)} has locked cells. Unprotect it in Excel to delete it.`);
+						return;
+					}
+				}
+			}
+		}
 		this.refocus = true;
 		try {
 			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, (xml) => new DOMParser().parseFromString(xml, "text/xml"), (doc) => new XMLSerializer().serializeToString(doc)));
@@ -1238,6 +1299,7 @@ export class XlsxView extends FileView {
 			new Notice("Select a cell first.");
 			return;
 		}
+		if (this.refuseProtected(sheet, "formatCells", "format cells")) return;
 		this.refocus = true;
 		try {
 			await this.plugin.editor.replace(this.file, (before) => applyFormat(before, sheet.name, rect, change, parseXml, serialize));
@@ -1249,6 +1311,7 @@ export class XlsxView extends FileView {
 	/** Sets a cell's comment, or deletes it when `text` is null. */
 	private async comment(sheet: Sheet, ref: string, text: string | null): Promise<void> {
 		if (!this.file) return;
+		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
 			await this.plugin.editor.replace(this.file, (before) => setComment(before, sheet.name, ref, text, parseXml, serialize));
@@ -1410,6 +1473,10 @@ export class XlsxView extends FileView {
 	/** Saves a row's height (null: fit the contents); when the row is one of several selected whole rows, all of them get it. */
 	private async resizeRows(sheet: Sheet, r: number, px: number | null): Promise<void> {
 		if (!this.file) return;
+		if (this.refuseProtected(sheet, "formatRows", "change row heights")) {
+			this.render();
+			return;
+		}
 		const sel = this.selection();
 		const rows = sel && sel.c1 === 1 && sel.c2 >= this.size.cols && r >= sel.r1 && r <= sel.r2 ? Array.from({ length: sel.r2 - sel.r1 + 1 }, (_, i) => sel.r1 + i) : [r];
 		try {
@@ -1438,6 +1505,10 @@ export class XlsxView extends FileView {
 	/** Saves a column's width; when the column is one of several selected whole columns, all of them get it. */
 	private async resizeColumns(sheet: Sheet, c: number, px: number): Promise<void> {
 		if (!this.file) return;
+		if (this.refuseProtected(sheet, "formatColumns", "change column widths")) {
+			this.render();
+			return;
+		}
 		const sel = this.selection();
 		const cols = sel && sel.r1 === 1 && sel.r2 >= this.size.rows && c >= sel.c1 && c <= sel.c2 ? Array.from({ length: sel.c2 - sel.c1 + 1 }, (_, i) => sel.c1 + i) : [c];
 		try {
@@ -1495,6 +1566,7 @@ export class XlsxView extends FileView {
 					new Notice("Nothing to replace: the matches are in what the cells show, not what was typed.");
 					return;
 				}
+				if (this.refuseLocked(sheet, inputs.map((i) => i.ref))) return;
 				void this.plugin.editor.editMany(this.file, sheet.name, inputs).then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
 			},
 			close: () => {

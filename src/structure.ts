@@ -78,8 +78,10 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 
 	// Parts belonging to the shifted sheet.
 	const sheetRels = await rels(target.path);
-	if (sheetRels.some((r) => r.type.endsWith(REL.pivotTable))) {
-		throw new StructureError(`This sheet has a pivot table. Insert or delete ${what} in Excel.`);
+	// Pivot tables on the sheet move with the cells; Excel refuses a change that would cut through one.
+	for (const r of sheetRels.filter((x) => x.type.endsWith(REL.pivotTable))) {
+		const doc = await load(r.target);
+		if (doc) shiftPivot(doc, shift, what);
 	}
 
 	// Every worksheet: formulas pointing into the shifted sheet move along.
@@ -231,11 +233,12 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		}
 	}
 
-	// Pushing data off the end of the sheet isn't allowed.
+	// Pushing data off the end of the sheet isn't allowed; empty cells that are only formatted drop off, as in Excel.
 	if (!deleting && sheetData) {
 		for (const c of Array.from(sheetData.getElementsByTagNameNS("*", "c"))) {
 			const p = parseA1(c.getAttribute("r") ?? "");
-			if (p && (rowAxis ? p.row : p.col) > max - s.count) throw new StructureError(`There's no room to insert ${what}: the sheet's last ${what} have data.`);
+			const empty = !first(c, "v") && !first(c, "f") && !first(c, "is");
+			if (p && !empty && (rowAxis ? p.row : p.col) > max - s.count) throw new StructureError(`There's no room to insert ${what}: the sheet's last ${what} have data.`);
 		}
 	}
 
@@ -246,7 +249,7 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 			lastRow = n;
 			if (rowAxis) {
 				const moved = shiftSpan(n, n, s.at, s.count);
-				if (!moved) {
+				if (!moved || moved[0] > max) {
 					sheetData.removeChild(r);
 					continue;
 				}
@@ -259,7 +262,8 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 				const p = parseA1(c.getAttribute("r") ?? "") ?? { row: n, col: lastCol + 1 };
 				lastCol = p.col;
 				const moved = shiftCell(`${indexToCol(p.col)}${rowAxis ? p.row : n}`, s);
-				if (!moved) {
+				const past = moved ? parseA1(moved) : null;
+				if (!moved || (past && (rowAxis ? past.row : past.col) > max)) {
 					r.removeChild(c);
 					continue;
 				}
@@ -404,6 +408,25 @@ function expandShared(sheetData: Element, onlyReferring: string | null, own: str
 }
 
 /** A table on the shifted sheet: rows within it grow or shrink it; columns may only move it, not cut through it. */
+/** Moves a pivot table's place on its sheet, or refuses when the inserted or deleted rows or columns cross it. Its
+ *  filter fields sit above it: rowPageCount rows of them and a blank row, each filter taking a label and a value cell. */
+function shiftPivot(doc: Document, s: Shift, what: string): void {
+	const loc = first(doc.documentElement, "location");
+	const ref = loc?.getAttribute("ref");
+	const p = ref ? parseRefBody(ref) : null;
+	if (!loc || !ref || !p || p.r1 === undefined || p.c1 === undefined) throw new StructureError(`This sheet has a pivot table. Insert or delete ${what} in Excel.`);
+	const pageRows = Number(loc.getAttribute("rowPageCount") ?? 0);
+	const pageCols = Number(loc.getAttribute("colPageCount") ?? 0);
+	const top = pageRows > 0 ? Math.max(1, p.r1 - pageRows - 1) : p.r1;
+	const right = pageCols > 0 ? Math.max(p.c2!, p.c1 + pageCols * 3 - 2) : p.c2!;
+	const [lo, hi] = s.axis === "row" ? [top, p.r2!] : [p.c1, right];
+	const crosses = s.count > 0 ? s.at > lo && s.at <= hi : !(s.at - s.count - 1 < lo || s.at > hi);
+	const name = doc.documentElement.getAttribute("name") ?? "a pivot table";
+	if (crosses) throw new StructureError(`That would change part of pivot table ${name}. Insert or delete these ${what} in Excel.`);
+	const moved = shiftRefBody(ref, s.axis, s.at, s.count);
+	if (moved !== "#REF!") loc.setAttribute("ref", moved);
+}
+
 function shiftTable(doc: Document, s: Shift, what: string): void {
 	const table = doc.documentElement;
 	const ref = table.getAttribute("ref");

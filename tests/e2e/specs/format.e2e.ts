@@ -3,6 +3,7 @@
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
+import { readFileSync } from "fs";
 
 /** A long sheet (drawn a stretch at a time) where every 10th row is tall and every 25th is a thin spacer. */
 async function tallRows(rows: number): Promise<Uint8Array> {
@@ -181,6 +182,84 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.added).toEqual({ file: "Check with the landlord", marked: true, shown: "Check with the landlord" });
 		expect(r.edited).toBe("Check with the landlord before March");
 		expect(r.deleted).toEqual({ file: null, marked: false });
+		expect(r.errors).toEqual([]);
+	});
+
+	it("on a protected sheet, changes only what Excel would allow", async function () {
+		// Budget with B2 unlocked, protected so that rows can be inserted but not deleted, and cells not formatted.
+		const zip = await JSZip.loadAsync(readFileSync("tests/e2e/vault/Finance/Budget.xlsx"));
+		const styles = await zip.file("xl/styles.xml")!.async("string");
+		const n = Number(/<cellXfs count="(\d+)"/.exec(styles)![1]);
+		zip.file("xl/styles.xml", styles.replace(/<cellXfs count="\d+">(.*?)<\/cellXfs>/, (_m, xfs: string) => `<cellXfs count="${n + 1}">${xfs}<xf xfId="0" borderId="0" fillId="0" fontId="0" numFmtId="164" applyProtection="1"><protection locked="0"/></xf></cellXfs>`));
+		const sheet1 = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+		zip.file("xl/worksheets/sheet1.xml", sheet1.replace(/<c r="B2" s="\d+"/, `<c r="B2" s="${n}"`).replace("</sheetData>", '</sheetData><sheetProtection sheet="1" objects="1" scenarios="1" insertRows="0"/>'));
+		const book = Buffer.from(await zip.generateAsync({ type: "uint8array" })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const f = app.vault.getAbstractFileByPath("Finance/Protected.xlsx") ?? await app.vault.createBinary("Finance/Protected.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Protected.xlsx#Budget!A1", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((x) => x.remove());
+			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
+			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
+			const grid = () => leaf().querySelector<HTMLElement>(".ingot-grid-wrap")!;
+			const cell = async (ref: string) => (await p.workbooks.get(f)).sheets[0].cells.get(ref);
+			const notices = () => {
+				const out = [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim());
+				document.querySelectorAll(".notice").forEach((x) => x.remove());
+				return out;
+			};
+			const choose = async (title: string) => {
+				await sleep(300);
+				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
+				if (!item) throw new Error(`No menu item "${title}"`);
+				item.click();
+			};
+			const cellMenu = (ref: string) => {
+				if ((app.workspace as any).activeLeaf.view.highlight !== ref) td(ref).click();
+				td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+			};
+
+			cellMenu("C2");
+			await choose("Clear");
+			await sleep(1200);
+			const locked = { notices: notices(), value: (await cell("C2"))?.value ?? null };
+			cellMenu("B2");
+			await choose("Clear");
+			await sleep(1500);
+			const unlocked = { notices: notices(), value: (await cell("B2"))?.value ?? null };
+			td("C3").click();
+			grid().focus();
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
+			await sleep(1200);
+			const wb = await p.workbooks.get(f);
+			const bold = { notices: notices(), bold: wb.styles[(await cell("C3"))?.style ?? 0]?.bold ?? null };
+			cellMenu("C3");
+			await choose("Add comment");
+			await sleep(500);
+			const comment = { notices: notices(), modal: !!document.querySelector(".modal .ingot-comment-input") };
+			document.querySelector<HTMLElement>(".modal-close-button")?.click();
+			const a5 = (await cell("A5"))?.value;
+			td("A5").click();
+			cellMenu("A5");
+			await choose("Insert row above");
+			await sleep(1500);
+			const inserted = { notices: notices(), moved: (await cell("A6"))?.value === a5 };
+			cellMenu("A7");
+			await choose("Delete row 7");
+			await sleep(1200);
+			const deleted = { notices: notices(), rows: (await p.workbooks.get(f)).sheets[0].rows };
+			return { locked, unlocked, bold, comment, inserted, deleted, rows: wb.sheets[0].rows, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.locked.notices).toEqual(["C2 is locked on a protected sheet. Unprotect the sheet in Excel to change it."]);
+		expect(r.locked.value).toBe(6200);
+		expect(r.unlocked).toEqual({ notices: [], value: null });
+		expect(r.bold).toEqual({ notices: ["This sheet is protected. Unprotect it in Excel to format cells."], bold: null });
+		expect(r.comment).toEqual({ notices: ["This sheet is protected. Unprotect it in Excel to change comments."], modal: false });
+		expect(r.inserted).toEqual({ notices: [], moved: true });
+		expect(r.deleted.notices).toEqual(["This sheet is protected. Unprotect it in Excel to delete rows."]);
+		expect(r.deleted.rows).toBe(r.rows + 1);
 		expect(r.errors).toEqual([]);
 	});
 

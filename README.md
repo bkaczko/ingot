@@ -22,6 +22,7 @@ See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook'
 - **Work like a spreadsheet:** select ranges with the mouse or Shift+arrows, copy and paste (with Excel, Google Sheets and Numbers too), fill down and right, insert and delete rows and columns, freeze panes, undo and redo.
 - **Format cells:** bold, italic, underline, font and font size, text and fill colours, borders (diagonal too), alignment, wrapped text and number formats, from the format button or the cell menu. Drag a column letter's or row number's edge to resize it.
 - **Comments:** add, edit and delete a cell's comment from the cell menu. Commented cells get a red corner, and the selected cell's comment shows above the grid. Threaded comments from Excel show with their replies.
+- **Protected sheets:** locked cells, and anything else a sheet's protection doesn't allow, can't be changed, as in Excel.
 - **Find and replace** across every sheet.
 - **CSV files:** `.csv` and `.tsv` files open as a sheet. Saving keeps the file's delimiter, line endings and encoding, and the text of every value you didn't change stays as it was. To format one, convert it to `.xlsx` from the file's menu: Ingot saves a copy and leaves the CSV file alone.
 - **Long sheets** with tens of thousands of rows scroll smoothly.
@@ -64,12 +65,12 @@ Ingot works on desktop and mobile.
 
 ## Limitations
 
-- Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc). A formula using a function IronCalc doesn't support keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
+- Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc), which knows all but about 30 of Excel's functions. Most of those need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions); the others are `AGGREGATE`, `GETPIVOTDATA`, `GROUPBY`, `PIVOTBY`, the `FORECAST.ETS` functions, `FILTERXML`, `FORMATNUMBER` and a few Japanese and Thai text functions. A formula using one keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
 - Ingot doesn't draw or change charts, and threaded comments (Excel 365) can only be read: reply to them in Excel. Both are kept as they are.
 - `.xlsm` files open and save with their macros kept, but Ingot never runs macros.
 - `.xls` and `.ods` files aren't opened.
 - A `.csv` file holds only values, so it can't keep formatting or column widths. Formulas typed into it are saved as text that starts with `=`, which Excel and Ingot calculate when they open the file.
-- Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a table's columns, or on a sheet with a pivot table. Do those in Excel.
+- Inserting or deleting rows or columns is refused where it would split an array formula or a data table (Excel refuses those too), add or remove a table's columns, or cut through a pivot table. Do those in Excel.
 
 ## Privacy
 

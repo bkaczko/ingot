@@ -103,6 +103,10 @@ test("cells an array formula fills belong to it, not to the inputs", () => {
 	const g = buildGraph(wb);
 	assert.deepEqual(g.nodes.filter((n) => n.kind === "input").map((n) => n.range), ["A1:A2"]);
 	assert.deepEqual(edges(wb), ["S!A1:A2 -> S!B1", "S!B1 -> S!C1"]);
+	// Excel stores B1# as _xlfn.ANCHORARRAY(B1).
+	const stored = book({ S: { A1: 1, A2: 2, B1: "=A1:A2*2", B2: 4, C1: "=SUM(_xlfn.ANCHORARRAY(B1))+SUM(_xlfn.ANCHORARRAY(S!$B$1))" } });
+	stored.sheets[0]!.cells.get("B1")!.spill = "B1:B2";
+	assert.deepEqual(edges(stored), ["S!A1:A2 -> S!B1", "S!B1 -> S!C1"]);
 });
 
 test("INDIRECT of fixed text is traced; INDIRECT of a cell isn't", () => {

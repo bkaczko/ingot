@@ -54,6 +54,8 @@ The LibreOffice checks need LibreOffice in `/Applications`.
 | `src/structure.ts` | Inserts and deletes rows and columns, freezes panes |
 | `src/refs.ts` | Moves the references inside formulas |
 | `src/calc.ts`, `src/calc-worker.ts` | Recalculates with IronCalc in a worker |
+| `src/file-formula.ts` | Converts formulas between Excel's stored form (`_xlfn.`, `_xlpm.`) and the typed form |
+| `src/protection.ts` | What a protected sheet lets people change |
 | `src/editing.ts` | Edits, undo and redo |
 | `src/view.ts` | The spreadsheet view |
 | `src/find.ts`, `src/clipboard.ts` | Find and replace; copy and paste formats |

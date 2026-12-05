@@ -22,6 +22,10 @@
 - Fonts: shown as in the file, and set from the format menu.
 - Diagonal borders: shown, and set from the format menu.
 - Comments: shown with a red corner and above the grid, and added, edited and deleted from the cell menu. Threaded comments show with their replies.
+- Protected sheets: locked cells, and anything else the sheet's protection doesn't allow, can't be changed, as in Excel.
+- Rows and columns can be inserted and deleted on a sheet with a pivot table, as long as the change doesn't cut through it; the pivot table moves along.
+- Formulas typed in Ingot are saved the way Excel stores them, so newer functions (NORM.DIST, LET, LAMBDA and others), `@` and spilled ranges (`A1#`) no longer show #NAME? in Excel. Formulas using `@` and `A1#` from Excel files now calculate.
+- Inserting rows or columns no longer refuses a sheet whose last rows or columns are only formatted; those empty cells drop off the end, as in Excel.
 
 ## 0.1.0
 
