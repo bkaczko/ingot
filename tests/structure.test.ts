@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { moveFormula, shiftFormula, shiftRefBody, shiftSqref } from "../src/refs";
@@ -167,4 +168,52 @@ test("refuses to add or remove a column inside a pivot table's source, but moves
 	assert.match(await xml(rows, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="A1:C8"/);
 	const moved = await shiftStructure(data, { sheet: "Data", axis: "col", at: 1, count: 1 }, parseXml, serialize);
 	assert.match(await xml(moved, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="B1:D6"/);
+});
+
+test("a column inserted inside a table becomes a new table column; deleting one is refused while a formula uses it", async () => {
+	const book = readFileSync("tests/fixtures/references.xlsx");
+	const xml = async (d: Uint8Array, part: string) => (await JSZip.loadAsync(d)).file(part)!.async("string");
+	const run = (data: Uint8Array | Buffer, axis: "row" | "col", at: number, count: number) => shiftStructure(data, { sheet: "Sales", axis, at, count }, parseXml, serialize);
+
+	// Insert two columns between Qty (B) and Price (C): the table grows to F, with Column1 and Column2 headed in C1 and D1.
+	const grown = await run(book, "col", 3, 2);
+	const table = await xml(grown, "xl/tables/table1.xml");
+	assert.match(table, /ref="A1:F4"/);
+	assert.match(table, /<autoFilter ref="A1:F4"/);
+	assert.deepEqual([...table.matchAll(/<tableColumn id="(\d+)" name="([^"]+)"/g)].map((m) => `${m[1]}:${m[2]}`), ["1:Item", "2:Qty", "5:Column1", "6:Column2", "3:Price", "4:Total"]);
+	assert.match(table, /<tableColumns count="6">/);
+	const wb = await readWorkbook(grown, parseXml);
+	const sales = wb.sheets.find((x) => x.name === "Sales")!;
+	assert.deepEqual(["A1", "B1", "C1", "D1", "E1", "F1"].map((r) => sales.cells.get(r)?.value), ["Item", "Qty", "Column1", "Column2", "Price", "Total"]);
+	// A name already taken is skipped.
+	const again = await xml(await run(grown, "col", 4, 1), "xl/tables/table1.xml");
+	assert.deepEqual([...again.matchAll(/name="(Column\d+)"/g)].map((m) => m[1]), ["Column1", "Column3", "Column2"]);
+
+	// Columns at the table's edges only move it, and an unused column can be deleted again.
+	assert.match(await xml(await run(book, "col", 1, 1), "xl/tables/table1.xml"), /ref="B1:E4"/);
+	assert.match(await xml(await run(book, "col", 5, 1), "xl/tables/table1.xml"), /ref="A1:D4"/);
+	const shrunk = await xml(await run(grown, "col", 3, -2), "xl/tables/table1.xml");
+	assert.match(shrunk, /ref="A1:D4"/);
+	assert.deepEqual([...shrunk.matchAll(/name="([^"]+)"/g)].map((m) => m[1]).slice(-4), ["Item", "Qty", "Price", "Total"]);
+
+	// Qty and Price are read by name in D2:D4, Total by G1.
+	for (const at of [2, 3, 4]) await assert.rejects(run(book, "col", at, -1), (e: Error) => e instanceof StructureError && /formula uses its column/.test(e.message), `column ${at}`);
+	await assert.rejects(run(book, "col", 1, -4), (e: Error) => e instanceof StructureError && /every column of table Sales/.test(e.message));
+});
+
+test("a deleted table column takes its filter along, and later filters renumber", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/references.xlsx"));
+	const t = await zip.file("xl/tables/table1.xml")!.async("string");
+	zip.file("xl/tables/table1.xml", t.replace('<autoFilter ref="A1:D4" />', '<autoFilter ref="A1:D4"><filterColumn colId="0"><filters><filter val="Pens"/></filters></filterColumn><filterColumn colId="3"><filters><filter val="15"/></filters></filterColumn></autoFilter>'));
+	// Without the formulas that read the columns by name, any of them can go.
+	const s = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	zip.file("xl/worksheets/sheet1.xml", s.replace(/<f>[^<]*<\/f>/g, ""));
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const out = await shiftStructure(data, { sheet: "Sales", axis: "col", at: 1, count: -1 }, parseXml, serialize);
+	const table = await (await JSZip.loadAsync(out)).file("xl/tables/table1.xml")!.async("string");
+	assert.deepEqual([...table.matchAll(/colId="(\d+)"/g)].map((m) => m[1]), ["2"]);
+	assert.match(table, /ref="A1:C4"/);
+	const ins = await shiftStructure(data, { sheet: "Sales", axis: "col", at: 2, count: 1 }, parseXml, serialize);
+	const t2 = await (await JSZip.loadAsync(ins)).file("xl/tables/table1.xml")!.async("string");
+	assert.deepEqual([...t2.matchAll(/colId="(\d+)"/g)].map((m) => m[1]), ["0", "4"]);
 });

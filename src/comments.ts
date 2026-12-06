@@ -1,6 +1,6 @@
 // Adds, changes and deletes a cell's note (Excel's "New Note"). A note is stored twice: its text in the sheet's
-// comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) are
-// left to Excel. Every other part of the file is copied as it was.
+// comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
+// replies (replyToThread); editing or deleting them is left to Excel. Every other part of the file is copied as it was.
 import { parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -42,7 +42,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
 		const xml = await pkg.read(target(r));
 		if (xml && Array.from(parseXml(xml).getElementsByTagNameNS("*", "threadedComment")).some((c) => c.getAttribute("ref")?.toUpperCase() === ref)) {
-			throw new Error("This cell has a threaded comment. Reply to it or delete it in Excel.");
+			throw new Error("This cell has a threaded comment. Reply to it here, or edit or delete it in Excel.");
 		}
 	}
 
@@ -208,3 +208,111 @@ function children(el: Element, name: string): Element[] {
 }
 
 const child = (el: Element, name: string): Element | undefined => children(el, name)[0];
+
+const NS_THREADED = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+const REL_PERSON = "http://schemas.microsoft.com/office/2017/10/relationships/person";
+const CT_PERSON = "application/vnd.ms-excel.person+xml";
+const LEGACY_INTRO = "[Threaded comment]\n\nYour version of Excel allows you to read this threaded comment; however, any edits to it will get removed if the file is opened in a newer version of Excel. Learn more: https://go.microsoft.com/fwlink/?linkid=870924\n\n";
+
+/** Adds a reply by `author` to the threaded comment (Excel 365) on a cell. Excel keeps three things in step: the reply in
+ *  the sheet's threaded comments, its author in the workbook's list of people (Ingot's, with no Microsoft account, are
+ *  providerId "None"), and the note copy older Excel versions show, rewritten with the reply. */
+export async function replyToThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, text: string, author: string, parseXml: ParseXml, serialize: SerializeXml, now = new Date()): Promise<Uint8Array> {
+	ref = ref.toUpperCase();
+	if (!text.trim()) throw new Error("A reply needs some text.");
+	if (!author.trim()) throw new Error("A reply needs your name.");
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
+	const relsXml = await pkg.read(relsPath(sheetPart));
+	const relList = relsXml ? Array.from(parseXml(relsXml).getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External") : [];
+	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+
+	// The thread: its first comment has no parent, and its replies name that comment.
+	let threadPath: string | null = null, doc: Document | null = null, top: Element | undefined;
+	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
+		const xml = await pkg.read(target(r));
+		if (!xml) continue;
+		const d = parseXml(xml);
+		top = Array.from(d.getElementsByTagNameNS("*", "threadedComment")).find((c) => !c.getAttribute("parentId") && c.getAttribute("ref")?.toUpperCase() === ref);
+		if (top) {
+			threadPath = target(r);
+			doc = d;
+			break;
+		}
+	}
+	if (!top || !doc || !threadPath) throw new Error(`${ref} has no threaded comment to reply to.`);
+	const done = top.getAttribute("done");
+	if (done === "1" || done === "true") throw new Error("This thread is resolved. Reopen it in Excel to reply.");
+	const topId = top.getAttribute("id") ?? "";
+	const thread = Array.from(doc.getElementsByTagNameNS("*", "threadedComment")).filter((c) => c === top || c.getAttribute("parentId") === topId);
+
+	const personId = await person(pkg, parseXml, serialize, author.trim());
+	const reply = doc.createElementNS(top.namespaceURI ?? NS_THREADED, "threadedComment");
+	reply.setAttribute("ref", top.getAttribute("ref") ?? ref);
+	// Excel writes the time in UTC to hundredths of a second, without a zone.
+	reply.setAttribute("dT", now.toISOString().replace(/(\.\d\d)\dZ$/, "$1"));
+	reply.setAttribute("personId", personId);
+	reply.setAttribute("id", guid());
+	reply.setAttribute("parentId", topId);
+	const body = doc.createElementNS(top.namespaceURI ?? NS_THREADED, "text");
+	body.textContent = escapeText(text);
+	reply.appendChild(body);
+	const last = thread[thread.length - 1]!;
+	last.parentNode!.insertBefore(reply, last.nextSibling);
+	pkg.zip.file(pkg.find(threadPath) ?? threadPath, serialize(doc));
+
+	// The note copy, if there is one: its text lists the thread.
+	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
+	const commentsXml = commentsRel ? await pkg.read(target(commentsRel)) : null;
+	if (commentsRel && commentsXml) {
+		const cdoc = parseXml(commentsXml);
+		const note = Array.from(cdoc.getElementsByTagNameNS("*", "comment")).find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
+		if (note) {
+			const texts = [...thread, reply].map((c) => children(c, "text")[0]?.textContent ?? "");
+			const legacy = LEGACY_INTRO + texts.map((t, i) => `${i ? "Reply:" : "Comment:"}\n    ${t}`).join("\n");
+			for (const c of children(note, "text")) note.removeChild(c);
+			const tb = cdoc.createElementNS(NS_MAIN, "text");
+			const t = cdoc.createElementNS(NS_MAIN, "t");
+			t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+			t.textContent = legacy;
+			tb.appendChild(t);
+			note.insertBefore(tb, note.firstChild);
+			pkg.zip.file(pkg.find(target(commentsRel)) ?? target(commentsRel), serialize(cdoc));
+		}
+	}
+	return save(pkg.zip);
+}
+
+/** The id of the person called `name` in the workbook's list of people, added (with that list, if it's missing) when
+ *  there's none without an account by that name. */
+async function person(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml, name: string): Promise<string> {
+	const wbRelsName = relsPath(pkg.wbPath);
+	const wbRels = parseXml((await pkg.read(wbRelsName)) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
+	const rel = Array.from(wbRels.getElementsByTagNameNS("*", "Relationship")).find((r) => r.getAttribute("Type") === REL_PERSON);
+	const path = rel ? resolveTarget(pkg.wbPath, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/")) : "xl/persons/person.xml";
+	const doc = parseXml((rel ? await pkg.read(path) : null) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><personList xmlns="${NS_THREADED}" xmlns:x="${NS_MAIN}"/>`);
+	const found = Array.from(doc.getElementsByTagNameNS("*", "person")).find((p) => p.getAttribute("displayName") === name && (p.getAttribute("providerId") ?? "None") === "None");
+	if (found?.getAttribute("id")) return found.getAttribute("id")!;
+	const p = doc.createElementNS(doc.documentElement.namespaceURI ?? NS_THREADED, "person");
+	const id = guid();
+	p.setAttribute("displayName", name);
+	p.setAttribute("id", id);
+	p.setAttribute("userId", name);
+	p.setAttribute("providerId", "None");
+	// People come before any extension list.
+	const ext = child(doc.documentElement, "extLst");
+	doc.documentElement.insertBefore(p, ext ?? null);
+	pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
+	if (!rel) {
+		addRel(wbRels, REL_PERSON, relativeTarget(pkg.wbPath, path));
+		pkg.zip.file(pkg.find(wbRelsName) ?? wbRelsName, serialize(wbRels));
+		await addContentType(pkg, parseXml, serialize, path, CT_PERSON);
+	}
+	return id;
+}
+
+/** A new id as Excel writes them: upper case, in braces. */
+function guid(): string {
+	return `{${crypto.randomUUID().toUpperCase()}}`;
+}

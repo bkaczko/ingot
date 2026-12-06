@@ -1,7 +1,8 @@
 // Inserts and deletes whole rows and columns in an .xlsx file, as Excel does: cells below or to the right move, and every
 // reference to them follows (formulas on every sheet, defined names, merged cells, links, conditional formats, data
 // validations, filters, tables, comments, pictures and chart ranges). Changes Excel itself refuses, or that Ingot can't
-// make safely (cutting through an array formula, a table's columns or a pivot table), are refused with a reason.
+// make safely (cutting through an array formula or a pivot table, deleting a table column something reads by name), are
+// refused with a reason.
 import JSZip from "jszip";
 import { indexToCol, parseA1, relsPath, resolveTarget, shiftFormula as moveRelative } from "./xlsx";
 import { MAX_COL, MAX_ROW, Shift, mapRefs, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
@@ -120,10 +121,28 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		if (el.textContent) el.textContent = shiftFormula(el.textContent, "\u0000", shift);
 	}
 
-	// Tables on the sheet.
-	for (const r of sheetRels.filter((x) => x.type.endsWith(REL.table))) {
+	// Tables on the sheet. A column inserted or deleted inside one adds or removes one of its columns, so first gather
+	// what could read a column by name: formulas anywhere, and pivot tables and slicers that read a table.
+	const tableRels = sheetRels.filter((x) => x.type.endsWith(REL.table));
+	let uses: TableUses | null = null;
+	if (!row && tableRels.length) {
+		const text: string[] = [];
+		const pivotSources = new Set<string>();
+		const slicerTables = new Set<string>();
+		for (const [path, name] of names) {
+			if (!/\.(xml|vml|rels)$/.test(path) || /sharedstrings[^/]*\.xml$/.test(path)) continue;
+			const xml = await read(name);
+			if (!xml) continue;
+			text.push(decodeXml(xml));
+			for (const m of xml.matchAll(/<(?:\w+:)?worksheetSource\b[^>]*\bname="([^"]*)"/g)) pivotSources.add(decodeXml(m[1]!).toLowerCase());
+			for (const m of xml.matchAll(/<(?:\w+:)?tableSlicerCache\b[^>]*\btableId="(\d+)"/g)) slicerTables.add(m[1]!);
+		}
+		uses = { text: text.join("\n"), pivotSources, slicerTables };
+	}
+	const sheetDoc = await load(target.path);
+	for (const r of tableRels) {
 		const doc = await load(r.target);
-		if (doc) shiftTable(doc, shift, what);
+		if (doc) shiftTable(doc, shift, uses, sheetDoc);
 	}
 
 	// Comments: notes (legacy) and threaded comments, and the boxes that show the notes.
@@ -407,7 +426,6 @@ function expandShared(sheetData: Element, onlyReferring: string | null, own: str
 	}
 }
 
-/** A table on the shifted sheet: rows within it grow or shrink it; columns may only move it, not cut through it. */
 /** Moves a pivot table's place on its sheet, or refuses when the inserted or deleted rows or columns cross it. Its
  *  filter fields sit above it: rowPageCount rows of them and a blank row, each filter taking a label and a value cell. */
 function shiftPivot(doc: Document, s: Shift, what: string): void {
@@ -427,7 +445,18 @@ function shiftPivot(doc: Document, s: Shift, what: string): void {
 	if (moved !== "#REF!") loc.setAttribute("ref", moved);
 }
 
-function shiftTable(doc: Document, s: Shift, what: string): void {
+/** What in the workbook could read a table's columns by name: every part's text (formulas, with XML entities decoded),
+ *  the tables pivot tables read by name, and the ids of tables with slicers. */
+interface TableUses {
+	text: string;
+	pivotSources: Set<string>;
+	slicerTables: Set<string>;
+}
+
+/** A table on the shifted sheet. Rows within it grow or shrink it. Columns inserted inside it become new table columns
+ *  ("Column1", ...) with their header written, as in Excel; columns deleted from it take their table columns with them,
+ *  unless a formula, pivot table or slicer still reads one by name, which is left to Excel. */
+function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: Document | null): void {
 	const table = doc.documentElement;
 	const ref = table.getAttribute("ref");
 	const p = ref ? parseRefBody(ref) : null;
@@ -437,21 +466,121 @@ function shiftTable(doc: Document, s: Shift, what: string): void {
 	const end = s.at - s.count - 1;
 	if (s.axis === "col") {
 		const touches = s.count > 0 ? lo < s.at && hi >= s.at : !(end < lo || s.at > hi);
-		if (touches) throw new StructureError(`That would change the columns of table ${name}. Change its columns in Excel.`);
+		if (touches) changeTableColumns(doc, s, name, p, uses, sheetDoc);
 	} else if (s.count < 0) {
 		const headers = Number(table.getAttribute("headerRowCount") ?? 1);
 		if (headers > 0 && p.r1 >= s.at && p.r1 <= end) throw new StructureError(`That would delete the header row of table ${name}.`);
 		const left = shiftSpan(lo, hi, s.at, s.count);
 		if (!left || left[1] - left[0] + 1 <= headers) throw new StructureError(`That would delete every row of table ${name}.`);
 	}
-	const moved = shiftRefBody(ref, s.axis, s.at, s.count);
-	table.setAttribute("ref", moved);
+	table.setAttribute("ref", shiftRefBody(ref, s.axis, s.at, s.count));
 	for (const af of Array.from(doc.getElementsByTagNameNS("*", "autoFilter"))) {
 		const r = af.getAttribute("ref");
 		if (r) af.setAttribute("ref", shiftRefBody(r, s.axis, s.at, s.count));
 	}
-	void what;
+	// A sort remembered with the table: its range moves, and a sort on a deleted column is dropped.
+	for (const ss of Array.from(doc.getElementsByTagNameNS("*", "sortState"))) {
+		for (const sc of Array.from(ss.getElementsByTagNameNS("*", "sortCondition"))) {
+			const m = shiftRefBody(sc.getAttribute("ref") ?? "", s.axis, s.at, s.count);
+			if (m === "#REF!") ss.removeChild(sc);
+			else if (sc.getAttribute("ref")) sc.setAttribute("ref", m);
+		}
+		const m = ss.getAttribute("ref") ? shiftRefBody(ss.getAttribute("ref")!, s.axis, s.at, s.count) : "#REF!";
+		if (m === "#REF!" || !ss.getElementsByTagNameNS("*", "sortCondition").length) ss.parentNode?.removeChild(ss);
+		else ss.setAttribute("ref", m);
+	}
 }
+
+/** Adds or removes table columns for sheet columns inserted or deleted inside the table whose range is `p`. */
+function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: number; c1?: number; c2?: number }, uses: TableUses | null, sheetDoc: Document | null): void {
+	const table = doc.documentElement;
+	const refuse = (why: string) => new StructureError(`${why} Change the columns of table ${name} in Excel.`);
+	const type = table.getAttribute("tableType");
+	if (type && type !== "worksheet") throw refuse("This table is linked to a query or an XML map.");
+	const list = table.getElementsByTagNameNS("*", "tableColumns")[0];
+	const cols = list ? children(list, "tableColumn") : [];
+	if (!list || cols.length !== p.c2! - p.c1! + 1) throw refuse("This table's column list doesn't match its range.");
+	if (uses?.slicerTables.has(table.getAttribute("id") ?? "")) throw refuse("A slicer reads this table.");
+	if (uses && [table.getAttribute("name"), table.getAttribute("displayName")].some((n) => n && uses.pivotSources.has(n.toLowerCase()))) throw refuse("A pivot table reads this table.");
+	// Filters on the table's columns, numbered from 0 at its first column.
+	const filters = Array.from(doc.getElementsByTagNameNS("*", "filterColumn")).filter((f) => (f.parentNode as Element | null)?.localName === "autoFilter");
+	if (s.count < 0) {
+		const from = Math.max(s.at, p.c1!) - p.c1!, to = Math.min(s.at - s.count - 1, p.c2!) - p.c1!;
+		if (from === 0 && to === cols.length - 1) throw new StructureError(`That would delete every column of table ${name}.`);
+		for (const col of cols.slice(from, to + 1)) {
+			const colName = col.getAttribute("name") ?? "";
+			if (uses && namedInFormula(uses.text, colName)) throw refuse(`A formula uses its column "${colName}".`);
+			list.removeChild(col);
+		}
+		for (const f of filters) {
+			const id = Number(f.getAttribute("colId"));
+			if (id >= from && id <= to) f.parentNode?.removeChild(f);
+			else if (id > to) f.setAttribute("colId", String(id - (to - from + 1)));
+		}
+	} else {
+		const at = s.at - p.c1!;
+		const taken = new Set(cols.map((c) => (c.getAttribute("name") ?? "").toLowerCase()));
+		let id = Math.max(0, ...cols.map((c) => Number(c.getAttribute("id")) || 0));
+		let n = 1;
+		const headerRow = Number(table.getAttribute("headerRowCount") ?? 1) > 0 ? p.r1! : null;
+		for (let k = 0; k < s.count; k++) {
+			while (taken.has(`column${n}`)) n++;
+			const colName = `Column${n}`;
+			taken.add(colName.toLowerCase());
+			const col = doc.createElementNS(table.namespaceURI, "tableColumn");
+			col.setAttribute("id", String(++id));
+			col.setAttribute("name", colName);
+			list.insertBefore(col, cols[at] ?? null);
+			if (headerRow !== null && sheetDoc) setHeaderCell(sheetDoc, headerRow, s.at + k, colName, s.at - 1);
+		}
+		for (const f of filters) {
+			const fid = Number(f.getAttribute("colId"));
+			if (fid >= at) f.setAttribute("colId", String(fid + s.count));
+		}
+	}
+	list.setAttribute("count", String(children(list, "tableColumn").length));
+}
+
+/** Whether a formula might read a table column called `name`: "[name]" or "[@name]" as Excel writes a structured
+ *  reference, with ' escaping [ ] # and '. Any table's and any text's mention counts, so this errs towards refusing. */
+function namedInFormula(text: string, name: string): boolean {
+	const escaped = name.replace(/['[\]#]/g, "'$&").toLowerCase();
+	const lower = text.toLowerCase();
+	return lower.includes(`[${escaped}]`) || lower.includes(`[@${escaped}]`);
+}
+
+/** Writes a new table column's name into its header cell, styled like the header to its left. */
+function setHeaderCell(sheetDoc: Document, rowNum: number, col: number, text: string, leftCol: number): void {
+	const sheetData = first(sheetDoc.documentElement, "sheetData");
+	if (!sheetData) return;
+	const ns = sheetDoc.documentElement.namespaceURI;
+	const rows = children(sheetData, "row");
+	let rowEl = rows.find((r) => Number(r.getAttribute("r")) === rowNum);
+	if (!rowEl) {
+		rowEl = sheetDoc.createElementNS(ns, "row");
+		rowEl.setAttribute("r", String(rowNum));
+		sheetData.insertBefore(rowEl, rows.find((r) => Number(r.getAttribute("r")) > rowNum) ?? null);
+	}
+	const cells = children(rowEl, "c");
+	const colOf = (c: Element) => parseA1(c.getAttribute("r") ?? "")?.col ?? 0;
+	const old = cells.find((c) => colOf(c) === col);
+	if (old) rowEl.removeChild(old);
+	const c = sheetDoc.createElementNS(ns, "c");
+	c.setAttribute("r", `${indexToCol(col)}${rowNum}`);
+	const style = (old ?? cells.find((x) => colOf(x) === leftCol))?.getAttribute("s");
+	if (style) c.setAttribute("s", style);
+	c.setAttribute("t", "inlineStr");
+	const is = sheetDoc.createElementNS(ns, "is");
+	const t = sheetDoc.createElementNS(ns, "t");
+	t.textContent = text;
+	is.appendChild(t);
+	c.appendChild(is);
+	rowEl.insertBefore(c, cells.find((x) => x !== old && colOf(x) > col) ?? null);
+	// The row's spans (a hint of its first and last columns) may no longer cover the new cell; they're optional.
+	rowEl.removeAttribute("spans");
+}
+
+const decodeXml = (s: string) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_m, e: string) => ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e]!);
 
 /** Notes' boxes in the legacy drawing: each records its cell (x:Row, x:Column, 0-based) and its corners (x:Anchor). */
 function shiftVml(xml: string, s: Shift): string {

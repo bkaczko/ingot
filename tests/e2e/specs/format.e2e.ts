@@ -263,6 +263,53 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.errors).toEqual([]);
 	});
 
+	it("replies to a threaded comment, signed with the name given", async function () {
+		// Budget with a threaded comment on B2, as Excel 365 saves one: the thread, its author and the note copy.
+		const zip = await JSZip.loadAsync(readFileSync("tests/e2e/vault/Finance/Budget.xlsx"));
+		const NS = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+		const top = "{FB8EA27E-C1B6-4481-B034-193455CC7425}", pid = "{4A73A60B-EAFA-41CF-BAF3-B061059D7A5C}";
+		zip.file("xl/threadedComments/threadedComment1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ThreadedComments xmlns="${NS}"><threadedComment ref="B2" dT="2026-03-24T09:25:49.80" personId="${pid}" id="${top}"><text>Is rent right?</text></threadedComment></ThreadedComments>`);
+		zip.file("xl/persons/person.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><personList xmlns="${NS}"><person displayName="Sam" id="${pid}" userId="5008b16217855fa4" providerId="Windows Live"/></personList>`);
+		zip.file("xl/comments1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>tc=${top}</author></authors><commentList><comment ref="B2" authorId="0"><text><t>[Threaded comment]</t></text></comment></commentList></comments>`);
+		zip.file("xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/></Relationships>`);
+		const rels = await zip.file("xl/_rels/workbook.xml.rels")!.async("string");
+		zip.file("xl/_rels/workbook.xml.rels", rels.replace("</Relationships>", '<Relationship Id="rId99" Type="http://schemas.microsoft.com/office/2017/10/relationships/person" Target="persons/person.xml"/></Relationships>'));
+		const book = Buffer.from(await zip.generateAsync({ type: "uint8array" })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const f = app.vault.getAbstractFileByPath("Finance/Thread.xlsx") ?? await app.vault.createBinary("Finance/Thread.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Thread.xlsx#Budget!A1", "", false);
+			await sleep(800);
+			document.querySelectorAll(".notice").forEach((x) => x.remove());
+			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
+			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
+			const items = () => [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim());
+			if ((app.workspace as any).activeLeaf.view.highlight !== "B2") td("B2").click();
+			td("B2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+			await sleep(300);
+			const menu = items();
+			[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Reply to comment")!.click();
+			await sleep(400);
+			const shown = document.querySelector<HTMLElement>(".modal .ingot-thread")?.innerText ?? "";
+			const name = document.querySelector<HTMLInputElement>(".modal input.ingot-reply-author")!;
+			name.value = "Brogan";
+			name.dispatchEvent(new Event("input", { bubbles: true }));
+			document.querySelector<HTMLTextAreaElement>(".modal textarea.ingot-comment-input")!.value = "Checked with the lease.";
+			document.querySelector<HTMLElement>(".modal button.mod-cta")!.click();
+			await sleep(1500);
+			const thread = (await p.workbooks.get(f)).sheets[0].comments?.get("B2")?.thread;
+			return { menu, shown, thread, notices: [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim()), author: await p.replyAuthor(), errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.menu).toContain("Reply to comment");
+		expect(r.menu).not.toContain("Edit comment");
+		expect(r.shown).toContain("Is rent right?");
+		expect(r.thread).toEqual([{ author: "Sam", text: "Is rent right?" }, { author: "Brogan", text: "Checked with the lease." }]);
+		expect(r.notices).toEqual([]);
+		expect(r.author).toBe("Brogan");
+		expect(r.errors).toEqual([]);
+	});
+
 	it("resizes a column by dragging its edge, and saves the width", async function () {
 		if (!device().startsWith("desktop")) this.skip();
 		await browser.executeObsidian(async ({ app }) => {

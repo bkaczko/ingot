@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { setComment } from "../src/comments";
+import { replyToThread, setComment } from "../src/comments";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -83,4 +83,46 @@ test("reads a threaded comment with its replies, and leaves it to Excel to chang
 	await assert.rejects(setComment(data, "Budget", "B2", "x", parseXml, serialize), /threaded comment/);
 	const other = await setComment(data, "Budget", "C2", "a note", parseXml, serialize);
 	assert.equal((await comments(other))?.get("C2")?.text, "a note", "other cells can still have notes");
+});
+
+/** The budget fixture with a threaded comment on B2 (and its note copy), as Excel 365 saves one, written by `person`. */
+async function threaded(person: string, done = ""): Promise<Uint8Array> {
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const top = "{FB8EA27E-C1B6-4481-B034-193455CC7425}", pid = "{4A73A60B-EAFA-41CF-BAF3-B061059D7A5C}";
+	const NS = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+	zip.file("xl/threadedComments/threadedComment1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ThreadedComments xmlns="${NS}"><threadedComment ref="B2" dT="2026-03-24T09:25:49.80" personId="${pid}" id="${top}"${done}><text>Is this right?</text></threadedComment></ThreadedComments>`);
+	if (person) zip.file("xl/persons/person.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><personList xmlns="${NS}"><person displayName="${person}" id="${pid}" userId="5008b16217855fa4" providerId="Windows Live"/></personList>`);
+	zip.file("xl/comments1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>tc=${top}</author></authors><commentList><comment ref="B2" authorId="0" shapeId="0"><text><t>[Threaded comment]</t></text></comment></commentList></comments>`);
+	const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	zip.file("xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/><Relationship Id="rId2" Type="${R}/comments" Target="../comments1.xml"/></Relationships>`);
+	if (person) {
+		const rels = await zip.file("xl/_rels/workbook.xml.rels")!.async("string");
+		zip.file("xl/_rels/workbook.xml.rels", rels.replace("</Relationships>", '<Relationship Id="rId99" Type="http://schemas.microsoft.com/office/2017/10/relationships/person" Target="persons/person.xml"/></Relationships>'));
+	}
+	return zip.generateAsync({ type: "uint8array" });
+}
+
+test("replies to a threaded comment: the reply, a person without an account, and the note copy for older Excel", async () => {
+	const when = new Date("2026-12-05T16:09:32.853Z");
+	const data = await replyToThread(await threaded("Mike"), "Budget", "b2", "Yes, checked.", "Brogan", parseXml, serialize, when);
+	assert.deepEqual((await comments(data))?.get("B2")?.thread, [{ author: "Mike", text: "Is this right?" }, { author: "Brogan", text: "Yes, checked." }]);
+	const p = await parts(data);
+	assert.match(p.get("xl/threadedComments/threadedComment1.xml")!, /<threadedComment ref="B2" dT="2026-12-05T16:09:32.85" personId="(\{[0-9A-F-]{36}\})" id="\{[0-9A-F-]{36}\}" parentId="\{FB8EA27E-C1B6-4481-B034-193455CC7425\}"><text>Yes, checked.<\/text><\/threadedComment><\/ThreadedComments>$/);
+	const people = p.get("xl/persons/person.xml")!;
+	assert.match(people, /<person displayName="Brogan" id="\{[0-9A-F-]{36}\}" userId="Brogan" providerId="None"\/>/);
+	assert.match(p.get("xl/comments1.xml")!, /Comment:\n {4}Is this right\?\nReply:\n {4}Yes, checked\.<\/t>/);
+	// The same name is reused, not added again.
+	const again = await replyToThread(data, "Budget", "B2", "One more.", "Brogan", parseXml, serialize);
+	assert.equal([...(await parts(again)).get("xl/persons/person.xml")!.matchAll(/<person /g)].length, 2);
+	assert.equal((await comments(again))?.get("B2")?.thread?.length, 3);
+});
+
+test("a reply creates the list of people when the workbook has none, and refuses resolved threads and cells without one", async () => {
+	const data = await replyToThread(await threaded(""), "Budget", "B2", "Hi", "Ann", parseXml, serialize);
+	const p = await parts(data);
+	assert.match(p.get("xl/persons/person.xml")!, /displayName="Ann"/);
+	assert.match(p.get("xl/_rels/workbook.xml.rels")!, /relationships\/person" Target="persons\/person.xml"/);
+	assert.match(p.get("[Content_Types].xml")!, /PartName="\/xl\/persons\/person.xml" ContentType="application\/vnd.ms-excel.person\+xml"/);
+	await assert.rejects(replyToThread(await threaded("Mike", ' done="1"'), "Budget", "B2", "Hi", "Ann", parseXml, serialize), /resolved/);
+	await assert.rejects(replyToThread(await threaded("Mike"), "Budget", "C2", "Hi", "Ann", parseXml, serialize), /no threaded comment/);
 });

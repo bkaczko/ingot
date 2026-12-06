@@ -692,3 +692,22 @@
 	width: 100%;
 	resize: vertical;
 }
+
+/* The thread so far, above a reply. */
+.ingot-thread {
+	max-height: 40vh;
+	overflow-y: auto;
+	margin-bottom: var(--size-4-2);
+}
+
+.ingot-thread-entry {
+	padding: var(--size-4-1) 0;
+	border-bottom: var(--border-width) solid var(--background-modifier-border);
+	white-space: pre-wrap;
+}
+
+.ingot-thread-author {
+	font-weight: var(--font-semibold);
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}

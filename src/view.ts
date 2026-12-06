@@ -10,8 +10,8 @@ import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
 import { SHEET_EXTENSIONS, isCsv } from "./files";
-import { setComment } from "./comments";
-import { CommentModal } from "./comment-modal";
+import { replyToThread, setComment } from "./comments";
+import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 
@@ -1183,7 +1183,14 @@ export class XlsxView extends FileView {
 		if (this.canFormat()) item("Format…", "paintbrush", () => this.openFormatMenu(sheet, evt));
 		const ref = this.highlight;
 		const comment = ref ? sheet.comments?.get(ref) : undefined;
-		// A .csv file can't hold comments, and threaded comments are changed in Excel.
+		// A .csv file can't hold comments. Threaded comments (Excel 365) take replies; editing or deleting them is left to Excel.
+		if (ref && this.canFormat() && comment?.thread) {
+			const thread = comment.thread;
+			item("Reply to comment", "reply", () => {
+				if (this.refuseProtected(sheet, "objects", "change comments")) return;
+				void this.plugin.replyAuthor().then((author) => new ReplyModal(this.app, ref, thread, author, (text, name) => void this.reply(sheet, ref, text, name)).open());
+			});
+		}
 		if (ref && this.canFormat() && !comment?.thread) {
 			item(comment ? "Edit comment" : "Add comment", "message-square", () => {
 				if (!this.refuseProtected(sheet, "objects", "change comments")) new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null)).open();
@@ -1317,6 +1324,19 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => setComment(before, sheet.name, ref, text, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't change the comment: ${(e as Error).message}`);
+		}
+	}
+
+	/** Adds a reply to a cell's threaded comment, and remembers the name it was signed with. */
+	private async reply(sheet: Sheet, ref: string, text: string, author: string): Promise<void> {
+		if (!this.file) return;
+		if (this.refuseProtected(sheet, "objects", "change comments")) return;
+		this.refocus = true;
+		try {
+			await this.plugin.saveSettings({ replyAuthor: author });
+			await this.plugin.editor.replace(this.file, (before) => replyToThread(before, sheet.name, ref, text, author, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't add the reply: ${(e as Error).message}`);
 		}
 	}
 

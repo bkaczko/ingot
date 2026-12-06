@@ -58,6 +58,13 @@ export class WorkbookCache {
 	}
 }
 
+export interface IngotSettings {
+	/** Whether Ingot has offered to show spreadsheets in the graph view. */
+	askedAboutGraph?: boolean;
+	/** The name replies to threaded comments are signed with. */
+	replyAuthor?: string;
+}
+
 export default class IngotPlugin extends Plugin {
 	workbooks = new WorkbookCache(this);
 	links = new LinkIndex(this);
@@ -67,6 +74,26 @@ export default class IngotPlugin extends Plugin {
 	private liveCells = new Set<LiveCell>();
 	/** Bumped when any workbook changes, so Live Preview redraws its cell values. */
 	cellVersion = 0;
+
+	/** What Ingot remembers between sessions, read once; every change goes through saveSettings, so two changes made at
+	 *  the same time can't undo each other. */
+	private saved: Promise<IngotSettings> | null = null;
+
+	loadSettings(): Promise<IngotSettings> {
+		this.saved ??= this.loadData().then((d) => ((d ?? {}) as IngotSettings));
+		return this.saved;
+	}
+
+	async saveSettings(change: Partial<IngotSettings>): Promise<void> {
+		const settings = await this.loadSettings();
+		Object.assign(settings, change);
+		await this.saveData(settings);
+	}
+
+	/** The name given for replies to threaded comments (Obsidian has no user name). */
+	async replyAuthor(): Promise<string> {
+		return (await this.loadSettings()).replyAuthor ?? "";
+	}
 
 	/** Saves a copy of a CSV file as .xlsx, which can keep formatting, and opens it in place of the CSV file. */
 	async convertToXlsx(file: TFile): Promise<void> {

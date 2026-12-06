@@ -6,8 +6,7 @@ import type IngotPlugin from "./main";
  * time a spreadsheet is opened, offer to turn it on, once.
  */
 export async function offerGraphAttachments(plugin: IngotPlugin): Promise<void> {
-	const data = ((await plugin.loadData()) ?? {}) as { askedAboutGraph?: boolean };
-	if (data.askedAboutGraph) return;
+	if ((await plugin.loadSettings()).askedAboutGraph) return;
 	const path = normalizePath(`${plugin.app.vault.configDir}/graph.json`);
 	const adapter = plugin.app.vault.adapter;
 	let graph: Record<string, unknown> = {};
@@ -16,7 +15,7 @@ export async function offerGraphAttachments(plugin: IngotPlugin): Promise<void> 
 	} catch {
 		// no graph settings saved yet
 	}
-	await plugin.saveData({ ...data, askedAboutGraph: true });
+	await plugin.saveSettings({ askedAboutGraph: true });
 	if (graph.showAttachments === true) return;
 
 	const notice = new Notice("", 0);
