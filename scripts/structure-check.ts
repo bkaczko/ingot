@@ -76,7 +76,8 @@ async function runLibreOffice(jobs: Job[]): Promise<Map<string, { ok: boolean; e
 	return results;
 }
 
-const VOLATILE = /\b(RAND|RANDBETWEEN|NOW|TODAY|CELL|INFO|INDIRECT|OFFSET)\b/i;
+// LibreOffice also gives FORECAST.ETS a different answer each time it recalculates.
+const VOLATILE = /\b(RAND|RANDBETWEEN|NOW|TODAY|CELL|INFO|INDIRECT|OFFSET|FORECAST\.ETS(\.\w+)?)\b/i;
 
 function same(a: CellValue, b: CellValue): boolean {
 	if (a === "" ) a = null;
@@ -169,6 +170,7 @@ console.log(`LibreOffice ran ${jobs.length} jobs in ${((performance.now() - t) /
 
 let matched = 0, mismatched = 0, unopened = 0, loFailed = 0;
 const examples: string[] = [];
+const all: string[] = [];
 for (const c of cases) {
 	const a = lo.get(`${c.id}-lo`), b = lo.get(`${c.id}-ours`);
 	const label = `${relative(root, c.file)} ${c.shift.axis === "row" ? "rows" : "cols"} ${c.shift.count > 0 ? "+" : ""}${c.shift.count} at ${c.shift.at}`;
@@ -179,9 +181,11 @@ for (const c of cases) {
 	const diffs = compare(await readWorkbook(readFileSync(join(dir, `lo-${k}.xlsx`)), parseXml), await readWorkbook(readFileSync(join(dir, `ours-lo-${k}.xlsx`)), parseXml));
 	if (diffs.length) {
 		mismatched++;
+		all.push(`MISMATCH ${label} [${c.id}]: ${diffs.length} cells\n  ${diffs.slice(0, 8).join("\n  ")}`);
 		if (examples.length < 25) examples.push(`MISMATCH ${label}: ${diffs.length} cells, e.g. ${diffs.slice(0, 2).join("; ")}`);
 	} else matched++;
 }
+writeFileSync(join(tmp, "mismatches.txt"), all.join("\n") + "\n");
 for (const e of examples) console.log(e);
 for (const c of crashed.slice(0, 10)) console.log(`CRASH ${c}`);
 console.log(`\n${matched}/${cases.length} changes match LibreOffice cell for cell; ${mismatched} differ; ${unopened} not opened by LibreOffice after Ingot's change; ${loFailed} LibreOffice itself couldn't do`);

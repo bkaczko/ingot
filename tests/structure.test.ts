@@ -256,3 +256,20 @@ test("a table's column formula moves with the cells, and loses a deleted column'
 	assert.equal(await formula(1, 1), "Sales[[#This Row],[Qty]]*D2+$G$1");
 	assert.equal(await formula(2, -1), "#REF!*B2+$E$1");
 });
+
+test("a name without a sheet moves with its workbook's only sheet, and stays put when there are several", async () => {
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const one = async (sheets: string[]) => {
+		const zip = new JSZip();
+		zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`);
+		zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+		zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${NS}><sheets>${sheets.map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets><definedNames><definedName name="X">SUM(OFFSET($B$1,3,0,COUNTA($A:$A)))</definedName></definedNames></workbook>`);
+		zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${rel}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>`);
+		sheets.forEach((_, i) => zip.file(`xl/worksheets/sheet${i + 1}.xml`, `<?xml version="1.0"?><worksheet ${NS}><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row></sheetData></worksheet>`));
+		return zip.generateAsync({ type: "uint8array" });
+	};
+	const name = async (data: Uint8Array) => /<definedName name="X">([^<]*)/.exec(await xml(data, "xl/workbook.xml"))![1];
+	assert.equal(await name(await shiftStructure(await one(["S"]), { sheet: "S", axis: "col", at: 2, count: 1 }, parseXml, serialize)), "SUM(OFFSET($C$1,3,0,COUNTA($A:$A)))");
+	assert.equal(await name(await shiftStructure(await one(["S"]), { sheet: "S", axis: "col", at: 2, count: -1 }, parseXml, serialize)), "SUM(OFFSET(#REF!,3,0,COUNTA($A:$A)))");
+	assert.equal(await name(await shiftStructure(await one(["S", "T"]), { sheet: "S", axis: "col", at: 2, count: 1 }, parseXml, serialize)), "SUM(OFFSET($B$1,3,0,COUNTA($A:$A)))");
+});

@@ -123,9 +123,11 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		}
 	}
 
-	// Defined names (print areas, named ranges) always name their sheet.
+	// Defined names (print areas, named ranges). Excel always names the sheet; LibreOffice may not, and in a workbook
+	// with one sheet a reference without a sheet can only mean that one.
+	const onlySheet = wb.getElementsByTagNameNS("*", "sheet").length === 1 ? sheetName : "\u0000";
 	for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) {
-		if (el.textContent) el.textContent = shiftFormula(el.textContent, "\u0000", shift);
+		if (el.textContent) el.textContent = shiftFormula(el.textContent, onlySheet, shift);
 	}
 
 	// Tables on the sheet. A column inserted or deleted inside one adds or removes one of its columns, so first gather
