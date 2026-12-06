@@ -10,7 +10,8 @@ import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
 import { SHEET_EXTENSIONS, isCsv } from "./files";
-import { replyToThread, setComment } from "./comments";
+import { changeThread, replyToThread, setComment } from "./comments";
+import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
@@ -1183,13 +1184,20 @@ export class XlsxView extends FileView {
 		if (this.canFormat()) item("Format…", "paintbrush", () => this.openFormatMenu(sheet, evt));
 		const ref = this.highlight;
 		const comment = ref ? sheet.comments?.get(ref) : undefined;
-		// A .csv file can't hold comments. Threaded comments (Excel 365) take replies; editing or deleting them is left to Excel.
+		// A .csv file can't hold comments. A threaded comment (Excel 365) is replied to, edited and resolved as in Excel.
 		if (ref && this.canFormat() && comment?.thread) {
 			const thread = comment.thread;
-			item("Reply to comment", "reply", () => {
+			if (!comment.resolved) item("Reply to comment", "reply", () => {
 				if (this.refuseProtected(sheet, "objects", "change comments")) return;
-				void this.plugin.replyAuthor().then((author) => new ReplyModal(this.app, ref, thread, author, (text, name) => void this.reply(sheet, ref, text, name)).open());
+				void this.plugin.replyAuthor().then((author) => new ReplyModal(this.app, ref, thread, author, {
+					reply: (text, name) => void this.reply(sheet, ref, text, name),
+					edit: (id, text) => void this.changeThread(sheet, ref, { edit: id, text }),
+					remove: (id) => void this.changeThread(sheet, ref, { delete: id }),
+				}).open());
 			});
+			item(comment.resolved ? "Reopen thread" : "Resolve thread", comment.resolved ? "rotate-ccw" : "check", () => void this.changeThread(sheet, ref, { resolve: !comment.resolved }));
+			const first = thread[0]?.id;
+			if (first) item("Delete thread", "message-square-x", () => void this.changeThread(sheet, ref, { delete: first }));
 		}
 		if (ref && this.canFormat() && !comment?.thread) {
 			item(comment ? "Edit comment" : "Add comment", "message-square", () => {
@@ -1337,6 +1345,18 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => replyToThread(before, sheet.name, ref, text, author, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't add the reply: ${(e as Error).message}`);
+		}
+	}
+
+	/** Edits, deletes or resolves a cell's threaded comment. */
+	private async changeThread(sheet: Sheet, ref: string, change: ThreadChange): Promise<void> {
+		if (!this.file) return;
+		if (this.refuseProtected(sheet, "objects", "change comments")) return;
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, (before) => changeThread(before, sheet.name, ref, change, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't change the comment: ${(e as Error).message}`);
 		}
 	}
 
@@ -1695,7 +1715,8 @@ function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 /** A comment as one text: a thread's entries each on their own line with who wrote them. */
 function commentText(c: CellComment): string {
 	if (!c.thread) return c.text;
-	return c.thread.map((t) => (t.author ? `${t.author}: ${t.text}` : t.text)).join("\n");
+	const lines = c.thread.map((t) => (t.author ? `${t.author}: ${t.text}` : t.text));
+	return (c.resolved ? ["Resolved", ...lines] : lines).join("\n");
 }
 
 /** One border edge as CSS. A black line on a dark theme (or white on a light one) shows in the theme's text colour. */

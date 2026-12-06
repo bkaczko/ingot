@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Reply to threaded comments from Excel 365.
-- Columns inserted or deleted inside a table add or remove table columns, as in Excel.
+- Reply to, edit, resolve and delete threaded comments from Excel 365.
+- Columns inserted or deleted inside a table add or remove table columns, as in Excel. Formulas that read a deleted column by name show #REF!.
 - Select ranges with the mouse or Shift+arrows, with the sum, average and count of what's selected.
 - Copy, cut and paste, within Ingot (formulas move along) and with other spreadsheet apps. Pasting a range into a note makes a table.
 - Fill down and fill right.

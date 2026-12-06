@@ -263,7 +263,7 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.errors).toEqual([]);
 	});
 
-	it("replies to a threaded comment, signed with the name given", async function () {
+	it("replies to, edits, resolves and deletes a threaded comment", async function () {
 		// Budget with a threaded comment on B2, as Excel 365 saves one: the thread, its author and the note copy.
 		const zip = await JSZip.loadAsync(readFileSync("tests/e2e/vault/Finance/Budget.xlsx"));
 		const NS = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
@@ -298,13 +298,55 @@ describe("Formatting, column widths and CSV files", function () {
 			document.querySelector<HTMLTextAreaElement>(".modal textarea.ingot-comment-input")!.value = "Checked with the lease.";
 			document.querySelector<HTMLElement>(".modal button.mod-cta")!.click();
 			await sleep(1500);
-			const thread = (await p.workbooks.get(f)).sheets[0].comments?.get("B2")?.thread;
-			return { menu, shown, thread, notices: [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim()), author: await p.replyAuthor(), errors: (window as any).__ingotErrors };
+			const comment = async () => (await p.workbooks.get(f)).sheets[0].comments?.get("B2");
+			const texts = async () => (await comment())?.thread?.map((t: { author?: string; text: string }) => ({ author: t.author, text: t.text }));
+			const thread = await texts();
+			const openMenu = async () => {
+				td("B2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+				await sleep(300);
+				return items();
+			};
+			const choose = async (title: string) => {
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title)!.click();
+				await sleep(1500);
+			};
+			// Edit the reply from the thread window.
+			await openMenu();
+			[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Reply to comment")!.click();
+			await sleep(400);
+			const entries = document.querySelectorAll<HTMLElement>(".modal .ingot-thread-entry");
+			const firstHasDelete = !!entries[0]?.querySelector('[aria-label="Delete"]');
+			entries[1]!.querySelector<HTMLElement>('[aria-label="Edit"]')!.click();
+			await sleep(400);
+			// The newest window: the thread window may still be closing.
+			const modal = [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
+			modal.querySelector<HTMLTextAreaElement>("textarea.ingot-comment-input")!.value = "Checked with the lease twice.";
+			modal.querySelector<HTMLElement>("button.mod-cta")!.click();
+			await sleep(1500);
+			const edited = await texts();
+			// Resolve, which takes away Reply; then reopen and delete the thread.
+			await openMenu();
+			await choose("Resolve thread");
+			const resolved = (await comment())?.resolved;
+			const resolvedMenu = await openMenu();
+			await choose("Reopen thread");
+			const reopened = (await comment())?.resolved ?? null;
+			await openMenu();
+			await choose("Delete thread");
+			const deleted = await comment();
+			return { menu, shown, thread, firstHasDelete, edited, resolved, resolvedMenu, reopened, deleted: deleted ?? null, notices: [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim()), author: await p.replyAuthor(), errors: (window as any).__ingotErrors };
 		}, book);
 		expect(r.menu).toContain("Reply to comment");
 		expect(r.menu).not.toContain("Edit comment");
 		expect(r.shown).toContain("Is rent right?");
 		expect(r.thread).toEqual([{ author: "Sam", text: "Is rent right?" }, { author: "Brogan", text: "Checked with the lease." }]);
+		expect(r.firstHasDelete).toBe(false);
+		expect(r.edited).toEqual([{ author: "Sam", text: "Is rent right?" }, { author: "Brogan", text: "Checked with the lease twice." }]);
+		expect(r.resolved).toBe(true);
+		expect(r.resolvedMenu).toContain("Reopen thread");
+		expect(r.resolvedMenu).not.toContain("Reply to comment");
+		expect(r.reopened).toBeNull();
+		expect(r.deleted).toBeNull();
 		expect(r.notices).toEqual([]);
 		expect(r.author).toBe("Brogan");
 		expect(r.errors).toEqual([]);

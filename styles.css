@@ -706,6 +706,16 @@
 	white-space: pre-wrap;
 }
 
+.ingot-thread-head {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-1);
+}
+
+.ingot-thread-head .ingot-thread-author {
+	flex: 1;
+}
+
 .ingot-thread-author {
 	font-weight: var(--font-semibold);
 	color: var(--text-muted);

@@ -18,13 +18,13 @@ See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook'
 
 ### Spreadsheets
 
-- **Open and edit `.xlsx` and `.xlsm` files** with sheet tabs, cell formats, borders, column widths, row heights and frozen header rows. Formulas recalculate as you type.
+- **Open and edit `.xlsx` and `.xlsm` files** with sheet tabs, cell formats, borders, column widths, row heights and frozen header rows. Formulas recalculate as you type. An `.xlsm` file's macros are kept as they are; Ingot doesn't run them.
 - **Work like a spreadsheet:** select ranges with the mouse or Shift+arrows, copy and paste (with Excel, Google Sheets and Numbers too), fill down and right, insert and delete rows and columns, freeze panes, undo and redo.
 - **Format cells:** bold, italic, underline, font and font size, text and fill colours, borders (diagonal too), alignment, wrapped text and number formats, from the format button or the cell menu. Drag a column letter's or row number's edge to resize it.
-- **Comments:** add, edit and delete a cell's comment from the cell menu. Commented cells get a red corner, and the selected cell's comment shows above the grid. Threaded comments from Excel show with their replies, and you can reply to them.
+- **Comments:** add, edit and delete a cell's comment from the cell menu. Commented cells get a red corner, and the selected cell's comment shows above the grid. Threaded comments from Excel 365 show with their replies, and you can reply to, edit, resolve and delete them. Excel shows your replies under the name you give, not a Microsoft account.
 - **Protected sheets:** locked cells, and anything else a sheet's protection doesn't allow, can't be changed, as in Excel.
 - **Find and replace** across every sheet.
-- **CSV files:** `.csv` and `.tsv` files open as a sheet. Saving keeps the file's delimiter, line endings and encoding, and the text of every value you didn't change stays as it was. To format one, convert it to `.xlsx` from the file's menu: Ingot saves a copy and leaves the CSV file alone.
+- **CSV files:** `.csv` and `.tsv` files open as a sheet. Saving keeps the file's delimiter, line endings and encoding, and the text of every value you didn't change stays as it was. A CSV file holds only values, so formulas typed into one are saved as text starting with `=`, which Excel and Ingot calculate when they open it. To format one, convert it to `.xlsx` from the file's menu: Ingot saves a copy and leaves the CSV file alone.
 - **Long sheets** with tens of thousands of rows scroll smoothly.
 - **Your file stays yours:** Ingot saves only what you change. Formatting, charts, comments and everything else in the file are kept as they were.
 
@@ -66,11 +66,9 @@ Ingot works on desktop and mobile.
 ## Limitations
 
 - Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc), which knows all but about 30 of Excel's functions. Most of those need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions); the others are `AGGREGATE`, `GETPIVOTDATA`, `GROUPBY`, `PIVOTBY`, the `FORECAST.ETS` functions, `FILTERXML`, `FORMATNUMBER` and a few Japanese and Thai text functions. A formula using one keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
-- Ingot doesn't draw or change charts; they're kept as they are. Threaded comments (Excel 365) take replies, but editing, deleting or resolving them is done in Excel. Excel shows your replies under the name you give, not a Microsoft account.
-- `.xlsm` files open and save with their macros kept, but Ingot never runs macros.
+- Charts are kept as they are, but Ingot doesn't draw them.
 - `.xls` and `.ods` files aren't opened.
-- A `.csv` file holds only values, so it can't keep formatting or column widths. Formulas typed into it are saved as text that starts with `=`, which Excel and Ingot calculate when they open the file.
-- Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a pivot table (Excel refuses those too). Columns inserted inside a table become new table columns, as in Excel; deleting a table column is refused while a formula, pivot table or slicer reads it by name, and so is adding or removing a column of a pivot table's source. Do those in Excel.
+- Inserting or deleting rows or columns is refused where Excel refuses it too: where it would split an array formula, a data table or a pivot table. Ingot also leaves a few table changes to Excel: adding or removing a column a pivot table or slicer reads, and deleting the first or last column of a span a formula reads (`Sales[[Qty]:[Total]]`).
 
 ## Privacy
 

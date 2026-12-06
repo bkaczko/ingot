@@ -1,6 +1,6 @@
 // Adds, changes and deletes a cell's note (Excel's "New Note"). A note is stored twice: its text in the sheet's
 // comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
-// replies (replyToThread); editing or deleting them is left to Excel. Every other part of the file is copied as it was.
+// replies, edits, deletes and resolving (replyToThread, changeThread). Every other part of the file is copied as it was.
 import { parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -42,7 +42,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
 		const xml = await pkg.read(target(r));
 		if (xml && Array.from(parseXml(xml).getElementsByTagNameNS("*", "threadedComment")).some((c) => c.getAttribute("ref")?.toUpperCase() === ref)) {
-			throw new Error("This cell has a threaded comment. Reply to it here, or edit or delete it in Excel.");
+			throw new Error("This cell has a threaded comment. Change it from its thread.");
 		}
 	}
 
@@ -214,6 +214,59 @@ const REL_PERSON = "http://schemas.microsoft.com/office/2017/10/relationships/pe
 const CT_PERSON = "application/vnd.ms-excel.person+xml";
 const LEGACY_INTRO = "[Threaded comment]\n\nYour version of Excel allows you to read this threaded comment; however, any edits to it will get removed if the file is opened in a newer version of Excel. Learn more: https://go.microsoft.com/fwlink/?linkid=870924\n\n";
 
+/** A cell's threaded comment as it stands in the file: the part it's in, the first comment and its replies. */
+interface Thread {
+	pkg: Pkg;
+	path: string;
+	doc: Document;
+	top: Element;
+	entries: Element[];
+	/** The sheet's note copy for older Excel, if it has one. */
+	notePath: string | null;
+}
+
+async function openThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, parseXml: ParseXml): Promise<Thread> {
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
+	const relsXml = await pkg.read(relsPath(sheetPart));
+	const relList = relsXml ? Array.from(parseXml(relsXml).getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External") : [];
+	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
+	// The first comment has no parent, and its replies name that comment.
+	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
+		const xml = await pkg.read(target(r));
+		if (!xml) continue;
+		const doc = parseXml(xml);
+		const all = Array.from(doc.getElementsByTagNameNS("*", "threadedComment"));
+		const top = all.find((c) => !c.getAttribute("parentId") && c.getAttribute("ref")?.toUpperCase() === ref);
+		if (!top) continue;
+		const topId = top.getAttribute("id") ?? "";
+		return { pkg, path: target(r), doc, top, entries: all.filter((c) => c === top || c.getAttribute("parentId") === topId), notePath: commentsRel ? target(commentsRel) : null };
+	}
+	throw new Error(`${ref} has no threaded comment.`);
+}
+
+const isDone = (top: Element) => ["1", "true"].includes(top.getAttribute("done") ?? "");
+
+/** Rewrites the note copy older Excel shows, as Excel does: the comment and each reply under a heading. */
+async function rewriteNote(t: Thread, ref: string, parseXml: ParseXml, serialize: SerializeXml): Promise<void> {
+	const xml = t.notePath ? await t.pkg.read(t.notePath) : null;
+	if (!t.notePath || !xml) return;
+	const cdoc = parseXml(xml);
+	const note = Array.from(cdoc.getElementsByTagNameNS("*", "comment")).find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
+	if (!note) return;
+	const texts = t.entries.map((c) => children(c, "text")[0]?.textContent ?? "");
+	for (const c of children(note, "text")) note.removeChild(c);
+	const tb = cdoc.createElementNS(NS_MAIN, "text");
+	const el = cdoc.createElementNS(NS_MAIN, "t");
+	el.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+	el.textContent = LEGACY_INTRO + texts.map((s, i) => `${i ? "Reply:" : "Comment:"}\n    ${s}`).join("\n");
+	tb.appendChild(el);
+	note.insertBefore(tb, note.firstChild);
+	t.pkg.zip.file(t.pkg.find(t.notePath) ?? t.notePath, serialize(cdoc));
+}
+
 /** Adds a reply by `author` to the threaded comment (Excel 365) on a cell. Excel keeps three things in step: the reply in
  *  the sheet's threaded comments, its author in the workbook's list of people (Ingot's, with no Microsoft account, are
  *  providerId "None"), and the note copy older Excel versions show, rewritten with the reply. */
@@ -221,67 +274,72 @@ export async function replyToThread(data: ArrayBuffer | Uint8Array, sheetName: s
 	ref = ref.toUpperCase();
 	if (!text.trim()) throw new Error("A reply needs some text.");
 	if (!author.trim()) throw new Error("A reply needs your name.");
-	const pkg = await openPackage(data, parseXml);
-	const sheetZip = await pkg.sheetPath(sheetName);
-	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
-	const relsXml = await pkg.read(relsPath(sheetPart));
-	const relList = relsXml ? Array.from(parseXml(relsXml).getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External") : [];
-	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
-
-	// The thread: its first comment has no parent, and its replies name that comment.
-	let threadPath: string | null = null, doc: Document | null = null, top: Element | undefined;
-	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
-		const xml = await pkg.read(target(r));
-		if (!xml) continue;
-		const d = parseXml(xml);
-		top = Array.from(d.getElementsByTagNameNS("*", "threadedComment")).find((c) => !c.getAttribute("parentId") && c.getAttribute("ref")?.toUpperCase() === ref);
-		if (top) {
-			threadPath = target(r);
-			doc = d;
-			break;
-		}
-	}
-	if (!top || !doc || !threadPath) throw new Error(`${ref} has no threaded comment to reply to.`);
-	const done = top.getAttribute("done");
-	if (done === "1" || done === "true") throw new Error("This thread is resolved. Reopen it in Excel to reply.");
-	const topId = top.getAttribute("id") ?? "";
-	const thread = Array.from(doc.getElementsByTagNameNS("*", "threadedComment")).filter((c) => c === top || c.getAttribute("parentId") === topId);
-
-	const personId = await person(pkg, parseXml, serialize, author.trim());
-	const reply = doc.createElementNS(top.namespaceURI ?? NS_THREADED, "threadedComment");
-	reply.setAttribute("ref", top.getAttribute("ref") ?? ref);
+	const t = await openThread(data, sheetName, ref, parseXml);
+	if (isDone(t.top)) throw new Error("This thread is resolved. Reopen it to reply.");
+	const ns = t.top.namespaceURI ?? NS_THREADED;
+	const reply = t.doc.createElementNS(ns, "threadedComment");
+	reply.setAttribute("ref", t.top.getAttribute("ref") ?? ref);
 	// Excel writes the time in UTC to hundredths of a second, without a zone.
 	reply.setAttribute("dT", now.toISOString().replace(/(\.\d\d)\dZ$/, "$1"));
-	reply.setAttribute("personId", personId);
+	reply.setAttribute("personId", await person(t.pkg, parseXml, serialize, author.trim()));
 	reply.setAttribute("id", guid());
-	reply.setAttribute("parentId", topId);
-	const body = doc.createElementNS(top.namespaceURI ?? NS_THREADED, "text");
+	reply.setAttribute("parentId", t.top.getAttribute("id") ?? "");
+	const body = t.doc.createElementNS(ns, "text");
 	body.textContent = escapeText(text);
 	reply.appendChild(body);
-	const last = thread[thread.length - 1]!;
+	const last = t.entries[t.entries.length - 1]!;
 	last.parentNode!.insertBefore(reply, last.nextSibling);
-	pkg.zip.file(pkg.find(threadPath) ?? threadPath, serialize(doc));
+	t.entries.push(reply);
+	t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
+	await rewriteNote(t, ref, parseXml, serialize);
+	return save(t.pkg.zip);
+}
 
-	// The note copy, if there is one: its text lists the thread.
-	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
-	const commentsXml = commentsRel ? await pkg.read(target(commentsRel)) : null;
-	if (commentsRel && commentsXml) {
-		const cdoc = parseXml(commentsXml);
-		const note = Array.from(cdoc.getElementsByTagNameNS("*", "comment")).find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
-		if (note) {
-			const texts = [...thread, reply].map((c) => children(c, "text")[0]?.textContent ?? "");
-			const legacy = LEGACY_INTRO + texts.map((t, i) => `${i ? "Reply:" : "Comment:"}\n    ${t}`).join("\n");
-			for (const c of children(note, "text")) note.removeChild(c);
-			const tb = cdoc.createElementNS(NS_MAIN, "text");
-			const t = cdoc.createElementNS(NS_MAIN, "t");
-			t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
-			t.textContent = legacy;
-			tb.appendChild(t);
-			note.insertBefore(tb, note.firstChild);
-			pkg.zip.file(pkg.find(target(commentsRel)) ?? target(commentsRel), serialize(cdoc));
-		}
+/** A change to a cell's threaded comment: new text for one of its comments (by id), deleting one (the first deletes the
+ *  whole thread, as Excel's Delete Thread does), or resolving or reopening the thread. */
+export type ThreadChange = { edit: string; text: string } | { delete: string } | { resolve: boolean };
+
+/** Changes the threaded comment on a cell, keeping the note copy for older Excel in step. */
+export async function changeThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, change: ThreadChange, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	ref = ref.toUpperCase();
+	const t = await openThread(data, sheetName, ref, parseXml);
+	const byId = (id: string) => {
+		const c = t.entries.find((e) => e.getAttribute("id") === id);
+		if (!c) throw new Error("That comment isn't in the thread any more.");
+		return c;
+	};
+	if ("resolve" in change) {
+		if (change.resolve) t.top.setAttribute("done", "1");
+		else t.top.removeAttribute("done");
+		t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
+		return save(t.pkg.zip);
 	}
-	return save(pkg.zip);
+	if ("edit" in change) {
+		if (!change.text.trim()) throw new Error("A comment needs some text.");
+		if (isDone(t.top)) throw new Error("This thread is resolved. Reopen it to edit it.");
+		const c = byId(change.edit);
+		// An @mention is stored as a position in the text, which new text would break.
+		if (children(c, "mentions").length) throw new Error("This comment @mentions someone. Edit it in Excel.");
+		for (const old of children(c, "text")) c.removeChild(old);
+		const body = t.doc.createElementNS(t.top.namespaceURI ?? NS_THREADED, "text");
+		body.textContent = escapeText(change.text);
+		c.insertBefore(body, c.firstChild);
+		t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
+		await rewriteNote(t, ref, parseXml, serialize);
+		return save(t.pkg.zip);
+	}
+	const c = byId(change.delete);
+	if (c !== t.top) {
+		c.parentNode!.removeChild(c);
+		t.entries = t.entries.filter((e) => e !== c);
+		t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
+		await rewriteNote(t, ref, parseXml, serialize);
+		return save(t.pkg.zip);
+	}
+	// The whole thread, then its note copy and the box Excel draws for it.
+	for (const e of t.entries) e.parentNode!.removeChild(e);
+	t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
+	return setComment(await save(t.pkg.zip), sheetName, ref, null, parseXml, serialize);
 }
 
 /** The id of the person called `name` in the workbook's list of people, added (with that list, if it's missing) when

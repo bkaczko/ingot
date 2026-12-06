@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting } from "obsidian";
+import { App, Modal, Notice, Setting, setIcon } from "obsidian";
 
 /** Asks for a cell's comment text. `done` gets the text, or nothing when the modal is closed without saving. */
 export class CommentModal extends Modal {
@@ -36,11 +36,19 @@ export class CommentModal extends Modal {
 	}
 }
 
-/** Asks for a reply to a threaded comment, and the name to sign it with. Shows the thread so far. */
+/** What the thread window can do to one of the thread's comments. */
+export interface ThreadActions {
+	reply: (text: string, author: string) => void;
+	edit: (id: string, text: string) => void;
+	remove: (id: string) => void;
+}
+
+/** Asks for a reply to a threaded comment, and the name to sign it with. Shows the thread so far, with each comment's
+ *  Edit and each reply's Delete (the whole thread is deleted from the cell's menu, as in Excel). */
 export class ReplyModal extends Modal {
 	private saved = false;
 
-	constructor(app: App, private ref: string, private thread: { author?: string; text: string }[], private author: string, private done: (text: string, author: string) => void) {
+	constructor(app: App, private ref: string, private thread: { id?: string; author?: string; text: string }[], private author: string, private actions: ThreadActions) {
 		super(app);
 	}
 
@@ -49,7 +57,26 @@ export class ReplyModal extends Modal {
 		const list = this.contentEl.createDiv({ cls: "ingot-thread" });
 		for (const t of this.thread) {
 			const entry = list.createDiv({ cls: "ingot-thread-entry" });
-			if (t.author) entry.createDiv({ cls: "ingot-thread-author", text: t.author });
+			const head = entry.createDiv({ cls: "ingot-thread-head" });
+			head.createSpan({ cls: "ingot-thread-author", text: t.author ?? "" });
+			const id = t.id;
+			if (id) {
+				const button = (label: string, icon: string, run: () => void) => {
+					const b = head.createEl("button", { cls: "clickable-icon ingot-thread-action", attr: { "aria-label": label } });
+					setIcon(b, icon);
+					b.addEventListener("click", run);
+				};
+				button("Edit", "pencil", () => {
+					this.close();
+					new CommentModal(this.app, this.ref, t.text, (text) => {
+						if (text.trim()) this.actions.edit(id, text);
+					}).open();
+				});
+				if (t !== this.thread[0]) button("Delete", "trash-2", () => {
+					this.close();
+					this.actions.remove(id);
+				});
+			}
 			entry.createDiv({ text: t.text });
 		}
 		let name = this.author;
@@ -67,7 +94,7 @@ export class ReplyModal extends Modal {
 			if (!area.value.trim()) return;
 			this.saved = true;
 			this.close();
-			this.done(area.value, name.trim());
+			this.actions.reply(area.value, name.trim());
 		};
 		area.addEventListener("keydown", (evt) => {
 			if (evt.key === "Enter" && (evt.metaKey || evt.ctrlKey)) {

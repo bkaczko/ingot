@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { replyToThread, setComment } from "../src/comments";
+import { changeThread, replyToThread, setComment } from "../src/comments";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -77,9 +77,9 @@ async function withThread(): Promise<Uint8Array> {
 	return zip.generateAsync({ type: "uint8array" });
 }
 
-test("reads a threaded comment with its replies, and leaves it to Excel to change", async () => {
+test("reads a threaded comment with its replies, and keeps its note copy from being changed alone", async () => {
 	const data = await withThread();
-	assert.deepEqual((await comments(data))?.get("B2"), { text: "Is this right?", author: "Ana", thread: [{ text: "Is this right?", author: "Ana" }, { text: "Yes", author: "Ben" }] });
+	assert.deepEqual((await comments(data))?.get("B2"), { text: "Is this right?", author: "Ana", thread: [{ id: "{T1}", text: "Is this right?", author: "Ana" }, { id: "{T2}", text: "Yes", author: "Ben" }] });
 	await assert.rejects(setComment(data, "Budget", "B2", "x", parseXml, serialize), /threaded comment/);
 	const other = await setComment(data, "Budget", "C2", "a note", parseXml, serialize);
 	assert.equal((await comments(other))?.get("C2")?.text, "a note", "other cells can still have notes");
@@ -105,7 +105,7 @@ async function threaded(person: string, done = ""): Promise<Uint8Array> {
 test("replies to a threaded comment: the reply, a person without an account, and the note copy for older Excel", async () => {
 	const when = new Date("2026-12-05T16:09:32.853Z");
 	const data = await replyToThread(await threaded("Mike"), "Budget", "b2", "Yes, checked.", "Brogan", parseXml, serialize, when);
-	assert.deepEqual((await comments(data))?.get("B2")?.thread, [{ author: "Mike", text: "Is this right?" }, { author: "Brogan", text: "Yes, checked." }]);
+	assert.deepEqual((await comments(data))?.get("B2")?.thread?.map(({ author, text }) => ({ author, text })), [{ author: "Mike", text: "Is this right?" }, { author: "Brogan", text: "Yes, checked." }]);
 	const p = await parts(data);
 	assert.match(p.get("xl/threadedComments/threadedComment1.xml")!, /<threadedComment ref="B2" dT="2026-12-05T16:09:32.85" personId="(\{[0-9A-F-]{36}\})" id="\{[0-9A-F-]{36}\}" parentId="\{FB8EA27E-C1B6-4481-B034-193455CC7425\}"><text>Yes, checked.<\/text><\/threadedComment><\/ThreadedComments>$/);
 	const people = p.get("xl/persons/person.xml")!;
@@ -125,4 +125,42 @@ test("a reply creates the list of people when the workbook has none, and refuses
 	assert.match(p.get("[Content_Types].xml")!, /PartName="\/xl\/persons\/person.xml" ContentType="application\/vnd.ms-excel.person\+xml"/);
 	await assert.rejects(replyToThread(await threaded("Mike", ' done="1"'), "Budget", "B2", "Hi", "Ann", parseXml, serialize), /resolved/);
 	await assert.rejects(replyToThread(await threaded("Mike"), "Budget", "C2", "Hi", "Ann", parseXml, serialize), /no threaded comment/);
+});
+
+test("edits, deletes and resolves a threaded comment, keeping the note copy in step", async () => {
+	const base = await replyToThread(await threaded("Mike"), "Budget", "B2", "Yes.", "Brogan", parseXml, serialize);
+	const [top, reply] = (await comments(base))!.get("B2")!.thread!.map((t) => t.id!);
+	const edited = await changeThread(base, "Budget", "b2", { edit: reply!, text: "Yes, checked twice." }, parseXml, serialize);
+	assert.deepEqual((await comments(edited))!.get("B2")!.thread!.map((t) => t.text), ["Is this right?", "Yes, checked twice."]);
+	assert.match((await parts(edited)).get("xl/comments1.xml")!, /Reply:\n {4}Yes, checked twice\.<\/t>/);
+
+	const resolved = await changeThread(edited, "Budget", "B2", { resolve: true }, parseXml, serialize);
+	assert.equal((await comments(resolved))!.get("B2")!.resolved, true);
+	assert.match((await parts(resolved)).get("xl/threadedComments/threadedComment1.xml")!, /id="\{FB8EA27E-C1B6-4481-B034-193455CC7425\}" done="1"/);
+	await assert.rejects(changeThread(resolved, "Budget", "B2", { edit: top!, text: "x" }, parseXml, serialize), /resolved/);
+	const reopened = await changeThread(resolved, "Budget", "B2", { resolve: false }, parseXml, serialize);
+	assert.equal((await comments(reopened))!.get("B2")!.resolved, undefined);
+
+	const noReply = await changeThread(reopened, "Budget", "B2", { delete: reply! }, parseXml, serialize);
+	assert.deepEqual((await comments(noReply))!.get("B2")!.thread!.map((t) => t.text), ["Is this right?"]);
+	assert.doesNotMatch((await parts(noReply)).get("xl/comments1.xml")!, /Reply:/);
+
+	// Deleting the first comment deletes the thread and its note copy.
+	const gone = await changeThread(reopened, "Budget", "B2", { delete: top! }, parseXml, serialize);
+	assert.equal((await comments(gone))?.get("B2"), undefined);
+	const p = await parts(gone);
+	assert.doesNotMatch(p.get("xl/threadedComments/threadedComment1.xml")!, /<threadedComment /);
+	assert.doesNotMatch(p.get("xl/comments1.xml")!, /ref="B2"/);
+	assert.equal((await comments(await setComment(gone, "Budget", "B2", "a note", parseXml, serialize)))?.get("B2")?.text, "a note", "the cell can take a note again");
+
+	await assert.rejects(changeThread(base, "Budget", "B2", { edit: "{NOPE}", text: "x" }, parseXml, serialize), /isn't in the thread/);
+	await assert.rejects(changeThread(base, "Budget", "C2", { resolve: true }, parseXml, serialize), /no threaded comment/);
+});
+
+test("a comment that @mentions someone isn't edited, since the mention is a position in its text", async () => {
+	const zip = await JSZip.loadAsync(await threaded("Mike"));
+	const path = "xl/threadedComments/threadedComment1.xml";
+	zip.file(path, (await zip.file(path)!.async("string")).replace("<text>Is this right?</text>", '<text>@Mike is this right?</text><mentions><mention mentionpersonId="{4A73A60B-EAFA-41CF-BAF3-B061059D7A5C}" mentionId="{00000000-0000-0000-0000-000000000001}" startIndex="0" length="5"/></mentions>'));
+	const data = await zip.generateAsync({ type: "uint8array" });
+	await assert.rejects(changeThread(data, "Budget", "B2", { edit: "{FB8EA27E-C1B6-4481-B034-193455CC7425}", text: "x" }, parseXml, serialize), /mentions/);
 });

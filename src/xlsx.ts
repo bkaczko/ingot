@@ -44,8 +44,10 @@ export interface Sheet {
 export interface CellComment {
 	text: string;
 	author?: string;
-	/** A threaded comment (Excel 365), shown with its replies; Ingot leaves these to Excel to change. */
-	thread?: { author?: string; text: string }[];
+	/** A threaded comment (Excel 365) with its replies, each with its id in the file. */
+	thread?: { id?: string; author?: string; text: string }[];
+	/** Whether a threaded comment is resolved. */
+	resolved?: boolean;
 }
 
 export interface DefinedName {
@@ -346,12 +348,19 @@ async function readComments(zip: Parts, parseXml: ParseXml, rels: { type: string
 			const at = ref ?? (parent ? roots.get(parent) : undefined);
 			if (!at) continue;
 			if (!parent) roots.set(c.getAttribute("id") ?? "", at);
-			const entry: { author?: string; text: string } = { text: text(children(c, "text")[0]) };
+			const entry: { id?: string; author?: string; text: string } = { text: text(children(c, "text")[0]) };
+			const id = c.getAttribute("id");
+			if (id) entry.id = id;
 			const author = people.get(c.getAttribute("personId") ?? "");
 			if (author) entry.author = author;
 			const cur = out.get(at);
 			if (cur?.thread && parent) cur.thread.push(entry);
-			else out.set(at, { ...entry, thread: [entry] });
+			else {
+				const comment: CellComment = { text: entry.text, thread: [entry] };
+				if (entry.author) comment.author = entry.author;
+				if (["1", "true"].includes(c.getAttribute("done") ?? "")) comment.resolved = true;
+				out.set(at, comment);
+			}
 		}
 	}
 	return out;

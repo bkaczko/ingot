@@ -1,8 +1,8 @@
 // Inserts and deletes whole rows and columns in an .xlsx file, as Excel does: cells below or to the right move, and every
 // reference to them follows (formulas on every sheet, defined names, merged cells, links, conditional formats, data
 // validations, filters, tables, comments, pictures and chart ranges). Changes Excel itself refuses, or that Ingot can't
-// make safely (cutting through an array formula or a pivot table, deleting a table column something reads by name), are
-// refused with a reason.
+// make safely (cutting through an array formula or a pivot table, changing the columns a pivot table, slicer or formula
+// span reads), are refused with a reason. Formulas that read a deleted table column by name show #REF!, as in Excel.
 import JSZip from "jszip";
 import { indexToCol, parseA1, relsPath, resolveTarget, shiftFormula as moveRelative } from "./xlsx";
 import { MAX_COL, MAX_ROW, Shift, mapRefs, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
@@ -114,6 +114,13 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 			if (el.parentNode && (el.parentNode as Element).localName !== "c" && el.textContent) el.textContent = shiftFormula(el.textContent, own, shift);
 		}
 		if (isTarget) shiftSheet(doc, shift, what, max);
+		// Its tables' column and total formulas, which Excel fills new rows from.
+		for (const r of (await rels(sh.path)).filter((x) => x.type.endsWith(REL.table))) {
+			const t = await load(r.target);
+			for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) {
+				for (const el of t ? Array.from(t.getElementsByTagNameNS("*", n)) : []) if (el.textContent) el.textContent = shiftFormula(el.textContent, own, shift);
+			}
+		}
 	}
 
 	// Defined names (print areas, named ranges) always name their sheet.
@@ -126,23 +133,53 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	const tableRels = sheetRels.filter((x) => x.type.endsWith(REL.table));
 	let uses: TableUses | null = null;
 	if (!row && tableRels.length) {
-		const text: string[] = [];
 		const pivotSources = new Set<string>();
 		const slicerTables = new Set<string>();
 		for (const [path, name] of names) {
-			if (!/\.(xml|vml|rels)$/.test(path) || /sharedstrings[^/]*\.xml$/.test(path)) continue;
+			if (!/^xl\/(pivotcache|slicercaches)\/[^/]*\.xml$/.test(path)) continue;
 			const xml = await read(name);
 			if (!xml) continue;
-			text.push(decodeXml(xml));
 			for (const m of xml.matchAll(/<(?:\w+:)?worksheetSource\b[^>]*\bname="([^"]*)"/g)) pivotSources.add(decodeXml(m[1]!).toLowerCase());
 			for (const m of xml.matchAll(/<(?:\w+:)?tableSlicerCache\b[^>]*\btableId="(\d+)"/g)) slicerTables.add(m[1]!);
 		}
-		uses = { text: text.join("\n"), pivotSources, slicerTables };
+		uses = { pivotSources, slicerTables, removed: [] };
 	}
 	const sheetDoc = await load(target.path);
 	for (const r of tableRels) {
 		const doc = await load(r.target);
 		if (doc) shiftTable(doc, shift, uses, sheetDoc);
+	}
+	// Formulas that read a deleted table column by name now show #REF!, as in Excel: in cells, names, conditional formats,
+	// validations and other tables' column formulas. Anything else still naming one is left to Excel.
+	if (uses?.removed.length) {
+		const removed = uses.removed;
+		const drop = (el: Element) => {
+			if (!el.textContent) return false;
+			const out = dropColumnRefs(el.textContent, removed);
+			if (out === el.textContent) return false;
+			el.textContent = out;
+			return true;
+		};
+		for (const sh of sheets) {
+			const doc = await load(sh.path);
+			if (!doc) continue;
+			for (const f of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
+				if (drop(f) && (f.parentNode as Element | null)?.localName === "c" && hasRefError(f.textContent ?? "")) setError(f.parentNode as Element, "#REF!");
+			}
+			for (const n of ["formula", "formula1", "formula2"]) for (const el of Array.from(doc.getElementsByTagNameNS("*", n))) drop(el);
+		}
+		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) drop(el);
+		for (const [path, name] of names) {
+			if (!/^xl\/tables\/[^/]*\.xml$/.test(path)) continue;
+			const doc = await load(name);
+			for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", n)) : []) drop(el);
+		}
+		for (const [path, name] of names) {
+			if (!/\.(xml|vml|rels)$/.test(path) || /sharedstrings[^/]*\.xml$/.test(path)) continue;
+			const doc = docs.get(path);
+			const left = stillNamed(decodeXml(doc ? serialize(doc) : (await read(name)) ?? ""), removed);
+			if (left) throw new StructureError(`Something Ingot can't change reads a deleted column of table ${left.name} by name. Change the columns of table ${left.name} in Excel.`);
+		}
 	}
 
 	// Comments: notes (legacy) and threaded comments, and the boxes that show the notes.
@@ -448,9 +485,18 @@ function shiftPivot(doc: Document, s: Shift, what: string): void {
 /** What in the workbook could read a table's columns by name: every part's text (formulas, with XML entities decoded),
  *  the tables pivot tables read by name, and the ids of tables with slicers. */
 interface TableUses {
-	text: string;
 	pivotSources: Set<string>;
 	slicerTables: Set<string>;
+	/** Table columns deleted, for the formulas that read them. */
+	removed: Removed[];
+}
+
+/** Columns deleted from a table known by any of `tables` (its name and display name), all in lower case. */
+interface Removed {
+	/** The table's name as the file has it, for messages. */
+	name: string;
+	tables: string[];
+	cols: string[];
 }
 
 /** A table on the shifted sheet. Rows within it grow or shrink it. Columns inserted inside it become new table columns
@@ -507,11 +553,10 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 	if (s.count < 0) {
 		const from = Math.max(s.at, p.c1!) - p.c1!, to = Math.min(s.at - s.count - 1, p.c2!) - p.c1!;
 		if (from === 0 && to === cols.length - 1) throw new StructureError(`That would delete every column of table ${name}.`);
-		for (const col of cols.slice(from, to + 1)) {
-			const colName = col.getAttribute("name") ?? "";
-			if (uses && namedInFormula(uses.text, colName)) throw refuse(`A formula uses its column "${colName}".`);
-			list.removeChild(col);
-		}
+		const gone = cols.slice(from, to + 1);
+		for (const col of gone) list.removeChild(col);
+		const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
+		uses?.removed.push({ name, tables, cols: gone.map((c) => (c.getAttribute("name") ?? "").toLowerCase()) });
 		for (const f of filters) {
 			const id = Number(f.getAttribute("colId"));
 			if (id >= from && id <= to) f.parentNode?.removeChild(f);
@@ -539,6 +584,132 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 		}
 	}
 	list.setAttribute("count", String(children(list, "tableColumn").length));
+}
+
+/** A formula with each structured reference to a deleted table column ("Sales[Qty]", "Sales[[#This Row],[Qty]]",
+ *  "Sales[@Qty]") replaced by #REF!, as Excel does. A reference to a span of columns ("Sales[[Qty]:[Total]]") whose end is
+ *  deleted is refused: Excel shrinks some, and Ingot can't be sure how. A span that only loses columns inside it is unchanged. */
+export function dropColumnRefs(formula: string, removed: Removed[]): string {
+	let out = "";
+	let i = 0;
+	while (i < formula.length) {
+		const ch = formula[i]!;
+		// Text in quotes, and quoted sheet names, are copied as they are.
+		if (ch === '"' || ch === "'") {
+			let j = i + 1;
+			while (j < formula.length) {
+				if (formula[j] === ch) {
+					if (formula[j + 1] === ch) j += 2;
+					else break;
+				} else j++;
+			}
+			out += formula.slice(i, j + 1);
+			i = j + 1;
+			continue;
+		}
+		const name = nameAt(formula, i);
+		if (!name) {
+			out += ch;
+			i++;
+			continue;
+		}
+		const end = i + name.length;
+		// Any table's brackets are skipped whole, so a ' in them isn't taken for a quote.
+		const close = formula[end] === "[" ? closingBracket(formula, end) : -1;
+		if (close < 0) {
+			out += name;
+			i = end;
+			continue;
+		}
+		const whole = formula.slice(i, close + 1);
+		const table = formula[i - 1] !== "!" ? removed.find((r) => r.tables.includes(name.toLowerCase())) : undefined;
+		if (!table) {
+			out += whole;
+			i = close + 1;
+			continue;
+		}
+		const items = refItems(formula.slice(end + 1, close));
+		const cols = items.filter((it) => !it.special);
+		const hit = cols.find((it) => table.cols.includes(it.name.toLowerCase()));
+		if (!hit) out += whole;
+		else if (cols.length > 1 && items.some((it) => it.span)) {
+			const ends = [cols[0]!, cols[cols.length - 1]!];
+			if (ends.some((it) => table.cols.includes(it.name.toLowerCase()))) throw new StructureError(`A formula reads a span of table ${name}'s columns ending at "${hit.name}" (${whole}). Change the columns of table ${name} in Excel.`);
+			out += whole;
+		} else out += "#REF!";
+		i = close + 1;
+	}
+	return out;
+}
+
+/** A name as a formula writes it: a table, function, defined name or cell, in any script. */
+const NAME = /[\p{L}_\\][\p{L}\p{N}_.\\]*/uy;
+const nameAt = (s: string, i: number) => {
+	NAME.lastIndex = i;
+	return NAME.exec(s)?.[0];
+};
+
+/** Whether `text` (a part of the file) still names a deleted table column: by its table, or bare as "[Qty]" or "[@Qty]",
+ *  which a formula inside the table may write. Another table's column of the same name doesn't count. */
+function stillNamed(text: string, removed: Removed[]): Removed | undefined {
+	// Quick out: most parts never mention any of the columns.
+	if (!removed.some((r) => r.cols.some((col) => namedInFormula(text, col)))) return undefined;
+	const rest: string[] = [];
+	let from = 0;
+	for (let i = 0; i < text.length;) {
+		const name = nameAt(text, i);
+		if (!name) {
+			i++;
+			continue;
+		}
+		const end = i + name.length;
+		const close = text[end] === "[" ? closingBracket(text, end) : -1;
+		if (close >= 0 && !removed.some((r) => r.tables.includes(name.toLowerCase()))) {
+			rest.push(text.slice(from, i), " ");
+			from = i = close + 1;
+		} else i = end;
+	}
+	rest.push(text.slice(from));
+	const left = rest.join("");
+	return removed.find((r) => r.cols.some((col) => namedInFormula(left, col)));
+}
+
+/** The index of the "]" closing the "[" at `open`, where ' escapes the next character; -1 if there's none. */
+function closingBracket(s: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < s.length; i++) {
+		const c = s[i];
+		if (c === "'") i++;
+		else if (c === "[") depth++;
+		else if (c === "]" && --depth === 0) return i;
+	}
+	return -1;
+}
+
+/** The parts of a structured reference's brackets: "Qty", "@Qty", "@[Qty]", "[#This Row],[Qty]" or "[Qty]:[Total]",
+ *  each part unescaped, whether it's a special item ("#This Row", "#Headers"; a column's "#" is escaped as "'#") and
+ *  whether a ":" came before it. */
+function refItems(inner: string): { name: string; special: boolean; span: boolean }[] {
+	let body = inner.trim();
+	const unescape = (x: string) => x.replace(/'(.)/g, "$1");
+	if (body.startsWith("@")) body = body.slice(1).trim();
+	if (!body.startsWith("[")) return [{ name: unescape(body), special: body.startsWith("#"), span: false }];
+	const items: { name: string; special: boolean; span: boolean }[] = [];
+	let span = false;
+	for (let i = 0; i < body.length; i++) {
+		const c = body[i];
+		if (c === ":") span = true;
+		else if (c === ",") span = false;
+		else if (c === "[") {
+			const close = closingBracket(body, i);
+			if (close < 0) break;
+			const raw = body.slice(i + 1, close);
+			items.push({ name: unescape(raw), special: raw.startsWith("#"), span });
+			span = false;
+			i = close;
+		}
+	}
+	return items;
 }
 
 /** Whether a formula might read a table column called `name`: "[name]" or "[@name]" as Excel writes a structured

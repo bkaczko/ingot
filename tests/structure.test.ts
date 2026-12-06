@@ -5,7 +5,7 @@ import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { moveFormula, shiftFormula, shiftRefBody, shiftSqref } from "../src/refs";
 import { parseTsv, toTsv } from "../src/clipboard";
-import { shiftStructure, StructureError } from "../src/structure";
+import { dropColumnRefs, shiftStructure, StructureError } from "../src/structure";
 import { readWorkbook } from "../src/xlsx";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -170,7 +170,7 @@ test("refuses to add or remove a column inside a pivot table's source, but moves
 	assert.match(await xml(moved, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="B1:D6"/);
 });
 
-test("a column inserted inside a table becomes a new table column; deleting one is refused while a formula uses it", async () => {
+test("a column inserted inside a table becomes a new table column; deleting one turns formulas that read it into #REF!", async () => {
 	const book = readFileSync("tests/fixtures/references.xlsx");
 	const xml = async (d: Uint8Array, part: string) => (await JSZip.loadAsync(d)).file(part)!.async("string");
 	const run = (data: Uint8Array | Buffer, axis: "row" | "col", at: number, count: number) => shiftStructure(data, { sheet: "Sales", axis, at, count }, parseXml, serialize);
@@ -196,8 +196,13 @@ test("a column inserted inside a table becomes a new table column; deleting one 
 	assert.match(shrunk, /ref="A1:D4"/);
 	assert.deepEqual([...shrunk.matchAll(/name="([^"]+)"/g)].map((m) => m[1]).slice(-4), ["Item", "Qty", "Price", "Total"]);
 
-	// Qty and Price are read by name in D2:D4, Total by G1.
-	for (const at of [2, 3, 4]) await assert.rejects(run(book, "col", at, -1), (e: Error) => e instanceof StructureError && /formula uses its column/.test(e.message), `column ${at}`);
+	// Qty and Price are read by name in D2:D4, Total by G1: those references become #REF!, the others stay.
+	const noQty = await run(book, "col", 2, -1);
+	const cells = (await readWorkbook(noQty, parseXml)).sheets.find((x) => x.name === "Sales")!.cells;
+	assert.equal(cells.get("C2")?.formula, "#REF!*Sales[[#This Row],[Price]]");
+	assert.equal(cells.get("F1")?.formula, "SUM(Sales[Total])");
+	assert.match(await xml(noQty, "xl/worksheets/sheet1.xml"), /<c r="C2"[^>]*t="e"[^>]*><f>#REF!\*Sales\[\[#This Row\],\[Price\]\]<\/f><v>#REF!<\/v>/);
+	assert.equal((await readWorkbook(await run(book, "col", 4, -1), parseXml)).sheets.find((x) => x.name === "Sales")!.cells.get("F1")?.formula, "SUM(#REF!)");
 	await assert.rejects(run(book, "col", 1, -4), (e: Error) => e instanceof StructureError && /every column of table Sales/.test(e.message));
 });
 
@@ -216,4 +221,38 @@ test("a deleted table column takes its filter along, and later filters renumber"
 	const ins = await shiftStructure(data, { sheet: "Sales", axis: "col", at: 2, count: 1 }, parseXml, serialize);
 	const t2 = await (await JSZip.loadAsync(ins)).file("xl/tables/table1.xml")!.async("string");
 	assert.deepEqual([...t2.matchAll(/colId="(\d+)"/g)].map((m) => m[1]), ["0", "4"]);
+});
+
+test("structured references to a deleted table column become #REF!; spans ending at one are refused", () => {
+	const gone = [{ name: "Sales", tables: ["sales", "salestable"], cols: ["qty", "unit [price]", "gender ", "# athletes"] }, { name: "Liste", tables: ["список"], cols: ["виконано"] }];
+	const cases: [string, string][] = [
+		["SUM(Sales[Qty])", "SUM(#REF!)"],
+		["sales[qty]+Sales[Price]", "#REF!+Sales[Price]"],
+		["Sales[[#This Row],[Qty]]*2", "#REF!*2"],
+		["Sales[@Qty]+Sales[@[Unit '[Price']]]", "#REF!+#REF!"],
+		["Sales[[#Headers],[Qty]]", "#REF!"],
+		["SUM(Sales[[Item]:[Total]])", "SUM(Sales[[Item]:[Total]])"],
+		["Orders[Qty]+Sales[#All]+Sales", "Orders[Qty]+Sales[#All]+Sales"],
+		['"Sales[Qty]"&\'My Sales\'!A1', '"Sales[Qty]"&\'My Sales\'!A1'],
+		["Other[it''s]+Sales[Qty]", "Other[it''s]+#REF!"],
+		["TRIM(Sales[[#This Row],[gender ]])&Sales[[#This Row],[gender]]", "TRIM(#REF!)&Sales[[#This Row],[gender]]"],
+		["Sales[[#This Row],['# athletes]]", "#REF!"],
+		["список[[#Headers],[виконано]]", "#REF!"],
+	];
+	for (const [from, to] of cases) assert.equal(dropColumnRefs(from, gone), to, from);
+	assert.throws(() => dropColumnRefs("SUM(Sales[[Qty]:[Total]])", gone), StructureError);
+	assert.throws(() => dropColumnRefs("SUM(Sales[[#Data],[Item]:[Qty]])", gone), StructureError);
+});
+
+test("a table's column formula moves with the cells, and loses a deleted column's name", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/references.xlsx"));
+	const t = await zip.file("xl/tables/table1.xml")!.async("string");
+	zip.file("xl/tables/table1.xml", t.replace(/<tableColumn id="4" name="Total"\s*\/>/, '<tableColumn id="4" name="Total"><calculatedColumnFormula>Sales[[#This Row],[Qty]]*C2+$F$1</calculatedColumnFormula></tableColumn>'));
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const formula = async (at: number, count: number) => {
+		const out = await shiftStructure(data, { sheet: "Sales", axis: "col", at, count }, parseXml, serialize);
+		return /<calculatedColumnFormula>([^<]*)</.exec(await (await JSZip.loadAsync(out)).file("xl/tables/table1.xml")!.async("string"))?.[1];
+	};
+	assert.equal(await formula(1, 1), "Sales[[#This Row],[Qty]]*D2+$G$1");
+	assert.equal(await formula(2, -1), "#REF!*B2+$E$1");
 });
