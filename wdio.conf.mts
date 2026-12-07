@@ -10,6 +10,7 @@ const quick = !!process.env.E2E_QUICK;
 const only = process.env.E2E_ONLY ? process.env.E2E_ONLY.split(",") : undefined;
 const screenshots = process.platform === "darwin" && !process.env.CI;
 
+// The test vault turns off native menus (.obsidian/app.json): a Mac shows them by default, and the specs can't click them.
 const plugin = { plugins: ["."], vault: "tests/e2e/vault" };
 
 /** Device sizes in CSS pixels, as the phone or tablet reports them. */
@@ -59,15 +60,18 @@ export const config: WebdriverIO.Config = {
 	mochaOpts: { ui: "bdd", timeout: 120000 },
 	// The specs wait with __ingotSettle(ms) rather than a bare sleep: at least `ms`, then until Ingot has written every
 	// queued change and every open spreadsheet tab has read the file back and drawn it. A slow machine (CI's Windows
-	// runners) then takes longer instead of failing. Hooks use it too, so it goes in before each of them as well.
+	// runners) then takes longer instead of failing. Hooks use it too, so it goes in before each of them as well. The
+	// specs press shortcuts with __ingotMod.
 	beforeHook: async () => installSettle(),
 	beforeTest: async () => installSettle(),
 	logLevel: "warn",
 } as WebdriverIO.Config;
 
 async function installSettle(): Promise<void> {
-	await browser.executeObsidian(({ app, plugins }) => {
+	await browser.executeObsidian(({ app, plugins, obsidian }) => {
 		const w = window as any;
+		// Obsidian's Mod key, which Ingot's shortcuts use: Cmd on a Mac, Ctrl elsewhere.
+		w.__ingotMod = obsidian.Platform.isMacOS ? { metaKey: true } : { ctrlKey: true };
 		const frame = () => new Promise<void>((r) => window.requestAnimationFrame(() => r()));
 		w.__ingotSettle = async (ms = 0) => {
 			await sleep(ms);

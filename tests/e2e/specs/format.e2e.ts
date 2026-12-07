@@ -63,11 +63,12 @@ describe("Formatting, column widths and CSV files", function () {
 			const formatButton = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-format")!;
 
 			// Select B4:C5 and press Ctrl+B.
-			td("B4").click();
+			// The link selected it already; tapping a selected cell on a phone would start editing it.
+			if (!td("B4").hasClass("is-highlighted")) td("B4").click();
 			grid().focus();
 			key("ArrowDown", { shiftKey: true });
 			key("ArrowRight", { shiftKey: true });
-			key("b", { ctrlKey: true });
+			key("b", { ...(window as any).__ingotMod });
 			await (window as any).__ingotSettle(1500);
 			const bold = { file: (await style("C5")).bold, shown: getComputedStyle(td("C5")).fontWeight, outside: (await style("D4")).bold ?? null };
 
@@ -86,7 +87,7 @@ describe("Formatting, column widths and CSV files", function () {
 			await (window as any).__ingotSettle(1500);
 			const percent = td("B4").innerText;
 			grid().focus();
-			key("z", { ctrlKey: true });
+			key("z", { ...(window as any).__ingotMod });
 			await (window as any).__ingotSettle(1500);
 			const undone = td("B4").innerText;
 
@@ -231,7 +232,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const unlocked = { notices: notices(), value: (await cell("B2"))?.value ?? null };
 			td("C3").click();
 			grid().focus();
-			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ...(window as any).__ingotMod, bubbles: true }));
 			await (window as any).__ingotSettle(1200);
 			const wb = await p.workbooks.get(f);
 			const bold = { notices: notices(), bold: wb.styles[(await cell("C3"))?.style ?? 0]?.bold ?? null };
@@ -408,7 +409,8 @@ describe("Formatting, column widths and CSV files", function () {
 				const s = wb.sheets[0];
 				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
 			};
-			td("A2").click();
+			// The link selected it already; tapping a selected cell on a phone would start editing it.
+			if (!td("A2").hasClass("is-highlighted")) td("A2").click();
 			grid().focus();
 			key("ArrowDown", { shiftKey: true });
 			key("ArrowRight", { shiftKey: true });
@@ -550,7 +552,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const saved = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await app.vault.readBinary(file));
 			const total = td("B4").innerText;
 			// Ctrl+B says a CSV file can't keep formatting.
-			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ...(window as any).__ingotMod, bubbles: true }));
 			await (window as any).__ingotSettle(200);
 			const notice = [...document.querySelectorAll<HTMLElement>(".notice")].map((n) => n.innerText).join(" ");
 			const wb = await p.workbooks.get(file);

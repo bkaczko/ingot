@@ -278,7 +278,7 @@ describe("Ingot", function () {
 			grid().focus();
 			key("ArrowDown", { shiftKey: true });
 			key("ArrowDown", { shiftKey: true });
-			key("d", { ctrlKey: true });
+			key("d", { ...(window as any).__ingotMod });
 			await (window as any).__ingotSettle(1500);
 			s = await sheet();
 			const filled = { K3: s.cells.get("K3")?.value, K4: s.cells.get("K4")?.value };
@@ -292,10 +292,10 @@ describe("Ingot", function () {
 			await settle(null);
 			s = await sheet();
 			const cleared = ["K2", "K3", "K4"].map((ref) => s.cells.get(ref)?.value ?? null);
-			key("z", { ctrlKey: true });
+			key("z", { ...(window as any).__ingotMod });
 			await settle(1);
 			const undone = await k4();
-			key("z", { ctrlKey: true, shiftKey: true });
+			key("z", { ...(window as any).__ingotMod, shiftKey: true });
 			await settle(null);
 			const redone = await k4();
 			return { dragged, text, html: html.includes("<table>"), pasted, outside, filled, cleared, undone, redone };
@@ -352,7 +352,7 @@ describe("Ingot", function () {
 			const frozenRow = grid().querySelector("thead tr.ingot-frozen-row th")?.textContent;
 			// Find (Ctrl+F) across sheets, then replace.
 			grid().focus();
-			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ...(window as any).__ingotMod, bubbles: true }));
 			await (window as any).__ingotSettle(200);
 			const input = document.querySelector<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")!;
 			input.value = "groceries";
