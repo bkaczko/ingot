@@ -45,7 +45,7 @@ describe("Ingot", function () {
 	it("opens a cell link in the grid, labels the cell and marks cells that notes mention", async function () {
 		const grid = await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!F4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			(document.querySelector("[data-ref=F4]") as HTMLElement).click();
 			return {
 				bar: (document.querySelector(".ingot-cellinfo") as HTMLElement | null)?.innerText ?? "",
@@ -101,7 +101,7 @@ describe("Ingot", function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			(app as any).commands.executeCommandById("ingot:show-linked-cells");
 			await app.workspace.openLinkText("Groceries plan", "", false);
-			await sleep(1000);
+			await (window as any).__ingotSettle(1000);
 			return {
 				panel: (document.querySelector(".ingot-linked-cells") as HTMLElement | null)?.innerText ?? "",
 				links: Object.keys(app.metadataCache.resolvedLinks["Finance/Budget.xlsx"] ?? {}),
@@ -118,18 +118,18 @@ describe("Ingot", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			const grid = document.querySelector(".ingot-grid-wrap")!;
 			(document.querySelector("td[data-ref=B4]") as HTMLElement).click();
 			grid.dispatchEvent(new KeyboardEvent("keydown", { key: "6", bubbles: true }));
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
 			input.value = "-600";
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			let s = (await p.workbooks.get(f)).sheets[0];
 			const after = { B4: s.cells.get("B4").text, E4: s.cells.get("E4").text, E10: s.cells.get("E10").text, moved: (document.querySelector(".is-highlighted") as HTMLElement | null)?.dataset.ref };
 			await p.editor.undo(f);
-			await sleep(1000);
+			await (window as any).__ingotSettle(1000);
 			s = (await p.workbooks.get(f)).sheets[0];
 			return { after, undone: { B4: s.cells.get("B4").text, E10: s.cells.get("E10").text } };
 		});
@@ -142,25 +142,25 @@ describe("Ingot", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx") as any;
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			(document.querySelector("td[data-ref=B4]") as HTMLElement).click();
 			document.querySelector(".ingot-grid-wrap")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
 			let blurred = false;
 			input.addEventListener("blur", () => { blurred = true; });
 			input.value = "-777";
-			await sleep(100);
+			await (window as any).__ingotSettle(100);
 			// A machine without window focus (CI) can end the edit on its own; then only the save can be checked.
 			const focusedBefore = !blurred && document.activeElement === input;
 			// Another device saves the same file while the cell is still being typed in.
 			await app.vault.modifyBinary(f, await app.vault.readBinary(f));
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			const still = document.querySelector<HTMLInputElement>(".ingot-input");
 			const kept = still === input && input.value === "-777";
 			// Losing window focus mid-test (another test window took it) ends the edit too, which isn't what's checked here.
 			const lostFocus = blurred && !document.hasFocus();
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			return { kept, focusedBefore, lostFocus, saved: (await p.workbooks.get(f)).sheets[0].cells.get("B4").text };
 		});
 		// Typing needs a focused window; some CI machines never give Obsidian focus, so the edit ends before it starts.
@@ -173,7 +173,7 @@ describe("Ingot", function () {
 	it("creates a new spreadsheet", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			(app as any).commands.executeCommandById("ingot:new-spreadsheet");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const file = app.workspace.getActiveFile();
 			return { path: file?.path ?? "", grid: !!document.querySelector(".workspace-leaf.mod-active .ingot-grid") };
 		});
@@ -194,7 +194,7 @@ describe("Ingot", function () {
 				for (let t = 0; t < ms; t += 100) {
 					const v = get();
 					if (v) return v;
-					await sleep(100);
+					await (window as any).__ingotSettle(100);
 				}
 				return null;
 			};
@@ -205,7 +205,7 @@ describe("Ingot", function () {
 			const jumped = { selected: grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref, bar: bar(), drawn: drawn() };
 			// Arrow keys walk past the rows drawn so far.
 			for (let i = 0; i < 80; i++) grid.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
-			await sleep(100);
+			await (window as any).__ingotSettle(100);
 			const walked = grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref;
 			// To the bottom: the last row is there, just past the data.
 			grid.scrollTop = grid.scrollHeight;
@@ -218,7 +218,7 @@ describe("Ingot", function () {
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
 			input.value = "42";
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-			await sleep(2500);
+			await (window as any).__ingotSettle(2500);
 			const g2 = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const saved = {
 				value: (await p.workbooks.get(f)).sheets[0].cells.get("B29990")?.text,
@@ -241,7 +241,7 @@ describe("Ingot", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			// Each save redraws the grid, so look it up every time.
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
@@ -262,7 +262,7 @@ describe("Ingot", function () {
 			const paste = new DataTransfer();
 			paste.setData("text/plain", text);
 			grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: paste, bubbles: true }));
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			let s = await sheet();
 			const pasted = { H4: s.cells.get("H4")?.formula, I5: s.cells.get("I5")?.formula, H4value: s.cells.get("H4")?.text };
 			// Text from another app comes in as typed.
@@ -270,7 +270,7 @@ describe("Ingot", function () {
 			const other = new DataTransfer();
 			other.setData("text/plain", "1\t2\n3\t=K2+L2\n");
 			grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: other, bubbles: true }));
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			s = await sheet();
 			const outside = { K2: s.cells.get("K2")?.value, L3: s.cells.get("L3")?.value };
 			// Shift+arrows stretch the selection; Ctrl+D fills the top row down through it.
@@ -279,20 +279,25 @@ describe("Ingot", function () {
 			key("ArrowDown", { shiftKey: true });
 			key("ArrowDown", { shiftKey: true });
 			key("d", { ctrlKey: true });
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			s = await sheet();
 			const filled = { K3: s.cells.get("K3")?.value, K4: s.cells.get("K4")?.value };
 			// Delete empties the whole selection.
+			// Saves take longer on a slow machine, so wait for each change to land rather than a fixed time.
+			const k4 = async () => (await sheet()).cells.get("K4")?.value ?? null;
+			const settle = async (want: unknown) => {
+				for (let t = 0; t < 40 && (await k4()) !== want; t++) await sleep(250);
+			};
 			key("Backspace");
-			await sleep(1500);
+			await settle(null);
 			s = await sheet();
 			const cleared = ["K2", "K3", "K4"].map((ref) => s.cells.get(ref)?.value ?? null);
 			key("z", { ctrlKey: true });
-			await sleep(1200);
-			const undone = (await sheet()).cells.get("K4")?.value;
+			await settle(1);
+			const undone = await k4();
 			key("z", { ctrlKey: true, shiftKey: true });
-			await sleep(1200);
-			const redone = (await sheet()).cells.get("K4")?.value ?? null;
+			await settle(null);
+			const redone = await k4();
 			return { dragged, text, html: html.includes("<table>"), pasted, outside, filled, cleared, undone, redone };
 		});
 		expect(r.dragged.bar).toContain("Budget!E4:F5");
@@ -316,14 +321,14 @@ describe("Ingot", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
 			const sheet = async () => (await p.workbooks.get(f)).sheets[0];
 			const menu = async (ref: string, title: string) => {
 				td(ref).click();
 				td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 50, clientY: 50 }));
-				await sleep(200);
+				await (window as any).__ingotSettle(200);
 				const items = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")];
 				const titles = items.map((i) => i.innerText.trim());
 				const item = items.find((i) => i.innerText.trim() === title);
@@ -332,7 +337,7 @@ describe("Ingot", function () {
 					throw new Error(`No menu item "${title}" in ${titles.join(", ")}`);
 				}
 				item.click();
-				await sleep(1500);
+				await (window as any).__ingotSettle(1500);
 			};
 			// E4 is SUM(B4:D4) and E10 adds up column E.
 			await menu("B5", "Insert row above");
@@ -348,16 +353,16 @@ describe("Ingot", function () {
 			// Find (Ctrl+F) across sheets, then replace.
 			grid().focus();
 			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
-			await sleep(200);
+			await (window as any).__ingotSettle(200);
 			const input = document.querySelector<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")!;
 			input.value = "groceries";
 			input.dispatchEvent(new Event("input"));
-			await sleep(200);
+			await (window as any).__ingotSettle(200);
 			const found = { count: (document.querySelector(".workspace-leaf.mod-active .ingot-find-count") as HTMLElement).innerText, selected: grid().querySelector<HTMLElement>(".is-highlighted")?.dataset.ref };
 			const replaceWith = document.querySelectorAll<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")[1]!;
 			replaceWith.value = "Food";
 			[...document.querySelectorAll<HTMLButtonElement>(".workspace-leaf.mod-active .ingot-find button")].find((b) => b.innerText === "Replace all")!.click();
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			s = await sheet();
 			const replaced = [...s.cells.values()].filter((c: any) => typeof c.value === "string" && /food/i.test(c.value)).length;
 			const left = [...s.cells.values()].filter((c: any) => typeof c.value === "string" && /groceries/i.test(c.value)).length;

@@ -69,7 +69,7 @@ describe("Touch on the formula graph (Android)", function () {
 			await (app as any).plugins.plugins.ingot.saveData({ askedAboutGraph: true });
 			const file = app.vault.getFileByPath("Finance/Rental model.xlsx")!;
 			await (app as any).plugins.plugins.ingot.showGraph(file);
-			await sleep(2500);
+			await (window as any).__ingotSettle(2500);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 		});
 		origin = await webOrigin();
@@ -152,7 +152,7 @@ describe("Touch on the grid (Android)", function () {
 		await obsidianPage.resetVault();
 		const where = await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
-			await sleep(1200);
+			await (window as any).__ingotSettle(1200);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const th = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid thead tr:first-child th:nth-child(4)")!;
 			const grip = th.querySelector<HTMLElement>(".ingot-col-grip")!.getBoundingClientRect();
@@ -183,7 +183,7 @@ describe("Touch on the grid (Android)", function () {
 		await obsidianPage.resetVault();
 		const where = await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
-			await sleep(1200);
+			await (window as any).__ingotSettle(1200);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const th = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid tbody tr[data-row='3'] > th")!;
 			const grip = th.querySelector<HTMLElement>(".ingot-row-grip")!.getBoundingClientRect();

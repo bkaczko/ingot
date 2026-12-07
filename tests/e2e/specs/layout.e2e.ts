@@ -56,7 +56,7 @@ describe("Layout on phones and tablets", function () {
 		await obsidianPage.resetVault();
 		await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx", "", false);
-			await sleep(1000);
+			await (window as any).__ingotSettle(1000);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			return (await (app as any).plugins.plugins.ingot.loadData()) as unknown;
 		});

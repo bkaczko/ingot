@@ -21,7 +21,7 @@ describe("Formula graph", function () {
 			const file = app.vault.getFileByPath("Finance/Rental model.xlsx")!;
 			await app.workspace.getLeaf(false).openFile(file);
 			await (app as any).plugins.plugins.ingot.showGraph(file);
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const view = app.workspace.getLeavesOfType("ingot-formula-graph")[0]?.view as any;
 			const kinds: Record<string, number> = {};
@@ -55,7 +55,7 @@ describe("Formula graph", function () {
 			await app.workspace.getLeaf(false).openFile(file);
 			const plugin = (app as any).plugins.plugins.ingot;
 			await plugin.showGraph(file, { sheet: "Cash flow", ref: "E8" });
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const view = app.workspace.getLeavesOfType("ingot-formula-graph")[0]?.view as any;
 			const shown = view.simNodes.map((n: any) => n.id).sort();
@@ -72,7 +72,7 @@ describe("Formula graph", function () {
 		const opened = await browser.executeObsidian(async ({ app }) => {
 			const view = app.workspace.getLeavesOfType("ingot-formula-graph")[0]?.view as any;
 			[...view.infoEl.querySelectorAll("button")].find((b: HTMLElement) => b.innerText === "Open in sheet")!.click();
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			const sheet = app.workspace.getLeavesOfType("ingot-xlsx").map((l) => l.view.containerEl.querySelector(".ingot-cellinfo")?.textContent ?? "");
 			return sheet.join(" | ");
 		});
@@ -82,10 +82,10 @@ describe("Formula graph", function () {
 	it("the trace button in the sheet opens the graph", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Rental model.xlsx#Summary!B5", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			(document.querySelector(".workspace-leaf.mod-active [data-ref=B5]") as HTMLElement).click();
 			(document.querySelector(".workspace-leaf.mod-active .ingot-trace") as HTMLElement).click();
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const view = app.workspace.getLeavesOfType("ingot-formula-graph")[0]?.view as any;
 			view.selected = "Summary!B5";
 			view.renderInfo();
@@ -102,7 +102,7 @@ describe("Formula graph", function () {
 			const view = app.workspace.getLeavesOfType("ingot-formula-graph").map((l) => l.view as any).find((v) => v.getState().file === file.path);
 			for (let i = 0; i < 100 && !view.simNodes.length; i++) await sleep(50);
 			const opened = performance.now() - t;
-			await sleep(500);
+			await (window as any).__ingotSettle(500);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const overview = { nodes: view.simNodes.map((n: any) => n.node.kind), links: view.simLinks.length, all: view.graph.nodes.length };
 			// Select the Mar sheet and open its formulas, as a tap and the button would.
@@ -112,7 +112,7 @@ describe("Formula graph", function () {
 			const button = [...view.infoEl.querySelectorAll("button")].find((b: HTMLElement) => b.innerText === "Show its formulas");
 			if (!button) return { opened, overview, info, detail: { sheets: [], title: "" } };
 			button.click();
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			const detail = { sheets: [...new Set(view.simNodes.map((n: any) => n.node.sheet))].sort(), title: view.toolbarEl.innerText as string };
 			return { opened, overview, info, detail };
 		});

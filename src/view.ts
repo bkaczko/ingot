@@ -216,12 +216,16 @@ export class XlsxView extends FileView {
 			if (this.file) void this.plugin.showGraph(this.file);
 		});
 		this.registerEvent(this.app.vault.on("modify", (f) => {
-			if (this.file && f.path === this.file.path) void this.reload(this.file);
+			if (this.file && f.path === this.file.path) this.reloading = this.reload(this.file);
 		}));
 	}
 
+	/** The latest reading of the file, for the end-to-end tests to wait on. */
+	reloading: Promise<void> = Promise.resolve();
+
 	async onLoadFile(file: TFile): Promise<void> {
-		await this.reload(file);
+		this.reloading = this.reload(file);
+		await this.reloading;
 		void offerGraphAttachments(this.plugin);
 	}
 

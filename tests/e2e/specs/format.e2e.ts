@@ -44,7 +44,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
@@ -55,7 +55,7 @@ describe("Formatting, column widths and CSV files", function () {
 				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
 			};
 			const choose = async (title: string) => {
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
 				if (!item) throw new Error(`No menu item "${title}" in ${[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim()).join(", ")}`);
 				item.click();
@@ -68,14 +68,14 @@ describe("Formatting, column widths and CSV files", function () {
 			key("ArrowDown", { shiftKey: true });
 			key("ArrowRight", { shiftKey: true });
 			key("b", { ctrlKey: true });
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const bold = { file: (await style("C5")).bold, shown: getComputedStyle(td("C5")).fontWeight, outside: (await style("D4")).bold ?? null };
 
 			// Fill colour from the format button's menu.
 			formatButton().click();
 			await choose("Fill color…");
 			await choose("Light yellow");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const fill = { file: (await style("B4")).fill, shown: getComputedStyle(td("B4")).backgroundColor };
 
 			// A number format, then undo it.
@@ -83,18 +83,18 @@ describe("Formatting, column widths and CSV files", function () {
 			formatButton().click();
 			await choose("Number format…");
 			await choose("Percent (12%)");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const percent = td("B4").innerText;
 			grid().focus();
 			key("z", { ctrlKey: true });
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const undone = td("B4").innerText;
 
 			// Right-click › Format… › Clear formatting.
 			td("B4").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
 			await choose("Format…");
 			await choose("Clear formatting");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const cleared = await style("B4");
 			return { bold, fill, before, percent, undone, cleared: { bold: cleared?.bold ?? null, fill: cleared?.fill ?? null } };
 		});
@@ -110,7 +110,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
 			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
@@ -122,7 +122,7 @@ describe("Formatting, column widths and CSV files", function () {
 			};
 			const items = () => [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim());
 			const choose = async (title: string) => {
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
 				if (!item) throw new Error(`No menu item "${title}" in ${items().join(", ")}`);
 				item.click();
@@ -133,11 +133,11 @@ describe("Formatting, column widths and CSV files", function () {
 				td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
 			};
 			const writeComment = async (text: string) => {
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				const area = document.querySelector<HTMLTextAreaElement>(".modal textarea.ingot-comment-input")!;
 				area.value = text;
 				document.querySelector<HTMLElement>(".modal button.mod-cta")!.click();
-				await sleep(1500);
+				await (window as any).__ingotSettle(1500);
 			};
 
 			// Format… › Font… › Georgia.
@@ -145,7 +145,7 @@ describe("Formatting, column widths and CSV files", function () {
 			await choose("Format…");
 			await choose("Font…");
 			await choose("Georgia");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const font = { file: (await style("B4")).font ?? null, shown: getComputedStyle(td("B4")).fontFamily };
 
 			// Format… › Borders… › Diagonal down border.
@@ -153,7 +153,7 @@ describe("Formatting, column widths and CSV files", function () {
 			await choose("Format…");
 			await choose("Borders…");
 			await choose("Diagonal down border");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const diagonal = { file: (await style("C5")).diagonal ?? null, shown: getComputedStyle(td("C5"), "::before").backgroundImage };
 
 			// Add a comment, then edit it, then delete it.
@@ -169,7 +169,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const edited = (await sheet()).comments?.get("D4")?.text ?? null;
 			cellMenu("D4");
 			await choose("Delete comment");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const deleted = { file: (await sheet()).comments?.get("D4") ?? null, marked: td("D4").classList.contains("ingot-commented") };
 			return { font, diagonal, fresh: fresh.includes("Add comment") && !fresh.includes("Delete comment"), commented: commented.includes("Edit comment") && commented.includes("Delete comment"), added, edited, deleted, errors: (window as any).__ingotErrors };
 		});
@@ -199,7 +199,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
 			const f = app.vault.getAbstractFileByPath("Finance/Protected.xlsx") ?? await app.vault.createBinary("Finance/Protected.xlsx", bytes.buffer);
 			await app.workspace.openLinkText("Finance/Protected.xlsx#Budget!A1", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((x) => x.remove());
 			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
 			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
@@ -211,7 +211,7 @@ describe("Formatting, column widths and CSV files", function () {
 				return out;
 			};
 			const choose = async (title: string) => {
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
 				if (!item) throw new Error(`No menu item "${title}"`);
 				item.click();
@@ -223,32 +223,32 @@ describe("Formatting, column widths and CSV files", function () {
 
 			cellMenu("C2");
 			await choose("Clear");
-			await sleep(1200);
+			await (window as any).__ingotSettle(1200);
 			const locked = { notices: notices(), value: (await cell("C2"))?.value ?? null };
 			cellMenu("B2");
 			await choose("Clear");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const unlocked = { notices: notices(), value: (await cell("B2"))?.value ?? null };
 			td("C3").click();
 			grid().focus();
 			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
-			await sleep(1200);
+			await (window as any).__ingotSettle(1200);
 			const wb = await p.workbooks.get(f);
 			const bold = { notices: notices(), bold: wb.styles[(await cell("C3"))?.style ?? 0]?.bold ?? null };
 			cellMenu("C3");
 			await choose("Add comment");
-			await sleep(500);
+			await (window as any).__ingotSettle(500);
 			const comment = { notices: notices(), modal: !!document.querySelector(".modal .ingot-comment-input") };
 			document.querySelector<HTMLElement>(".modal-close-button")?.click();
 			const a5 = (await cell("A5"))?.value;
 			td("A5").click();
 			cellMenu("A5");
 			await choose("Insert row above");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const inserted = { notices: notices(), moved: (await cell("A6"))?.value === a5 };
 			cellMenu("A7");
 			await choose("Delete row 7");
-			await sleep(1200);
+			await (window as any).__ingotSettle(1200);
 			const deleted = { notices: notices(), rows: (await p.workbooks.get(f)).sheets[0].rows };
 			return { locked, unlocked, bold, comment, inserted, deleted, rows: wb.sheets[0].rows, errors: (window as any).__ingotErrors };
 		}, book);
@@ -280,49 +280,49 @@ describe("Formatting, column widths and CSV files", function () {
 			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
 			const f = app.vault.getAbstractFileByPath("Finance/Thread.xlsx") ?? await app.vault.createBinary("Finance/Thread.xlsx", bytes.buffer);
 			await app.workspace.openLinkText("Finance/Thread.xlsx#Budget!A1", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((x) => x.remove());
 			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
 			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
 			const items = () => [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim());
 			if ((app.workspace as any).activeLeaf.view.highlight !== "B2") td("B2").click();
 			td("B2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
-			await sleep(300);
+			await (window as any).__ingotSettle(300);
 			const menu = items();
 			[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Reply to comment")!.click();
-			await sleep(400);
+			await (window as any).__ingotSettle(400);
 			const shown = document.querySelector<HTMLElement>(".modal .ingot-thread")?.innerText ?? "";
 			const name = document.querySelector<HTMLInputElement>(".modal input.ingot-reply-author")!;
 			name.value = "Brogan";
 			name.dispatchEvent(new Event("input", { bubbles: true }));
 			document.querySelector<HTMLTextAreaElement>(".modal textarea.ingot-comment-input")!.value = "Checked with the lease.";
 			document.querySelector<HTMLElement>(".modal button.mod-cta")!.click();
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const comment = async () => (await p.workbooks.get(f)).sheets[0].comments?.get("B2");
 			const texts = async () => (await comment())?.thread?.map((t: { author?: string; text: string }) => ({ author: t.author, text: t.text }));
 			const thread = await texts();
 			const openMenu = async () => {
 				td("B2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				return items();
 			};
 			const choose = async (title: string) => {
 				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title)!.click();
-				await sleep(1500);
+				await (window as any).__ingotSettle(1500);
 			};
 			// Edit the reply from the thread window.
 			await openMenu();
 			[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Reply to comment")!.click();
-			await sleep(400);
+			await (window as any).__ingotSettle(400);
 			const entries = document.querySelectorAll<HTMLElement>(".modal .ingot-thread-entry");
 			const firstHasDelete = !!entries[0]?.querySelector('[aria-label="Delete"]');
 			entries[1]!.querySelector<HTMLElement>('[aria-label="Edit"]')!.click();
-			await sleep(400);
+			await (window as any).__ingotSettle(400);
 			// The newest window: the thread window may still be closing.
 			const modal = [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
 			modal.querySelector<HTMLTextAreaElement>("textarea.ingot-comment-input")!.value = "Checked with the lease twice.";
 			modal.querySelector<HTMLElement>("button.mod-cta")!.click();
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			const edited = await texts();
 			// Resolve, which takes away Reply; then reopen and delete the thread.
 			await openMenu();
@@ -356,7 +356,7 @@ describe("Formatting, column widths and CSV files", function () {
 		if (!device().startsWith("desktop")) this.skip();
 		await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 		});
 		const head = ".workspace-leaf.mod-active .ingot-grid thead tr:first-child th:nth-child(4)";
@@ -371,7 +371,7 @@ describe("Formatting, column widths and CSV files", function () {
 		const saved = await browser.executeObsidian(async ({ app }) => {
 			const p = (app as any).plugins.plugins.ingot;
 			for (let t = 0; t < 10000; t += 250) {
-				await sleep(250);
+				await (window as any).__ingotSettle(250);
 				const wb = await p.workbooks.get(app.vault.getAbstractFileByPath("Finance/Budget.xlsx"));
 				const w = wb.sheets[0].widths?.get(3);
 				if (w !== undefined) return w as number;
@@ -379,8 +379,9 @@ describe("Formatting, column widths and CSV files", function () {
 			return null;
 		});
 		const after = (await $(head).getSize()).width;
-		expect(Math.abs(saved - (start + 80))).toBeLessThanOrEqual(3);
-		expect(Math.abs(after - saved)).toBeLessThanOrEqual(2);
+		expect(saved).not.toBeNull();
+		expect(Math.abs(saved! - (start + 80))).toBeLessThanOrEqual(3);
+		expect(Math.abs(after - saved!)).toBeLessThanOrEqual(2);
 		// Clicking the edge doesn't select the column.
 		expect(await $$(".workspace-leaf.mod-active .is-in-range").length).toBe(0);
 	});
@@ -390,13 +391,13 @@ describe("Formatting, column widths and CSV files", function () {
 			const p = (app as any).plugins.plugins.ingot;
 			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A2", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
 			const key = (k: string, o: KeyboardEventInit = {}) => grid().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...o }));
 			const choose = async (title: string) => {
-				await sleep(300);
+				await (window as any).__ingotSettle(300);
 				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
 				if (!item) throw new Error(`No menu item "${title}"`);
 				item.click();
@@ -415,14 +416,14 @@ describe("Formatting, column widths and CSV files", function () {
 			formatButton().click();
 			await choose("Borders…");
 			await choose("Outside borders");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			// A 1px line comes out a little thinner on a high-density screen, where it's rounded to whole device pixels.
 			const edge = (ref: string, side: string) => parseFloat(getComputedStyle(td(ref), "::before").getPropertyValue(`border-${side}-width`)) > 0.5;
 			const borders = { file: (await style("A2")).border, top: edge("A2", "top"), left: edge("A2", "left"), inner: edge("A2", "bottom"), corner: edge("B3", "bottom") };
 			formatButton().click();
 			await choose("Font size…");
 			await choose("16");
-			await sleep(1500);
+			await (window as any).__ingotSettle(1500);
 			return { borders, size: (await style("B3")).size, sizeBefore, sizeAfter: parseFloat(getComputedStyle(td("B3")).fontSize) };
 		});
 		expect(r.borders.file).toEqual({ top: { style: "thin" }, left: { style: "thin" } });
@@ -435,7 +436,7 @@ describe("Formatting, column widths and CSV files", function () {
 		if (!device().startsWith("desktop")) this.skip();
 		await browser.executeObsidian(async ({ app }) => {
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!A1", "", false);
-			await sleep(800);
+			await (window as any).__ingotSettle(800);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 		});
 		const head = ".workspace-leaf.mod-active .ingot-grid tbody tr[data-row='3'] > th";
@@ -469,7 +470,7 @@ describe("Formatting, column widths and CSV files", function () {
 				for (let t = 0; t < ms; t += 100) {
 					const v = get();
 					if (v) return v;
-					await sleep(100);
+					await (window as any).__ingotSettle(100);
 				}
 				return null;
 			};
@@ -479,7 +480,7 @@ describe("Formatting, column widths and CSV files", function () {
 				return b.top >= g.top - 1 && b.bottom <= g.bottom + 1;
 			};
 			const target = await until(() => grid().querySelector<HTMLElement>("td[data-ref=A3999]"));
-			await sleep(500);
+			await (window as any).__ingotSettle(500);
 			const jumped = visible(target);
 			const tall = grid().querySelector<HTMLElement>("tr[data-row='3990']")?.getBoundingClientRect().height ?? 0;
 			const thin = grid().querySelector<HTMLElement>("tr[data-row='3975']")?.getBoundingClientRect().height ?? 99;
@@ -491,7 +492,7 @@ describe("Formatting, column widths and CSV files", function () {
 				return drawn[drawn.length - 1];
 			};
 			await until(() => visible(lastDrawn() ?? null) ? lastDrawn() : null);
-			await sleep(300);
+			await (window as any).__ingotSettle(300);
 			const lastRow = lastDrawn();
 			const last = Number(lastRow?.dataset.row ?? 0);
 			const gap = lastRow ? Math.abs(grid().getBoundingClientRect().bottom - lastRow.getBoundingClientRect().bottom) : -1;
@@ -501,7 +502,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const head = (grid().querySelector("thead th") as HTMLElement).getBoundingClientRect().bottom;
 			const rowUnderHead = () => (document.elementFromPoint(g.left + 80, head + 4)?.closest("tr[data-row]") as HTMLElement | null);
 			await until(rowUnderHead);
-			await sleep(300);
+			await (window as any).__ingotSettle(300);
 			const at = rowUnderHead();
 			const plain = grid().querySelector<HTMLElement>("tbody tr[data-row]:not(.ingot-sized)")!.getBoundingClientRect().height;
 			let expected = 1;
@@ -528,7 +529,7 @@ describe("Formatting, column widths and CSV files", function () {
 			await app.vault.createFolder("Data");
 			const file = await app.vault.create("Data/people.csv", text);
 			await app.workspace.openLinkText("Data/people.csv#people!B3", "", false);
-			await sleep(1000);
+			await (window as any).__ingotSettle(1000);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
 			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
@@ -544,18 +545,18 @@ describe("Formatting, column widths and CSV files", function () {
 			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
 			// Wait for the total to be calculated again: slow on a phone.
 			for (let i = 0; i < 40 && td("B4").innerText !== "20"; i++) await sleep(250);
-			await sleep(500);
+			await (window as any).__ingotSettle(500);
 			// Read the bytes: Obsidian's text read drops the byte order mark.
 			const saved = new TextDecoder("utf-8", { ignoreBOM: true }).decode(await app.vault.readBinary(file));
 			const total = td("B4").innerText;
 			// Ctrl+B says a CSV file can't keep formatting.
 			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true }));
-			await sleep(200);
+			await (window as any).__ingotSettle(200);
 			const notice = [...document.querySelectorAll<HTMLElement>(".notice")].map((n) => n.innerText).join(" ");
 			const wb = await p.workbooks.get(file);
 			// Convert it: a copy as .xlsx opens in its place, and the CSV file stays as it was.
 			(app as any).commands.executeCommandById("ingot:convert-to-xlsx");
-			await sleep(2000);
+			await (window as any).__ingotSettle(2000);
 			const active = app.workspace.getActiveFile();
 			const copy = active ? await p.workbooks.get(active) : null;
 			const converted = {
