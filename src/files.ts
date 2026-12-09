@@ -5,8 +5,8 @@ import { TAbstractFile, TFile, Vault } from "obsidian";
 import { CalcClient } from "./calc-client";
 import { FormulaValues, csvFormulas, csvSheetName, csvToXlsx, decodeCsv, encodeCsv, parseCsv, sniff, workbookToCsv } from "./csv";
 import { readWorkbook } from "./xlsx";
+import { parseXml } from "./xml";
 
-const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
 /** Workbooks, opened and saved as they are. An .xlsm file's macros are kept but never run. */
 export const WORKBOOK_EXTENSIONS = ["xlsx", "xlsm"];

@@ -12,8 +12,9 @@ import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
 import { CSV_EXTENSIONS, SHEET_EXTENSIONS, convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
+import { parseXml } from "./xml";
+import { revokeWorkerUrl } from "./calc-client";
 
-const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 
 interface EmbedRegistry {
 	registerExtension(ext: string, create: (ctx: EmbedContext, file: TFile, subpath: string) => XlsxEmbed): void;
@@ -246,13 +247,18 @@ export default class IngotPlugin extends Plugin {
 		const base = parent.isRoot() ? "" : `${parent.path}/`;
 		let path = `${base}Untitled spreadsheet.xlsx`;
 		for (let n = 1; this.app.vault.getAbstractFileByPath(path); n++) path = `${base}Untitled spreadsheet ${n}.xlsx`;
-		const bytes = await blankWorkbook();
-		const file = await this.app.vault.createBinary(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
-		await this.app.workspace.getLeaf(false).openFile(file);
+		try {
+			const bytes = await blankWorkbook();
+			const file = await this.app.vault.createBinary(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+			await this.app.workspace.getLeaf(false).openFile(file);
+		} catch (e) {
+			new Notice(`Couldn't create ${path}: ${(e as Error).message}`);
+		}
 	}
 
 	onunload(): void {
 		this.editor.clear();
+		revokeWorkerUrl();
 	}
 
 	async showLinkedCells(): Promise<void> {

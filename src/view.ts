@@ -15,6 +15,7 @@ import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
+import { parseXml } from "./xml";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -27,7 +28,6 @@ const WINDOW_AT = 1000;
 /** Rows drawn above and below the ones in view, so a fast scroll doesn't show blank space. */
 const OVERSCAN = 30;
 
-const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
 
 /** Number formats offered in the format menu, with what 1234.5 looks like in each. */
@@ -865,8 +865,12 @@ export class XlsxView extends FileView {
 		const copy = info.createEl("button", { cls: "ingot-copy clickable-icon", attr: { "aria-label": "Copy link to this cell" } });
 		setIcon(copy, "link");
 		copy.onclick = async () => {
-			await navigator.clipboard.writeText(link);
-			new Notice(`Copied ${link}`);
+			try {
+				await navigator.clipboard.writeText(link);
+				new Notice(`Copied ${link}`);
+			} catch {
+				new Notice(`Couldn't copy the link: ${link}`);
+			}
 		};
 		if (cell) {
 			const trace = info.createEl("button", { cls: "ingot-trace clickable-icon", attr: { "aria-label": "Trace what feeds this cell and what it feeds" } });
@@ -1245,7 +1249,7 @@ export class XlsxView extends FileView {
 		if (!this.file) return;
 		this.refocus = true;
 		try {
-			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, (xml) => new DOMParser().parseFromString(xml, "text/xml"), (doc) => new XMLSerializer().serializeToString(doc)));
+			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, parseXml, (doc) => new XMLSerializer().serializeToString(doc)));
 		} catch (e) {
 			new Notice(`Couldn't freeze: ${(e as Error).message}`);
 		}
@@ -1276,7 +1280,7 @@ export class XlsxView extends FileView {
 		}
 		this.refocus = true;
 		try {
-			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, (xml) => new DOMParser().parseFromString(xml, "text/xml"), (doc) => new XMLSerializer().serializeToString(doc)));
+			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, parseXml, (doc) => new XMLSerializer().serializeToString(doc)));
 		} catch (e) {
 			new Notice(e instanceof StructureError ? e.message : `Couldn't change ${sheet.name}: ${(e as Error).message}`);
 		}

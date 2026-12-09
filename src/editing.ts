@@ -5,8 +5,8 @@ import { CellEdit, applyEdits } from "./xlsx-write";
 import { CellValue, parseA1 } from "./xlsx";
 import type IngotPlugin from "./main";
 import { isCsv, readSheetFile, writeSheetFile } from "./files";
+import { parseXml } from "./xml";
 
-const parseXml = (xml: string): Document => new DOMParser().parseFromString(xml, "text/xml");
 const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
 
 /** Saves kept per workbook for undo. Each is a full copy of the file, so the list is short. */

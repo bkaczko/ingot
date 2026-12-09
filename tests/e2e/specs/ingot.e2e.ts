@@ -157,6 +157,35 @@ describe("Ingot", function () {
 		expect(r).toEqual({ undone: true, B4: "-$512.40", again: false, same: true });
 	});
 
+	it("won't save over a file with a damaged part", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const orig = new Uint8Array(await app.vault.readBinary(app.vault.getAbstractFileByPath("Finance/Budget.xlsx") as any));
+			return btoa(Array.from(orig, (b) => String.fromCharCode(b)).join(""));
+		});
+		const zip = await JSZip.loadAsync(Buffer.from(r, "base64"));
+		const sheet = Object.keys(zip.files).find((n) => /^xl\/worksheets\/[^/]+\.xml$/.test(n))!;
+		const xml = await zip.file(sheet)!.async("string");
+		zip.file(sheet, xml.replace("</worksheet>", "<broken></worksheet>"));
+		const damaged = await zip.generateAsync({ type: "base64" });
+		const out = await browser.executeObsidian(async ({ app }, b64) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+			const f = await app.vault.createBinary("Damaged.xlsx", bytes.buffer);
+			let refused = "";
+			try {
+				await p.editor.edit(f, "Budget", "B4", "-600");
+			} catch (e) {
+				refused = (e as Error).message;
+			}
+			const now = new Uint8Array(await app.vault.readBinary(f));
+			const same = now.length === bytes.length && now.every((b, i) => b === bytes[i]);
+			await app.vault.delete(f);
+			return { refused, same };
+		}, damaged);
+		expect(out.refused).toContain("isn't valid XML");
+		expect(out.same).toBe(true);
+	});
+
 	it("keeps what you're typing when the file changes underneath (a sync)", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			const p = (app as any).plugins.plugins.ingot;

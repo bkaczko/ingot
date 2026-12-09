@@ -26,9 +26,13 @@ export async function offerGraphAttachments(plugin: IngotPlugin): Promise<void> 
 	const no = buttons.createEl("button", { text: "Not now" });
 	yes.onclick = async (evt) => {
 		evt.stopPropagation();
-		await adapter.write(path, JSON.stringify({ ...graph, showAttachments: true }, null, 2));
 		notice.hide();
-		new Notice("Spreadsheets will show in graph view. Reopen the graph if it's already open.");
+		try {
+			await adapter.write(path, JSON.stringify({ ...graph, showAttachments: true }, null, 2));
+			new Notice("Spreadsheets will show in graph view. Reopen the graph if it's already open.");
+		} catch (e) {
+			new Notice(`Couldn't change the graph settings: ${(e as Error).message}`);
+		}
 	};
 	no.onclick = (evt) => {
 		evt.stopPropagation();

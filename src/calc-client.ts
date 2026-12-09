@@ -24,6 +24,12 @@ const LIMIT_MS = 8000;
 
 let url: string | null = null;
 
+/** Lets go of the worker's script URL, when the plugin unloads; workers already running keep going. */
+export function revokeWorkerUrl(): void {
+	if (url) URL.revokeObjectURL(url);
+	url = null;
+}
+
 /** One workbook's calculator, in its own worker. */
 export class CalcClient {
 	private worker: Worker;
