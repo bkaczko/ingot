@@ -1,87 +1,78 @@
 # Ingot
 
-See how a spreadsheet works, right in your vault. Ingot draws an Excel workbook's formulas as a graph, like Obsidian's graph view: what feeds each number, what it feeds, and the numbers typed into formulas that should probably live in one cell. It also opens, edits and links `.xlsx` files, so your notes and your spreadsheets stay in one place.
+Ingot is an Obsidian plugin for spreadsheets. Create, open and edit `.xlsx` and `.csv` files in your vault, with working formulas, and see your formulas drawn as a graph so you can follow how a spreadsheet works.
+
+Obsidian keeps notes local, as plain Markdown files with no proprietary format. Spreadsheets don't get that: they live in Excel or Google Sheets, so Microsoft or Google holds them. Obsidian can't open `.xlsx` or `.csv` files on its own.
 
 ![A budget workbook open in Obsidian, showing the selected cell's labels, its formula and the note that mentions it](images/screenshot.png)
 
-## Features
+## Formula graph
 
-### Formula graph
+Run **Ingot: Show formula graph**, or press the graph button on a spreadsheet.
 
-![A rental property model beside its formula graph: the assumptions at the top feed rent, costs and debt service, which flow down through net operating income and cash flow to the after-tax results](images/graph.png)
+![A rental property model opening its formula graph: assumptions at the top feed rent, costs and debt service, down through net operating income and cash flow to the after-tax results. Then the cash flow row is traced: it reads net operating income and debt service, and feeds tax and the summary totals](images/graph.gif)
 
-- **See the whole model:** run "Ingot: Show formula graph", or press the graph button on a spreadsheet. Cells filled with the same formula (a column filled down, a row filled across) become one node, so a model with thousands of formulas draws as a few dozen.
-- **Big workbooks:** a workbook with many formulas on several sheets opens as one node per sheet, joined where one sheet reads another. Pick a sheet, then "Show its formulas".
-- **Trace a cell:** select a cell and press the trace button (or "Ingot: Trace selected cell") to see only what feeds it and what it feeds.
-- **Typed-in numbers:** a number typed into several formulas, such as a tax rate written as `0.0725` in five places, shows as an orange diamond. Formulas that pick their cells while calculating (`INDIRECT`, `OFFSET`) get a dashed ring, since some of what feeds them can't be drawn.
-- **What it follows:** references across sheets, whole columns and rows, named ranges, Excel tables (`Sales[Amount]`, `[@Qty]`), spilled ranges (`A1#`), references across several sheets (`Jan:Mar!B4`) and `INDIRECT` of fixed text.
+A column filled down with one formula is one node, so a model with thousands of formulas draws as a few dozen. Select a cell and press the trace button to see only what feeds it and what it feeds.
 
-### Spreadsheets
+An orange diamond is a number typed into several formulas, like a tax rate written as `0.0725` in five places. A dashed ring is a formula that picks its cells while it calculates (`INDIRECT`, `OFFSET`), so some of its inputs can't be drawn.
 
-- **Open and edit `.xlsx` and `.xlsm` files** with sheet tabs, cell formats, borders, column widths, row heights and frozen header rows. Formulas recalculate as you type. An `.xlsm` file's macros are kept as they are; Ingot doesn't run them.
-- **Work like a spreadsheet:** select ranges with the mouse or Shift+arrows, copy and paste (with Excel, Google Sheets and Numbers too), fill down and right, insert and delete rows and columns, freeze panes, undo and redo.
-- **Format cells:** bold, italic, underline, font and font size, text and fill colours, borders (diagonal too), alignment, wrapped text and number formats, from the format button or the cell menu. Drag a column letter's or row number's edge to resize it.
-- **Comments:** add, edit and delete a cell's comment from the cell menu. Commented cells get a red corner, and the selected cell's comment shows above the grid. Threaded comments from Excel 365 show with their replies, and you can reply to, edit, resolve and delete them. Excel shows your replies under the name you give, not a Microsoft account.
-- **Protected sheets:** locked cells, and anything else a sheet's protection doesn't allow, can't be changed, as in Excel.
-- **Find and replace** across every sheet.
-- **CSV files:** `.csv` and `.tsv` files open as a sheet. Saving keeps the file's delimiter, line endings and encoding, and the text of every value you didn't change stays as it was. A CSV file holds only values, so formulas typed into one are saved as text starting with `=`, which Excel and Ingot calculate when they open it. To format one, convert it to `.xlsx` from the file's menu: Ingot saves a copy and leaves the CSV file alone.
-- **Long sheets** with tens of thousands of rows scroll smoothly.
-- **Your file stays yours:** Ingot saves only what you change. Formatting, charts, comments and everything else in the file are kept as they were.
+The graph follows other sheets, named ranges, tables (`Sales[Amount]`), spills (`A1#`) and 3D references (`Jan:Mar!B4`).
 
-### Links between notes and cells
+## Editing
 
-- **Cell links:** `[[Finance/Budget.xlsx#Budget!E10]]` opens the workbook at that cell. The link button copies a cell's link.
-- **Live values:** `` `cell: Finance/Budget.xlsx#Budget!E10` `` shows the cell's value in a note and updates when the file changes.
-- **Tables in notes:** `![[Finance/Budget.xlsx#Budget!A1:F11]]` shows that range as a table.
-- **Notes in cells:** `[[Groceries plan]]` typed into a cell links to the note, and shows up in graph view.
-- **Backlinks for cells:** "Ingot: Show linked cells" lists the cells that link to the open note, and cells that notes mention get a corner mark.
+`.xlsx`, `.xlsm`, `.csv` and `.tsv` files open as spreadsheets. Formulas recalculate as you type. Copy and paste works with Excel, Google Sheets and Numbers.
 
-## Keyboard
+You can format cells, resize rows and columns, insert and delete rows and columns, freeze panes, find and replace, and add comments, including replies to Excel 365 threaded comments. Right-click a cell for the full menu.
 
-| Keys | Does |
-| --- | --- |
-| Arrows, Tab | Move |
-| Shift+arrows, Shift+click, drag | Select a range |
-| Enter, F2, or start typing | Edit the cell |
-| Delete, Backspace | Clear the selection |
-| Mod+C, Mod+X, Mod+V | Copy, cut, paste |
-| Mod+D, Mod+R | Fill down, fill right |
-| Mod+B, Mod+I, Mod+U | Bold, italic, underline |
-| Mod+A | Select all |
-| Mod+F | Find and replace |
-| Mod+Z, Mod+Shift+Z | Undo, redo |
+Ingot saves only what you change. Charts, macros and everything else in the file stay as they were.
 
-Mod is Cmd on macOS and Ctrl elsewhere. Right-click a cell (or use the ⋯ button above the grid) for copy, paste, insert, delete and freeze. On a phone or tablet, tap a cell to select it and tap again to edit.
+## Links
 
-## Installation
+```markdown
+[[Finance/Budget.xlsx#Budget!E10]]          opens the workbook at E10
+`cell: Finance/Budget.xlsx#Budget!E10`      shows E10's value, and updates
+![[Finance/Budget.xlsx#Budget!A1:F11]]      shows the range as a table
+```
 
-**From Obsidian:** Settings → Community plugins → Browse, search for "Ingot", then Install and Enable. *(Not listed yet.)*
+Type `[[Groceries plan]]` into a cell and it links to that note, and shows up in graph view. **Ingot: Show linked cells** lists the cells that link to the open note.
 
-**Beta versions:** install [BRAT](https://github.com/TfTHacker/obsidian42-brat), then add `bkaczko/ingot` as a beta plugin.
+## Keys
 
-**By hand:** download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`, then turn on Ingot under Settings → Community plugins.
+Mod is Cmd on macOS and Ctrl elsewhere.
 
-Ingot works on desktop and mobile.
+- Mod+C / X / V: copy, cut, paste
+- Mod+D / R: fill down, fill right
+- Mod+B / I / U: bold, italic, underline
+- Mod+F: find and replace
+- Mod+Z, Mod+Shift+Z: undo, redo
+- Enter, F2 or just typing: edit the cell
+
+On a phone, tap a cell to select it and tap again to edit.
+
+## Installing
+
+Settings → Community plugins → Browse, search for "Ingot". *(Not listed yet.)*
+
+Or add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
+
+Works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
 
 ## Limitations
 
-- Formulas are calculated with [IronCalc](https://github.com/ironcalc/IronCalc), which knows all but about 30 of Excel's functions. Most of those need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions); the others are `AGGREGATE`, `GETPIVOTDATA`, `GROUPBY`, `PIVOTBY`, the `FORECAST.ETS` functions, `FILTERXML`, `FORMATNUMBER` and a few Japanese and Thai text functions. A formula using one keeps the value Excel last saved, and the file asks Excel to recalculate it when it next opens.
-- Charts are kept as they are, but Ingot doesn't draw them.
-- `.xls` and `.ods` files aren't opened.
-- Inserting or deleting rows or columns is refused where Excel refuses it too: where it would split an array formula, a data table or a pivot table. Ingot also leaves a few table changes to Excel: adding or removing a column a pivot table or slicer reads, and deleting the first or last column of a span a formula reads (`Sales[[Qty]:[Total]]`).
+- Formulas are calculated by [IronCalc](https://github.com/ironcalc/IronCalc), which doesn't have about 30 of Excel's functions, mostly ones that need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions), plus `AGGREGATE`, `GETPIVOTDATA`, `GROUPBY`, `PIVOTBY`, `FORECAST.ETS` and a few others. Those cells keep the value Excel last saved, and Excel recalculates them next time it opens the file.
+- Charts are kept but not drawn. Macros are kept but not run.
+- `.xls` and `.ods` files don't open.
+- A CSV file only holds values. To format one, convert it to `.xlsx` from the file menu.
+- Inserting or deleting rows or columns is refused where Excel refuses it (splitting an array formula, a data table or a pivot table), and in a few table cases Ingot leaves to Excel.
 
 ## Privacy
 
-Ingot works entirely on your device. It makes no network requests, collects nothing, and changes a file only when you edit it. Each edit can be undone.
+Everything happens on your device. No network requests, no data collected.
 
-## Support
+## Issues and contributing
 
-Found a bug or want a feature? [Open an issue](https://github.com/bkaczko/ingot/issues). For a bug, a small `.xlsx` that shows it helps a lot.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and how the code is laid out.
+[Open an issue](https://github.com/bkaczko/ingot/issues), with a small `.xlsx` that shows the problem if you can. For building and testing, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE). Ingot includes IronCalc, d3-force and JSZip, each under its own licence: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). Includes IronCalc, d3-force and JSZip under their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

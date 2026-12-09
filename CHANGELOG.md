@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
+First release.
+
+- Open and edit `.xlsx` files, cell links, live cell values, tables in notes, linked cells panel.
 - Reply to, edit, resolve and delete threaded comments from Excel 365.
 - Columns inserted or deleted inside a table add or remove table columns, as in Excel. Formulas that read a deleted column by name show #REF!.
 - Select ranges with the mouse or Shift+arrows, with the sum, average and count of what's selected.
@@ -18,7 +21,6 @@
 - Row heights from the file; drag a row number's edge to resize the row, or double-click the edge to fit the contents again.
 - Open and edit `.csv` and `.tsv` files. Saves keep the file's delimiter, line endings, encoding and number text. Convert to .xlsx saves a copy that can keep formatting.
 - Sheets of any length: only the rows on screen are drawn.
-- Big sheets open faster.
 - Formula graph.
 - Open and edit `.xlsm` files; their macros are kept and never run.
 - Fonts: shown as in the file, and set from the format menu.
@@ -26,9 +28,5 @@
 - Comments: shown with a red corner and above the grid, and added, edited and deleted from the cell menu. Threaded comments show with their replies.
 - Protected sheets: locked cells, and anything else the sheet's protection doesn't allow, can't be changed, as in Excel.
 - Rows and columns can be inserted and deleted on a sheet with a pivot table, as long as the change doesn't cut through it; the pivot table moves along.
-- Formulas typed in Ingot are saved the way Excel stores them, so newer functions (NORM.DIST, LET, LAMBDA and others), `@` and spilled ranges (`A1#`) no longer show #NAME? in Excel. Formulas using `@` and `A1#` from Excel files now calculate.
-- Inserting rows or columns no longer refuses a sheet whose last rows or columns are only formatted; those empty cells drop off the end, as in Excel.
-
-## 0.1.0
-
-- First version: open and edit `.xlsx` files, cell links, live cell values, tables in notes, linked cells panel.
+- Formulas typed in Ingot are saved the way Excel stores them, so newer functions (NORM.DIST, LET, LAMBDA and others), `@` and spilled ranges (`A1#`) work in Excel too. Formulas using `@` and `A1#` from Excel files calculate.
+- Inserting rows or columns on a sheet whose last rows or columns are only formatted drops those empty cells off the end, as in Excel.

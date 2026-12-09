@@ -23,6 +23,8 @@ export class WorkbookEditor {
 	private tooSlow = new Set<string>();
 	private undoStack = new Map<string, Uint8Array[]>();
 	private redoStack = new Map<string, Uint8Array[]>();
+	/** A fingerprint of each file as Ingot last saved it, to tell when it's changed outside Ingot since. */
+	private written = new Map<string, number>();
 	private queue: Promise<unknown> = Promise.resolve();
 
 	constructor(private plugin: IngotPlugin) {}
@@ -45,25 +47,49 @@ export class WorkbookEditor {
 		return this.enqueue(() => this.restore(file, this.redoStack, this.undoStack));
 	}
 
-	/** Puts back the file saved on top of `from`, keeping the current one on `to` so the step can be reversed. */
+	/** Puts back the file saved on top of `from`, keeping the current one on `to` so the step can be reversed. False if there's nothing to put back. */
 	private async restore(file: TFile, from: Map<string, Uint8Array[]>, to: Map<string, Uint8Array[]>): Promise<boolean> {
-		const prev = from.get(file.path)?.pop();
-		if (!prev) return false;
+		if (!from.get(file.path)?.length) return false;
+		// Putting back an old copy would undo a change made outside Ingot (Sync, another app), so the steps go instead.
+		if (await this.changedOutside(file)) {
+			new Notice(`${file.basename} changed outside Ingot, so there's nothing to ${from === this.undoStack ? "undo" : "redo"}.`);
+			return true; // the user's been told, so not "Nothing to undo" as well
+		}
+		const prev = from.get(file.path)!.pop()!;
 		push(to, file.path, await readSheetFile(this.plugin.app.vault, file));
 		this.forget(file.path);
-		await writeSheetFile(this.plugin.app.vault, file, prev);
+		await this.write(file, prev);
 		return true;
 	}
 
 	/** Saves a whole new copy of a file (a structural change such as inserted rows) as one undo step. */
 	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>): Promise<void> {
 		return this.enqueue(async () => {
+			await this.changedOutside(file);
 			const before = await readSheetFile(this.plugin.app.vault, file);
 			const after = await make(before);
 			this.forget(file.path);
 			this.saved(file.path, before);
-			await writeSheetFile(this.plugin.app.vault, file, after);
+			await this.write(file, after);
 		});
+	}
+
+	/** Saves the file and notes what it now holds. */
+	private async write(file: TFile, bytes: Uint8Array): Promise<void> {
+		const { vault } = this.plugin.app;
+		await writeSheetFile(vault, file, bytes);
+		this.written.set(file.path, fingerprint(new Uint8Array(await vault.readBinary(file))));
+	}
+
+	/** Whether the file differs from what Ingot last saved; if so its undo and redo steps are dropped, as they'd undo that change. */
+	private async changedOutside(file: TFile): Promise<boolean> {
+		const last = this.written.get(file.path);
+		if (last === undefined) return false;
+		if (fingerprint(new Uint8Array(await this.plugin.app.vault.readBinary(file))) === last) return false;
+		this.undoStack.delete(file.path);
+		this.redoStack.delete(file.path);
+		this.written.delete(file.path);
+		return true;
 	}
 
 	private saved(path: string, before: Uint8Array): void {
@@ -81,6 +107,7 @@ export class WorkbookEditor {
 		this.forget(path);
 		this.undoStack.delete(path);
 		this.redoStack.delete(path);
+		this.written.delete(path);
 	}
 
 	/** Carries a renamed file's undo steps over to its new path. */
@@ -91,12 +118,16 @@ export class WorkbookEditor {
 			stack.delete(oldPath);
 			if (steps) stack.set(path, steps);
 		}
+		const last = this.written.get(oldPath);
+		this.written.delete(oldPath);
+		if (last !== undefined) this.written.set(path, last);
 	}
 
 	clear(): void {
 		for (const path of [...this.calcs.keys()]) this.forget(path);
 		this.undoStack.clear();
 		this.redoStack.clear();
+		this.written.clear();
 	}
 
 	private enqueue<T>(job: () => Promise<T>): Promise<T> {
@@ -108,6 +139,7 @@ export class WorkbookEditor {
 	private async apply(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
 		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
+		await this.changedOutside(file);
 		const before = await readSheetFile(vault, file);
 		const wb = await this.plugin.workbooks.get(file);
 		const target = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
@@ -167,7 +199,7 @@ export class WorkbookEditor {
 			throw e;
 		}
 		this.saved(file.path, before);
-		await writeSheetFile(vault, file, after);
+		await this.write(file, after);
 		const entry = this.calcs.get(file.path);
 		if (entry) entry.mtime = file.stat.mtime;
 	}
@@ -179,6 +211,13 @@ export interface CellInput {
 	input: string;
 	/** A format from the file's style list to give the cell (pasting cells copied in the same workbook). */
 	style?: number;
+}
+
+/** FNV-1a over the bytes, with the length: enough to tell one saved copy of a file from another. */
+function fingerprint(bytes: Uint8Array): number {
+	let h = 0x811c9dc5 ^ bytes.length;
+	for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i]!, 0x01000193);
+	return h >>> 0;
 }
 
 function push(stacks: Map<string, Uint8Array[]>, path: string, bytes: Uint8Array): void {

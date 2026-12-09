@@ -722,7 +722,7 @@ export class XlsxView extends FileView {
 			const redo = key === "y" || evt.shiftKey;
 			void (redo ? this.plugin.editor.redo(this.file) : this.plugin.editor.undo(this.file)).then((done) => {
 				if (!done) new Notice(redo ? "Nothing to redo." : "Nothing to undo.");
-			});
+			}, (e: Error) => new Notice(`Ingot couldn't ${redo ? "redo" : "undo"}: ${e.message}`));
 			return;
 		}
 		if (!this.highlight) return;

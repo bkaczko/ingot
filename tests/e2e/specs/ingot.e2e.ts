@@ -137,6 +137,26 @@ describe("Ingot", function () {
 		expect(r.undone).toEqual({ B4: "-$512.40", E10: "$10,000.50" });
 	});
 
+	it("won't undo past a change made outside Ingot", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx") as any;
+			const orig = await app.vault.readBinary(f);
+			await p.editor.edit(f, "Budget", "B4", "-600");
+			await p.editor.edit(f, "Budget", "B4", "-700");
+			// Another app (or Sync) puts the file back as it was.
+			await app.vault.modifyBinary(f, orig);
+			await (window as any).__ingotSettle(800);
+			const undone = await p.editor.undo(f);
+			await (window as any).__ingotSettle(800);
+			const B4 = (await p.workbooks.get(f)).sheets[0].cells.get("B4").text;
+			const again = await p.editor.undo(f);
+			const same = new Uint8Array(await app.vault.readBinary(f)).every((b: number, i: number) => b === new Uint8Array(orig)[i]);
+			return { undone, B4, again, same };
+		});
+		expect(r).toEqual({ undone: true, B4: "-$512.40", again: false, same: true });
+	});
+
 	it("keeps what you're typing when the file changes underneath (a sync)", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			const p = (app as any).plugins.plugins.ingot;
