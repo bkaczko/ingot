@@ -1,6 +1,5 @@
 import { FileView, Menu, Notice, Platform, Scope, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { Cell, CellComment, Sheet, Workbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
-import { fromFileFormula } from "./calc";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
 import type { CellInput } from "./editing";
 import { Shift, moveFormula } from "./refs";
@@ -16,6 +15,7 @@ import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 import { parseXml } from "./xml";
+import { TypedContext, editText } from "./typed";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -77,6 +77,15 @@ interface RowWindow {
 	at: RowOffsets;
 }
 
+/** What a cell will show for something just typed or pasted into it. */
+const draftText = (i: CellInput): string => (i.value === undefined ? i.input : i.value === null ? "" : typeof i.value === "boolean" ? String(i.value).toUpperCase() : String(i.value));
+
+/** Text from the clipboard is what Ingot put there; other apps and phones change its line breaks, and may add or drop the last. */
+const sameText = (ours: string, clipboard: string): boolean => {
+	const text = clipboard.replace(/\r\n?/g, "\n");
+	return ours === text || ours.replace(/\n$/, "") === text.replace(/\n$/, "");
+};
+
 /** Below this height (pixels), a row's cells lose their padding so the row can be as short as the file says. */
 const SHORT_ROW = 18;
 
@@ -127,7 +136,12 @@ export class XlsxView extends FileView {
 	private gridEl: HTMLElement | null = null;
 	private infoEl: HTMLElement | null = null;
 	/** The cell being typed into, if any. */
-	private editing: { ref: string; input: HTMLInputElement; original: string } | null = null;
+	private editing: { ref: string; input: HTMLInputElement | HTMLTextAreaElement; finish: () => void } | null = null;
+	/** What was just typed into cells and isn't on file yet, by sheet and cell: the sheet on screen doesn't have it. */
+	private drafts = new Map<string, CellInput>();
+	/** The copy of the file on screen: when it was saved, how often its rows and columns had moved, and which reading it was. */
+	private shown = { mtime: 0, layout: 0, reading: 0 };
+	private readings = 0;
 	/** Put keyboard focus back on the grid after the next render (after a save re-renders it). */
 	private refocus = false;
 	/** Notes pointing at cells of the sheet on screen, keyed by cell reference. */
@@ -157,7 +171,7 @@ export class XlsxView extends FileView {
 	/** Matches of the open find on the sheet on screen. */
 	private matched = new Set<string>();
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
-	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; inputs: string[][]; styles: number[][]; cut: boolean } | null = null;
+	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; cut: boolean } | null = null;
 
 	constructor(leaf: WorkspaceLeaf, private plugin: IngotPlugin) {
 		super(leaf);
@@ -188,7 +202,7 @@ export class XlsxView extends FileView {
 		return this.workbook?.sheets[this.sheetIndex] ?? null;
 	}
 
-	/** Keys that Obsidian would otherwise take for itself (Mod+D deletes a paragraph), while the grid has focus. */
+	/** Keys that Obsidian would otherwise take for itself (Mod+D deletes a paragraph, F2 renames the file), while the grid has focus. */
 	private registerKeys(): void {
 		this.scope = new Scope(this.app.scope);
 		const onGrid = (run: (sheet: Sheet) => void) => (): boolean => {
@@ -199,6 +213,9 @@ export class XlsxView extends FileView {
 		};
 		this.scope.register(["Mod"], "d", onGrid((sheet) => this.fillSelection(sheet, true)));
 		this.scope.register(["Mod"], "r", onGrid((sheet) => this.fillSelection(sheet, false)));
+		// F2 renames the file everywhere else in Obsidian.
+		const edit = onGrid((sheet) => { if (this.highlight) this.startEdit(sheet, this.highlight); });
+		this.scope.register([], "F2", () => (this.editing ? false : edit()));
 		this.scope.register(["Mod"], "f", () => {
 			this.openFind();
 			return false;
@@ -231,12 +248,20 @@ export class XlsxView extends FileView {
 
 	async onUnloadFile(file: TFile): Promise<void> {
 		// The recalculation worker holds the whole workbook; stop it once no other tab shows the file. Undo steps stay.
-		const elsewhere = this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).some((l) => l.view !== this && (l.view as XlsxView).file?.path === file.path);
-		if (!elsewhere) this.plugin.editor.forget(file.path);
+		const release = () => {
+			const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).some((l) => (l.view !== this || this.workbook) && (l.view as XlsxView).file?.path === file.path);
+			if (!open) this.plugin.editor.forget(file.path);
+		};
+		// Something still being typed is saved, as when you click away from it.
+		this.editing?.finish();
+		this.editing = null;
 		this.workbook = null;
 		this.sheetIndex = 0;
 		this.highlight = null;
+		this.drafts.clear();
 		this.contentEl.empty();
+		// Once a save under way is done: it needs the worker, or may be about to start one.
+		void this.plugin.editor.idle().then(release);
 	}
 
 	/** Opening a link like [[budget.xlsx#Budget!B4]] passes "#Budget!B4" here. */
@@ -255,10 +280,12 @@ export class XlsxView extends FileView {
 	}
 
 	private async reload(file: TFile): Promise<void> {
+		const now = { mtime: file.stat.mtime, layout: this.plugin.editor.layout(file.path, true)!, reading: ++this.readings };
 		try {
 			const wb = await this.plugin.workbooks.get(file);
-			// Another file may have been opened in this tab while that one was being read.
-			if (this.file !== file) return;
+			// Another file may have been opened in this tab while that one was being read, or a newer copy of this one read first.
+			if (this.file !== file || now.reading < this.shown.reading) return;
+			this.shown = now;
 			this.workbook = wb;
 			this.sheetIndex = Math.min(this.sheetIndex, Math.max(0, this.workbook.sheets.length - 1));
 			// The file changed while a cell is being typed in (a sync, or another app): redrawing now would throw the
@@ -267,6 +294,7 @@ export class XlsxView extends FileView {
 			if (!this.patch()) this.render();
 		} catch (e) {
 			if (this.file !== file) return;
+			this.editing?.finish();
 			this.workbook = null;
 			this.contentEl.empty();
 			this.contentEl.createDiv({ cls: "ingot-error", text: `Couldn't read ${file.name}: ${(e as Error).message}` });
@@ -311,15 +339,67 @@ export class XlsxView extends FileView {
 		this.find?.refresh();
 		const selected = this.highlight ? this.cellEl(this.highlight) : null;
 		if (this.highlight && selected) this.select(sheet, this.highlight, selected, info, true);
-		if (this.refocus) {
-			this.refocus = false;
-			grid.focus({ preventScroll: true });
-		}
+		this.takeFocus();
 		return true;
 	}
 
+	/** Puts keyboard focus back on the grid after a redraw, unless you've moved on to something else meanwhile. */
+	private takeFocus(): void {
+		if (!this.refocus) return;
+		this.refocus = false;
+		const at = this.containerEl.doc.activeElement;
+		if (!at || at === this.containerEl.doc.body || (this.containerEl.contains(at) && !this.find?.el.contains(at))) this.gridEl?.focus({ preventScroll: true });
+	}
+
+	/** Whether a save is under way, or the file has changed, and the sheet on screen doesn't have it yet. */
+	private stale(): boolean {
+		return this.plugin.editor.busy || (!!this.file && this.file.stat.mtime !== this.shown.mtime);
+	}
+
+	/** Runs something that goes by what's in the cells, once the sheet on screen is up to date. */
+	private whenFresh(sheet: Sheet, run: (sheet: Sheet) => void): void {
+		if (this.movingRows()) return;
+		const file = this.file;
+		const layout = this.shown.layout;
+		const now = () => this.workbook?.sheets.find((s) => s.name === sheet.name);
+		if (!this.stale()) {
+			run(now() ?? sheet);
+			return;
+		}
+		void (async () => {
+			for (let i = 0; i < 40 && this.stale(); i++) {
+				await this.plugin.editor.idle();
+				await this.reloading;
+				if (this.stale()) await sleep(25);
+			}
+			const fresh = now();
+			// Where it was to be done is somewhere else now, if rows moved meanwhile.
+			if (fresh && this.file === file && this.shown.layout === layout && !this.movingRows()) run(fresh);
+		})();
+	}
+
+	/** Refuses, with a notice, while rows or columns are being moved: the cells on screen aren't where they'll be. */
+	private movingRows(): boolean {
+		const layout = this.file ? this.plugin.editor.layout(this.file.path) : 0;
+		if (layout !== null && layout <= this.shown.layout) return false;
+		new Notice("Rows or columns are still being moved. Try again in a moment.");
+		return true;
+	}
+
+	/** Ends an edit when a button is clicked rather than when it's pressed: that redraws the button, and the click would miss. */
+	private keepEdit(button: HTMLElement): void {
+		button.onmousedown = (evt) => { if (this.editing) evt.preventDefault(); };
+		button.addEventListener("click", () => this.editing?.finish(), { capture: true });
+	}
+
 	private render(): void {
+		// What's being typed is saved before its text box goes. (Most browsers do that by themselves; iPhones and iPads don't.)
+		if (this.editing) {
+			this.editing.finish();
+			this.refocus = true;
+		}
 		const wb = this.workbook;
+		if (!wb) return; // what's shown instead (that the file couldn't be read) stays
 		// Redrawing after a save shouldn't jump back to the top of the sheet.
 		const scroll = this.gridEl?.isConnected ? { top: this.gridEl.scrollTop, left: this.gridEl.scrollLeft, sheet: this.sheetIndex } : null;
 		this.window = null;
@@ -329,7 +409,6 @@ export class XlsxView extends FileView {
 		keep?.detach();
 		this.contentEl.empty();
 		this.contentEl.addClass("ingot-view");
-		if (!wb) return;
 		const sheet = wb.sheets[this.sheetIndex];
 		if (!sheet) {
 			this.contentEl.createDiv({ cls: "ingot-empty", text: "This workbook has no worksheets." });
@@ -341,11 +420,13 @@ export class XlsxView extends FileView {
 		if (this.canFormat()) {
 			const format = bar.createEl("button", { cls: "ingot-format clickable-icon", attr: { "aria-label": "Format cells" } });
 			setIcon(format, "paintbrush");
+			this.keepEdit(format);
 			format.onclick = (evt) => this.openFormatMenu(this.live(sheet), evt);
 		}
 		const more = bar.createEl("button", { cls: "ingot-more clickable-icon", attr: { "aria-label": "Cell actions" } });
 		setIcon(more, "more-horizontal");
-		more.onclick = (evt) => this.openMenu(sheet, evt);
+		this.keepEdit(more);
+		more.onclick = (evt) => this.openMenu(this.live(sheet), evt);
 		info.setText(Platform.isMobile ? "Tap a cell to select it, tap again to edit" : "Select a cell to edit it or copy its link");
 		this.infoEl = info;
 		this.editing = null;
@@ -369,15 +450,13 @@ export class XlsxView extends FileView {
 		this.find?.refresh();
 		const selected = this.highlight ? this.cellEl(this.highlight) : null;
 		if (this.highlight && selected) this.select(sheet, this.highlight, selected, info, true);
-		if (this.refocus) {
-			this.refocus = false;
-			this.gridEl.focus({ preventScroll: true });
-		}
+		this.takeFocus();
 
 		const tabs = this.contentEl.createDiv({ cls: "ingot-tabs" });
 		wb.sheets.forEach((s, i) => {
 			const tab = tabs.createEl("button", { cls: "ingot-tab", text: s.name });
 			if (i === this.sheetIndex) tab.addClass("is-active");
+			this.keepEdit(tab);
 			tab.onclick = () => {
 				this.sheetIndex = i;
 				this.highlight = null;
@@ -619,6 +698,8 @@ export class XlsxView extends FileView {
 				tap();
 			};
 			td.oncontextmenu = (evt) => {
+				// The text box being typed in has its own menu.
+				if (this.editing?.ref === ref) return;
 				const p = { r1: r, c1: c, r2: r, c2: c };
 				if (!this.covers(p)) this.select(this.live(sheet), ref, td, info);
 				this.openMenu(this.live(sheet), evt);
@@ -746,7 +827,7 @@ export class XlsxView extends FileView {
 		} else if (evt.key === "Backspace" || evt.key === "Delete") {
 			evt.preventDefault();
 			if (this.extent) this.clearSelection(sheet);
-			else this.save(sheet, this.highlight, "");
+			else this.save(this.file, sheet, this.highlight, "");
 		} else if (evt.key.length === 1 && !mod && !evt.altKey) {
 			// Typing on a selected cell replaces its content, as in Excel.
 			evt.preventDefault();
@@ -779,17 +860,29 @@ export class XlsxView extends FileView {
 
 	/** Turns a cell into a text box. `initial` replaces the content (typing on a cell); otherwise it's kept for editing. */
 	private startEdit(sheet: Sheet, ref: string, initial?: string): void {
-		if (this.refuseLocked(sheet, [ref])) return;
+		if (this.editing?.ref === ref) return;
+		this.editing?.finish();
+		if (this.movingRows() || this.refuseLocked(sheet, [ref])) return;
 		const td = this.cellEl(ref);
 		if (!td || !this.infoEl) return;
 		if (this.highlight !== ref) this.select(sheet, ref, td, this.infoEl);
-		const original = editText(sheet.cells.get(ref));
-		const input = createEl("input", { cls: "ingot-input", attr: { type: "text", spellcheck: "false" } });
-		input.value = initial ?? original;
+		const file = this.file;
+		if (!file) return;
+		const draft = this.drafts.get(`${sheet.name}!${ref}`);
+		const content = draft ? draftText(draft) : this.editText(sheet.cells.get(ref));
+		const layout = this.plugin.editor.layout(file.path);
+		let typed = initial !== undefined;
+		// A text box of one line would drop a cell's line breaks.
+		const lines = initial === undefined ? content.split("\n").length : 1;
+		const input = lines > 1 ? createEl("textarea", { cls: "ingot-input", attr: { rows: String(lines), spellcheck: "false" } }) : createEl("input", { cls: "ingot-input", attr: { type: "text", spellcheck: "false" } });
+		input.value = content;
+		// As the box holds it, so that only what's typed counts as a change.
+		const original = initial === undefined ? input.value : content;
+		if (initial !== undefined) input.value = initial;
 		td.empty();
 		td.addClass("is-editing");
 		td.appendChild(input);
-		this.editing = { ref, input, original };
+		this.editing = { ref, input, finish: () => finish(true) };
 		this.contentEl.addClass("ingot-is-editing");
 		input.focus();
 		input.setSelectionRange(input.value.length, input.value.length);
@@ -807,18 +900,33 @@ export class XlsxView extends FileView {
 			this.contentEl.removeClass("ingot-is-editing");
 			viewport?.removeEventListener("resize", reveal);
 			td.removeClass("is-editing");
-			if (save && input.value !== original) {
+			// Typing back what's on screen still counts when a save under way is about to change it.
+			if (save && (input.value !== original || (typed && this.stale()))) {
+				// Only another tab on this file can have done that meanwhile.
+				if (this.plugin.editor.layout(file.path) !== layout) {
+					new Notice(`Rows or columns moved while you were typing, so “${input.value}” wasn't saved.`);
+					this.render();
+					return;
+				}
 				td.setText(input.value); // shown until the saved file re-renders the grid
-				this.save(sheet, ref, input.value);
+				this.save(file, sheet, ref, input.value);
 			} else {
 				this.render();
 			}
 			this.gridEl?.focus({ preventScroll: true });
 			if (dRow || dCol) this.move(sheet, dRow, dCol);
 		};
-		input.addEventListener("keydown", (evt) => {
+		// Safari sends the Enter that ends a composition just after it, as if it were any other.
+		let composed = -Infinity;
+		input.addEventListener("compositionend", (evt) => { composed = evt.timeStamp; });
+		(input as HTMLElement).addEventListener("keydown", (evt) => {
 			evt.stopPropagation();
-			if (evt.key === "Enter") {
+			// An input method (Japanese, Chinese) uses Enter, Tab and Escape for itself.
+			if (evt.isComposing || evt.timeStamp - composed < 50) return;
+			if (evt.key === "Enter" && evt.altKey && lines > 1) {
+				evt.preventDefault();
+				input.setRangeText("\n", input.selectionStart ?? 0, input.selectionEnd ?? 0, "end");
+			} else if (evt.key === "Enter") {
 				evt.preventDefault();
 				finish(true, evt.shiftKey ? -1 : 1, 0);
 			} else if (evt.key === "Tab") {
@@ -829,19 +937,42 @@ export class XlsxView extends FileView {
 				finish(false);
 			}
 		});
+		input.addEventListener("input", () => { typed = true; });
 		input.addEventListener("blur", () => finish(true));
 	}
 
-	private save(sheet: Sheet, ref: string, input: string): void {
-		if (!this.file) return;
-		if (this.refuseLocked(sheet, [ref])) {
+	/** A cell's content as it's edited. */
+	private editText(cell: Cell | undefined): string {
+		const wb = this.workbook;
+		return editText(cell, wb?.styles?.[cell?.style ?? 0]?.fmt, this.typedContext(cell));
+	}
+
+	private typedContext(cell: Cell | undefined): TypedContext {
+		const wb = this.workbook;
+		return { csv: !!this.file && isCsv(this.file), date1904: wb?.date1904, text: wb?.styles?.[cell?.style ?? 0]?.fmt === "@" };
+	}
+
+	private save(file: TFile, sheet: Sheet, ref: string, input: string): void {
+		if (this.movingRows() || this.refuseLocked(sheet, [ref])) {
 			this.render();
 			return;
 		}
 		this.refocus = true;
-		this.plugin.editor.edit(this.file, sheet.name, ref, input).catch((e: Error) => {
+		const done = this.keepDrafts(sheet, [{ ref, input }]);
+		this.plugin.editor.edit(file, sheet.name, ref, input).catch((e: Error) => {
 			new Notice(`Couldn't save ${sheet.name}!${ref}: ${e.message}`);
 			this.render();
+		}).finally(done);
+	}
+
+	/** Remembers what's being saved until it's in the sheet on screen; call what's returned once it's been saved, or couldn't be. */
+	private keepDrafts(sheet: Sheet, inputs: CellInput[]): () => void {
+		for (const i of inputs) this.drafts.set(`${sheet.name}!${i.ref}`, i);
+		return () => void this.reloading.finally(() => {
+			for (const i of inputs) {
+				const key = `${sheet.name}!${i.ref}`;
+				if (this.drafts.get(key) === i) this.drafts.delete(key);
+			}
 		});
 	}
 
@@ -990,21 +1121,33 @@ export class XlsxView extends FileView {
 	}
 
 	/** What's in a range: shown text for other apps, and what was typed (formulas) for pasting back into Ingot. */
-	private rangeContents(sheet: Sheet, r: Rect): { shown: string[][]; inputs: string[][]; styles: number[][] } {
-		const shown: string[][] = [], inputs: string[][] = [], styles: number[][] = [];
+	private rangeContents(sheet: Sheet, r: Rect, drafts = true): { shown: string[][]; cells: CellInput[][] } {
+		const shown: string[][] = [], cells: CellInput[][] = [];
 		for (let row = r.r1; row <= r.r2; row++) {
-			const s: string[] = [], t: string[] = [], f: number[] = [];
+			const s: string[] = [], t: CellInput[] = [];
 			for (let col = r.c1; col <= r.c2; col++) {
-				const cell = sheet.cells.get(`${indexToCol(col)}${row}`);
+				const ref = `${indexToCol(col)}${row}`;
+				const cell = sheet.cells.get(ref);
+				const draft = drafts ? this.drafts.get(`${sheet.name}!${ref}`) : undefined;
+				if (draft) {
+					s.push(draftText(draft));
+					t.push({ ...draft });
+					continue;
+				}
 				s.push(cell ? (cell.value === null && cell.formula ? `=${cell.formula}` : cell.text) : "");
-				t.push(editText(cell));
-				f.push(cell?.style ?? 0);
+				t.push({ ref, ...this.contents(sheet, ref) });
 			}
 			shown.push(s);
-			inputs.push(t);
-			styles.push(f);
+			cells.push(t);
 		}
-		return { shown, inputs, styles };
+		return { shown, cells };
+	}
+
+	/** What another cell is given to hold the same thing: the formula, or the exact value, with its format. */
+	private contents(sheet: Sheet, ref: string): Omit<CellInput, "ref"> {
+		const cell = sheet.cells.get(ref);
+		const style = cell?.style ?? this.emptyStyle(sheet, ref);
+		return cell?.formula ? { input: this.editText(cell), style } : { input: "", value: cell?.value ?? null, style };
 	}
 
 	/** The used part of a selection: a whole column selected copies down to the last row with data, not the margin. */
@@ -1012,13 +1155,12 @@ export class XlsxView extends FileView {
 		return { r1: r.r1, c1: r.c1, r2: Math.max(r.r1, Math.min(r.r2, sheet.rows)), c2: Math.max(r.c1, Math.min(r.c2, sheet.cols)) };
 	}
 
-	private copyText(sheet: Sheet, cut: boolean): { text: string; html: string } | null {
-		const sel = this.selection();
+	private copyText(sheet: Sheet, cut: boolean, sel = this.selection()): { text: string; html: string } | null {
 		if (!sel) return null;
 		const r = this.usedPart(sheet, sel);
-		const { shown, inputs, styles } = this.rangeContents(sheet, r);
+		const { shown, cells } = this.rangeContents(sheet, r);
 		const text = toTsv(shown);
-		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: r.r1, c1: r.c1, inputs, styles, cut };
+		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: r.r1, c1: r.c1, cells, cut };
 		return { text, html: toHtml(shown) };
 	}
 
@@ -1032,8 +1174,8 @@ export class XlsxView extends FileView {
 	}
 
 	/** Copy or cut from the menu, where there's no clipboard event to fill in. */
-	private async copyToClipboard(sheet: Sheet, cut: boolean): Promise<void> {
-		const out = this.copyText(sheet, cut);
+	private async copyToClipboard(sheet: Sheet, cut: boolean, sel: Rect): Promise<void> {
+		const out = this.copyText(sheet, cut, sel);
 		if (!out) return;
 		try {
 			await navigator.clipboard.write([new ClipboardItem({
@@ -1050,47 +1192,72 @@ export class XlsxView extends FileView {
 	 * else comes in as typed. One copied cell fills a larger selection.
 	 */
 	private async paste(sheet: Sheet, text: string): Promise<void> {
-		const sel = this.selection();
-		if (!sel || !this.file || !text) return;
 		// Cells Ingot copied from this workbook; formats only mean something in the file they came from.
-		const own = this.clip && this.clip.file === this.file.path && this.clip.text === text.replace(/\r\n?/g, "\n").replace(/\n$/, "") ? this.clip : null;
-		const grid = own ? own.inputs : parseTsv(text);
+		const own = this.clip && this.clip.file === this.file?.path && sameText(this.clip.text, text) ? this.clip : null;
+		// A cut is pasted once: it's let go of first, so that a second paste can't empty what's typed there meanwhile.
+		if (own?.cut) this.clip = null;
+		let done = false;
+		try {
+			done = await this.pasteCells(sheet, text, own);
+		} catch (e) {
+			new Notice(`Couldn't paste: ${(e as Error).message}`);
+		}
+		if (!done && own?.cut) this.clip ??= own;
+	}
+
+	/** False when nothing was pasted and a cut can be tried again. */
+	private async pasteCells(sheet: Sheet, text: string, own: XlsxView["clip"]): Promise<boolean> {
+		const sel = this.selection();
+		if (!sel || !this.file || !text) return false;
+		const file = this.file;
+		const from = own && this.workbook?.sheets.find((x) => x.name === own.sheet);
+		// Pasting empties the cells that were cut, so when it's saved they must still be the ones that were.
+		let changed = false;
+		const check = !own?.cut ? undefined : (wb: Workbook) => {
+			const now = wb.sheets.find((x) => x.name === own.sheet);
+			const r = { r1: own.r1, c1: own.c1, r2: own.r1 + own.cells.length - 1, c2: own.c1 + own.cells[0]!.length - 1 };
+			if (now && JSON.stringify(this.rangeContents(now, r, false).cells) === JSON.stringify(own.cells)) return;
+			changed = true;
+			throw new Error("The cells you cut have changed since. Cut them again to move them.");
+		};
+		const grid: Omit<CellInput, "ref">[][] = own ? own.cells : parseTsv(text).map((r) => r.map((input) => ({ input })));
 		const h = grid.length, w = Math.max(...grid.map((r) => r.length));
-		if (!h || !w) return;
+		if (!h || !w) return false;
 		const selH = sel.r2 - sel.r1 + 1, selW = sel.c2 - sel.c1 + 1;
 		// A selection that's a whole number of copies of what's pasted gets filled with it, as in Excel.
 		const tile = (selH % h === 0 && selW % w === 0 && (selH > h || selW > w));
 		const rows = tile ? selH : h, cols = tile ? selW : w;
 		if (rows * cols > 200_000) {
 			new Notice("That's too much to paste at once in Ingot.");
-			return;
+			return false;
 		}
 		const pasted = new Map<string, CellInput>();
 		for (let r = 0; r < rows; r++) {
 			for (let c = 0; c < cols; c++) {
-				let v = grid[r % h]?.[c % w] ?? "";
+				const cell = grid[r % h]?.[c % w] ?? { input: "" };
+				let v = cell.input;
 				const row = sel.r1 + r, col = sel.c1 + c;
 				if (own && !own.cut && v.startsWith("=")) v = `=${moveFormula(v.slice(1), row - (own.r1 + (r % h)), col - (own.c1 + (c % w)))}`;
 				const ref = `${indexToCol(col)}${row}`;
-				pasted.set(ref, { ref, input: v, ...(own ? { style: own.styles[r % h]?.[c % w] ?? 0 } : {}) });
+				pasted.set(ref, { ...cell, ref, input: v });
 			}
 		}
 		// A cut moves its cells: what's left behind is emptied, as part of the same step when it's on this sheet.
 		const left: CellInput[] = [];
 		if (own?.cut) {
-			own.inputs.forEach((cells, r) => cells.forEach((_, c) => {
+			own.cells.forEach((cells, r) => cells.forEach((_, c) => {
 				const ref = `${indexToCol(own.c1 + c)}${own.r1 + r}`;
 				if (own.sheet !== sheet.name || !pasted.has(ref)) left.push({ ref, input: "" });
 			}));
-			this.clip = null;
 		}
 		const sameSheet = !own?.cut || own.sheet === sheet.name;
 		this.selectRect(sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 });
 		// Cutting from locked cells is refused before anything is pasted, so a refused cut doesn't turn into a copy.
-		const from = own && this.workbook?.sheets.find((x) => x.name === own.sheet);
-		if (!sameSheet && from && this.refuseLocked(from, left.map((i) => i.ref))) return;
-		await this.saveMany(sheet, [...(sameSheet ? left : []), ...pasted.values()]);
-		if (!sameSheet && this.file && own) await this.plugin.editor.editMany(this.file, own.sheet, left).catch((e: Error) => new Notice(`Couldn't empty the cut cells: ${e.message}`));
+		if (!sameSheet && from && this.refuseLocked(from, left.map((i) => i.ref))) return false;
+		// Nothing is emptied unless the paste was saved.
+		if (!(await this.saveMany(sheet, [...(sameSheet ? left : []), ...pasted.values()], check))) return changed;
+		if (!sameSheet && own) await this.plugin.editor.editMany(file, own.sheet, left, check).catch((e: Error) => new Notice(`Couldn't empty the cut cells: ${e.message}`));
+		return true;
 	}
 
 	private async pasteFromClipboard(sheet: Sheet): Promise<void> {
@@ -1105,9 +1272,12 @@ export class XlsxView extends FileView {
 	}
 
 	/** Empties every cell in the selection (its formatting stays). */
-	private clearSelection(sheet: Sheet): void {
+	private clearSelection(shown: Sheet): void {
 		const sel = this.selection();
-		if (!sel) return;
+		if (sel) this.whenFresh(shown, (sheet) => this.clearCells(sheet, sel));
+	}
+
+	private clearCells(sheet: Sheet, sel: Rect): void {
 		const inputs: CellInput[] = [];
 		for (const ref of sheet.cells.keys()) {
 			const p = parseA1(ref);
@@ -1117,22 +1287,32 @@ export class XlsxView extends FileView {
 	}
 
 	/** Copies the selection's first row down through it (Ctrl+D), or its first column across (Ctrl+R). */
-	private fillSelection(sheet: Sheet, down: boolean): void {
+	private fillSelection(shown: Sheet, down: boolean): void {
 		const sel = this.selection();
-		if (!sel) return;
+		if (sel) this.whenFresh(shown, (sheet) => this.fillCells(sheet, sel, down));
+	}
+
+	private fillCells(sheet: Sheet, sel: Rect, down: boolean): void {
 		const r = this.usedPart(sheet, sel);
 		const inputs: CellInput[] = [];
 		for (let row = r.r1; row <= sel.r2; row++) {
 			for (let col = r.c1; col <= sel.c2; col++) {
 				const fromRow = down ? sel.r1 : row, fromCol = down ? col : sel.c1;
 				if (fromRow === row && fromCol === col) continue;
-				const from = sheet.cells.get(`${indexToCol(fromCol)}${fromRow}`);
-				let v = editText(from);
-				if (v.startsWith("=")) v = `=${moveFormula(v.slice(1), row - fromRow, col - fromCol)}`;
-				inputs.push({ ref: `${indexToCol(col)}${row}`, input: v, style: from?.style ?? 0 });
+				const source = `${indexToCol(fromCol)}${fromRow}`;
+				const from = sheet.cells.get(source);
+				const cell = this.contents(sheet, source);
+				if (from?.formula) cell.input = `=${moveFormula(cell.input.slice(1), row - fromRow, col - fromCol)}`;
+				inputs.push({ ...cell, ref: `${indexToCol(col)}${row}` });
 			}
 		}
 		void this.saveMany(sheet, inputs);
+	}
+
+	/** The format of a cell with nothing in it. */
+	private emptyStyle(sheet: Sheet, ref: string): number {
+		const pos = parseA1(ref);
+		return sheet.blank?.get(ref) ?? (sheet.protection && pos ? emptyCellStyle(sheet.protection, pos.row, pos.col) : 0);
 	}
 
 	/** On a protected sheet, the first locked cell among `refs`, which Excel wouldn't let anyone change. */
@@ -1141,8 +1321,7 @@ export class XlsxView extends FileView {
 		if (!p) return undefined;
 		const styles = this.workbook?.styles ?? [];
 		return refs.find((ref) => {
-			const pos = parseA1(ref);
-			const style = sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? (pos ? emptyCellStyle(p, pos.row, pos.col) : 0);
+			const style = sheet.cells.get(ref)?.style ?? this.emptyStyle(sheet, ref);
 			return !styles[style]?.unlocked;
 		});
 	}
@@ -1161,21 +1340,25 @@ export class XlsxView extends FileView {
 		return true;
 	}
 
-	private saveMany(sheet: Sheet, inputs: CellInput[]): Promise<void> {
-		if (!this.file || !inputs.length) return Promise.resolve();
-		if (this.refuseLocked(sheet, inputs.map((i) => i.ref))) {
+	/** Saves several cells; false (after a notice) when they couldn't be. */
+	private saveMany(sheet: Sheet, inputs: CellInput[], check?: (wb: Workbook) => void): Promise<boolean> {
+		if (!this.file || !inputs.length) return Promise.resolve(false);
+		if (this.movingRows() || this.refuseLocked(sheet, inputs.map((i) => i.ref))) {
 			this.render();
-			return Promise.resolve();
+			return Promise.resolve(false);
 		}
 		this.refocus = true;
-		return this.plugin.editor.editMany(this.file, sheet.name, inputs).catch((e: Error) => {
+		const done = this.keepDrafts(sheet, inputs);
+		return this.plugin.editor.editMany(this.file, sheet.name, inputs, check).then(() => true, (e: Error) => {
 			new Notice(`Couldn't save: ${e.message}`);
 			this.render();
-		});
+			return false;
+		}).finally(done);
 	}
 
 	private openMenu(sheet: Sheet, evt: MouseEvent): void {
 		evt.preventDefault();
+		this.editing?.finish();
 		const sel = this.selection();
 		if (!sel) {
 			new Notice("Select a cell first.");
@@ -1183,8 +1366,8 @@ export class XlsxView extends FileView {
 		}
 		const menu = new Menu();
 		const item = (title: string, icon: string, run: () => void) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(run));
-		item("Cut", "scissors", () => void this.copyToClipboard(sheet, true));
-		item("Copy", "copy", () => void this.copyToClipboard(sheet, false));
+		item("Cut", "scissors", () => this.whenFresh(sheet, (s) => void this.copyToClipboard(s, true, sel)));
+		item("Copy", "copy", () => this.whenFresh(sheet, (s) => void this.copyToClipboard(s, false, sel)));
 		item("Paste", "clipboard-paste", () => void this.pasteFromClipboard(sheet));
 		item("Clear", "eraser", () => this.clearSelection(sheet));
 		if (sel.r2 > sel.r1) item("Fill down", "arrow-down-to-line", () => this.fillSelection(sheet, true));
@@ -1246,7 +1429,7 @@ export class XlsxView extends FileView {
 	}
 
 	private async freeze(sheet: Sheet, rows: number, cols: number): Promise<void> {
-		if (!this.file) return;
+		if (!this.file || this.movingRows()) return;
 		this.refocus = true;
 		try {
 			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, parseXml, (doc) => new XMLSerializer().serializeToString(doc)));
@@ -1257,7 +1440,8 @@ export class XlsxView extends FileView {
 
 	/** Inserts or deletes rows or columns in the file, as one undo step. */
 	private async restructure(sheet: Sheet, shift: Shift): Promise<void> {
-		if (!this.file) return;
+		this.editing?.finish();
+		if (!this.file || this.movingRows()) return;
 		const p = sheet.protection;
 		if (p) {
 			const what = shift.axis === "row" ? "rows" : "columns";
@@ -1279,8 +1463,11 @@ export class XlsxView extends FileView {
 			}
 		}
 		this.refocus = true;
+		const clip = this.clip;
 		try {
-			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, parseXml, (doc) => new XMLSerializer().serializeToString(doc)));
+			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, parseXml, (doc) => new XMLSerializer().serializeToString(doc)), shift);
+			// What was copied isn't where it was any more.
+			if (this.clip === clip) this.clip = null;
 		} catch (e) {
 			new Notice(e instanceof StructureError ? e.message : `Couldn't change ${sheet.name}: ${(e as Error).message}`);
 		}
@@ -1298,8 +1485,7 @@ export class XlsxView extends FileView {
 	}
 
 	/** The selected cells to format. A whole row or column is formatted as far as the sheet's data goes. */
-	private formatRect(sheet: Sheet): Rect | null {
-		const sel = this.selection();
+	private formatRect(sheet: Sheet, sel = this.selection()): Rect | null {
 		if (!sel) return null;
 		const r2 = sel.r1 === 1 && sel.r2 >= this.size.rows ? Math.max(sheet.rows, 1) : sel.r2;
 		const c2 = sel.c1 === 1 && sel.c2 >= this.size.cols ? Math.max(sheet.cols, 1) : sel.c2;
@@ -1311,18 +1497,18 @@ export class XlsxView extends FileView {
 			new Notice("A .csv file holds only values, so it can't keep formatting. To format it, convert it to .xlsx from the file's menu.");
 			return;
 		}
-		const on = !this.styleOf(sheet, this.highlight ?? "")?.[what];
-		void this.format(sheet, { [what]: on });
+		const sel = this.selection(), active = this.highlight ?? "";
+		this.whenFresh(sheet, (s) => void this.format(s, { [what]: !this.styleOf(s, active)?.[what] }, sel));
 	}
 
 	/** Changes the selected cells' format in the file, as one undo step. */
-	private async format(sheet: Sheet, change: FormatChange): Promise<void> {
-		const rect = this.formatRect(sheet);
+	private async format(sheet: Sheet, change: FormatChange, sel = this.selection()): Promise<void> {
+		const rect = this.formatRect(sheet, sel);
 		if (!this.file || !rect) {
 			new Notice("Select a cell first.");
 			return;
 		}
-		if (this.refuseProtected(sheet, "formatCells", "format cells")) return;
+		if (this.movingRows() || this.refuseProtected(sheet, "formatCells", "format cells")) return;
 		this.refocus = true;
 		try {
 			await this.plugin.editor.replace(this.file, (before) => applyFormat(before, sheet.name, rect, change, parseXml, serialize));
@@ -1333,7 +1519,7 @@ export class XlsxView extends FileView {
 
 	/** Sets a cell's comment, or deletes it when `text` is null. */
 	private async comment(sheet: Sheet, ref: string, text: string | null): Promise<void> {
-		if (!this.file) return;
+		if (!this.file || this.movingRows()) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -1345,7 +1531,7 @@ export class XlsxView extends FileView {
 
 	/** Adds a reply to a cell's threaded comment, and remembers the name it was signed with. */
 	private async reply(sheet: Sheet, ref: string, text: string, author: string): Promise<void> {
-		if (!this.file) return;
+		if (!this.file || this.movingRows()) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -1358,7 +1544,7 @@ export class XlsxView extends FileView {
 
 	/** Edits, deletes or resolves a cell's threaded comment. */
 	private async changeThread(sheet: Sheet, ref: string, change: ThreadChange): Promise<void> {
-		if (!this.file) return;
+		if (!this.file || this.movingRows()) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -1370,6 +1556,7 @@ export class XlsxView extends FileView {
 
 	private openFormatMenu(sheet: Sheet, evt: MouseEvent): void {
 		evt.preventDefault();
+		this.editing?.finish();
 		if (!this.selection()) {
 			new Notice("Select a cell first.");
 			return;
@@ -1521,7 +1708,7 @@ export class XlsxView extends FileView {
 	/** Saves a row's height (null: fit the contents); when the row is one of several selected whole rows, all of them get it. */
 	private async resizeRows(sheet: Sheet, r: number, px: number | null): Promise<void> {
 		if (!this.file) return;
-		if (this.refuseProtected(sheet, "formatRows", "change row heights")) {
+		if (this.movingRows() || this.refuseProtected(sheet, "formatRows", "change row heights")) {
 			this.render();
 			return;
 		}
@@ -1553,7 +1740,7 @@ export class XlsxView extends FileView {
 	/** Saves a column's width; when the column is one of several selected whole columns, all of them get it. */
 	private async resizeColumns(sheet: Sheet, c: number, px: number): Promise<void> {
 		if (!this.file) return;
-		if (this.refuseProtected(sheet, "formatColumns", "change column widths")) {
+		if (this.movingRows() || this.refuseProtected(sheet, "formatColumns", "change column widths")) {
 			this.render();
 			return;
 		}
@@ -1602,20 +1789,25 @@ export class XlsxView extends FileView {
 				for (const ref of this.matched) this.cellEl(ref)?.addClass("is-match");
 			},
 			replace: (index: number, refs: string[], query: string, replacement: string) => {
-				const sheet = this.workbook?.sheets[index];
-				if (!sheet || !this.file) return;
-				const inputs: CellInput[] = [];
-				for (const ref of refs) {
-					const before = editText(sheet.cells.get(ref));
-					const after = replaceAll(before, query, replacement);
-					if (after !== before) inputs.push({ ref, input: after });
-				}
-				if (!inputs.length) {
-					new Notice("Nothing to replace: the matches are in what the cells show, not what was typed.");
-					return;
-				}
-				if (this.refuseLocked(sheet, inputs.map((i) => i.ref))) return;
-				void this.plugin.editor.editMany(this.file, sheet.name, inputs).then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
+				const shown = this.workbook?.sheets[index];
+				if (shown) this.whenFresh(shown, (sheet) => {
+					if (!this.file) return;
+					const inputs: CellInput[] = [];
+					for (const ref of refs) {
+						const cell = sheet.cells.get(ref);
+						// Text stays text, even when what's left of it looks like a number.
+						const text = typeof cell?.value === "string" && !cell.formula ? cell.value : null;
+						const before = text ?? this.editText(cell);
+						const after = replaceAll(before, query, replacement);
+						if (after !== before) inputs.push({ ref, input: after, ...(text !== null ? { value: after } : {}) });
+					}
+					if (!inputs.length) {
+						new Notice("Nothing to replace: the matches are in what the cells show, not what was typed.");
+						return;
+					}
+					if (this.movingRows() || this.refuseLocked(sheet, inputs.map((i) => i.ref))) return;
+					void this.plugin.editor.editMany(this.file, sheet.name, inputs).then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
+				});
 			},
 			close: () => {
 				this.find?.el.remove();
@@ -1763,16 +1955,4 @@ const BORDER_LINES: Record<string, [number, string]> = {
 function luminance(hex: string): number {
 	const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
 	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-/** What a cell looks like in its text box: the formula if it has one, otherwise its value as typed. */
-function editText(cell: Cell | undefined): string {
-	if (!cell) return "";
-	if (cell.formula) return `=${fromFileFormula(cell.formula)}`;
-	if (typeof cell.value === "boolean") return cell.value ? "TRUE" : "FALSE";
-	if (typeof cell.value === "number") {
-		// Dates and times are numbers underneath; editing them as shown ("2026-03-31") is friendlier than 46112.
-		return /[/:]|\d-\d|[A-Za-z]/.test(cell.text) && !/[$€£%]/.test(cell.text) ? cell.text : String(cell.value);
-	}
-	return cell.value ?? "";
 }

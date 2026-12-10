@@ -13,9 +13,9 @@ const FUTURE = new Set([
 	"CONFIDENCE.NORM", "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH", "DAYS", "DECIMAL", "DROP",
 	"ECMA.CEILING", "ENCODEURL", "ERF.PRECISE", "ERFC.PRECISE", "EXPAND", "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV",
 	"F.INV.RT", "F.TEST", "FIELDVALUE", "FILTERXML", "FLOOR.MATH", "FLOOR.PRECISE", "FORECAST.ETS", "FORECAST.ETS.CONFINT",
-	"FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR", "FORMULATEXT", "GAMMA", "GAMMA.DIST", "GAMMA.INV", "GAUSS", "GAMMALN",
+	"FORECAST.ETS.SEASONALITY", "FORECAST.ETS.STAT", "FORECAST.LINEAR", "FORMULATEXT", "GAMMA", "GAMMA.DIST", "GAMMA.INV", "GAUSS",
 	"GAMMALN.PRECISE", "GROUPBY", "HSTACK", "HYPGEOM.DIST", "IFNA", "IFS", "IMAGE", "IMCOSH", "IMCOT", "IMCSC", "IMCSCH",
-	"IMSEC", "IMSINH", "IMTAN", "ISFORMULA", "ISOMITTED", "ISOWEEKNUM", "LAMBDA", "LET", "LOGNORM.DIST",
+	"IMSEC", "IMSECH", "IMSINH", "IMTAN", "ISFORMULA", "ISOMITTED", "ISOWEEKNUM", "LAMBDA", "LET", "LOGNORM.DIST",
 	"LOGNORM.INV", "MAKEARRAY", "MAP", "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL", "MUNIT", "NEGBINOM.DIST", "NORM.DIST",
 	"NORM.INV", "NORM.S.DIST", "NORM.S.INV", "NUMBERVALUE", "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTOF",
 	"PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA", "PHI", "PIVOTBY", "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC",
@@ -35,7 +35,7 @@ const LEX: [Kind, RegExp][] = [
 	["str", /"(?:[^"]|"")*"?/y],
 	["sheet", /'(?:[^']|'')*'?(?=!)/y],
 	["num", /(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y],
-	["name", /[A-Za-z_\\$][\w.$]*/y],
+	["name", /[\p{L}_\\$][\p{L}\p{M}\p{N}_.$]*/uy],
 	["ws", /\s+/y],
 ];
 
@@ -159,6 +159,11 @@ export function toFileFormula(formula: string): string {
 	const t = lex(formula);
 	const isCall = (i: number) => at(t, i + 1).k === "(";
 	const isName = (i: number) => at(t, i).k === "name" && at(t, i - 1).k !== "!" && at(t, i + 1).k !== "!" && !/^\$?[A-Za-z]{1,3}\$?\d+$/.test(at(t, i).v);
+	// A table's cell in this row, "Sales[@Qty]", is stored as Sales[[#This Row],[Qty]].
+	t.forEach((tok, i) => {
+		const m = tok.k === "bracket" && at(t, i - 1).k === "name" ? /^\[@(.*)\]$/s.exec(tok.v) : null;
+		if (m) tok.v = !m[1] ? "[#This Row]" : `[[#This Row],${m[1].startsWith("[") ? m[1] : `[${m[1]}]`}]`;
+	});
 	// The names each LET and LAMBDA defines, prefixed wherever they're used inside it.
 	const param = new Set<number>();
 	for (let i = 0; i < t.length; i++) {
@@ -239,4 +244,116 @@ export function fromFileFormula(formula: string): string {
 		return out;
 	};
 	return write(0, t.length);
+}
+
+/**
+ * A typed formula as one Excel can read: itself, or with the brackets left open at its end closed, as Excel does. Null when
+ * it isn't a formula ("== Totals =="): Excel won't let one be typed, and takes a file holding one for damaged.
+ */
+export function completeFormula(formula: string): string | null {
+	// Phones put curly quotes and long dashes in as you type.
+	const straight = formula.replace(/[“”„]/g, '"').replace(/[‘’]/g, "'").replace(/—/g, "--").replace(/[–−]/g, "-");
+	for (const f of [formula, straight]) {
+		const missing = readable(f);
+		if (missing !== null) return f + ")".repeat(missing);
+	}
+	return null;
+}
+
+/** Common functions Excel won't take with nothing in their brackets, at the end of some text. */
+const NEEDS_ARGS = /(?:^|[^\w.])(?:SUMIFS?|SUM|AVERAGEIFS?|AVERAGE|COUNTIFS?|COUNTA?|COUNTBLANK|MINIFS|MIN|MAXIFS|MAX|IFS?|IFERROR|IFNA|AND|OR|NOT|ROUND(?:UP|DOWN)?|[VHX]?LOOKUP|INDEX|X?MATCH|CONCAT|CONCATENATE|TEXT|TEXTJOIN|LEN|LEFT|RIGHT|MID|TRIM|UPPER|LOWER|VALUE|DATE|YEAR|MONTH|DAY|ABS|INT|MOD|SQRT|MEDIAN|SUMPRODUCT|FILTER|SORT|UNIQUE)$/i;
+
+/** A formula with the columns it names on their own, as you can inside a table ("[@Qty]"), given their table's name. Null if there's no table. */
+export function withTable(formula: string, table: string | undefined): string | null {
+	if (!formula.includes("[")) return formula;
+	const t = lex(formula);
+	let alone = false;
+	const out = t.map((tok, i) => {
+		const after = at(t, i + 1);
+		if (tok.k !== "bracket" || ["name", "bracket"].includes(at(t, i - 1).k) || after.k === "name" || after.k === "!") return tok.v;
+		alone = true;
+		return (table ?? "") + tok.v;
+	}).join("");
+	return alone && !table ? null : out;
+}
+
+/** Whether a word can be a cell, a name or a function. `ranged`: there's a ":" beside it, as in "A:A" and "$1:$3". */
+function plainName(word: string, ranged: boolean): boolean {
+	if (/[“”„‘’«»×÷–—−≤≥≠…?]/.test(word.replace(/(?!^)\?/g, ""))) return false;
+	const ref = word.replace(/^\.|\.$/g, ""); // "A1.:.B5" leaves out empty edges
+	if (word.includes("$")) return /^\$?[A-Za-z]{1,3}\$?\d+$/.test(ref) || (ranged && /^\$?(?:[A-Za-z]{1,3}|\d+)$/.test(ref));
+	return !/^\d/.test(word);
+}
+
+/** How many closing brackets a formula still needs at its end, or null when it can't be read as one. */
+function readable(f: string): number | null {
+	const PARTS: [string, RegExp][] = [
+		["ws", /\s+/y],
+		["str", /"(?:[^"]|"")*"/y],
+		["sheet", /'(?:[^']|'')*'(?::'(?:[^']|'')*')?!/y],
+		["array", /\{(?:"(?:[^"]|"")*"|[^"{}])+\}/y],
+		["bracket", /\[(?:'.|[^'[\]]|\[(?:'.|[^'[\]])*\])*\]/y],
+		["err", /#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|UNKNOWN!|CONNECT!|BUSY!|PYTHON!|EXTERNAL!)/iy],
+		["number", /(?:\d+\.?\d*|\.\d+)(?:E[+-]?\d+)?(?![\p{L}\p{N}_.$\\!])/iuy],
+		["word", /[^\s"'()[\]{},;:!@#%^&*+\-/=<>]+!?/y],
+		["op", /<>|<=|>=|[+\-*/^&=<>:]/y],
+		["other", /./sy],
+	];
+	// For each bracket open: whether it's a function call's.
+	const open: boolean[] = [];
+	// What came before: nothing to work on yet, a value, or something a reference can be joined to with a space.
+	let value = false, joins = false, spaced = false, last = "", fn = "";
+	for (let i = 0; i < f.length;) {
+		let kind = "", text = "";
+		for (const [k, re] of PARTS) {
+			re.lastIndex = i;
+			const m = re.exec(f);
+			if (m?.[0]) { kind = k; text = m[0]; break; }
+		}
+		i += text.length;
+		if (kind === "ws") { spaced = true; continue; }
+		const sheet = kind === "sheet" || (kind === "word" && text.endsWith("!"));
+		if (kind === "bracket" && value && !spaced && last === "word") {
+			// Sales[Qty]
+		} else if (kind === "bracket" && !value) {
+			// Another workbook's number, [1]Sheet1!A1, or a column of the table the cell is in, [@Qty].
+			if (f[i] === "!") i++;
+			else if (!/^[^\s()[\],;]+!/.test(f.slice(i))) value = joins = true;
+		} else if (kind === "str" || kind === "number" || kind === "array") {
+			if (value) return null;
+			value = true;
+			joins = false;
+		} else if (kind === "word" || kind === "err" || kind === "sheet") {
+			if (value && (!spaced || !joins)) return null;
+			if (kind === "word" && !sheet && !plainName(text, f[i] === ":" || last === ":")) return null;
+			value = !sheet;
+			joins = true;
+		} else if (text === "(") {
+			const call = value && (last === "word" || (last === ")" && !spaced));
+			if (value && !call && !(spaced && joins)) return null;
+			fn = call ? f.slice(0, i - 1).trimEnd() : "";
+			open.push(call);
+			value = false;
+		} else if (text === ")") {
+			const call = open.pop();
+			if (call === undefined || (!value && !call) || (!value && last !== "(" && last !== ",") || (last === "(" && NEEDS_ARGS.test(fn))) return null;
+			value = true;
+			joins = true;
+		} else if (text === ",") {
+			if (!value && !(open.at(-1) && (last === "(" || last === ","))) return null;
+			value = false;
+		} else if (kind === "op") {
+			if (!value && text !== "+" && text !== "-") return null;
+			value = false;
+		} else if (text === "@") {
+			if (value) return null;
+		} else if (text === "%" || text === "#") {
+			if (!value) return null;
+			if (text === "%") joins = false;
+		} else return null;
+		spaced = false;
+		last = kind === "op" || kind === "other" ? text : kind;
+	}
+	if (!value) return null;
+	return open.length;
 }

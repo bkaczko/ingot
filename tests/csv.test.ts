@@ -4,7 +4,7 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
 import { shiftStructure } from "../src/structure";
-import { csvSheetName, csvToXlsx, decodeCsv, encodeCsv, parseCsv, sniff, workbookToCsv } from "../src/csv";
+import { csvSheetName, csvToXlsx, csvWidths, decodeCsv, encodeCsv, parseCsv, saveCsv, shiftShort, sniff, withoutAdded, workbookToCsv } from "../src/csv";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -82,4 +82,83 @@ test("keeps the byte order mark, and reads and writes Windows-1252 files", () =>
 	assert.deepEqual(b, { text: "Café,€5,\u201Cq\u201D", encoding: "windows-1252" });
 	assert.deepEqual(encodeCsv(b.text, b.encoding), cp);
 	assert.throws(() => encodeCsv("日本", "windows-1252"), /can't be saved/);
+});
+
+/** Saves edits to a CSV text, as Ingot does. */
+async function edited(text: string, edits: Parameters<typeof applyEdits>[1]): Promise<string> {
+	const { d, bytes } = await load(text);
+	const after = await applyEdits(bytes, edits.map((e) => ({ style: 0, ...e })), parseXml, serialize);
+	return workbookToCsv(await readWorkbook(after, parseXml), d, await csvWidths(after, parseXml));
+}
+
+test("an edit keeps every other row's columns", async () => {
+	const edit = (value: string | number | null, ref = "A2") => [{ sheet: "Data", ref, value }];
+	assert.equal(await edited("a,b,,\n1,2,,\n", edit(9)), "a,b,,\n9,2,,\n");
+	assert.equal(await edited("# exported\n1,2,3\n\nx,,\n", edit(9)), "# exported\n9,2,3\n\nx,,\n");
+	assert.equal(await edited("a,b,c\n1,2,3\n", [...edit(null, "C1"), ...edit(null, "C2")]), "a,b\n1,2\n", "a column emptied here is gone, as it always was");
+	// Typing far out pads the way there; clearing it takes the padding away, though not what the file had itself.
+	for (const [text, ref, at] of [["a,b\n1,2\n", "A8"], ["a,b\n1,2\n", "D1"], ["# exported\n1,2,3\n", "F1"], ["a,b\n\n1,2\n", "B2"], ["a,b,,\n1,2,,\n,,,\n", "F9"], ["a,b\n1,2\n3,4\n", "A3", "B3"]]) {
+		const own = await csvWidths((await load(text!)).bytes, parseXml);
+		const padded = at ? await edited(text!, edit(null, ref)) : await edited(text!, edit("x", ref));
+		const { d, bytes } = await load(padded);
+		const after = await applyEdits(bytes, [{ sheet: "Data", ref: at ?? ref!, value: null, style: 0 }], parseXml, serialize);
+		assert.equal(workbookToCsv(await readWorkbook(after, parseXml), d, withoutAdded(await csvWidths(after, parseXml), own)), at ? "a,b\n1,2\n" : text);
+	}
+	const typed = await edited("a,b\n1,2\n", edit("x", "D8"));
+	assert.equal((await edited("a,b\n1,2\n", [...edit("x", "D8"), ...edit(null, "D8")])), "a,b\n1,2\n", "typed and cleared leaves no blank rows");
+	assert.match(typed, /,x\n$/);
+	assert.equal(await edited("a,b\n1\n", edit("x", "B2")), "a,b\n1,x\n");
+	assert.equal(await edited("a,b\n1,2\n", edit("x", "A4")), "a,b\n1,2\n,\nx,\n", "new rows are as wide as the rest");
+	assert.equal(await edited("a,\"one\r\ntwo\"\r\n1,2\r\n", edit(9)), "a,\"one\r\ntwo\"\r\n9,2\r\n");
+	assert.equal(await edited("_x000B_,a\u000Bb\n1,2\n", edit(9)), "_x000B_,a\u000Bb\n9,2\n");
+	assert.equal(await edited("1.50,2.5\n1,2.123\n", edit("1.50")), "1.50,2.5\n1.50,2.123\n");
+});
+
+test("columns inserted and deleted take the empty ones with them", async () => {
+	const { d, bytes } = await load("a,b,,\n1\n");
+	const out = async (shift: Parameters<typeof shiftStructure>[1]) => {
+		const after = await shiftStructure(bytes, shift, parseXml, serialize);
+		return workbookToCsv(await readWorkbook(after, parseXml), d, await csvWidths(after, parseXml));
+	};
+	assert.equal(await out({ sheet: "Data", axis: "col", at: 1, count: 1 }), ",a,b,,\n,1\n");
+	assert.equal(await out({ sheet: "Data", axis: "col", at: 4, count: -1 }), "a,b,\n1\n");
+	assert.equal(await out({ sheet: "Data", axis: "row", at: 1, count: -1 }), "1\n");
+});
+
+test("rows shorter than the rest stay short when columns come and go", () => {
+	const short = new Map([[2, 1], [3, 4]]);
+	const after = (at: number, count: number) => [...shiftShort(short, { sheet: "Data", axis: "col", at, count }).values()];
+	assert.deepEqual(after(2, -1), [1, 3]);
+	assert.deepEqual(after(1, -2), [0, 2]);
+	assert.deepEqual(after(4, -5), [1, 3]);
+	assert.deepEqual(after(5, -1), [1, 4]);
+	assert.deepEqual(after(2, 2), [1, 6]);
+	assert.deepEqual(after(1, 1), [2, 5]);
+});
+
+test("a file cut down to one column is read back as one", async () => {
+	const { wb } = await load("a\n\"x,y\"\n1\n");
+	const text = saveCsv(wb, sniff("a;b\n", "csv"), "csv");
+	assert.equal(text, "a\n\"x,y\"\n1\n");
+	assert.equal(saveCsv((await load("a;b\nx,y;2\n")).wb, sniff("a;b\n", "csv"), "csv"), "a;b\nx,y;2\n", "no quotes where they aren't needed");
+	const short = await load("a,\n1,3\n\"x,y\",6\n");
+	assert.equal(saveCsv(short.wb, sniff("a;b\n", "csv"), "csv", { rows: 0, cols: 2, short: new Map([[1, 1]]) }), "a;\n1;3\n\"x,y\";6\n", "a short first row would hide the delimiter");
+	const rows = { rows: 3, cols: 3, short: new Map([[2, 1], [3, 1]]) };
+	const list = await load("\"a;b;c;d\",note,\nx\n\ny,2\n");
+	assert.equal(saveCsv(list.wb, sniff("name,note,\nx\n\ny,2\n", "csv"), "csv", { ...rows, short: new Map([...rows.short, [4, 2]]) }), "\"a;b;c;d\",note,\nx\n\ny,2\n", "quoting alone is enough");
+});
+
+test("a workbook made from a CSV file has no leftover marks", async () => {
+	const bytes = await csvToXlsx(parseCsv("a,b,,\n1\n", ","), "Data", undefined, false);
+	assert.deepEqual(await csvWidths(bytes, parseXml), { rows: 0, cols: 0, short: new Map() });
+});
+
+test("an edit keeps empty rows at the end, line endings and other cells' formulas", async () => {
+	const edit = [{ sheet: "Data", ref: "A2", value: 9 }];
+	assert.equal(await edited("a,b\n1,2\n,\n,\n", edit), "a,b\n9,2\n,\n,\n");
+	assert.equal(await edited("a,b\n1,2\n\n\n", edit), "a,b\n9,2\n\n\n");
+	assert.equal(await edited("a,\"x\r\ny\"\n1,2\n3,4\n", edit), "a,\"x\r\ny\"\n9,2\n3,4\n");
+	assert.equal(await edited("a,\"=1+\n2\"\n1,2\n", edit), "a,\"=1+\n2\"\n9,2\n");
+	assert.doesNotMatch(await edited("a,\"=1+\r\n2\"\r\n1,2\r\n", edit), /_x000D_/);
+	assert.equal(await edited("a,\"=\"\"_x0041_\"\"\"\n1,2\n", edit), "a,\"=\"\"_x0041_\"\"\"\n9,2\n");
 });

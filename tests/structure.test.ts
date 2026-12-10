@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
-import { moveFormula, shiftFormula, shiftRefBody, shiftSqref } from "../src/refs";
+import { moveFormula, shiftFormula, shiftRefBody, shiftSqref, upperRefs } from "../src/refs";
 import { parseTsv, toTsv } from "../src/clipboard";
 import { dropColumnRefs, shiftStructure, StructureError } from "../src/structure";
 import { readWorkbook } from "../src/xlsx";
@@ -60,6 +60,28 @@ async function book(): Promise<Uint8Array> {
 }
 
 const xml = async (data: Uint8Array, part: string) => (await JSZip.loadAsync(data)).file(part)!.async("string");
+
+test("dropdowns listing another sheet's cells move with the cells, and go when their cells are deleted", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	const main = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	zip.file("xl/worksheets/sheet1.xml", main.replace("</worksheet>", `<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:dataValidations count="1" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:dataValidation type="list"><x14:formula1><xm:f>Report!$A$5:$A$9</xm:f></x14:formula1><xm:sqref>E2:E6</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>`));
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const moved = await xml(await shiftStructure(data, { sheet: "Data", axis: "col", at: 1, count: 1 }, parseXml, serialize), "xl/worksheets/sheet1.xml");
+	assert.match(moved, /<xm:f>Report!\$A\$5:\$A\$9<\/xm:f>/);
+	assert.match(moved, /<xm:sqref>F2:F6<\/xm:sqref>/);
+	const listMoved = await xml(await shiftStructure(data, { sheet: "Report", axis: "row", at: 2, count: 1 }, parseXml, serialize), "xl/worksheets/sheet1.xml");
+	assert.match(listMoved, /<x14:formula1><xm:f>Report!\$A\$6:\$A\$10<\/xm:f><\/x14:formula1>/);
+	const deleted = await xml(await shiftStructure(data, { sheet: "Data", axis: "col", at: 5, count: -1 }, parseXml, serialize), "xl/worksheets/sheet1.xml");
+	assert.doesNotMatch(deleted, /extLst|x14/);
+});
+
+test("the recalculation setting goes after links to other workbooks", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	const wb = await zip.file("xl/workbook.xml")!.async("string");
+	zip.file("xl/workbook.xml", wb.replace(/<definedNames>.*<\/definedNames>/, "<externalReferences><externalReference r:id=\"rId9\"/></externalReferences>"));
+	const out = await xml(await shiftStructure(await zip.generateAsync({ type: "uint8array" }), { sheet: "Data", axis: "row", at: 2, count: 1 }, parseXml, serialize), "xl/workbook.xml");
+	assert.match(out, /<\/externalReferences><calcPr/);
+});
 
 test("inserting rows moves cells, formulas on every sheet, names, merges, formats and the frozen header", async () => {
 	const after = await shiftStructure(await book(), { sheet: "Data", axis: "row", at: 4, count: 2 }, parseXml, serialize);
@@ -272,4 +294,35 @@ test("a name without a sheet moves with its workbook's only sheet, and stays put
 	assert.equal(await name(await shiftStructure(await one(["S"]), { sheet: "S", axis: "col", at: 2, count: 1 }, parseXml, serialize)), "SUM(OFFSET($C$1,3,0,COUNTA($A:$A)))");
 	assert.equal(await name(await shiftStructure(await one(["S"]), { sheet: "S", axis: "col", at: 2, count: -1 }, parseXml, serialize)), "SUM(OFFSET(#REF!,3,0,COUNTA($A:$A)))");
 	assert.equal(await name(await shiftStructure(await one(["S", "T"]), { sheet: "S", axis: "col", at: 2, count: 1 }, parseXml, serialize)), "SUM(OFFSET($B$1,3,0,COUNTA($A:$A)))");
+});
+
+test("a table's column names and sheet names in any alphabet aren't taken for cells", () => {
+	const row = { sheet: "Data", axis: "row" as const, at: 1, count: 1 };
+	for (const f of ["SUM(Sales[Q1])", "Sales[[#This Row],[Q1]]", "SUM(Sales[[Q1]:[Q4]])", "[@Q1]", "Sales[FY24'] A1]", "Sales[ Q1 ]"]) {
+		assert.equal(shiftFormula(f, "Data", row), f);
+		assert.equal(shiftFormula(f, "Data", { ...row, count: -1 }), f);
+		assert.equal(moveFormula(f, 3, 2), f);
+	}
+	assert.equal(shiftFormula("SUM(Sales[Q1])+A5+Sales[Q2]*B6", "Data", row), "SUM(Sales[Q1])+A6+Sales[Q2]*B7");
+	assert.equal(moveFormula("Sales[[#This Row],[Q1]]*A1", 1, 1), "Sales[[#This Row],[Q1]]*B2");
+	for (const name of ["数据", "Лист1", "Données", "Übersicht", "データ_2"]) {
+		assert.equal(shiftFormula(`${name}!A5+A5`, "Data", row), `${name}!A5+A6`);
+		assert.equal(shiftFormula(`${name}!A5+A5`, "Data", { ...row, sheet: name }), `${name}!A6+A5`);
+	}
+	assert.equal(shiftFormula("数A5+A5", "Data", row), "数A5+A6", "a name that ends like a cell");
+	assert.equal(shiftFormula("[1]Data!A5+[Book.xlsx]Data!A5+'[1]Data'!A5", "Data", row), "[1]Data!A5+[Book.xlsx]Data!A5+'[1]Data'!A5");
+	assert.equal(moveFormula("SUM(A:A)+'My Q1 Data'!B2", 1, 1), "SUM(B:B)+'My Q1 Data'!C3");
+});
+
+test("references typed in lowercase move too, and names past the last cell don't", () => {
+	const row = { sheet: "Data", axis: "row" as const, at: 1, count: 1 };
+	assert.equal(shiftFormula("a1*2+sum(b:b)+data!$c3", "Data", row), "A2*2+sum(b:b)+data!$C4");
+	assert.equal(moveFormula("sum(a1:a3)", 1, 1), "sum(B2:B4)");
+	assert.equal(upperRefs("sum(a1:a3)+sales[q1]&\"a1\"+rate+log10(a2)+data!b2"), "sum(A1:A3)+sales[q1]&\"a1\"+rate+log10(A2)+data!B2");
+	assert.equal(moveFormula("LET(x0,A1,SUM(x0:A5))", 1, 1), "LET(x0,B2,SUM(x0:B6))");
+	for (const f of ["'my q1 data'!Total+1", "'it''s q1'!Total", "LET(x0,5,x0*2)", "tax0", "log10 (100)", "LOG10(100)", "zzz1*2", "Tax20261231+1", "_xlpm.x1+1"]) {
+		assert.equal(shiftFormula(f, "Data", row), f);
+		assert.equal(moveFormula(f, 1, 1), f);
+		assert.equal(upperRefs(f), f);
+	}
 });

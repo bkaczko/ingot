@@ -253,3 +253,24 @@ test("reads diagonal lines only where a direction is on", () => {
 	assert.deepEqual(s[0], { fmt: "General", baseSize: 11, baseFont: "Aptos" }, "a diagonal style with neither direction on draws nothing");
 	assert.deepEqual(s[1], { fmt: "General", baseSize: 11, baseFont: "Aptos", font: "Courier New", diagonal: { up: true, line: { style: "dashed", color: "#0000ff" } } });
 });
+
+test("borders in a Strict workbook use its own names for left and right", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/ironcalc-budget.xlsx"));
+	const styles = await zip.file("xl/styles.xml")!.async("string");
+	zip.file("xl/styles.xml", styles.replace("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://purl.oclc.org/ooxml/spreadsheetml/main").replace(/<borders.*?<\/borders>/s, '<borders count="1"><border><start/><end/><top/><bottom/><diagonal/></border></borders>'));
+	const out = await applyFormat(await zip.generateAsync({ type: "uint8array" }), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { borders: "all" }, parseXml, serialize);
+	const borders = /<borders.*?<\/borders>/s.exec(await (await JSZip.loadAsync(out)).file("xl/styles.xml")!.async("string"))![0];
+	assert.match(borders, /<start style="thin">.*<end style="thin">/s);
+	assert.doesNotMatch(borders, /<left|<right/);
+});
+
+test("a font Hancom Office wrote two ways is one font", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/ironcalc-budget.xlsx"));
+	const styles = await zip.file("xl/styles.xml")!.async("string");
+	const font = (name: string) => `<font><sz val="11"/><name val="${name}"/></font>`;
+	const alt = `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="hs" xmlns:hs="urn:hs">${font("H")}</mc:Choice><mc:Fallback>${font("F")}</mc:Fallback></mc:AlternateContent>`;
+	zip.file("xl/styles.xml", styles.replace(/<fonts.*?<\/fonts>/s, `<fonts count="3">${font("A")}${alt}${font("C")}</fonts>`));
+	const out = await applyFormat(await zip.generateAsync({ type: "uint8array" }), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { font: "New" }, parseXml, serialize);
+	const fonts = /<fonts.*?<\/fonts>/s.exec(await (await JSZip.loadAsync(out)).file("xl/styles.xml")!.async("string"))![0];
+	assert.deepEqual([...fonts.matchAll(/<name val="(\w+)"/g)].map((m) => m[1]), ["A", "F", "C", "New"]);
+});

@@ -2,6 +2,7 @@
 import JSZip from "jszip";
 import { formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
+import { moveFormula } from "./refs";
 import { CellStyle, ptToPx, readStyleSheet, sheetColumns } from "./styles";
 
 export type CellValue = string | number | boolean | null;
@@ -30,7 +31,7 @@ export interface Sheet {
 	widths?: Map<number, number>;
 	/** The sheet's default column width in pixels, when the file sets one. */
 	defaultWidth?: number;
-	/** Empty cells that are filled with a colour: their format, by reference. */
+	/** Empty cells that have a format: which, by reference. */
 	blank?: Map<string, number>;
 	/** Row heights in pixels the file sets by hand (customHeight), by row number; other rows fit their contents. */
 	heights?: Map<number, number>;
@@ -80,6 +81,14 @@ export interface Workbook {
 }
 
 export type ParseXml = (xml: string) => Document;
+
+const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+/** How many empty cells of a sheet have their formats kept, when those don't show. */
+const MAX_BLANK = 50_000;
+
+/** A new element in a part's own namespace: a workbook saved as "Strict Open XML" has a different one. */
+export const newElement = (doc: Document, name: string): Element => doc.createElementNS(doc.documentElement?.namespaceURI ?? NS_MAIN, name);
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -229,7 +238,12 @@ export function unescapeText(s: string): string {
 	return s.includes("_x") ? s.replace(/_x([0-9A-Fa-f]{4})_/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))) : s;
 }
 
-// ---------- styles ----------
+/** Text as Excel writes it: characters XML can't hold (control characters other than tab and newline) as _xHHHH_, and "_x" as "_x005F_x". */
+export function escapeText(s: string): string {
+	return s.replace(/_x(?=[0-9A-Fa-f]{4}_)/g, "_x005F_x")
+		// eslint-disable-next-line no-control-regex -- these are the characters being escaped
+		.replace(/[\x00-\x08\x0B-\x1F\uFFFE\uFFFF]/g, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
+}
 
 // ---------- workbook ----------
 
@@ -268,9 +282,9 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	}
 	const styles = readStyleSheet(stylesXml ? parseXml(stylesXml) : null, themeXml ? parseXml(themeXml) : null);
 	const formats = styles.map((s) => s.fmt);
-	// Empty cells only matter when they show something: a fill.
+	// Empty cells that show something or can be typed in.
 	const visible = new Set<number>();
-	styles.forEach((s, i) => { if (s.fill) visible.add(i); });
+	styles.forEach((s, i) => { if (s.fill || s.border || s.diagonal || s.unlocked) visible.add(i); });
 
 	const sheets: Sheet[] = [];
 	const tables: TableDef[] = [];
@@ -280,15 +294,17 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const target = rid ? rels.get(rid) : undefined;
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
-		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible);
+		const protection = xml !== null ? readProtection(xml) : undefined;
+		// On a protected sheet whose rows or columns have formats, which empty cells are locked goes by each one's own.
+		const each = !!protection && (protection.cols.length > 0 || protection.rows.size > 0);
+		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible, each) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible, each);
+		if (protection) sheet.protection = protection;
 		const frozen = xml !== null ? frozenPanes(xml) : null;
 		if (frozen) sheet.frozen = frozen;
 		if (xml !== null) {
 			const cols = sheetColumns(xml);
 			if (cols.widths.size) sheet.widths = cols.widths;
 			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
-			const protection = readProtection(xml);
-			if (protection) sheet.protection = protection;
 		}
 		sheets.push(sheet);
 		const sheetRels = [...(await readRels(zip, parseXml, target.target)).values()];
@@ -407,7 +423,7 @@ class SheetBuilder {
 	/** Shared formulas: the first cell holds the text, later cells only an index into this map. */
 	private sharedFormulas = new Map<string, { formula: string; row: number; col: number }>();
 
-	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean, private visible: Set<number>) {
+	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean, private visible: Set<number>, private each: boolean) {
 		this.sheet = { name, cells: new Map(), rows: 0, cols: 0 };
 	}
 
@@ -424,13 +440,13 @@ class SheetBuilder {
 	skip(r: string | null, s: string | null = null): void {
 		const pos = r === null ? null : quickA1(r);
 		this.colNum = pos ? pos.col : this.colNum + 1;
-		if (s !== null) this.blank(s);
+		this.blank(s);
 	}
 
-	/** Remembers an empty cell's fill. */
+	/** Remembers an empty cell's format: any, up to a point, and past that only one that shows or that unlocks the cell (`each`: all of them). */
 	private blank(s: string | null): void {
 		const style = Number(s ?? 0);
-		if (!style || !this.visible.has(style)) return;
+		if (!this.each && (!style || (this.sheet.blank?.size ?? 0) >= MAX_BLANK && !this.visible.has(style))) return;
 		(this.sheet.blank ??= new Map()).set(`${indexToCol(this.colNum)}${this.rowNum}`, style);
 	}
 
@@ -448,7 +464,7 @@ class SheetBuilder {
 					formula = f.text;
 				} else {
 					const master = this.sharedFormulas.get(si);
-					if (master) formula = shiftFormula(master.formula, rowNum - master.row, colNum - master.col);
+					if (master) formula = moveFormula(master.formula, rowNum - master.row, colNum - master.col);
 				}
 			}
 			formula ??= f.text || undefined;
@@ -476,8 +492,8 @@ export function frozenPanes(xml: string): { rows: number; cols: number } | null 
 	return rows || cols ? { rows, cols } : null;
 }
 
-function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>()): Sheet {
-	const b = new SheetBuilder(name, shared, formats, date1904, visible);
+function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false): Sheet {
+	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
 	if (!doc) return b.sheet;
 	const data = all(doc, "sheetData")[0];
 	if (!data) return b.sheet;
@@ -509,10 +525,10 @@ const local = (name: string) => name.slice(name.indexOf(":") + 1);
  * sheets. Gives exactly what readSheet gives; returns null for anything it isn't sure of (a DOCTYPE, malformed tags),
  * and the document reader takes over.
  */
-export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>()): Sheet | null {
+export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false): Sheet | null {
 	if (xml.includes("<!DOCTYPE")) return null; // custom entities
 	if (xml.includes("\r")) xml = xml.replace(/\r\n?/g, "\n");
-	const b = new SheetBuilder(name, shared, formats, date1904, visible);
+	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
 	/** One attribute's value. The usual form, name="value" after a space, is found directly; anything else is parsed in full. */
 	const attr = (src: string, name: string): string | null => {
 		if (!src) return null;
@@ -608,7 +624,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 				const t = attr(src, "t");
 				// An empty cell that's only formatted, the commonest kind in big sheets, holds nothing to read.
 				if (selfClosing && (t === null || t === "n" || t === "s" || t === "b" || t === "d")) {
-					b.skip(attr(src, "r"), visible.size ? attr(src, "s") : null);
+					b.skip(attr(src, "r"), attr(src, "s"));
 					continue;
 				}
 				cell = { r: attr(src, "r"), t, s: attr(src, "s"), v: null, f: null, is: null };
@@ -686,20 +702,6 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
 	const style = raw.s && raw.s !== "0" ? Number(raw.s) : undefined;
 	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(style ? { style } : {}) };
-}
-
-/** Moves the relative references in a formula, as Excel does when it fills a shared formula down or across. */
-export function shiftFormula(formula: string, dRow: number, dCol: number): string {
-	if (!dRow && !dCol) return formula;
-	// Even-indexed parts are outside "string literals".
-	return formula.split('"').map((part, i) => i % 2 ? part : part.replace(
-		// The first group stands in for a lookbehind, which iOS before 16.4 can't parse.
-		/(^|[^A-Za-z0-9_.'])(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(!'])/g,
-		(m, before: string, cAbs: string, col: string, rAbs: string, row: string) => {
-			const c = cAbs ? colToIndex(col) : colToIndex(col) + dCol;
-			const r = rAbs ? Number(row) : Number(row) + dRow;
-			return c < 1 || r < 1 ? m : `${before}${cAbs}${indexToCol(c)}${rAbs}${r}`;
-		})).join('"');
 }
 
 /** "Budget!B4", quoting sheet names that need it: "'Net Worth'!B7". */

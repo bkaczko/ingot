@@ -281,6 +281,16 @@
 	box-shadow: inset 0 0 0 2px var(--interactive-accent);
 }
 
+/* A cell with line breaks is edited in a box with as many lines. */
+.ingot-grid td textarea.ingot-input {
+	display: block;
+	resize: none;
+	overflow: auto;
+	white-space: pre;
+	line-height: inherit;
+	height: auto;
+}
+
 /* On phones, Obsidian's floating toolbar covers the bottom of the view; keep the sheet tabs above it. */
 .is-phone .ingot-view .ingot-tabs {
 	padding-bottom: calc(var(--safe-area-inset-bottom, 0px) + 72px);

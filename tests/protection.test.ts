@@ -58,3 +58,16 @@ test("deleting a whole row or column needs every cell in it unlocked", () => {
 	assert.equal(wholeLineUnlocked(row, "row", 3, [1], unlocked), true);
 	assert.equal(wholeLineUnlocked(row, "col", 2, [], unlocked), false);
 });
+
+test("an empty cell put back to the default format stays locked in an unlocked column", async () => {
+	const zip = await JSZip.loadAsync(await protectedBudget('<sheetProtection sheet="1"/>'));
+	const xml = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	const n = /<c r="B2" s="(\d+)"/.exec(xml)![1]!;
+	zip.file("xl/worksheets/sheet1.xml", xml.replace(/<cols>.*?<\/cols>|<cols\/>/s, "").replace(/<sheetData>/, `<cols><col min="8" max="9" style="${n}"/></cols><sheetData>`)
+		.replace("</sheetData>", `<row r="900"><c r="H900"/><c r="I900" s="0"/></row></sheetData>`));
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const sheet = findSheet(await readWorkbook(data, parseXml), "Budget")!;
+	assert.equal(sheet.blank?.get("H900"), 0);
+	assert.equal(sheet.blank?.get("I900"), 0);
+	assert.equal(emptyCellStyle(sheet.protection!, 901, 8), Number(n));
+});

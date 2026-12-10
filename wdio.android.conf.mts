@@ -2,6 +2,7 @@
 // Needs the Android SDK (emulator, platform-tools, an arm64 or x86_64 system image) and JAVA_HOME/ANDROID_HOME set.
 // Run: npm run build && npm run e2e:android. The emulator runs without a window.
 import * as path from "path";
+import { installSettle } from "./tests/e2e/settle.js";
 
 export const config: WebdriverIO.Config = {
 	runner: "local",
@@ -28,5 +29,7 @@ export const config: WebdriverIO.Config = {
 	reporters: ["obsidian"],
 	cacheDir: path.resolve(".obsidian-cache"),
 	mochaOpts: { ui: "bdd", timeout: 180000 },
+	beforeHook: async () => installSettle(),
+	beforeTest: async () => installSettle(),
 	logLevel: "warn",
 } as unknown as WebdriverIO.Config;

@@ -2,8 +2,10 @@
 // calculation settings) are rewritten; every other part of the file is copied as it was, so charts, comments, styles,
 // pivot tables and anything Ingot doesn't understand survive the save.
 import JSZip from "jszip";
-import { indexToCol, parseA1, relsPath, resolveTarget, shiftFormula } from "./xlsx";
+import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
+import { moveFormula } from "./refs";
+import { ColumnRename, nameColumns, renameColumns } from "./tables";
 
 export type SerializeXml = (doc: Document) => string;
 
@@ -20,9 +22,7 @@ export interface CellEdit {
 	style?: number;
 }
 
-const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const CALC_CHAIN = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain";
 
 export interface WriteOptions {
 	/** Ask spreadsheet apps to recalculate on open even if no formula changed (Ingot couldn't recalculate this time). */
@@ -60,6 +60,24 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 	const bySheet = new Map<string, CellEdit[]>();
 	for (const e of edits) bySheet.set(e.sheet.toLowerCase(), [...(bySheet.get(e.sheet.toLowerCase()) ?? []), e]);
 
+	// A table's column takes its name from its heading, so typing in the heading renames the column (as in Excel, which
+	// otherwise finds fault with the file).
+	const renamed: ColumnRename[] = [];
+	const tableHeaders = async (sheetPath: string, sheetEdits: CellEdit[]): Promise<{ edits: CellEdit[]; renamed: ColumnRename[] }> => {
+		const relsXml = await read(relsPath(sheetPath));
+		let out = { edits: sheetEdits, renamed: [] as ColumnRename[] };
+		for (const r of relsXml ? Array.from(parseXml(relsXml).getElementsByTagNameNS("*", "Relationship")) : []) {
+			if (!(r.getAttribute("Type") ?? "").endsWith("/table")) continue;
+			const path = find(resolveTarget(sheetPath, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")));
+			if (!path) continue;
+			const table = parseXml((await zip.file(path)!.async("string")).replace(/^\uFEFF/, ""));
+			const named = nameColumns(table, out.edits);
+			out = { edits: named.edits, renamed: [...out.renamed, ...named.renamed] };
+			if (named.renamed.length) zip.file(path, serialize(table));
+		}
+		return out;
+	};
+
 	let formulasChanged = false;
 	for (const sheetEl of Array.from(wbDoc.getElementsByTagNameNS("*", "sheet"))) {
 		const name = sheetEl.getAttribute("name") ?? "";
@@ -71,15 +89,38 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 		const zipName = target ? find(target) : undefined;
 		if (!target || !zipName) throw new Error(`Can't find the worksheet part for "${name}".`);
 		const doc = parseXml((await zip.file(zipName)!.async("string")).replace(/^\uFEFF/, ""));
-		if (editSheet(doc, sheetEdits)) formulasChanged = true;
+		const headers = await tableHeaders(target, sheetEdits);
+		if (editSheet(doc, headers.edits)) formulasChanged = true;
+		renamed.push(...headers.renamed);
 		zip.file(zipName, serialize(doc));
 	}
 	if (bySheet.size) throw new Error(`No sheet named "${[...bySheet.values()][0]![0]!.sheet}".`);
 
+	if (renamed.length) {
+		// Formulas that read a renamed column by name follow it.
+		const follow = (doc: Document, names: string[]): boolean => {
+			let any = false;
+			for (const n of names) for (const el of Array.from(doc.getElementsByTagNameNS("*", n))) {
+				if (children(el).length) continue; // its formula is in an <f> inside, done on its own
+				const was = el.textContent ?? "";
+				const now = renameColumns(was, renamed);
+				if (now !== was) { el.textContent = now; any = true; }
+			}
+			return any;
+		};
+		for (const name of Object.keys(zip.files)) {
+			if (zip.files[name]!.dir || !/(^|[\\/])(worksheets|tables)[\\/][^\\/]*\.xml$/i.test(name)) continue;
+			const doc = parseXml((await zip.file(name)!.async("string")).replace(/^\uFEFF/, ""));
+			if (follow(doc, ["f", "formula", "formula1", "formula2", "calculatedColumnFormula", "totalsRowFormula"])) zip.file(name, serialize(doc));
+		}
+		if (follow(wbDoc, ["definedName"])) zip.file(find(wbPath) ?? wbPath, serialize(wbDoc));
+		formulasChanged = true;
+	}
+
 	if (formulasChanged || options.recalcOnOpen) {
 		// Excel's calcChain lists formula cells; a stale one makes Excel "repair" the file, and Excel rebuilds it anyway.
 		for (const [id, r] of relTargets) {
-			if (r.type !== CALC_CHAIN) continue;
+			if (!r.type.endsWith("/calcChain")) continue;
 			const name = find(r.target);
 			if (name) zip.remove(name);
 			r.el.parentNode?.removeChild(r.el);
@@ -98,7 +139,7 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 		// Ask spreadsheet apps to recalculate everything on open, in case a function Ingot can't calculate is involved.
 		let calcPr = wbDoc.getElementsByTagNameNS("*", "calcPr")[0];
 		if (!calcPr) {
-			calcPr = wbDoc.createElementNS(NS_MAIN, "calcPr");
+			calcPr = newElement(wbDoc, "calcPr");
 			insertInOrder(wbDoc.documentElement, calcPr, WORKBOOK_ORDER);
 		}
 		calcPr.setAttribute("fullCalcOnLoad", "1");
@@ -113,11 +154,12 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 	const ws = doc.documentElement;
 	let sheetData = ws.getElementsByTagNameNS("*", "sheetData")[0];
 	if (!sheetData) {
-		sheetData = doc.createElementNS(NS_MAIN, "sheetData");
+		sheetData = newElement(doc, "sheetData");
 		insertInOrder(ws, sheetData, WORKSHEET_ORDER);
 	}
 	let formulas = false;
 	const locked = lockedRanges(sheetData);
+	const colStyles = columnStyles(ws);
 	for (const e of edits) {
 		const pos = parseA1(e.ref);
 		if (!pos) throw new Error(`"${e.ref}" isn't a cell reference.`);
@@ -126,13 +168,14 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 		if (!e.resultOnly && locked.some((r) => pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1)) {
 			throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
 		}
-		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula);
+		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula, colStyles);
 		if (!c) continue; // clearing a cell that doesn't exist
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
 			if (!oldF) continue; // the formula is gone; nothing to update
 			for (const n of Array.from(c.childNodes)) if (n !== oldF) c.removeChild(n);
 			c.removeAttribute("t");
+			c.removeAttribute("vm");
 			writeValue(doc, c, e.value, true);
 			continue;
 		}
@@ -145,13 +188,17 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 		// Keep the style (s) and other attributes, unless the edit brings its own; replace type and content.
 		for (const n of Array.from(c.childNodes)) c.removeChild(n);
 		c.removeAttribute("t");
+		// What else it held (a picture or a linked data type, or how its array formula fills).
+		c.removeAttribute("vm");
+		c.removeAttribute("cm");
 		if (e.style !== undefined) {
 			if (e.style > 0) c.setAttribute("s", String(e.style));
 			else c.removeAttribute("s");
 		}
 		if (e.formula) {
-			const f = doc.createElementNS(NS_MAIN, "f");
-			f.textContent = e.formula;
+			const f = newElement(doc, "f");
+			// eslint-disable-next-line no-control-regex -- characters XML can't hold, which a formula has no use for
+			f.textContent = e.formula.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
 			c.appendChild(f);
 		}
 		writeValue(doc, c, e.value, !!e.formula);
@@ -186,20 +233,20 @@ function writeValue(doc: Document, c: Element, v: CellEdit["value"], isResult: b
 		appendV(doc, c, v ? "1" : "0");
 	} else if (isResult) {
 		c.setAttribute("t", isErrorValue(v) ? "e" : "str");
-		appendV(doc, c, v);
+		appendV(doc, c, escapeText(v));
 	} else {
 		// Inline strings avoid rewriting the shared string table; Excel converts them on its next save.
 		c.setAttribute("t", "inlineStr");
-		const is = doc.createElementNS(NS_MAIN, "is");
-		const t = doc.createElementNS(NS_MAIN, "t");
+		const is = newElement(doc, "is");
+		const t = newElement(doc, "t");
 		if (/^\s|\s$|\n/.test(v)) t.setAttribute("xml:space", "preserve");
-		t.textContent = v;
+		t.textContent = escapeText(v);
 		is.appendChild(t);
 		c.appendChild(is);
 	}
 }
 
-function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean): Element | null {
+function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[]): Element | null {
 	let rowEl: Element | null = null;
 	let rowAfter: Element | null = null;
 	let lastRow = 0;
@@ -211,7 +258,7 @@ function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: n
 	}
 	if (!rowEl) {
 		if (onlyFind) return null;
-		rowEl = doc.createElementNS(NS_MAIN, "row");
+		rowEl = newElement(doc, "row");
 		rowEl.setAttribute("r", String(row));
 		sheetData.insertBefore(rowEl, rowAfter);
 	}
@@ -228,17 +275,31 @@ function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: n
 		if (n > col) { after = c; break; }
 	}
 	if (onlyFind) return null;
-	const c = doc.createElementNS(NS_MAIN, "c");
+	const c = newElement(doc, "c");
 	c.setAttribute("r", ref);
-	// New cells take the row's default style, as Excel does.
-	const rowStyle = rowEl.getAttribute("customFormat") === "1" ? rowEl.getAttribute("s") : null;
-	if (rowStyle) c.setAttribute("s", rowStyle);
+	// New cells take the row's or column's default style, as Excel does.
+	const style = newCellStyle(rowEl, col, colStyles);
+	if (style) c.setAttribute("s", style);
 	rowEl.insertBefore(c, after);
 	// Rows may list the columns they span; widen it so the new cell is inside.
 	const spans = rowEl.getAttribute("spans");
 	const m = spans ? /^(\d+):(\d+)$/.exec(spans) : null;
 	if (m) rowEl.setAttribute("spans", `${Math.min(Number(m[1]), col)}:${Math.max(Number(m[2]), col)}`);
 	return c;
+}
+
+export interface ColumnStyle { min: number; max: number; style: string }
+
+/** The formats a sheet gives whole columns. */
+export function columnStyles(ws: Element): ColumnStyle[] {
+	const cols = child(ws, "cols");
+	return (cols ? children(cols, "col") : []).map((c) => ({ min: Number(c.getAttribute("min")), max: Number(c.getAttribute("max")), style: c.getAttribute("style") ?? "0" })).filter((c) => c.style !== "0");
+}
+
+/** The format an empty place on a sheet gives a cell put there: its row's, or its column's. */
+export function newCellStyle(rowEl: Element | null, col: number, cols: ColumnStyle[]): string | null {
+	if (rowEl?.getAttribute("customFormat") === "1" && rowEl.getAttribute("s")) return rowEl.getAttribute("s");
+	return cols.find((c) => col >= c.min && col <= c.max)?.style ?? null;
 }
 
 /** Turns every cell of a shared formula group into its own formula, so editing the cell that holds the text is safe. */
@@ -252,7 +313,7 @@ function expandSharedFormula(doc: Document, sheetData: Element, si: string): voi
 			if (!p) continue;
 			if (f.textContent && f.getAttribute("ref")) master = { formula: f.textContent, row: p.row, col: p.col };
 			if (!master) continue;
-			f.textContent = shiftFormula(master.formula, p.row - master.row, p.col - master.col);
+			f.textContent = moveFormula(master.formula, p.row - master.row, p.col - master.col);
 			f.removeAttribute("t");
 			f.removeAttribute("si");
 			f.removeAttribute("ref");
@@ -275,25 +336,20 @@ function growDimension(ws: Element, row: number, col: number): void {
 const isErrorValue = (v: string) => /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!)$/.test(v);
 
 function appendV(doc: Document, c: Element, text: string): void {
-	const v = doc.createElementNS(NS_MAIN, "v");
+	const v = newElement(doc, "v");
 	v.textContent = text;
 	c.appendChild(v);
 }
 
 // The schema fixes the order of a worksheet's and workbook's child elements; new ones must go in the right place.
 const WORKSHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData"];
-const WORKBOOK_ORDER = ["fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups", "externalReferences", "definedNames", "calcPr"];
+export const WORKBOOK_ORDER = ["fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups", "externalReferences", "definedNames", "calcPr"];
 
-function insertInOrder(parent: Element, el: Element, order: string[]): void {
+/** Puts a new element in its place: after the last of the ones that come before it. Ones not in `order` stay where they are. */
+export function insertInOrder(parent: Element, el: Element, order: string[]): void {
 	const idx = order.indexOf(el.localName);
-	for (const c of children(parent)) {
-		const i = order.indexOf(c.localName);
-		if (i === -1 || i > idx) {
-			parent.insertBefore(el, c);
-			return;
-		}
-	}
-	parent.appendChild(el);
+	const before = children(parent).filter((c) => { const i = order.indexOf(c.localName); return i !== -1 && i <= idx; }).pop();
+	parent.insertBefore(el, before ? before.nextSibling : parent.firstChild);
 }
 
 function children(el: Element, name?: string): Element[] {

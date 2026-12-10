@@ -2,8 +2,9 @@
 // formats it needs to the file's style list (reusing ones already there) and points the cells at them; every other
 // part of the file is copied as it was.
 import JSZip from "jszip";
-import { indexToCol, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
+import { columnStyles, newCellStyle } from "./xlsx-write";
 import type { SerializeXml } from "./xlsx-write";
 
 /** How a cell looks, from the file's style list. Colours are CSS "#rrggbb". */
@@ -65,10 +66,13 @@ export interface FormatChange {
 }
 
 export const BUILTIN_FORMATS: Record<number, string> = {
-	0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%", 11: "0.00E+00",
+	0: "General", 1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%", 11: "0.00E+00", 12: "# ?/?", 13: "# ??/??",
 	14: "yyyy-mm-dd", 15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 18: "h:mm AM/PM", 19: "h:mm:ss AM/PM",
 	20: "h:mm", 21: "h:mm:ss", 22: "yyyy-mm-dd h:mm", 37: "#,##0 ;(#,##0)", 38: "#,##0 ;[Red](#,##0)",
-	39: "#,##0.00;(#,##0.00)", 40: "#,##0.00;[Red](#,##0.00)", 45: "mm:ss", 46: "[h]:mm:ss", 47: "mmss.0", 48: "##0.0E+0", 49: "@",
+	39: "#,##0.00;(#,##0.00)", 40: "#,##0.00;[Red](#,##0.00)", 41: "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)", 42: "_(\"$\"* #,##0_);_(\"$\"* (#,##0);_(\"$\"* \"-\"_);_(@_)",
+	43: "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)", 44: "_(\"$\"* #,##0.00_);_(\"$\"* (#,##0.00);_(\"$\"* \"-\"??_);_(@_)",
+	5: "\"$\"#,##0_);(\"$\"#,##0)", 6: "\"$\"#,##0_);[Red](\"$\"#,##0)", 7: "\"$\"#,##0.00_);(\"$\"#,##0.00)", 8: "\"$\"#,##0.00_);[Red](\"$\"#,##0.00)",
+	45: "mm:ss", 46: "[h]:mm:ss", 47: "mmss.0", 48: "##0.0E+0", 49: "@",
 };
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -154,9 +158,22 @@ function applyTint(hex: string, tint: number): string {
 	return out.map((x) => Math.round(Math.min(1, Math.max(0, x)) * 255).toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * Replaces each choice between an app's own markup and the standard's with the standard's. Hancom Office writes fonts
+ * this way, and each is one entry of the list.
+ */
+function settleAlternates(doc: Document): void {
+	for (const alt of all(doc, "AlternateContent")) {
+		const pick = children(alt, "Fallback")[0] ?? children(alt, "Choice")[0];
+		for (const el of pick ? children(pick) : []) alt.parentNode?.insertBefore(el, alt);
+		alt.parentNode?.removeChild(alt);
+	}
+}
+
 /** Every cell format in a workbook's style list, by index. */
 export function readStyleSheet(doc: Document | null, theme: Document | null): CellStyle[] {
 	if (!doc) return [];
+	settleAlternates(doc);
 	const colors = themeColors(theme);
 	const custom = new Map<number, string>();
 	// Only <numFmts> under the stylesheet root; <dxf> (conditional formats) has its own numFmt elements.
@@ -354,6 +371,8 @@ function splitSections(code: string): string[] {
 export interface Rect { r1: number; c1: number; r2: number; c2: number }
 
 export interface Pkg {
+	/** Saved as "Strict Open XML", whose parts go by other names. */
+	strict: boolean;
 	zip: JSZip;
 	find: (path: string) => string | undefined;
 	read: (path: string) => Promise<string | null>;
@@ -393,7 +412,8 @@ export async function openPackage(data: ArrayBuffer | Uint8Array, parseXml: Pars
 		if (!zipName) throw new Error(`Can't find the worksheet part for "${name}".`);
 		return zipName;
 	};
-	return { zip, find, read, wbPath, sheetPath };
+	const strict = /purl\.oclc\.org\/ooxml/.test((await read(wbPath)) ?? "");
+	return { zip, find, read, wbPath, sheetPath, strict };
 }
 
 export const save = (zip: JSZip) => zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
@@ -420,6 +440,48 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 	zip.file(sheetZip, serialize(doc));
 	if (book.changed) zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
 	return save(zip);
+}
+
+/** Gives cells number formats (by reference), as typing a date does: only cells that don't have one yet. */
+export async function applyNumberFormats(data: ArrayBuffer | Uint8Array, sheetName: string, formats: Map<string, string>, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const stylesPath = await ensureStyles(pkg, parseXml, serialize);
+	const styles = parseXml((await pkg.read(stylesPath))!);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
+	const xfs = children(children(styles.documentElement, "cellXfs")[0] ?? styles.documentElement, "xf");
+	const book = new StyleBook(styles);
+	const memo = new Map<string, number>();
+	let changed = false;
+	for (const c of all(doc, "c")) {
+		const fmt = formats.get(c.getAttribute("r") ?? "");
+		const s = Number(c.getAttribute("s") ?? 0);
+		if (!fmt || Number(xfs[s]?.getAttribute("numFmtId") ?? 0) !== 0) continue;
+		const k = `${s} ${fmt}`;
+		let t = memo.get(k);
+		if (t === undefined) memo.set(k, (t = book.derive(s, { numFmt: fmt })));
+		c.setAttribute("s", String(t));
+		changed = true;
+	}
+	if (!changed) return data instanceof Uint8Array ? data : new Uint8Array(data);
+	pkg.zip.file(sheetZip, serialize(doc));
+	if (book.changed) pkg.zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
+	return save(pkg.zip);
+}
+
+/** Which of some cells are formatted as Text, where Excel keeps whatever is typed as it is. */
+export async function textCells(data: ArrayBuffer | Uint8Array, sheetName: string, refs: string[], styles: CellStyle[], parseXml: ParseXml): Promise<Set<string>> {
+	const pkg = await openPackage(data, parseXml);
+	const doc = parseXml((await pkg.zip.file(await pkg.sheetPath(sheetName))!.async("string")).replace(/^\uFEFF/, ""));
+	const cols = columnStyles(doc.documentElement);
+	const cells = new Map(all(doc, "c").map((c) => [c.getAttribute("r") ?? "", c]));
+	const rows = new Map(all(doc, "row").map((r) => [Number(r.getAttribute("r")), r]));
+	return new Set(refs.filter((ref) => {
+		const p = parseA1(ref);
+		if (!p) return false;
+		const c = cells.get(ref);
+		return styles[Number((c ? c.getAttribute("s") : newCellStyle(rows.get(p.row) ?? null, p.col, cols)) ?? 0)]?.fmt === "@";
+	}));
 }
 
 /** Border edges to change; `diagonalUp` and `diagonalDown` share one line style, as in Excel. */
@@ -487,7 +549,7 @@ function rowElements(doc: Document): { get: (r: number) => Element | undefined; 
 	const ws = doc.documentElement;
 	let sheetData = children(ws, "sheetData")[0];
 	if (!sheetData) {
-		sheetData = doc.createElementNS(NS_MAIN, "sheetData");
+		sheetData = newElement(doc, "sheetData");
 		const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols"].includes(c.localName));
 		ws.insertBefore(sheetData, after ?? null);
 	}
@@ -502,7 +564,7 @@ function rowElements(doc: Document): { get: (r: number) => Element | undefined; 
 	return {
 		get: (r) => rows.get(r),
 		add: (r) => {
-			const el = doc.createElementNS(NS_MAIN, "row");
+			const el = newElement(doc, "row");
 			el.setAttribute("r", String(r));
 			data.appendChild(el);
 			rows.set(r, el);
@@ -523,7 +585,7 @@ export async function setColumnWidths(data: ArrayBuffer | Uint8Array, sheetName:
 	const ws = doc.documentElement;
 	let colsEl = children(ws, "cols")[0];
 	if (!colsEl) {
-		colsEl = doc.createElementNS(NS_MAIN, "cols");
+		colsEl = newElement(doc, "cols");
 		const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews", "sheetFormatPr"].includes(c.localName));
 		ws.insertBefore(colsEl, after ?? null);
 	}
@@ -548,7 +610,7 @@ export async function setColumnWidths(data: ArrayBuffer | Uint8Array, sheetName:
 			covering.setAttribute("max", String(c));
 			target = covering;
 		} else {
-			target = doc.createElementNS(NS_MAIN, "col");
+			target = newElement(doc, "col");
 			target.setAttribute("min", String(c));
 			target.setAttribute("max", String(c));
 			const next = children(colsEl, "col").find((el) => Number(el.getAttribute("min")) > c);
@@ -587,7 +649,7 @@ function styleCells(doc: Document, rect: Rect, restyle: (s: number, r: number, c
 		for (let c = rect.c1; c <= rect.c2; c++) {
 			let cell = cells.get(c);
 			if (!cell) {
-				cell = doc.createElementNS(NS_MAIN, "c");
+				cell = newElement(doc, "c");
 				cell.setAttribute("r", `${indexToCol(c)}${r}`);
 				const base = rowStyle || colStyle.get(c) || 0;
 				if (base) cell.setAttribute("s", String(base));
@@ -614,7 +676,7 @@ async function ensureStyles(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXm
 	const relsName = relsPath(pkg.wbPath);
 	const relsXml = await pkg.read(relsName);
 	const rels = relsXml ? parseXml(relsXml) : null;
-	const existing = rels ? Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => r.getAttribute("Type") === STYLES_TYPE) : undefined;
+	const existing = rels ? Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => (r.getAttribute("Type") ?? "").endsWith("/styles")) : undefined;
 	if (existing) {
 		const path = resolveTarget(pkg.wbPath, (existing.getAttribute("Target") ?? "").replace(/\\/g, "/"));
 		if (await pkg.read(path)) return path;
@@ -661,10 +723,18 @@ const STYLESHEET_ORDER = ["numFmts", "fonts", "fills", "borders", "cellStyleXfs"
 class StyleBook {
 	changed = false;
 	private root: Element;
+	private logical: boolean;
 	private keys = new Map<Element, Map<string, number>>();
 
 	constructor(private doc: Document) {
 		this.root = doc.documentElement;
+		settleAlternates(doc);
+		// Strict Open XML calls a border's left and right its start and end.
+		this.logical = /purl\.oclc\.org/.test(this.root.namespaceURI ?? "");
+	}
+
+	private edge(side: string): string {
+		return this.logical && side === "left" ? "start" : this.logical && side === "right" ? "end" : side;
 	}
 
 	/** The index of a cell format like `s` with the change made, added to the list if it isn't there. */
@@ -672,16 +742,16 @@ class StyleBook {
 		if (change.clear) return 0;
 		const xfs = this.list("cellXfs");
 		const base = children(xfs, "xf")[s] ?? children(xfs, "xf")[0];
-		const xf = base ? (base.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "xf");
+		const xf = base ? (base.cloneNode(true) as Element) : newElement(this.doc, "xf");
 		for (const a of ["numFmtId", "fontId", "fillId", "borderId"]) if (!xf.getAttribute(a)) xf.setAttribute(a, "0");
 		if (change.bold !== undefined || change.italic !== undefined || change.underline !== undefined || change.strike !== undefined || change.color !== undefined || change.size !== undefined || change.font !== undefined) {
 			const fonts = this.list("fonts");
 			const old = children(fonts, "font")[Number(xf.getAttribute("fontId"))] ?? children(fonts, "font")[0];
-			const font = old ? (old.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "font");
+			const font = old ? (old.cloneNode(true) as Element) : newElement(this.doc, "font");
 			const toggle = (name: string, on: boolean | undefined) => {
 				if (on === undefined) return;
 				for (const c of children(font, name)) font.removeChild(c);
-				if (on) insertInOrder(font, this.doc.createElementNS(NS_MAIN, name), FONT_ORDER);
+				if (on) insertInOrder(font, newElement(this.doc, name), FONT_ORDER);
 			};
 			toggle("b", change.bold);
 			toggle("i", change.italic);
@@ -690,7 +760,7 @@ class StyleBook {
 			if (change.color !== undefined) {
 				for (const c of children(font, "color")) font.removeChild(c);
 				if (change.color) {
-					const color = this.doc.createElementNS(NS_MAIN, "color");
+					const color = newElement(this.doc, "color");
 					color.setAttribute("rgb", argb(change.color));
 					insertInOrder(font, color, FONT_ORDER);
 				}
@@ -699,7 +769,7 @@ class StyleBook {
 				const base = children(children(fonts, "font")[0] ?? font, "sz")[0]?.getAttribute("val") ?? "11";
 				let sz = children(font, "sz")[0];
 				if (!sz) {
-					sz = this.doc.createElementNS(NS_MAIN, "sz");
+					sz = newElement(this.doc, "sz");
 					insertInOrder(font, sz, FONT_ORDER);
 				}
 				sz.setAttribute("val", change.size === null ? base : String(change.size));
@@ -711,7 +781,7 @@ class StyleBook {
 				if (change.font === null && usual) {
 					for (const name of ["name", "family", "scheme"]) for (const c of children(usual, name)) insertInOrder(font, c.cloneNode(true) as Element, FONT_ORDER);
 				} else if (change.font !== null) {
-					const name = this.doc.createElementNS(NS_MAIN, "name");
+					const name = newElement(this.doc, "name");
 					name.setAttribute("val", change.font);
 					insertInOrder(font, name, FONT_ORDER);
 				}
@@ -723,12 +793,12 @@ class StyleBook {
 		if (change.fill !== undefined) {
 			if (change.fill === null) xf.setAttribute("fillId", "0");
 			else {
-				const fill = this.doc.createElementNS(NS_MAIN, "fill");
-				const p = this.doc.createElementNS(NS_MAIN, "patternFill");
+				const fill = newElement(this.doc, "fill");
+				const p = newElement(this.doc, "patternFill");
 				p.setAttribute("patternType", "solid");
-				const fg = this.doc.createElementNS(NS_MAIN, "fgColor");
+				const fg = newElement(this.doc, "fgColor");
 				fg.setAttribute("rgb", argb(change.fill));
-				const bg = this.doc.createElementNS(NS_MAIN, "bgColor");
+				const bg = newElement(this.doc, "bgColor");
 				bg.setAttribute("indexed", "64");
 				p.appendChild(fg);
 				p.appendChild(bg);
@@ -740,7 +810,7 @@ class StyleBook {
 		if (sides) {
 			const list = this.list("borders");
 			const old = children(list, "border")[Number(xf.getAttribute("borderId"))] ?? children(list, "border")[0];
-			const border = old ? (old.cloneNode(true) as Element) : this.doc.createElementNS(NS_MAIN, "border");
+			const border = old ? (old.cloneNode(true) as Element) : newElement(this.doc, "border");
 			const { diagonalUp, diagonalDown, ...edges } = sides;
 			if (diagonalUp !== undefined || diagonalDown !== undefined) {
 				const on = (name: string) => border.getAttribute(name) === "1" || border.getAttribute(name) === "true";
@@ -754,10 +824,10 @@ class StyleBook {
 				// A new line, or none left: the diagonal line is rewritten. Turning one direction off keeps the other's line.
 				if ((!up && !down) || line) {
 					for (const c of children(border, "diagonal")) border.removeChild(c);
-					const el = this.doc.createElementNS(NS_MAIN, "diagonal");
+					const el = newElement(this.doc, "diagonal");
 					if (line && (up || down)) {
 						el.setAttribute("style", line.style);
-						const color = this.doc.createElementNS(NS_MAIN, "color");
+						const color = newElement(this.doc, "color");
 						if (line.color) color.setAttribute("rgb", argb(line.color));
 						else color.setAttribute("indexed", "64");
 						el.appendChild(color);
@@ -767,10 +837,10 @@ class StyleBook {
 			}
 			for (const [side, line] of Object.entries(edges) as [Side, BorderLine | null][]) {
 				for (const c of children(border)) if (SIDE_NAMES[c.localName] === side) border.removeChild(c);
-				const el = this.doc.createElementNS(NS_MAIN, side);
+				const el = newElement(this.doc, this.edge(side));
 				if (line) {
 					el.setAttribute("style", line.style);
-					const color = this.doc.createElementNS(NS_MAIN, "color");
+					const color = newElement(this.doc, "color");
 					if (line.color) color.setAttribute("rgb", argb(line.color));
 					else color.setAttribute("indexed", "64");
 					el.appendChild(color);
@@ -779,7 +849,7 @@ class StyleBook {
 			}
 			// Excel lists every edge, empty or not.
 			for (const name of ["left", "right", "top", "bottom", "diagonal"]) {
-				if (!children(border).some((c) => c.localName === name || (name === "left" && c.localName === "start") || (name === "right" && c.localName === "end"))) insertInOrder(border, this.doc.createElementNS(NS_MAIN, name), BORDER_ORDER);
+				if (!children(border).some((c) => c.localName === name || (name === "left" && c.localName === "start") || (name === "right" && c.localName === "end"))) insertInOrder(border, newElement(this.doc, this.edge(name)), BORDER_ORDER);
 			}
 			sortChildren(border, BORDER_ORDER);
 			xf.setAttribute("borderId", String(this.add(list, border)));
@@ -788,7 +858,7 @@ class StyleBook {
 		if (change.align !== undefined || change.wrap !== undefined) {
 			let al = children(xf, "alignment")[0];
 			if (!al) {
-				al = this.doc.createElementNS(NS_MAIN, "alignment");
+				al = newElement(this.doc, "alignment");
 				insertInOrder(xf, al, XF_ORDER);
 			}
 			if (change.align !== undefined) {
@@ -819,10 +889,10 @@ class StyleBook {
 			max = Math.max(max, Number(nf.getAttribute("numFmtId")));
 		}
 		if (!list) {
-			list = this.doc.createElementNS(NS_MAIN, "numFmts");
+			list = newElement(this.doc, "numFmts");
 			insertInOrder(this.root, list, STYLESHEET_ORDER);
 		}
-		const nf = this.doc.createElementNS(NS_MAIN, "numFmt");
+		const nf = newElement(this.doc, "numFmt");
 		nf.setAttribute("numFmtId", String(max + 1));
 		nf.setAttribute("formatCode", code);
 		list.appendChild(nf);
@@ -834,7 +904,7 @@ class StyleBook {
 	private list(name: string): Element {
 		let el = children(this.root, name)[0];
 		if (!el) {
-			el = this.doc.createElementNS(NS_MAIN, name);
+			el = newElement(this.doc, name);
 			insertInOrder(this.root, el, STYLESHEET_ORDER);
 		}
 		return el;
@@ -871,16 +941,11 @@ function key(el: Element): string {
 
 const argb = (css: string) => `FF${css.replace(/^#/, "").toUpperCase()}`;
 
+/** Puts a new element in its place: after the last of the ones that come before it. Ones not in `order` stay where they are. */
 export function insertInOrder(parent: Element, el: Element, order: string[]): void {
 	const idx = order.indexOf(el.localName);
-	for (const c of children(parent)) {
-		const i = order.indexOf(c.localName);
-		if (i === -1 || i > idx) {
-			parent.insertBefore(el, c);
-			return;
-		}
-	}
-	parent.appendChild(el);
+	const before = children(parent).filter((c) => { const i = order.indexOf(c.localName); return i !== -1 && i <= idx; }).pop();
+	parent.insertBefore(el, before ? before.nextSibling : parent.firstChild);
 }
 
 /** Puts `parent`'s children in the order Excel's schema wants, since a copied font or border may have them out of order. Unknown ones go last. */

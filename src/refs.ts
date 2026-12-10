@@ -5,15 +5,21 @@ import { colToIndex, indexToCol } from "./xlsx";
 export const MAX_ROW = 1048576;
 export const MAX_COL = 16384;
 
-const SHEET = String.raw`(?:'((?:[^']|'')+)'|(\[\d+\][^\s!'"(),;=<>+\-*/^&]*|[A-Za-z_][\w.]*(?::[A-Za-z_][\w.]*)?))!`;
-const CELL = String.raw`\$?[A-Z]{1,3}\$?\d+`;
-/** One token at a time, left to right: a string, a reference (with or without its sheet), a name or function, a number. */
-export const TOKEN = new RegExp(
+// Sheet names and defined names can use any alphabet's letters unquoted.
+const LETTER = String.raw`\p{L}_`;
+const WORD = String.raw`\p{L}\p{M}\p{N}_.`;
+const SHEET = String.raw`(?:'((?:[^']|'')+)'|(\[[^\[\]]*\][^\s!'"(),;=<>+\-*\/^&]*|[${LETTER}\p{So}][${WORD}\p{So}]*(?::[${LETTER}\p{So}][${WORD}\p{So}]*)?))!`;
+// People type references in either case; a file can hold them as typed.
+const CELL = String.raw`\$?[A-Za-z]{1,3}\$?0*[1-9]\d*`;
+/** One token at a time, left to right: a string, a reference (with or without its sheet), a name or function, a number, a bracket. */
+const TOKEN = new RegExp(
 	String.raw`("(?:[^"]|"")*")` +
-		String.raw`|(?:${SHEET})?(${CELL}(?::${CELL})?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w(.!\[])` +
-		String.raw`|([A-Za-z_\\][\w.]*)(\s*[([])?` +
-		String.raw`|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+)`,
-	"g",
+		String.raw`|(?![Ll][Oo][Gg]10\s*\()(?:${SHEET})?(${CELL}(?::${CELL})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d+:\$?\d+)(?![${WORD}(!\[])` +
+		String.raw`|([${LETTER}\\][${WORD}]*)(\s*[([])?` +
+		String.raw`|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+)` +
+		String.raw`|(\[)` +
+		String.raw`|'(?:[^']|'')+'!`, // the sheet of a name ('My Q1 data'!Total)
+	"gu",
 );
 
 /** A reference's ends. Whole columns (A:C) have no rows; whole rows (2:4) have no columns. */
@@ -28,6 +34,12 @@ export interface RefParts {
 }
 
 export function parseRefBody(body: string): RefParts | null {
+	const p = refParts(body.toUpperCase());
+	// Before the first or past the last row or column, it's a name that only looks like a cell ("x0", "Tax20261231").
+	return !p || [p.r1, p.r2].some((n) => n! < 1 || n! > MAX_ROW) || [p.c1, p.c2].some((n) => n! > MAX_COL) ? null : p;
+}
+
+function refParts(body: string): RefParts | null {
 	const [a, b] = body.split(":") as [string, string?];
 	const cell = /^(\$?)([A-Z]{1,3})(\$?)(\d+)$/;
 	const ma = cell.exec(a);
@@ -68,13 +80,32 @@ export interface RefToken {
 	body: string;
 }
 
-/** Calls `fn` for each reference in a formula (not inside strings) and puts back what it returns. */
+/** Just past the bracket that closes the one at `open`. Inside, an apostrophe makes the next character literal. */
+function pastBracket(s: string, open: number): number {
+	let depth = 0;
+	for (let i = open; i < s.length; i++) {
+		const ch = s[i];
+		if (ch === "'") i++;
+		else if (ch === "[") depth++;
+		else if (ch === "]" && --depth === 0) return i + 1;
+	}
+	return s.length;
+}
+
+/**
+ * Calls `fn` for each reference in a formula and puts back what it returns. Text in quotes and in brackets isn't a
+ * reference: in Sales[Q1], Q1 is the name of a table's column.
+ */
 export function mapRefs(formula: string, fn: (t: RefToken) => string): string {
 	let out = "";
 	let last = 0;
-	for (const m of formula.matchAll(TOKEN)) {
-		const [whole, , quoted, bare, ref] = m;
-		if (ref === undefined) continue;
+	const tokens = new RegExp(TOKEN.source, TOKEN.flags);
+	for (let m; (m = tokens.exec(formula));) {
+		const [whole, , quoted, bare, ref, , open, , bracket] = m;
+		if (ref === undefined) {
+			if (bracket || open?.endsWith("[")) tokens.lastIndex = pastBracket(formula, m.index + whole.length - 1);
+			continue;
+		}
 		out += formula.slice(last, m.index);
 		last = m.index + whole.length;
 		const sheet = quoted !== undefined ? quoted.replace(/''/g, "'") : bare;
@@ -83,12 +114,17 @@ export function mapRefs(formula: string, fn: (t: RefToken) => string): string {
 	return out + formula.slice(last);
 }
 
+/** A formula with its references in capitals, as Excel saves them: "=sum(a1:a3)" is "=sum(A1:A3)". */
+export function upperRefs(formula: string): string {
+	return mapRefs(formula, (t) => t.prefix + (parseRefBody(t.body) ? t.body.toUpperCase() : t.body));
+}
+
 /** A formula copied `dRow` rows down and `dCol` columns right: its relative references move with it, as in Excel. */
 export function moveFormula(formula: string, dRow: number, dCol: number): string {
 	if (!dRow && !dCol) return formula;
 	return mapRefs(formula, (t) => {
 		const p = parseRefBody(t.body);
-		if (!p || t.prefix.startsWith("[")) return t.prefix + t.body;
+		if (!p) return t.prefix + t.body;
 		const r = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dRow);
 		const c = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dCol);
 		const q: RefParts = { ...p, r1: r(p.r1, p.abs.r1), r2: r(p.r2, p.abs.r2), c1: c(p.c1, p.abs.c1), c2: c(p.c2, p.abs.c2) };

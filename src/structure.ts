@@ -4,15 +4,15 @@
 // make safely (cutting through an array formula or a pivot table, changing the columns a pivot table, slicer or formula
 // span reads), are refused with a reason. Formulas that read a deleted table column by name show #REF!, as in Excel.
 import JSZip from "jszip";
-import { indexToCol, parseA1, relsPath, resolveTarget, shiftFormula as moveRelative } from "./xlsx";
-import { MAX_COL, MAX_ROW, Shift, mapRefs, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
+import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
+import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { MAX_COL, MAX_ROW, Shift, mapRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
 
 export class StructureError extends Error {}
 
-const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const REL = {
 	calcChain: "/calcChain",
@@ -30,7 +30,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	if (!s.count) throw new StructureError("Nothing to insert or delete.");
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
-	zip.forEach((name) => names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
+	zip.forEach((name, entry) => entry.dir || names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
 	const find = (path: string) => names.get(path.toLowerCase());
 	const read = async (path: string) => {
 		const name = find(path);
@@ -106,7 +106,8 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		// Conditional formats and validations elsewhere may refer to this sheet too.
 		for (const name of ["formula", "formula1", "formula2"]) {
 			for (const el of Array.from(doc.getElementsByTagNameNS("*", name))) {
-				if (el.textContent) el.textContent = shiftFormula(el.textContent, own, shift);
+				// A newer (x14) validation keeps its formula in an <f> inside, which the next loop moves.
+				if (el.textContent && !children(el).length) el.textContent = shiftFormula(el.textContent, own, shift);
 			}
 		}
 		for (const el of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
@@ -168,7 +169,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 			for (const f of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
 				if (drop(f) && (f.parentNode as Element | null)?.localName === "c" && hasRefError(f.textContent ?? "")) setError(f.parentNode as Element, "#REF!");
 			}
-			for (const n of ["formula", "formula1", "formula2"]) for (const el of Array.from(doc.getElementsByTagNameNS("*", n))) drop(el);
+			for (const n of ["formula", "formula1", "formula2"]) for (const el of Array.from(doc.getElementsByTagNameNS("*", n))) if (!children(el).length) drop(el);
 		}
 		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) drop(el);
 		for (const [path, name] of names) {
@@ -207,7 +208,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		if (doc) shiftAnchors(doc, shift);
 	}
 	for (const [path, name] of names) {
-		if (!/^xl\/charts\/chart[^/]*\.xml$/.test(path) && !/^xl\/chartsheets\//.test(path)) continue;
+		if (!/^xl\/charts\/chart[^/]*\.xml$/.test(path) && !/^xl\/chartsheets\/[^/]*\.xml$/.test(path)) continue;
 		const doc = await load(name);
 		if (!doc) continue;
 		for (const f of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
@@ -242,10 +243,8 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	}
 	let calcPr = wb.getElementsByTagNameNS("*", "calcPr")[0];
 	if (!calcPr) {
-		calcPr = wb.createElementNS(NS_MAIN, "calcPr");
-		const after = wb.getElementsByTagNameNS("*", "definedNames")[0] ?? wb.getElementsByTagNameNS("*", "sheets")[0];
-		if (after?.nextSibling) after.parentNode!.insertBefore(calcPr, after.nextSibling);
-		else wb.documentElement.appendChild(calcPr);
+		calcPr = newElement(wb, "calcPr");
+		insertInOrder(wb.documentElement, calcPr, WORKBOOK_ORDER);
 	}
 	calcPr.setAttribute("fullCalcOnLoad", "1");
 
@@ -259,7 +258,7 @@ const hasRefError = (formula: string) => formula.split('"').some((part, i) => i 
 function setError(c: Element, error: string): void {
 	for (const v of children(c, "v")) c.removeChild(v);
 	c.setAttribute("t", "e");
-	const v = c.ownerDocument.createElementNS(NS_MAIN, "v");
+	const v = newElement(c.ownerDocument, "v");
 	v.textContent = error;
 	c.appendChild(v);
 }
@@ -392,13 +391,31 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	dropIfGone("protectedRanges", "protectedRange", "sqref", true);
 	for (const cf of children(ws, "conditionalFormatting")) if (!shiftAttr(cf, "sqref", true)) ws.removeChild(cf);
 	for (const af of Array.from(ws.getElementsByTagNameNS("*", "autoFilter"))) {
+		const p = parseRefBody(af.getAttribute("ref") ?? "");
+		if (!rowAxis && p && p.c1 !== undefined) shiftFilters(children(af, "filterColumn"), s, p.c1);
 		if (!shiftAttr(af, "ref")) af.parentNode?.removeChild(af);
 	}
+	shiftSorts(doc, s);
 	// Extension lists (newer conditional formats, validations, sparklines) keep their ranges in sqref elements.
 	for (const el of Array.from(ws.getElementsByTagNameNS("*", "sqref"))) {
 		const text = el.textContent ?? "";
 		const moved = shiftSqref(text, s);
-		el.textContent = moved || text;
+		if (moved || !text) {
+			el.textContent = moved;
+			continue;
+		}
+		// Every cell it was for is gone, so it goes too, with whatever that leaves empty.
+		let gone = el.parentNode as Element;
+		let holder = gone.parentNode as Element | null;
+		while (holder && holder !== ws && holder.localName !== "worksheet") {
+			holder.removeChild(gone);
+			const empty = holder.localName === "extLst" ? !children(holder).length : !holder.getElementsByTagNameNS("*", "sqref").length;
+			if (holder.hasAttribute("count")) holder.setAttribute("count", String(children(holder).length));
+			if (!empty) break;
+			gone = holder;
+			holder = gone.parentNode as Element | null;
+		}
+		if (holder === ws) ws.removeChild(gone);
 	}
 	// Page breaks.
 	for (const name of [rowAxis ? "rowBreaks" : "colBreaks"]) {
@@ -457,7 +474,7 @@ function expandShared(sheetData: Element, onlyReferring: string | null, own: str
 			}
 			const m = masters.get(si);
 			if (!m) continue;
-			f.textContent = moveRelative(m.formula, p.row - m.row, p.col - m.col);
+			f.textContent = moveFormula(m.formula, p.row - m.row, p.col - m.col);
 			f.removeAttribute("t");
 			f.removeAttribute("si");
 			f.removeAttribute("ref");
@@ -519,14 +536,21 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 		const headers = Number(table.getAttribute("headerRowCount") ?? 1);
 		if (headers > 0 && p.r1 >= s.at && p.r1 <= end) throw new StructureError(`That would delete the header row of table ${name}.`);
 		const left = shiftSpan(lo, hi, s.at, s.count);
-		if (!left || left[1] - left[0] + 1 <= headers) throw new StructureError(`That would delete every row of table ${name}.`);
+		const totals = Number(table.getAttribute("totalsRowCount") ?? 0);
+		const noTotals = totals > 0 && p.r2! >= s.at && p.r2! <= end;
+		if (noTotals) table.removeAttribute("totalsRowCount");
+		if (!left || left[1] - left[0] + 1 <= headers + (noTotals ? 0 : totals)) throw new StructureError(`That would delete every row of table ${name}.`);
 	}
 	table.setAttribute("ref", shiftRefBody(ref, s.axis, s.at, s.count));
 	for (const af of Array.from(doc.getElementsByTagNameNS("*", "autoFilter"))) {
 		const r = af.getAttribute("ref");
 		if (r) af.setAttribute("ref", shiftRefBody(r, s.axis, s.at, s.count));
 	}
-	// A sort remembered with the table: its range moves, and a sort on a deleted column is dropped.
+	shiftSorts(doc, s);
+}
+
+/** Sorts remembered with a table or filter: their ranges move, and a sort on deleted cells is dropped. */
+function shiftSorts(doc: Document, s: Shift): void {
 	for (const ss of Array.from(doc.getElementsByTagNameNS("*", "sortState"))) {
 		for (const sc of Array.from(ss.getElementsByTagNameNS("*", "sortCondition"))) {
 			const m = shiftRefBody(sc.getAttribute("ref") ?? "", s.axis, s.at, s.count);
@@ -536,6 +560,17 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 		const m = ss.getAttribute("ref") ? shiftRefBody(ss.getAttribute("ref")!, s.axis, s.at, s.count) : "#REF!";
 		if (m === "#REF!" || !ss.getElementsByTagNameNS("*", "sortCondition").length) ss.parentNode?.removeChild(ss);
 		else ss.setAttribute("ref", m);
+	}
+}
+
+/** Renumbers filters, which are counted from 0 at the first filtered column (`first`), after columns are inserted or deleted. */
+function shiftFilters(filters: Element[], s: Shift, first: number): void {
+	for (const f of filters) {
+		const col = first + Number(f.getAttribute("colId"));
+		const moved = shiftSpan(col, col, s.at, s.count);
+		const start = shiftSpan(first, MAX_COL, s.at, s.count)?.[0] ?? first;
+		if (!moved) f.parentNode?.removeChild(f);
+		else f.setAttribute("colId", String(moved[0] - start));
 	}
 }
 
@@ -559,11 +594,6 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 		for (const col of gone) list.removeChild(col);
 		const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
 		uses?.removed.push({ name, tables, cols: gone.map((c) => (c.getAttribute("name") ?? "").toLowerCase()) });
-		for (const f of filters) {
-			const id = Number(f.getAttribute("colId"));
-			if (id >= from && id <= to) f.parentNode?.removeChild(f);
-			else if (id > to) f.setAttribute("colId", String(id - (to - from + 1)));
-		}
 	} else {
 		const at = s.at - p.c1!;
 		const taken = new Set(cols.map((c) => (c.getAttribute("name") ?? "").toLowerCase()));
@@ -580,11 +610,8 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 			list.insertBefore(col, cols[at] ?? null);
 			if (headerRow !== null && sheetDoc) setHeaderCell(sheetDoc, headerRow, s.at + k, colName, s.at - 1);
 		}
-		for (const f of filters) {
-			const fid = Number(f.getAttribute("colId"));
-			if (fid >= at) f.setAttribute("colId", String(fid + s.count));
-		}
 	}
+	shiftFilters(filters, s, p.c1!);
 	list.setAttribute("count", String(children(list, "tableColumn").length));
 }
 
@@ -811,7 +838,7 @@ function first(el: Element, name: string): Element | undefined {
 export async function setFrozen(data: ArrayBuffer | Uint8Array, sheetName: string, rows: number, cols: number, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
-	zip.forEach((name) => names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
+	zip.forEach((name, entry) => entry.dir || names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
 	const read = async (path: string) => {
 		const name = names.get(path.toLowerCase());
 		return name ? (await zip.file(name)!.async("string")).replace(/^\uFEFF/, "") : null;
@@ -833,20 +860,20 @@ export async function setFrozen(data: ArrayBuffer | Uint8Array, sheetName: strin
 	const ws = doc.documentElement;
 	let views = first(ws, "sheetViews");
 	if (!views) {
-		views = doc.createElementNS(NS_MAIN, "sheetViews");
+		views = newElement(doc, "sheetViews");
 		const before = ["sheetFormatPr", "cols", "sheetData"].map((n) => first(ws, n)).find(Boolean) ?? null;
 		ws.insertBefore(views, before);
 	}
 	let view = first(views, "sheetView");
 	if (!view) {
-		view = doc.createElementNS(NS_MAIN, "sheetView");
+		view = newElement(doc, "sheetView");
 		view.setAttribute("workbookViewId", "0");
 		views.appendChild(view);
 	}
 	// The pane and the selections that belong to it are rebuilt.
 	for (const el of children(view)) if (el.localName === "pane" || el.localName === "selection" || el.localName === "pivotSelection") view.removeChild(el);
 	if (rows > 0 || cols > 0) {
-		const pane = doc.createElementNS(NS_MAIN, "pane");
+		const pane = newElement(doc, "pane");
 		if (cols > 0) pane.setAttribute("xSplit", String(cols));
 		if (rows > 0) pane.setAttribute("ySplit", String(rows));
 		pane.setAttribute("topLeftCell", `${indexToCol(cols + 1)}${rows + 1}`);
@@ -854,7 +881,7 @@ export async function setFrozen(data: ArrayBuffer | Uint8Array, sheetName: strin
 		pane.setAttribute("activePane", active);
 		pane.setAttribute("state", "frozen");
 		view.insertBefore(pane, view.firstChild);
-		const sel = doc.createElementNS(NS_MAIN, "selection");
+		const sel = newElement(doc, "selection");
 		sel.setAttribute("pane", active);
 		sel.setAttribute("activeCell", `${indexToCol(cols + 1)}${rows + 1}`);
 		sel.setAttribute("sqref", `${indexToCol(cols + 1)}${rows + 1}`);

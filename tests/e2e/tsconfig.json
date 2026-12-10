@@ -6,5 +6,5 @@
 		"noEmit": true,
 		"lib": ["ES2022", "DOM", "DOM.Iterable"]
 	},
-	"include": ["specs/**/*.ts", "../../wdio.conf.mts", "../../wdio.android.conf.mts"]
+	"include": ["specs/**/*.ts", "settle.ts", "../../wdio.conf.mts", "../../wdio.android.conf.mts"]
 }

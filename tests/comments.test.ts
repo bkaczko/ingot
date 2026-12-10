@@ -38,6 +38,14 @@ test("adds a note to a sheet without any: text, its box, and the parts that list
 	assert.deepEqual(changed, ["[Content_Types].xml", "xl/worksheets/sheet1.xml", ...(p0.has("xl/worksheets/_rels/sheet1.xml.rels") ? ["xl/worksheets/_rels/sheet1.xml.rels"] : [])].sort(), "nothing else changes");
 });
 
+test("a note's links are typed in a file that types each part by name, as LibreOffice does", async () => {
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const ct = await zip.file("[Content_Types].xml")!.async("string");
+	zip.file("[Content_Types].xml", ct.replace(/<Default\b[^>]*Extension="rels"[^>]*\/>/, ""));
+	const out = await JSZip.loadAsync(await setComment(await zip.generateAsync({ type: "uint8array" }), "Budget", "B2", "hi", parseXml, serialize));
+	assert.match(await out.file("[Content_Types].xml")!.async("string"), /<Default[^>]*Extension="rels"/);
+});
+
 test("changes, adds beside and deletes notes, keeping one box per note", async () => {
 	let data = await setComment(fixture("ironcalc-budget.xlsx"), "Budget", "A2", "first", parseXml, serialize);
 	data = await setComment(data, "Budget", "A2", "changed <&> _x0041_", parseXml, serialize);

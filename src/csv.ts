@@ -2,8 +2,9 @@
 // writes the sheet's values back as CSV in the file's own style: its delimiter, line endings and byte order mark. A
 // value nobody changed is written back as the same text it was read from.
 import JSZip from "jszip";
-import { fromFileFormula, toFileFormula } from "./calc";
-import { CellValue, Workbook, indexToCol } from "./xlsx";
+import { fromFileFormula, toFileFormula } from "./file-formula";
+import type { Shift } from "./refs";
+import { CellValue, ParseXml, Workbook, escapeText, indexToCol, parseA1 } from "./xlsx";
 
 export interface Dialect {
 	delimiter: string;
@@ -12,18 +13,29 @@ export interface Dialect {
 	trailingNewline: boolean;
 }
 
+/** How a CSV file is written, and in which encoding. */
+export interface CsvStyle {
+	dialect: Dialect;
+	encoding: "utf-8" | "windows-1252";
+}
+
+const DELIMITERS = [",", ";", "\t", "|"];
+
 /** How a CSV file is written, worked out from its text. */
 export function sniff(text: string, extension: string): Dialect {
 	const bom = text.startsWith("﻿");
 	const body = bom ? text.slice(1) : text;
-	const newline = /\r\n/.test(body) ? "\r\n" : /\r(?!\n)/.test(body) && !body.includes("\n") ? "\r" : "\n";
+	// Line breaks inside quotes are part of a field, and may differ from the ones between rows.
+	const unquoted = body.replace(/"[^"]*"/g, "");
+	const ends = /[\r\n]/.test(unquoted) ? unquoted : body;
+	const newline = /\r\n/.test(ends) ? "\r\n" : /\r(?!\n)/.test(ends) && !ends.includes("\n") ? "\r" : "\n";
 	const trailingNewline = /[\r\n]$/.test(body) || body === "";
 	let delimiter = extension.toLowerCase() === "tsv" ? "\t" : ",";
 	if (extension.toLowerCase() !== "tsv") {
 		// The delimiter is whichever of these appears the same, non-zero number of times on the most of the first lines.
 		const lines = splitRecords(body.slice(0, 64 * 1024)).slice(0, 20).filter((l) => l.length);
 		let best = 0;
-		for (const d of [",", ";", "\t", "|"]) {
+		for (const d of DELIMITERS) {
 			const counts = lines.map((l) => countOutsideQuotes(l, d));
 			const first = counts[0] ?? 0;
 			if (!first) continue;
@@ -124,9 +136,52 @@ export function csvSheetName(basename: string): string {
 	return name || "Sheet1";
 }
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
-	// Control characters XML can't hold, written as Excel does: _x0001_.
-	.replace(/[^\t\n\r\u0020-\uFFFF]/gu, (c) => (c.length > 1 ? c : `_x${c.charCodeAt(0).toString(16).padStart(4, "0").toUpperCase()}_`));
+const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const esc = (s: string) => xml(escapeText(s));
+/** A formula has no way to hold the characters XML can't, and nothing in it is escaped the way text is. */
+// eslint-disable-next-line no-control-regex -- the characters XML can't hold
+const escFormula = (s: string) => xml(s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, ""));
+
+/** Formats that mark a CSV file's empty cells, which a workbook has no other way to keep: an empty field, and (one past it) the end of a row shorter than the others. */
+const CSV_BLANK = 1;
+const CSV_END = 2;
+/** The format of a number written with some decimals ("1.50" has two); always the same one, so a copied cell's format stays right. */
+const csvStyle = (decimals: number) => (decimals ? CSV_END + decimals : 0);
+const MAX_DECIMALS = 15;
+
+/** How wide a CSV file's rows are, and how many there are, from the marks left in its workbook. */
+export interface CsvWidths {
+	/** The last row with an empty field: empty rows at the end have nothing else to show they're there. */
+	rows: number;
+	cols: number;
+	/** Rows shorter than the rest, by number. */
+	short: Map<number, number>;
+}
+
+/** Leaves out the empty cells past the ones in `own`, the file as it was: typing far out fills the way there with empty cells, which go when it's cleared. */
+export function withoutAdded(widths: CsvWidths, own: CsvWidths): CsvWidths {
+	return { rows: Math.min(widths.rows, own.rows), cols: Math.min(widths.cols, own.cols), short: new Map([...widths.short, ...own.short]) };
+}
+
+/** Which rows are shorter than the rest once columns are inserted or deleted; a deleted column can take a row's mark with it. */
+export function shiftShort(short: Map<number, number>, { at, count }: Shift): Map<number, number> {
+	return new Map([...short].map(([row, len]) => [row, count > 0 ? (at <= len ? len + count : len) : len - Math.max(0, Math.min(len, at - count - 1) - at + 1)]));
+}
+
+export async function csvWidths(workbook: Uint8Array, parseXml: ParseXml): Promise<CsvWidths> {
+	const out: CsvWidths = { rows: 0, cols: 0, short: new Map() };
+	const sheetXml = await (await JSZip.loadAsync(workbook)).file("xl/worksheets/sheet1.xml")?.async("string");
+	for (const c of sheetXml ? Array.from(parseXml(sheetXml).getElementsByTagNameNS("*", "c")) : []) {
+		const p = parseA1(c.getAttribute("r") ?? "");
+		const s = Number(c.getAttribute("s") ?? 0);
+		if (!p || c.firstChild) continue;
+		if (s === CSV_BLANK || s === CSV_END) out.rows = Math.max(out.rows, p.row);
+		if (s === CSV_BLANK) out.cols = Math.max(out.cols, p.col);
+		else if (s === CSV_END) out.short.set(p.row, p.col - 1);
+	}
+	return out;
+}
 
 /** Each formula's calculated value, by cell reference. */
 export type FormulaValues = Map<string, { value: CellValue; isError: boolean }>;
@@ -140,29 +195,28 @@ export function csvFormulas(rows: string[][]): { ref: string; input: string }[] 
 	return out;
 }
 
-/** A one-sheet .xlsx workbook holding a CSV file's rows. */
-export async function csvToXlsx(rows: string[][], sheetName: string, values: FormulaValues = new Map()): Promise<Uint8Array> {
-	const decimals = new Map<number, number>();
+/** A one-sheet .xlsx workbook holding a CSV file's rows. `marks` keeps how wide each row is, for saving it as CSV again. */
+export async function csvToXlsx(rows: string[][], sheetName: string, values: FormulaValues = new Map(), marks = true): Promise<Uint8Array> {
+	const width = rows.reduce((w, r) => Math.max(w, r.length), 0);
 	const parts: string[] = [];
 	let maxCol = 0;
 	rows.forEach((row, r) => {
 		const cells: string[] = [];
 		row.forEach((field, c) => {
 			const cell = csvCell(field);
-			if (!cell) return;
 			const ref = `${indexToCol(c + 1)}${r + 1}`;
+			if (!cell) {
+				if (marks) cells.push(`<c r="${ref}" s="${CSV_BLANK}"/>`);
+				return;
+			}
 			maxCol = Math.max(maxCol, c + 1);
 			if (cell.kind === "text") cells.push(`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(cell.text)}</t></is></c>`);
 			else if (cell.kind === "number") {
-				let s = "";
-				if (cell.decimals) {
-					if (!decimals.has(cell.decimals)) decimals.set(cell.decimals, decimals.size + 1);
-					s = ` s="${decimals.get(cell.decimals)}"`;
-				}
+				const s = cell.decimals ? ` s="${csvStyle(cell.decimals)}"` : "";
 				cells.push(`<c r="${ref}"${s}><v>${cell.value}</v></c>`);
 			} else {
 				const v = values.get(ref);
-				const f = `<f>${esc(toFileFormula(cell.formula))}</f>`;
+				const f = `<f>${escFormula(toFileFormula(cell.formula))}</f>`;
 				if (!v || v.value === null) cells.push(`<c r="${ref}">${f}</c>`);
 				else if (v.isError) cells.push(`<c r="${ref}" t="e">${f}<v>${esc(String(v.value))}</v></c>`);
 				else if (typeof v.value === "number") cells.push(`<c r="${ref}">${f}<v>${v.value}</v></c>`);
@@ -170,51 +224,70 @@ export async function csvToXlsx(rows: string[][], sheetName: string, values: For
 				else cells.push(`<c r="${ref}" t="str">${f}<v>${esc(v.value)}</v></c>`);
 			}
 		});
+		if (marks && row.length < width) cells.push(`<c r="${indexToCol(row.length + 1)}${r + 1}" s="${CSV_END}"/>`);
 		if (cells.length) parts.push(`<row r="${r + 1}">${cells.join("")}</row>`);
 	});
 	const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 	const pkg = "http://schemas.openxmlformats.org/package/2006/relationships";
 	const ct = "application/vnd.openxmlformats-officedocument.spreadsheetml";
-	const numFmts = [...decimals].map(([d, i]) => `<numFmt numFmtId="${163 + i}" formatCode="0.${"0".repeat(d)}"/>`).join("");
-	const xfs = [...decimals].map(([, i]) => `<xf numFmtId="${163 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join("");
+	const decimals = Array.from({ length: MAX_DECIMALS }, (_, i) => i + 1);
+	const plain = `<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`;
+	const numFmts = decimals.map((d) => `<numFmt numFmtId="${163 + d}" formatCode="0.${"0".repeat(d)}"/>`).join("");
+	// In the order CSV_BLANK, CSV_END and csvStyle number them.
+	const xfs = plain + plain + decimals.map((d) => `<xf numFmtId="${163 + d}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join("");
 	const zip = new JSZip();
 	zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${ct}.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${ct}.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="${ct}.styles+xml"/></Types>`);
 	zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${pkg}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
 	zip.file("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`);
 	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${pkg}"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/></Relationships>`);
-	zip.file("xl/styles.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="${main}">${numFmts ? `<numFmts count="${decimals.size}">${numFmts}</numFmts>` : ""}<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${decimals.size + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>${xfs}</cellXfs></styleSheet>`);
+	zip.file("xl/styles.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="${main}"><numFmts count="${decimals.length}">${numFmts}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${decimals.length + 3}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>${xfs}</cellXfs></styleSheet>`);
 	const dim = parts.length ? `<dimension ref="A1:${indexToCol(Math.max(1, maxCol))}${rows.length}"/>` : "";
 	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="${main}">${dim}<sheetData>${parts.join("")}</sheetData></worksheet>`);
 	return zip.generateAsync({ type: "uint8array", compression: "STORE" });
 }
 
 /** The first sheet of a workbook as CSV text in the given style. */
-export function workbookToCsv(wb: Workbook, d: Dialect): string {
+export function workbookToCsv(wb: Workbook, d: Dialect, widths: CsvWidths = { rows: 0, cols: 0, short: new Map() }, special = d.delimiter): string {
 	const sheet = wb.sheets[0];
 	const lines: string[] = [];
 	if (sheet) {
-		for (let r = 1; r <= sheet.rows; r++) {
+		const width = Math.max(sheet.cols, widths.cols);
+		const rows = Math.max(sheet.rows, widths.rows);
+		for (let r = 1; r <= rows; r++) {
 			const fields: string[] = [];
-			for (let c = 1; c <= sheet.cols; c++) {
+			for (let c = 1; c <= width; c++) {
 				const cell = sheet.cells.get(`${indexToCol(c)}${r}`);
 				let text = "";
 				if (cell?.formula) text = `=${fromFileFormula(cell.formula)}`;
 				else if (cell && typeof cell.value === "number") {
 					const fmt = cell.style !== undefined ? wb.styles?.[cell.style]?.fmt ?? "General" : "General";
-					text = fmt === "General" ? String(cell.value) : cell.text;
+					text = fmt === "General" ? String(cell.value) : cell.value.toFixed(fmt.split(".")[1]?.length ?? 0);
 				} else if (cell && typeof cell.value === "boolean") text = cell.value ? "TRUE" : "FALSE";
 				else if (cell?.value !== null && cell?.value !== undefined) text = String(cell.value);
-				fields.push(quote(text, d.delimiter));
+				fields.push(quote(text, special));
 			}
+			// A row that was shorter than the others still is.
+			const short = widths.short.get(r);
+			if (short !== undefined) while (fields.length > short && fields[fields.length - 1] === "") fields.pop();
 			lines.push(fields.join(d.delimiter));
 		}
 	}
 	return (d.bom ? "﻿" : "") + lines.join(d.newline) + (d.trailingNewline && lines.length ? d.newline : "");
 }
 
-function quote(field: string, delimiter: string): string {
-	return field.includes(delimiter) || field.includes("\"") || field.includes("\n") || field.includes("\r") ? `"${field.replace(/"/g, "\"\"")}"` : field;
+/** The same, changed where it would be read back with another delimiter (one column left of a file with ";", holding "x,y"; a first row too short to show the delimiter). */
+export function saveCsv(wb: Workbook, d: Dialect, extension: string, widths?: CsvWidths): string {
+	const fits = (text: string) => sniff(text, extension).delimiter === d.delimiter;
+	const text = workbookToCsv(wb, d, widths);
+	if (fits(text)) return text;
+	const quoted = workbookToCsv(wb, d, widths, DELIMITERS.join(""));
+	return fits(quoted) ? quoted : workbookToCsv(wb, d, widths && { ...widths, short: new Map() }, DELIMITERS.join(""));
+}
+
+/** Quotes a field that holds any of the `special` characters, a quote or a line break. */
+function quote(field: string, special: string): string {
+	return [...special, "\"", "\n", "\r"].some((ch) => field.includes(ch)) ? `"${field.replace(/"/g, "\"\"")}"` : field;
 }
 
 /** Windows-1252's characters in 0x80–0x9F; the rest of its first 256 are the same as Unicode's. */

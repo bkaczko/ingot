@@ -42,3 +42,17 @@ test("adds and strips Excel's prefix for newer functions", () => {
 	assert.equal(toFileFormula("SUM(A1:A3)"), "SUM(A1:A3)");
 	assert.equal(fromFileFormula("_xlfn.IFS(A1>0,1)"), "IFS(A1>0,1)");
 });
+
+test("follows formulas typed after the workbook was read", () => {
+	const wb = { sheets: [{ name: "S", cells: new Map(), rows: 0, cols: 0 }], names: [], date1904: false };
+	const calc = new Calculator(wb);
+	calc.set("S", "A1", "1");
+	calc.set("S", "A2", "=A1*2");
+	calc.changedFormulaCells();
+	calc.set("S", "A1", "10");
+	assert.deepEqual(calc.changedFormulaCells(), [{ sheet: "S", ref: "A2", value: 20, trusted: true }]);
+	calc.set("S", "A2", "7");
+	calc.set("S", "A1", "11");
+	assert.deepEqual(calc.changedFormulaCells(), [], "and stops once it's typed over");
+	calc.free();
+});

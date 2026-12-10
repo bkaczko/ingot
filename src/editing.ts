@@ -1,16 +1,29 @@
 import { Notice, TFile } from "obsidian";
-import { isEngineGap, resultEdits, toFileFormula } from "./calc";
+import { withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { CellEdit, applyEdits } from "./xlsx-write";
-import { CellValue, parseA1 } from "./xlsx";
+import { CellValue, Workbook, parseA1 } from "./xlsx";
 import type IngotPlugin from "./main";
-import { isCsv, readSheetFile, writeSheetFile } from "./files";
+import { csvStyle, isCsv, readSheetFile, writeSheetFile } from "./files";
 import { parseXml } from "./xml";
+import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
+import { Shift, parseRefBody, upperRefs } from "./refs";
+import { formatNumber } from "./format";
+import { applyNumberFormats, textCells } from "./styles";
+import { Typed, typedValue } from "./typed";
 
 const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
 
 /** Saves kept per workbook for undo. Each is a full copy of the file, so the list is short. */
 const UNDO_DEPTH = 20;
+
+/** A file as it was, and the size a CSV file had (see csvSizes). */
+interface Step {
+	bytes: Uint8Array;
+	own?: CsvWidths;
+	/** Putting it back moves rows or columns. */
+	moves?: boolean;
+}
 
 /**
  * Applies cell edits to .xlsx (and .csv) files: recalculates with IronCalc in a worker, then saves only the changed cells. Edits to
@@ -21,11 +34,18 @@ export class WorkbookEditor {
 	private calcs = new Map<string, { mtime: number; client: CalcClient }>();
 	/** Workbooks whose recalculation timed out this session; edits to them skip it. */
 	private tooSlow = new Set<string>();
-	private undoStack = new Map<string, Uint8Array[]>();
-	private redoStack = new Map<string, Uint8Array[]>();
+	private undoStack = new Map<string, Step[]>();
+	private redoStack = new Map<string, Step[]>();
 	/** A fingerprint of each file as Ingot last saved it, to tell when it's changed outside Ingot since. */
 	private written = new Map<string, number>();
+	/** Each CSV file's own size, before typing here added to it. */
+	private csvSizes = new Map<string, CsvWidths>();
+	/** How each CSV file is written, which a file that's been emptied no longer shows. */
+	private csvStyles = new Map<string, CsvStyle>();
 	private queue: Promise<unknown> = Promise.resolve();
+	private jobs = 0;
+	/** Per file, changes that move rows or columns: those waiting to be saved, and how many have been. */
+	private moves = new Map<string, { waiting: number; done: number }>();
 
 	constructor(private plugin: IngotPlugin) {}
 
@@ -35,50 +55,101 @@ export class WorkbookEditor {
 	}
 
 	/** Sets several cells of one sheet as if typed (a paste, a cleared range, a fill), as one save and one undo step. */
-	editMany(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
-		return this.enqueue(() => this.apply(file, sheet, inputs));
+	editMany(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void): Promise<void> {
+		return this.enqueue(() => this.apply(file, sheet, inputs, check));
 	}
 
 	undo(file: TFile): Promise<boolean> {
-		return this.enqueue(() => this.restore(file, this.undoStack, this.redoStack));
+		return this.restoring(file, this.undoStack, this.redoStack);
 	}
 
 	redo(file: TFile): Promise<boolean> {
-		return this.enqueue(() => this.restore(file, this.redoStack, this.undoStack));
+		return this.restoring(file, this.redoStack, this.undoStack);
+	}
+
+	/** A save is under way or waiting, so what's on screen may be about to change. */
+	get busy(): boolean {
+		return this.jobs > 0;
+	}
+
+	/** How many times rows or columns of a file have moved; null while they're about to. */
+	layout(path: string, soFar = false): number | null {
+		const m = this.moves.get(path);
+		return m?.waiting && !soFar ? null : m?.done ?? 0;
+	}
+
+	/** Runs a job that moves rows or columns. It calls `landing` just before it saves. */
+	private async moving<T>(path: string, job: (landing: () => void) => Promise<T>): Promise<T> {
+		const m = this.moves.get(path) ?? { waiting: 0, done: 0 };
+		this.moves.set(path, m);
+		m.waiting++;
+		let landed = false;
+		try {
+			return await this.enqueue(() => job(() => { landed = true; m.done++; }));
+		} catch (e) {
+			if (landed) m.done--;
+			throw e;
+		} finally {
+			m.waiting--;
+		}
+	}
+
+	private restoring(file: TFile, from: Map<string, Step[]>, to: Map<string, Step[]>): Promise<boolean> {
+		// Which step it will be isn't known until the saves ahead of it are done.
+		const run = (landing?: () => void) => this.restore(file, from, to, landing);
+		return this.layout(file.path) === null || from.get(file.path)?.some((s) => s.moves) ? this.moving(file.path, run) : this.enqueue(() => run());
 	}
 
 	/** Puts back the file saved on top of `from`, keeping the current one on `to` so the step can be reversed. False if there's nothing to put back. */
-	private async restore(file: TFile, from: Map<string, Uint8Array[]>, to: Map<string, Uint8Array[]>): Promise<boolean> {
+	private async restore(file: TFile, from: Map<string, Step[]>, to: Map<string, Step[]>, landing?: () => void): Promise<boolean> {
 		if (!from.get(file.path)?.length) return false;
 		// Putting back an old copy would undo a change made outside Ingot (Sync, another app), so the steps go instead.
 		if (await this.changedOutside(file)) {
 			new Notice(`${file.basename} changed outside Ingot, so there's nothing to ${from === this.undoStack ? "undo" : "redo"}.`);
 			return true; // the user's been told, so not "Nothing to undo" as well
 		}
-		const prev = from.get(file.path)!.pop()!;
-		push(to, file.path, await readSheetFile(this.plugin.app.vault, file));
+		const stack = from.get(file.path)!;
+		const step = stack[stack.length - 1]!;
+		const current: Step = { bytes: await readSheetFile(this.plugin.app.vault, file), own: this.csvSizes.get(file.path), moves: step.moves };
 		this.forget(file.path);
-		await this.write(file, prev);
+		if (step.moves) landing?.();
+		await this.write(file, step.bytes);
+		if (step.own) this.csvSizes.set(file.path, step.own);
+		else this.csvSizes.delete(file.path);
+		// Only once it's saved, so that a step that couldn't be saved can be tried again.
+		stack.pop();
+		push(to, file.path, current);
 		return true;
 	}
 
-	/** Saves a whole new copy of a file (a structural change such as inserted rows) as one undo step. */
-	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>): Promise<void> {
-		return this.enqueue(async () => {
+	/** Saves a whole new copy of a file (formatting, or the rows or columns in `shift` inserted or deleted) as one undo step. */
+	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>, shift?: Shift): Promise<void> {
+		const job = async (landing?: () => void) => {
 			await this.changedOutside(file);
 			const before = await readSheetFile(this.plugin.app.vault, file);
 			const after = await make(before);
 			this.forget(file.path);
-			this.saved(file.path, before);
-			await this.write(file, after);
-		});
+			const was = shift?.axis === "col" && isCsv(file) ? await csvWidths(before, parseXml) : null;
+			landing?.();
+			await this.write(file, after, was ? (w) => ({ ...w, rows: was.rows, short: shiftShort(was.short, shift!) }) : undefined);
+			this.saved(file.path, before, !!shift);
+			this.csvSizes.delete(file.path);
+		};
+		return shift ? this.moving(file.path, job) : this.enqueue(() => job());
 	}
 
 	/** Saves the file and notes what it now holds. */
-	private async write(file: TFile, bytes: Uint8Array): Promise<void> {
+	private async write(file: TFile, bytes: Uint8Array, fit?: (widths: CsvWidths) => CsvWidths): Promise<void> {
 		const { vault } = this.plugin.app;
-		await writeSheetFile(vault, file, bytes);
+		const style = isCsv(file) ? this.csvStyles.get(file.path) ?? await csvStyle(vault, file) : undefined;
+		try {
+			await writeSheetFile(vault, file, bytes, style, fit);
+		} catch (e) {
+			this.forget(file.path); // the calculator may already have the change
+			throw e;
+		}
 		this.written.set(file.path, fingerprint(new Uint8Array(await vault.readBinary(file))));
+		if (style) this.csvStyles.set(file.path, style);
 	}
 
 	/** Whether the file differs from what Ingot last saved; if so its undo and redo steps are dropped, as they'd undo that change. */
@@ -89,11 +160,13 @@ export class WorkbookEditor {
 		this.undoStack.delete(file.path);
 		this.redoStack.delete(file.path);
 		this.written.delete(file.path);
+		this.csvSizes.delete(file.path);
+		this.csvStyles.delete(file.path);
 		return true;
 	}
 
-	private saved(path: string, before: Uint8Array): void {
-		push(this.undoStack, path, before);
+	private saved(path: string, before: Uint8Array, moves = false): void {
+		push(this.undoStack, path, { bytes: before, own: this.csvSizes.get(path), moves });
 		this.redoStack.delete(path);
 	}
 
@@ -102,22 +175,40 @@ export class WorkbookEditor {
 		this.calcs.delete(path);
 	}
 
+	/** Waits for the saves under way, however they end. */
+	async idle(): Promise<void> {
+		await this.queue;
+	}
+
 	/** Lets go of everything kept for a deleted file: its recalculation worker and its undo steps. */
 	drop(path: string): void {
 		this.forget(path);
 		this.undoStack.delete(path);
 		this.redoStack.delete(path);
 		this.written.delete(path);
+		this.csvSizes.delete(path);
+		this.csvStyles.delete(path);
 	}
 
 	/** Carries a renamed file's undo steps over to its new path. */
 	rename(oldPath: string, path: string): void {
-		this.forget(oldPath);
+		// Its calculator goes with it, as it may be in the middle of something.
+		const calc = this.calcs.get(oldPath);
+		this.calcs.delete(oldPath);
+		if (calc) this.calcs.set(path, calc);
 		for (const stack of [this.undoStack, this.redoStack]) {
 			const steps = stack.get(oldPath);
 			stack.delete(oldPath);
 			if (steps) stack.set(path, steps);
 		}
+		this.csvSizes.delete(oldPath);
+		const style = this.csvStyles.get(oldPath);
+		this.csvStyles.delete(oldPath);
+		// A .csv file renamed to .tsv is read as tabs from now on.
+		if (style && extension(oldPath) === extension(path)) this.csvStyles.set(path, style);
+		const moves = this.moves.get(oldPath);
+		this.moves.delete(oldPath);
+		if (moves) this.moves.set(path, moves);
 		const last = this.written.get(oldPath);
 		this.written.delete(oldPath);
 		if (last !== undefined) this.written.set(path, last);
@@ -128,28 +219,58 @@ export class WorkbookEditor {
 		this.undoStack.clear();
 		this.redoStack.clear();
 		this.written.clear();
+		this.csvSizes.clear();
+		this.csvStyles.clear();
 	}
 
 	private enqueue<T>(job: () => Promise<T>): Promise<T> {
-		const run = this.queue.then(job, job);
+		this.jobs++;
+		const run = this.queue.then(job, job).finally(() => { this.jobs--; });
 		this.queue = run.catch(() => undefined);
 		return run;
 	}
 
-	private async apply(file: TFile, sheet: string, inputs: CellInput[]): Promise<void> {
+	/** `check` sees the workbook once every earlier save is done, and throws to stop this one. */
+	private async apply(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void): Promise<void> {
 		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
 		await this.changedOutside(file);
 		const before = await readSheetFile(vault, file);
 		const wb = await this.plugin.workbooks.get(file);
+		check?.(wb);
 		const target = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
 		if (!target) throw new Error(`No sheet named "${sheet}".`);
 		// Clearing a cell that's already empty changes nothing.
-		const todo = inputs.map((i) => ({ ...i, input: i.input.trim() })).filter((i) => i.input !== "" || target.cells.has(i.ref) || !!i.style);
+		const csv = isCsv(file);
+		const literal = inputs.filter((i) => i.value === undefined).map((i) => i.ref);
+		const asText = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@") ? await textCells(before, target.name, literal, wb.styles, parseXml) : new Set<string>();
+		const notFormulas: string[] = [];
+		const todo = inputs.map((i): Todo => {
+			const base = { ref: i.ref, style: i.style };
+			// A table's headings are text, as typed or shown.
+			if (isHeading(wb, target.name, i.ref)) {
+				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
+				return { ...base, formula: "", value: shown || null };
+			}
+			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value };
+			const input = i.input.trim();
+			if (input.startsWith("=") && input.length > 1) {
+				const whole = csv ? input.slice(1) : completeFormula(input.slice(1));
+				const formula = whole === null ? null : withTable(whole, tableAt(wb, target.name, i.ref));
+				if (formula !== null) return { ...base, formula: `=${formula}`, value: null };
+				notFormulas.push(i.ref);
+				return { ...base, formula: "", value: input };
+			}
+			return { ...base, formula: "", ...typedValue(i.input, { csv, text: asText.has(i.ref), date1904: wb.date1904 }) };
+		}).filter((t) => t.formula || t.value !== null || target.cells.has(t.ref) || !!t.style);
 		if (!todo.length) return;
+		if (notFormulas[0]) new Notice(`What's typed in ${notFormulas[0]} isn't a formula Excel can read, so it's kept as text.`);
 		const typed = new Set(todo.map((i) => i.ref));
 		// A CSV file's cells have no formats; the decimals a number was read with ("12.50") don't carry over to what's typed.
-		const styleFor = (t: CellInput) => (t.style !== undefined ? { style: t.style } : isCsv(file) ? { style: 0 } : {});
+		const styleFor = (t: Todo) => {
+			if (csv && !t.formula && t.value === null) return { style: 0 };
+			return t.style !== undefined ? { style: t.style } : csv ? { style: 0 } : {};
+		};
 
 		const edits: CellEdit[] = [];
 		let recalculated = false;
@@ -164,11 +285,11 @@ export class WorkbookEditor {
 					this.calcs.set(file.path, entry);
 					await entry.client.load(wb);
 				}
-				const r = await entry.client.set(target.name, todo.map(({ ref, input }) => ({ ref, input })));
+				const r = await entry.client.set(target.name, todo.map((t) => ({ ref: t.ref, input: t.formula || (inputFor(t.calc ?? t.value) ?? "") })));
 				let unknown = false;
 				todo.forEach((t, i) => {
 					const v = r.values?.[i];
-					const e = { ...editFor(target.name, t.ref, t.input, v?.value ?? null, !!v?.isError), ...styleFor(t) };
+					const e = { ...editFor(target.name, t, v?.value ?? null, !!v?.isError), ...styleFor(t) };
 					unknown ||= e.formula !== undefined && e.value === null && !!v?.isError;
 					edits.push(e);
 				});
@@ -189,17 +310,25 @@ export class WorkbookEditor {
 				}
 			}
 		}
-		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t.ref, t.input, parseTyped(t.input), false), ...styleFor(t) });
+		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t, null, false), ...styleFor(t) });
 
 		let after: Uint8Array;
 		try {
-			after = await applyEdits(before, edits, parseXml, serialize, { recalcOnOpen: !recalculated || stale });
+			after = await applyEdits(before, edits, parseXml, serialize, {
+				// IronCalc counts days from 1900, so in a workbook that counts from 1904 the spreadsheet app has the last word.
+				recalcOnOpen: !recalculated || stale || todo.some((t) => roundsDifferently(t.formula)) || (wb.date1904 && todo.some((t) => t.formula)),
+			});
+			// A date, time or percentage typed into a cell with no format shows as one, rather than as the number underneath.
+			const formats = new Map(todo.filter((t) => t.numFmt && t.style === undefined).map((t) => [t.ref, t.numFmt!]));
+			if (!csv && formats.size) after = await applyNumberFormats(after, target.name, formats, parseXml, serialize);
 		} catch (e) {
 			this.forget(file.path); // the calculator already took the edit
 			throw e;
 		}
+		const own = csv ? this.csvSizes.get(file.path) ?? await csvWidths(before, parseXml) : null;
+		await this.write(file, after, own ? (w) => withoutAdded(w, own) : undefined);
+		if (own) this.csvSizes.set(file.path, own);
 		this.saved(file.path, before);
-		await this.write(file, after);
 		const entry = this.calcs.get(file.path);
 		if (entry) entry.mtime = file.stat.mtime;
 	}
@@ -209,8 +338,37 @@ export interface CellInput {
 	ref: string;
 	/** As typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear. */
 	input: string;
+	/** The exact value to give the cell, not read as if typed (pasting a copied cell); null clears it. `input` is then ignored. */
+	value?: CellValue;
 	/** A format from the file's style list to give the cell (pasting cells copied in the same workbook). */
 	style?: number;
+}
+
+/** A cell about to change: a formula ("=A1*2"), or else a value. */
+interface Todo extends Typed {
+	ref: string;
+	style?: number;
+	formula: string;
+}
+
+const extension = (path: string) => path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+
+/** The name of the table a cell is in. */
+function tableAt(wb: Workbook, sheet: string, ref: string): string | undefined {
+	const p = parseA1(ref);
+	return p ? wb.tables?.find((t) => {
+		const r = parseRefBody(t.ref);
+		return t.sheet === sheet && r && p.row >= (r.r1 ?? 1) && p.row <= (r.r2 ?? Infinity) && p.col >= (r.c1 ?? 1) && p.col <= (r.c2 ?? Infinity);
+	})?.name : undefined;
+}
+
+/** Whether a cell is a table's heading. */
+function isHeading(wb: Workbook, sheet: string, ref: string): boolean {
+	const p = parseA1(ref);
+	return !!p && !!wb.tables?.some((t) => {
+		const r = parseRefBody(t.ref);
+		return t.sheet === sheet && t.headerRows > 0 && r && p.row === r.r1 && p.col >= r.c1! && p.col <= r.c2!;
+	});
 }
 
 /** FNV-1a over the bytes, with the length: enough to tell one saved copy of a file from another. */
@@ -220,25 +378,16 @@ function fingerprint(bytes: Uint8Array): number {
 	return h >>> 0;
 }
 
-function push(stacks: Map<string, Uint8Array[]>, path: string, bytes: Uint8Array): void {
+function push(stacks: Map<string, Step[]>, path: string, step: Step): void {
 	const stack = stacks.get(path) ?? [];
-	stack.push(bytes);
+	stack.push(step);
 	if (stack.length > UNDO_DEPTH) stack.shift();
 	stacks.set(path, stack);
 }
 
-/** The edit for the typed cell itself. */
-function editFor(sheet: string, ref: string, typed: string, value: CellValue, isError: boolean): CellEdit {
-	if (typed === "") return { sheet, ref, value: null };
-	if (!typed.startsWith("=")) return { sheet, ref, value };
-	const unknown = isError && isEngineGap(value, null);
-	return { sheet, ref, formula: toFileFormula(typed.slice(1)), value: unknown ? null : value };
-}
-
-/** A typed value without the calculator: numbers, TRUE/FALSE, or text. Formulas are saved without a result. */
-function parseTyped(typed: string): CellValue {
-	if (typed === "" || typed.startsWith("=")) return null;
-	if (/^-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$/.test(typed)) return Number(typed.replace(/,/g, ""));
-	if (/^(true|false)$/i.test(typed)) return typed.toLowerCase() === "true";
-	return typed;
+/** The edit for the typed cell itself. `result` is what its formula came to. */
+function editFor(sheet: string, t: Todo, result: CellValue, isError: boolean): CellEdit {
+	if (!t.formula) return { sheet, ref: t.ref, value: t.value };
+	const unknown = isError && isEngineGap(result, null);
+	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result };
 }

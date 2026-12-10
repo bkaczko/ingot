@@ -3,7 +3,7 @@
 import JSZip from "jszip";
 import { TAbstractFile, TFile, Vault } from "obsidian";
 import { CalcClient } from "./calc-client";
-import { FormulaValues, csvFormulas, csvSheetName, csvToXlsx, decodeCsv, encodeCsv, parseCsv, sniff, workbookToCsv } from "./csv";
+import { CsvStyle, CsvWidths, FormulaValues, csvFormulas, csvSheetName, csvToXlsx, csvWidths, decodeCsv, encodeCsv, parseCsv, saveCsv, sniff } from "./csv";
 import { readWorkbook } from "./xlsx";
 import { parseXml } from "./xml";
 
@@ -24,30 +24,36 @@ export const isSheetPath = (path: string): boolean => SHEET_EXTENSIONS.includes(
 export const isCsv = (file: TFile): boolean => CSV_EXTENSIONS.includes(file.extension.toLowerCase());
 
 /** The file as .xlsx bytes. */
-export async function readSheetFile(vault: Vault, file: TFile): Promise<Uint8Array> {
+export async function readSheetFile(vault: Vault, file: TFile, marks = true): Promise<Uint8Array> {
 	if (!isCsv(file)) return new Uint8Array(await vault.readBinary(file));
 	const text = decodeCsv(new Uint8Array(await vault.readBinary(file))).text;
 	const rows = parseCsv(text, sniff(text, file.extension).delimiter);
 	const name = csvSheetName(file.basename);
-	const bytes = await csvToXlsx(rows, name);
+	const bytes = await csvToXlsx(rows, name, undefined, marks);
 	const formulas = csvFormulas(rows);
-	return formulas.length ? csvToXlsx(rows, name, await calculate(bytes, name, formulas)) : bytes;
+	return formulas.length ? csvToXlsx(rows, name, await calculate(bytes, name, formulas), marks) : bytes;
 }
 
-/** Saves .xlsx bytes to the file, as CSV text for a CSV file, in the file's own style and encoding. */
-export async function writeSheetFile(vault: Vault, file: TFile, bytes: Uint8Array): Promise<void> {
+export async function csvStyle(vault: Vault, file: TFile): Promise<CsvStyle> {
+	const { text, encoding } = decodeCsv(new Uint8Array(await vault.readBinary(file)));
+	return { dialect: sniff(text, file.extension), encoding };
+}
+
+/** Saves .xlsx bytes to the file, as CSV text for a CSV file, in its style. `fit` adjusts how wide its rows are. */
+export async function writeSheetFile(vault: Vault, file: TFile, bytes: Uint8Array, style?: CsvStyle, fit?: (widths: CsvWidths) => CsvWidths): Promise<void> {
 	if (!isCsv(file)) {
 		await vault.modifyBinary(file, toArrayBuffer(bytes));
 		return;
 	}
-	const { text, encoding } = decodeCsv(new Uint8Array(await vault.readBinary(file)));
-	const csv = workbookToCsv(await readWorkbook(bytes, parseXml), sniff(text, file.extension));
+	const { dialect, encoding } = style ?? await csvStyle(vault, file);
+	const widths = await csvWidths(bytes, parseXml);
+	const csv = saveCsv(await readWorkbook(bytes, parseXml), dialect, file.extension, fit ? fit(widths) : widths);
 	await vault.modifyBinary(file, toArrayBuffer(encodeCsv(csv, encoding)));
 }
 
 /** Saves a copy of a CSV file as a workbook beside it ("people.xlsx", or "people 2.xlsx" if that's taken), which can keep formatting. */
 export async function convertToXlsx(vault: Vault, file: TFile): Promise<TFile> {
-	const zip = await JSZip.loadAsync(await readSheetFile(vault, file));
+	const zip = await JSZip.loadAsync(await readSheetFile(vault, file, false));
 	const bytes = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 	const dir = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : "";
 	let path = `${dir}${file.basename}.xlsx`;

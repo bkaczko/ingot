@@ -1,0 +1,135 @@
+// What typing something into a cell means: "12" is a number, "2026-03-31" a date, "+1 555 123 4567" text. And the other
+// way round, what to put in the text box when a cell is edited, so that leaving it as it is means the same value.
+import { csvCell } from "./csv";
+import { fromFileFormula } from "./file-formula";
+import { isDateFormat } from "./format";
+import type { Cell, CellValue } from "./xlsx";
+
+export interface TypedContext {
+	/** In a .csv file, which holds only text: what's typed is saved exactly as typed. */
+	csv?: boolean;
+	/** The cell is formatted as Text. */
+	text?: boolean;
+	/** The workbook counts days from 1904. */
+	date1904?: boolean;
+}
+
+export interface Typed {
+	value: CellValue;
+	/** The number to calculate with, when the value is saved as the text it was typed as ("1.50" in a .csv file). */
+	calc?: CellValue;
+	/** The number format that shows it as typed, for a cell that has none yet. */
+	numFmt?: string;
+}
+
+/** Days from 1900's day 0 to 1904's. */
+const DAYS_1904 = 1462;
+
+/** A value as typed. Formulas ("=...") aren't handled here. */
+export function typedValue(input: string, ctx: TypedContext = {}): Typed {
+	const s = input.trim();
+	if (s === "") return { value: null };
+	if (ctx.csv) {
+		const c = csvCell(s);
+		if (c?.kind !== "number") return { value: input };
+		return c.decimals ? { value: s, calc: c.value } : { value: c.value };
+	}
+	// A leading apostrophe means "keep this as text", as in Excel.
+	if (s.startsWith("'")) return { value: input.trimStart().slice(1) };
+	if (ctx.text) return { value: input };
+	if (/^(true|false)$/i.test(s)) return { value: s.toLowerCase() === "true" };
+	return number(s) ?? date(s, !!ctx.date1904) ?? { value: input };
+}
+
+function number(s: string): Typed | null {
+	const m = /^([+-]?)((?:[$€£¥]\s?)?)([+-]?)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)([eE][+-]?\d+)?(\s?%|\s?€|)$/.exec(s);
+	if (!m || (m[1] && m[3]) || (m[2] && m[6])) return null;
+	const digits = m[4]!.replace(/,/g, "");
+	// Spreadsheet numbers keep 15 digits: a longer whole number (a card or account number) would lose the rest.
+	if (/^\d{16,}$/.test(digits) && !Number.isSafeInteger(Number(digits))) return null;
+	let n = Number(digits + (m[5] ?? ""));
+	if (!Number.isFinite(n)) return null;
+	if (m[1] === "-" || m[3] === "-") n = -n;
+	if (m[6]!.trim() !== "%") return { value: n };
+	return { value: Number((n / 100).toPrecision(15)), numFmt: digits.includes(".") ? "0.00%" : "0%" };
+}
+
+const TIME = String.raw`(\d{1,4}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s*([AaPp])[Mm])?`;
+const DATE_TIME = new RegExp(String.raw`^(?:(\d{4})([-/])(\d{1,2})\2(\d{1,2})|(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})|(\d{1,2})-(\d{1,2})-(\d{4}))(?:[ T]${TIME})?$`);
+const ONLY_TIME = new RegExp(`^${TIME}$`);
+
+function date(s: string, date1904: boolean): Typed | null {
+	const only = ONLY_TIME.exec(s);
+	if (only) {
+		const t = time(only.slice(1, 5), false);
+		return t === null ? null : { value: t, numFmt: t >= 1 ? "[h]:mm:ss" : only[3] ? "h:mm:ss" : "h:mm" };
+	}
+	const m = DATE_TIME.exec(s);
+	if (!m) return null;
+	let [y, mo, d] = m[1] ? [Number(m[1]), Number(m[3]), Number(m[4])] : m[7] ? [Number(m[7]), Number(m[5]), Number(m[6])] : [Number(m[10]), Number(m[8]), Number(m[9])];
+	if (m[7]?.length === 2) y += y < 30 ? 2000 : 1900;
+	const ms = Date.UTC(y, mo - 1, d);
+	const back = new Date(ms);
+	if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
+	let serial = (ms - Date.UTC(1899, 11, 30)) / 86400000;
+	if (serial < 61) serial -= 1; // Excel's calendar has a 29 February 1900
+	if (date1904) serial -= DAYS_1904;
+	if (serial < (date1904 ? 0 : 1)) return null;
+	if (m[11] === undefined) return { value: serial, numFmt: "yyyy-mm-dd" };
+	const t = time(m.slice(11, 15), true);
+	return t === null ? null : { value: serial + t, numFmt: m[13] ? "yyyy-mm-dd h:mm:ss" : "yyyy-mm-dd h:mm" };
+}
+
+/** A time as a fraction of a day; on its own it can run past 24 hours ("36:00"). */
+function time([hh, mm, ss, half]: (string | undefined)[], ofDay: boolean): number | null {
+	let h = Number(hh);
+	const m = Number(mm), s = Number(ss ?? 0);
+	if (m > 59 || s >= 60) return null;
+	if (half) {
+		if (h < 1 || h > 12) return null;
+		h = (h % 12) + (half.toLowerCase() === "p" ? 12 : 0);
+	} else if (ofDay && h > 23) return null;
+	return (h * 3600 + m * 60 + s) / 86400;
+}
+
+/** What goes in the text box when a cell is edited: its formula, or its value in a form that reads back as the same value. */
+export function editText(cell: Cell | undefined, fmt = "General", ctx: TypedContext = {}): string {
+	if (!cell) return "";
+	if (cell.formula) return `=${fromFileFormula(cell.formula)}`;
+	const v = cell.value;
+	if (v === null) return "";
+	if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
+	if (typeof v === "number") {
+		if (ctx.csv) return fmt === "General" ? String(v) : cell.text;
+		const shown = isDateFormat(fmt) ? dateText(v, fmt, !!ctx.date1904) : null;
+		// Dates and times are numbers underneath; editing "2026-03-31" is friendlier than 46112.
+		return shown ?? String(v);
+	}
+	if (ctx.csv || cell.error) return v;
+	// Text that would turn into something else when typed ("007", "=x") shows the apostrophe that keeps it text.
+	return v.trim().startsWith("=") || typedValue(v, ctx).value !== v ? `'${v}` : v;
+}
+
+function dateText(v: number, fmt: string, date1904: boolean): string | null {
+	if (v < 0) return null;
+	const pad = (n: number) => String(n).padStart(2, "0");
+	const bare = fmt.replace(/"[^"]*"/g, "").replace(/\\./g, "");
+	const hours = /\[[hms]+\]/i.test(bare) || (v < 1 && !/[yd]/i.test(bare.replace(/\[[^\]]*\]/g, "")));
+	let secs = Math.round(v * 86400);
+	let out = "";
+	if (!hours) {
+		const days = Math.floor(secs / 86400);
+		secs -= days * 86400;
+		let day = days + (date1904 ? DAYS_1904 : 0);
+		if (day < 61) day += 1;
+		const d = new Date(Date.UTC(1899, 11, 30) + day * 86400000);
+		out = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+	}
+	if (hours || secs) {
+		const s = secs % 60;
+		out += `${out ? " " : ""}${out ? pad(Math.floor(secs / 3600)) : Math.floor(secs / 3600)}:${pad(Math.floor(secs / 60) % 60)}${s ? `:${pad(s)}` : ""}`;
+	}
+	// Only when nothing is lost: a date outside the calendar, or a fraction of a second, is edited as its number.
+	const back = typedValue(out, { date1904 }).value;
+	return typeof back === "number" && Math.abs(back - v) < 1e-7 ? out : null;
+}

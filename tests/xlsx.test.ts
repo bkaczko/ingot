@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
-import { readWorkbook, scanSheet, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, shiftFormula, unescapeText } from "../src/xlsx";
+import { readWorkbook, scanSheet, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, unescapeText } from "../src/xlsx";
+import { moveFormula } from "../src/refs";
 import { formatNumber } from "../src/format";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -77,11 +78,11 @@ test("guesses cell labels from surrounding text", async () => {
 });
 
 test("shifts shared formulas like Excel fills them", () => {
-	assert.equal(shiftFormula("SUM(B2:D2)", 1, 0), "SUM(B3:D3)");
-	assert.equal(shiftFormula("D2/SUM($D$2:$D$4)", 2, 0), "D4/SUM($D$2:$D$4)");
-	assert.equal(shiftFormula("B$1*$A2", 1, 1), "C$1*$A3");
-	assert.equal(shiftFormula('IF(A1="B2",LOG10(A1),0)', 1, 0), 'IF(A2="B2",LOG10(A2),0)');
-	assert.equal(shiftFormula("'Net Worth'!B2+Budget!E10+'AB1'!C3", 1, 0), "'Net Worth'!B3+Budget!E11+'AB1'!C4");
+	assert.equal(moveFormula("SUM(B2:D2)", 1, 0), "SUM(B3:D3)");
+	assert.equal(moveFormula("D2/SUM($D$2:$D$4)", 2, 0), "D4/SUM($D$2:$D$4)");
+	assert.equal(moveFormula("B$1*$A2", 1, 1), "C$1*$A3");
+	assert.equal(moveFormula('IF(A1="B2",LOG10(A1),0)', 1, 0), 'IF(A2="B2",LOG10(A2),0)');
+	assert.equal(moveFormula("'Net Worth'!B2+Budget!E10+'AB1'!C3", 1, 0), "'Net Worth'!B3+Budget!E11+'AB1'!C4");
 });
 
 test("tolerates backslash part names, byte-order marks and odd letter case", async () => {

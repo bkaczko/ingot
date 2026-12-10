@@ -2,7 +2,7 @@
 // build can't open .xlsx files, so the workbook Ingot already read is copied into it cell by cell.
 import { Model, initSync } from "@ironcalc/wasm";
 import wasm from "@ironcalc/wasm/wasm_bg.wasm";
-import { CellValue, Workbook, parseA1 } from "./xlsx";
+import { CellValue, Workbook, indexToCol, parseA1 } from "./xlsx";
 import type { CellEdit } from "./xlsx-write";
 
 let ready = false;
@@ -17,7 +17,7 @@ function init(): void {
 const EXACT = "0.0000000000000000E+00";
 
 import { fromFileFormula } from "./file-formula";
-export { fromFileFormula, toFileFormula } from "./file-formula";
+export { completeFormula, fromFileFormula, toFileFormula, withTable } from "./file-formula";
 
 export interface Recalculated {
 	sheet: string;
@@ -77,7 +77,7 @@ export class Calculator {
 		this.setMany(sheet, [{ ref, input }]);
 	}
 
-	/** Sets several cells, then recalculates once. An empty input clears the cell. */
+	/** Sets several cells, then recalculates once. An empty input clears the cell. Formulas set are followed from then on. */
 	setMany(sheet: string, inputs: { ref: string; input: string }[]): void {
 		const i = this.sheet(sheet);
 		for (const { ref, input } of inputs) {
@@ -87,6 +87,19 @@ export class Calculator {
 			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${fromFileFormula(input.slice(1))}` : input);
 		}
 		this.model.evaluate();
+		const own = this.wb.sheets[i]!;
+		for (const { ref, input } of inputs) {
+			const p = parseA1(ref)!;
+			const at = `${indexToCol(p.col)}${p.row}`, key = `${own.name}!${at}`;
+			this.untrusted.delete(key);
+			if (input.startsWith("=")) {
+				own.cells.set(at, { value: null, text: "", formula: input.slice(1) });
+				this.last.set(key, this.value(own.name, at));
+			} else {
+				own.cells.delete(at);
+				this.last.delete(key);
+			}
+		}
 	}
 
 	value(sheet: string, ref: string): CellValue {
@@ -143,7 +156,8 @@ export class Calculator {
 	}
 }
 
-function inputFor(v: CellValue): string | null {
+/** A value as IronCalc takes it, so that it's kept as that value and not read as if typed. */
+export function inputFor(v: CellValue): string | null {
 	if (v === null) return null;
 	if (typeof v === "number") return String(v);
 	if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
@@ -166,12 +180,17 @@ export function resultEdits(changed: Recalculated[], wb: Workbook, skip: (sheet:
 	let stale = false;
 	for (const c of changed) {
 		if (skip(c.sheet, c.ref)) continue;
-		const saved = wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref)?.value ?? null;
+		const cell = wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref);
+		const saved = cell?.value ?? null;
 		if (!c.trusted || isEngineGap(c.value, saved)) { stale = true; continue; }
+		if (roundsDifferently(cell?.formula)) stale = true;
 		edits.push({ sheet: c.sheet, ref: c.ref, value: c.value, resultOnly: true });
 	}
 	return { edits, stale };
 }
+
+/** IronCalc's TEXT rounds halves to the even digit (TEXT(2.5,"0") is 2, where Excel has 3), so Excel has the last word on it. */
+export const roundsDifferently = (formula: string | null | undefined): boolean => /\bTEXT\s*\(/i.test(formula ?? "");
 
 export function isEngineGap(result: CellValue, saved: CellValue): boolean {
 	return typeof result === "string" && ENGINE_GAPS.has(result) && result !== saved;

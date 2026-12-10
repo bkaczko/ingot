@@ -90,6 +90,8 @@ export class FindBar {
 		this.input.addEventListener("input", () => this.search(true));
 		const keys = (evt: KeyboardEvent) => {
 			evt.stopPropagation();
+			// An input method (Japanese, Chinese) uses Enter and Escape for itself.
+			if (evt.isComposing) return;
 			if (evt.key === "Enter") {
 				evt.preventDefault();
 				if (evt.target === this.replaceInput) this.replaceCurrent();

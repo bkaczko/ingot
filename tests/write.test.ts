@@ -5,6 +5,7 @@ import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
+import { applyNumberFormats, textCells } from "../src/styles";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -126,4 +127,32 @@ test("keeps an .xlsm file's macros and its macro-enabled workbook type", async (
 	const out = await JSZip.loadAsync(after);
 	assert.deepEqual(await out.file("xl/vbaProject.bin")!.async("uint8array"), vba, "macros kept byte for byte");
 	assert.equal(await out.file("[Content_Types].xml")!.async("string"), ct, "still a macro-enabled workbook");
+});
+
+test("control characters are saved as Excel writes them, and come back", async () => {
+	const v = "soft\u000Bbreak \u0001 _x000B_ cr\r\nend\uFFFF";
+	const after = await applyEdits(fixture("ironcalc-budget.xlsx"), [{ sheet: "Budget", ref: "A9", value: v }, { sheet: "Budget", ref: "A10", formula: "\"a\u000Bb\"", value: "a\u000Bb" }], parseXml, serialize);
+	for (const [name, xml] of await parts(after)) assert.doesNotMatch(xml, /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFF]/, name);
+	const b = findSheet(await readWorkbook(after, parseXml), "Budget")!;
+	assert.equal(b.cells.get("A9")?.value, v);
+	assert.equal(b.cells.get("A10")?.value, "a\u000Bb");
+});
+
+test("a typed date gets a date format, only where there's none", async () => {
+	const before = await applyEdits(fixture("ironcalc-budget.xlsx"), [{ sheet: "Budget", ref: "H9", value: 46112 }, { sheet: "Budget", ref: "B2", value: 46112 }], parseXml, serialize);
+	const was = findSheet(await readWorkbook(before, parseXml), "Budget")!;
+	const after = await applyNumberFormats(before, "Budget", new Map([["H9", "yyyy-mm-dd"], ["B2", "yyyy-mm-dd"]]), parseXml, serialize);
+	const b = findSheet(await readWorkbook(after, parseXml), "Budget")!;
+	assert.equal(b.cells.get("H9")?.text, "2026-03-31");
+	assert.equal(b.cells.get("B2")?.text, was.cells.get("B2")?.text, "a cell with a format keeps it");
+});
+
+test("finds cells formatted as Text, by cell, row and column", async () => {
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const name = Object.keys(zip.files).find((n) => /worksheets\/sheet1\.xml$/.test(n))!;
+	zip.file(name, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="4" max="5" style="1"/></cols><sheetData><row r="1"><c r="A1" s="1"/><c r="B1"/></row><row r="2" s="1" customFormat="1"><c r="A2" s="0"/></row></sheetData></worksheet>');
+	const bytes = await zip.generateAsync({ type: "uint8array" });
+	const styles = [{ fmt: "General", baseSize: 11 }, { fmt: "@", baseSize: 11 }];
+	const got = await textCells(bytes, "Budget", ["A1", "B1", "C1", "D1", "E9", "F9", "A2", "B2"], styles, parseXml);
+	assert.deepEqual([...got].sort(), ["A1", "B2", "D1", "E9"]);
 });

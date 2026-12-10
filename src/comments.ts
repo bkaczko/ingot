@@ -1,7 +1,7 @@
 // Adds, changes and deletes a cell's note (Excel's "New Note"). A note is stored twice: its text in the sheet's
 // comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
 // replies, edits, deletes and resolving (replyToThread, changeThread). Every other part of the file is copied as it was.
-import { parseA1, relsPath, resolveTarget } from "./xlsx";
+import { escapeText, parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { insertInOrder, openPackage, save } from "./styles";
@@ -29,6 +29,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	if (!at) throw new Error(`Not a cell: ${ref}`);
 	ref = ref.toUpperCase();
 	const pkg = await openPackage(data, parseXml);
+	if (pkg.strict) throw new Error("Ingot can't change comments in a Strict Open XML workbook. Save it as a regular .xlsx in Excel first.");
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
 	const relsName = relsPath(sheetPart);
@@ -75,7 +76,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 		const body = doc.createElementNS(NS_MAIN, "text");
 		const t = doc.createElementNS(NS_MAIN, "t");
 		t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
-		t.textContent = escapeText(text);
+		t.textContent = escapeText(lines(text));
 		body.appendChild(t);
 		comment.insertBefore(body, comment.firstChild);
 	}
@@ -145,12 +146,7 @@ const VML_SHAPETYPE = '<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:s
 const VML_EMPTY = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">'
 	+ '<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout></xml>';
 
-/** Excel writes characters XML can't hold (control characters other than tab and newline) as _xHHHH_, and "_x" as "_x005F_x". */
-function escapeText(s: string): string {
-	return s.replace(/_x(?=[0-9A-Fa-f]{4}_)/g, "_x005F_x").replace(/\r\n?/g, "\n")
-		// eslint-disable-next-line no-control-regex -- these are the characters being escaped
-		.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, (ch) => `_x${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}_`);
-}
+const lines = (s: string) => s.replace(/\r\n?/g, "\n");
 
 /** "xl/comments1.xml", or the next number not taken. */
 function freePath(pkg: Pkg, stem: string, ext: string): string {
@@ -184,21 +180,26 @@ async function addContentType(pkg: Pkg, parseXml: ParseXml, serialize: Serialize
 	const xml = await pkg.read("[Content_Types].xml");
 	if (!name || !xml) return;
 	const doc = parseXml(xml);
-	if (extension) {
-		if (Array.from(doc.getElementsByTagNameNS("*", "Default")).some((d) => d.getAttribute("Extension")?.toLowerCase() === extension)) return;
+	const addDefault = (ext: string, contentType: string): boolean => {
+		if (Array.from(doc.getElementsByTagNameNS("*", "Default")).some((d) => d.getAttribute("Extension")?.toLowerCase() === ext)) return false;
 		const d = doc.createElementNS(NS_CT, "Default");
-		d.setAttribute("Extension", extension);
-		d.setAttribute("ContentType", type);
+		d.setAttribute("Extension", ext);
+		d.setAttribute("ContentType", contentType);
 		doc.documentElement.insertBefore(d, doc.documentElement.firstChild);
-	} else {
-		const part = `/${path}`;
-		if (Array.from(doc.getElementsByTagNameNS("*", "Override")).some((o) => o.getAttribute("PartName")?.toLowerCase() === part.toLowerCase())) return;
+		return true;
+	};
+	// LibreOffice lists each list of links by name, which leaves out the one a new part brings.
+	let changed = addDefault("rels", "application/vnd.openxmlformats-package.relationships+xml");
+	const part = `/${path}`;
+	if (extension) changed = addDefault(extension, type) || changed;
+	else if (!Array.from(doc.getElementsByTagNameNS("*", "Override")).some((o) => o.getAttribute("PartName")?.toLowerCase() === part.toLowerCase())) {
 		const o = doc.createElementNS(NS_CT, "Override");
 		o.setAttribute("PartName", part);
 		o.setAttribute("ContentType", type);
 		doc.documentElement.appendChild(o);
+		changed = true;
 	}
-	pkg.zip.file(name, serialize(doc));
+	if (changed) pkg.zip.file(name, serialize(doc));
 }
 
 function children(el: Element, name: string): Element[] {
@@ -227,6 +228,7 @@ interface Thread {
 
 async function openThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, parseXml: ParseXml): Promise<Thread> {
 	const pkg = await openPackage(data, parseXml);
+	if (pkg.strict) throw new Error("Ingot can't change comments in a Strict Open XML workbook. Save it as a regular .xlsx in Excel first.");
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
 	const relsXml = await pkg.read(relsPath(sheetPart));
@@ -285,7 +287,7 @@ export async function replyToThread(data: ArrayBuffer | Uint8Array, sheetName: s
 	reply.setAttribute("id", guid());
 	reply.setAttribute("parentId", t.top.getAttribute("id") ?? "");
 	const body = t.doc.createElementNS(ns, "text");
-	body.textContent = escapeText(text);
+	body.textContent = escapeText(lines(text));
 	reply.appendChild(body);
 	const last = t.entries[t.entries.length - 1]!;
 	last.parentNode!.insertBefore(reply, last.nextSibling);
@@ -322,7 +324,7 @@ export async function changeThread(data: ArrayBuffer | Uint8Array, sheetName: st
 		if (children(c, "mentions").length) throw new Error("This comment @mentions someone. Edit it in Excel.");
 		for (const old of children(c, "text")) c.removeChild(old);
 		const body = t.doc.createElementNS(t.top.namespaceURI ?? NS_THREADED, "text");
-		body.textContent = escapeText(change.text);
+		body.textContent = escapeText(lines(change.text));
 		c.insertBefore(body, c.firstChild);
 		t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
 		await rewriteNote(t, ref, parseXml, serialize);
