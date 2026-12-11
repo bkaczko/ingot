@@ -1,15 +1,10 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg">
-  <img src="images/logo-light.svg" alt="Ingot logo" height="46">
-</picture>
-
-# Ingot
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg"><img src="images/logo-light.svg" alt="" width="40" height="25"></picture> Ingot</h1>
 
 Ingot is an Obsidian plugin for spreadsheets. Create, open and edit `.xlsx` and `.csv` files in your vault, with working formulas, and see your formulas drawn as a graph so you can follow how a spreadsheet works.
 
 Obsidian keeps notes local, as plain Markdown files with no proprietary format. Spreadsheets don't get that: they live in Excel or Google Sheets, so Microsoft or Google holds them. Obsidian can't open `.xlsx` or `.csv` files on its own.
 
-![A budget workbook open in Obsidian, showing the selected cell's labels, its formula and the note that mentions it](images/screenshot.png)
+![A budget workbook beside a note. Groceries for January is changed to -650, and the totals in the sheet and the live values in the note update](images/editing.gif)
 
 ## Installing
 
@@ -62,13 +57,14 @@ Mod is Cmd on macOS and Ctrl elsewhere.
 
 On a phone, tap a cell to select it and tap again to edit.
 
-## Limitations
+## Limitations and plans
 
-- Formulas are calculated by [IronCalc](https://github.com/ironcalc/IronCalc), which doesn't have about 30 of Excel's functions, mostly ones that need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions), plus `AGGREGATE`, `GETPIVOTDATA`, `GROUPBY`, `PIVOTBY`, `FORECAST.ETS` and a few others. Those cells keep the value Excel last saved, and Excel recalculates them next time it opens the file.
-- Charts are kept but not drawn. Macros are kept but not run.
-- `.xls` and `.ods` files don't open.
-- A CSV file only holds values. To format one, convert it to `.xlsx` from the file menu.
-- Inserting or deleting rows or columns is refused where Excel refuses it (splitting an array formula, a data table or a pivot table), and in a few table cases Ingot leaves to Excel.
+- Formulas are calculated by [IronCalc](https://github.com/ironcalc/IronCalc), which doesn't have about 30 of Excel's functions. About 20 need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions) and can't work offline. The rest, such as `AGGREGATE`, `GROUPBY` and `PIVOTBY`, will work once IronCalc adds them. Until then those cells keep the value Excel last saved, and Excel recalculates them next time it opens the file.
+- Charts are kept but not drawn yet. Drawing them is planned.
+- Macros are kept but never run. Running code from a file you downloaded isn't safe, and Excel for the web doesn't run them either.
+- `.xls` and `.ods` files don't open yet. Opening them is planned.
+- A CSV file only holds values: the format has no place for formatting. To format one, convert it to `.xlsx` from the file menu.
+- Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a pivot table, and in a few table cases Ingot leaves to Excel. Handling more of these is planned.
 
 ## Privacy
 
