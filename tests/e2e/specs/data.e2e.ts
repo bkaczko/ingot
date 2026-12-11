@@ -317,6 +317,39 @@ describe("Ingot and your data", function () {
 		expect(r).toEqual({ saved: ["typed", "typed"], locked: "1", formula: "F1*2" });
 	});
 
+	it("saves what's being typed when another cell is tapped, even on an iPhone, which leaves the text box focused", async function () {
+		const r = await browser.executeObsidian(async () => {
+			const w = window as any;
+			await w.$open("B2");
+			const boxes = () => [...w.$grid().querySelectorAll(".is-editing, .is-highlighted")].map((el: any) => el.dataset.ref);
+			// Only a finger's own events: the mouse events that move the focus elsewhere don't come.
+			const tap = (ref: string) => { for (const type of ["pointerdown", "pointerup"]) w.$td(ref).dispatchEvent(new PointerEvent(type, { pointerType: "touch", button: 0, bubbles: true })); };
+			const edit = () => w.$td("B2").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+			edit();
+			w.$grid().querySelector(".ingot-input").value = "typed";
+			tap("B2"); // in the text box: keeps typing
+			const same = { input: !!w.$grid().querySelector(".ingot-input"), focused: document.activeElement?.className };
+			tap("D4");
+			const after = { input: !!w.$grid().querySelector(".ingot-input"), boxes: boxes() };
+			await w.__ingotSettle(1500);
+			const saved = { cell: await w.$cell("B2"), boxes: boxes() };
+			// Nothing typed: the edit ends all the same.
+			tap("B2");
+			if (!w.$grid().querySelector(".ingot-input")) edit();
+			tap("E5");
+			const untyped = { input: !!w.$grid().querySelector(".ingot-input"), boxes: boxes() };
+			await w.__ingotSettle(800);
+			return { same, after, saved, untyped, later: { cell: await w.$cell("B2"), boxes: boxes() } };
+		});
+		expect(r).toEqual({
+			same: { input: true, focused: "ingot-input" },
+			after: { input: false, boxes: ["D4"] },
+			saved: { cell: ["typed", "typed"], boxes: ["D4"] },
+			untyped: { input: false, boxes: ["E5"] },
+			later: { cell: ["typed", "typed"], boxes: ["E5"] },
+		});
+	});
+
 	it("saves what's being typed when another file opens in the tab, and shows that file", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			const w = window as any;
@@ -448,6 +481,55 @@ describe("Ingot and your data", function () {
 			return tops;
 		});
 		expect(tops.map((t) => Math.round(t - tops[0]!))).toEqual([0, 0, 0, 0]);
+	});
+
+	it("on a phone, keeps the sheet tabs hidden until the keyboard has gone", async function () {
+		const r = await browser.executeObsidian(async () => {
+			const w = window as any;
+			if (!document.body.classList.contains("is-phone")) return null;
+			await w.$open("B2");
+			const view = w.$grid().parentElement as HTMLElement;
+			const tabs = () => getComputedStyle(view.querySelector(".ingot-tabs")!).display !== "none";
+			const frames = async (n: number) => { for (let i = 0; i < n; i++) await new Promise((f) => requestAnimationFrame(f)); };
+			const tap = (ref: string) => { for (const type of ["pointerdown", "pointerup"]) w.$td(ref).dispatchEvent(new PointerEvent(type, { pointerType: "touch", button: 0, bubbles: true })); };
+			const out: any = { before: tabs() };
+			tap("B2");
+			await frames(3);
+			out.typing = tabs();
+			tap("D4");
+			await frames(3);
+			out.going = tabs();
+			// Typing again before they're back keeps them hidden.
+			tap("D4");
+			await sleep(1000);
+			out.again = tabs();
+			tap("E5");
+			await sleep(1000);
+			out.gone = tabs();
+			return out;
+		});
+		if (r) expect(r).toEqual({ before: true, typing: false, going: false, again: false, gone: true });
+	});
+
+	it("keeps the grid still while a cell is edited, and doesn't draw it again when nothing was typed", async function () {
+		const r = await browser.executeObsidian(async () => {
+			const w = window as any;
+			await w.$open("B2");
+			const where = () => ["A1", "B2", "C2", "F1", "B5"].map((ref) => { const b = w.$td(ref).getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map((n: number) => Math.round(n)).join(" "); });
+			const before = where(), other = w.$td("F1"), grid = w.$grid();
+			w.$td("B2").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+			const input = grid.querySelector(".ingot-input"), box = input.getBoundingClientRect(), cell = w.$td("B2").getBoundingClientRect();
+			const at = document.elementFromPoint(box.left + box.width - 4, box.top + box.height / 2);
+			await sleep(600);
+			const during = where();
+			input.blur();
+			const after = where(), text = w.$td("B2").textContent, kept = w.$td("F1") === other;
+			await w.__ingotSettle(800);
+			return { before, during, after, text, kept, style: [w.$td("B2").style.minWidth, w.$td("B2").style.height], covers: box.width >= 120 && Math.abs(box.left - cell.left) < 2 && Math.abs(box.height - cell.height) < 3, onTop: at === input };
+		});
+		expect(r.during).toEqual(r.before);
+		expect(r.after).toEqual(r.before);
+		expect({ text: r.text, kept: r.kept, style: r.style, covers: r.covers, onTop: r.onTop }).toEqual({ text: "keep", kept: true, style: ["", ""], covers: true, onTop: true });
 	});
 
 	it("keeps frozen cells that a note mentions in place", async function () {

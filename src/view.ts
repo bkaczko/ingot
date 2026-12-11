@@ -162,6 +162,7 @@ export class XlsxView extends FileView {
 	private touch: { ref: string; x: number; y: number; t: number } | null = null;
 	/** Rows and columns in the grid, including the empty margin. */
 	private size = { rows: 0, cols: 0 };
+	private tabsTimer = 0;
 	/** Frozen rows and columns of the sheet on screen, and where each frozen column is pinned from the left. */
 	private frozen = { rows: 0, cols: 0 };
 	private frozenLefts: number[] = [];
@@ -345,6 +346,7 @@ export class XlsxView extends FileView {
 		if (widthKey(sheet) !== this.widthKey) return false;
 		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!)));
 		if (this.window) this.window.sheet = sheet;
+		this.fill(); // rows scrolled to while a cell was being typed in
 		this.applyMarks();
 		this.find?.refresh();
 		const selected = this.highlight ? this.cellEl(this.highlight) : null;
@@ -668,8 +670,13 @@ export class XlsxView extends FileView {
 			}
 			// Phones have no keyboard to type into a selected cell, so a second tap edits it.
 			const tap = () => {
+				if (this.editing?.ref === ref) return;
 				if (Platform.isMobile && this.highlight === ref && !this.extent && !this.editing) this.startEdit(this.live(sheet), ref);
-				else this.select(this.live(sheet), ref, td, info);
+				else {
+					this.select(this.live(sheet), ref, td, info);
+					// Tapping another cell ends the edit. (Most browsers do that by themselves; iPhones and iPads don't.)
+					this.editing?.finish();
+				}
 			};
 			td.addEventListener("pointerdown", (evt) => {
 				this.pressed = null;
@@ -870,6 +877,17 @@ export class XlsxView extends FileView {
 		td.scrollIntoView({ block: "nearest", inline: "nearest" });
 	}
 
+	/**
+	 * Marks the view as being typed in: phones hide the sheet tabs meanwhile. They come back once the keyboard has slid
+	 * away: until then Obsidian still leaves room for it, and the tabs would flash up in the middle of the screen.
+	 */
+	private typing(on: boolean): void {
+		window.clearTimeout(this.tabsTimer);
+		if (on) this.contentEl.addClass("ingot-is-editing");
+		else if (Platform.isPhone) this.tabsTimer = window.setTimeout(() => this.contentEl.removeClass("ingot-is-editing"), 500);
+		else this.contentEl.removeClass("ingot-is-editing");
+	}
+
 	/** Turns a cell into a text box. `initial` replaces the content (typing on a cell); otherwise it's kept for editing. */
 	private startEdit(sheet: Sheet, ref: string, initial?: string): void {
 		if (this.editing?.ref === ref) return;
@@ -891,16 +909,25 @@ export class XlsxView extends FileView {
 		// As the box holds it, so that only what's typed counts as a change.
 		const original = initial === undefined ? input.value : content;
 		if (initial !== undefined) input.value = initial;
+		// The text box lies over the cell, which keeps its size, so the columns don't shift as an edit starts and ends.
+		const size = td.getBoundingClientRect();
 		td.empty();
+		td.setCssStyles({ minWidth: `${size.width}px`, height: `${size.height}px` });
 		td.addClass("is-editing");
 		td.appendChild(input);
 		this.editing = { ref, input, finish: () => finish(true) };
-		this.contentEl.addClass("ingot-is-editing");
+		this.typing(true);
 		input.focus();
 		input.setSelectionRange(input.value.length, input.value.length);
-		// On phones the keyboard takes half the screen; once it's up, bring the cell being edited back into view.
-		const reveal = () => td.scrollIntoView({ block: "center", inline: "nearest" });
 		const viewport = window.visualViewport;
+		// On phones the keyboard takes half the screen; once it's up, bring the cell being edited back into view.
+		// A cell already in clear view stays where it is.
+		const reveal = () => {
+			const box = td.getBoundingClientRect(), grid = this.gridEl?.getBoundingClientRect(), head = this.gridEl?.querySelector("thead tr:last-child > *")?.getBoundingClientRect();
+			const bottom = Math.min(grid?.bottom ?? Infinity, viewport?.height ?? Infinity);
+			if (td.closest("thead") || (head && box.top >= head.bottom && box.bottom <= bottom - 2 * box.height)) return;
+			td.scrollIntoView({ block: "center", inline: "nearest" });
+		};
 		if (Platform.isMobile) {
 			viewport?.addEventListener("resize", reveal, { once: true });
 			window.setTimeout(reveal, 400);
@@ -909,9 +936,10 @@ export class XlsxView extends FileView {
 		const finish = (save: boolean, dRow = 0, dCol = 0) => {
 			if (this.editing?.input !== input) return;
 			this.editing = null;
-			this.contentEl.removeClass("ingot-is-editing");
+			this.typing(false);
 			viewport?.removeEventListener("resize", reveal);
 			td.removeClass("is-editing");
+			td.setCssStyles({ minWidth: "", height: "" });
 			td.scrollLeft = 0; // a box wider than its cell scrolls it
 			// Typing back what's on screen still counts when a save under way is about to change it.
 			if (save && (input.value !== original || (typed && this.stale()))) {
@@ -923,7 +951,7 @@ export class XlsxView extends FileView {
 				}
 				td.setText(input.value); // shown until the saved file re-renders the grid
 				this.save(file, sheet, ref, input.value);
-			} else {
+			} else if (this.drawn !== this.sheetIndex || !this.patch()) {
 				this.render();
 			}
 			this.gridEl?.focus({ preventScroll: true });

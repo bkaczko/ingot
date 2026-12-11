@@ -285,10 +285,18 @@
 }
 
 .ingot-grid td.is-editing {
-	padding: 0;
+	overflow: visible;
+}
+
+.ingot-grid tbody td.is-editing:not(.is-frozen-col) {
+	position: relative;
+	z-index: 1;
 }
 
 .ingot-grid td .ingot-input {
+	position: absolute;
+	top: 0;
+	left: 0;
 	width: 100%;
 	min-width: 120px;
 	height: 100%;
