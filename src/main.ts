@@ -1,10 +1,11 @@
-import { MarkdownView, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder, debounce } from "obsidian";
+import { MarkdownView, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder, TextFileView, WorkspaceLeaf, addIcon, debounce } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
 import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
 import { cellValuesInEditor, refreshCells } from "./live-preview";
 import { EmbedContext, XlsxEmbed } from "./embed";
 import { WorkbookEditor } from "./editing";
+import { LOGO_ICON, LOGO_SVG } from "./logo";
 import { blankWorkbook } from "./new-workbook";
 import { VIEW_TYPE_XLSX, XlsxView } from "./view";
 import { LinkIndex } from "./links";
@@ -112,7 +113,8 @@ export default class IngotPlugin extends Plugin {
 		this.registerView(VIEW_TYPE_XLSX, (leaf) => new XlsxView(leaf, this));
 		this.registerView(VIEW_TYPE_LINKED_CELLS, (leaf) => new LinkedCellsView(leaf, this));
 		this.addCommand({ id: "show-linked-cells", name: "Show linked cells", callback: () => void this.showLinkedCells() });
-		this.addRibbonIcon("table", "Ingot: linked cells", () => void this.showLinkedCells());
+		addIcon(LOGO_ICON, LOGO_SVG);
+		this.addRibbonIcon(LOGO_ICON, "Ingot: linked cells", () => void this.showLinkedCells());
 		this.addCommand({ id: "new-spreadsheet", name: "New spreadsheet", callback: () => void this.newSpreadsheet() });
 		this.registerView(VIEW_TYPE_GRAPH, (leaf) => new FormulaGraphView(leaf, this));
 		this.addCommand({
@@ -216,7 +218,10 @@ export default class IngotPlugin extends Plugin {
 		}));
 		this.registerEvent(this.app.metadataCache.on("resolved", () => this.links.onResolved()));
 		this.registerEvent(this.app.metadataCache.on("changed", (f, data) => void this.noteRefs.scan(f, true, data)));
+		// While Obsidian starts, notes are drawn after this; otherwise Ingot was just turned on with notes already open.
+		const turnedOn = this.app.workspace.layoutReady;
 		this.app.workspace.onLayoutReady(() => {
+			if (turnedOn) void this.redrawOpenNotes();
 			// Registered here because "create" also fires for every existing file while the vault loads.
 			this.registerEvent(this.app.vault.on("create", (f) => {
 				refresh(f);
@@ -238,6 +243,29 @@ export default class IngotPlugin extends Plugin {
 			if (registry.isExtensionRegistered(ext)) continue;
 			registry.registerExtension(ext, (ctx, file, subpath) => new XlsxEmbed(this, ctx, file, subpath));
 			this.register(() => registry.unregisterExtension(ext));
+		}
+	}
+
+	/**
+	 * Redraws notes and canvases that were open before Ingot was turned on (or updated): Obsidian only asks for embeds
+	 * and `cell:` values while drawing a note. Not in Obsidian's public API; without it, they show once reopened.
+	 */
+	private async redrawOpenNotes(): Promise<void> {
+		const leaves: WorkspaceLeaf[] = [];
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			leaves.push(leaf); // Returning push's number would stop after the first.
+		});
+		for (const leaf of leaves) {
+			const { view } = leaf;
+			if (!(view instanceof TextFileView) || !["markdown", "canvas"].includes(view.getViewType())) continue;
+			// A note can also show a spreadsheet through another note it embeds.
+			if (!/!\[\[|\.(xlsx|xlsm|csv|tsv)\b/i.test(view.getViewData()) && view.getViewType() === "markdown") continue;
+			try {
+				await view.save();
+				await (leaf as unknown as { rebuildView?: () => Promise<void> }).rebuildView?.();
+			} catch (e) {
+				console.error("Ingot: couldn't redraw an open note", e);
+			}
 		}
 	}
 

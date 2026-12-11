@@ -132,6 +132,8 @@ class RowOffsets {
 export class XlsxView extends FileView {
 	private workbook: Workbook | null = null;
 	private sheetIndex = 0;
+	/** The sheet drawn last. */
+	private drawn = 0;
 	private highlight: string | null = null;
 	private gridEl: HTMLElement | null = null;
 	private infoEl: HTMLElement | null = null;
@@ -165,9 +167,8 @@ export class XlsxView extends FileView {
 	private frozenLefts: number[] = [];
 	/** The sheet's column widths as drawn, to tell whether a reload needs a full redraw. */
 	private widthKey = "";
-	/** The find bar, while open; its query survives redraws. */
+	/** The find bar, while open; it's kept across redraws. */
 	private find: FindBar | null = null;
-	private findQuery: string | null = null;
 	/** Matches of the open find on the sheet on screen. */
 	private matched = new Set<string>();
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
@@ -234,6 +235,15 @@ export class XlsxView extends FileView {
 		});
 		this.registerEvent(this.app.vault.on("modify", (f) => {
 			if (this.file && f.path === this.file.path) this.reloading = this.reload(this.file);
+		}));
+		// Which of a cell's colours can be read depends on whether the theme is light or dark.
+		this.registerEvent(this.app.workspace.on("css-change", () => {
+			const sheet = this.workbook?.sheets[this.sheetIndex];
+			if (!sheet) return;
+			this.contentEl.querySelectorAll<HTMLElement>(".ingot-grid td[data-ref]").forEach((td) => {
+				const ref = td.dataset.ref!;
+				paintStyle(td, this.styleOf(sheet, ref, sheet.cells.get(ref)));
+			});
 		}));
 	}
 
@@ -401,7 +411,12 @@ export class XlsxView extends FileView {
 		const wb = this.workbook;
 		if (!wb) return; // what's shown instead (that the file couldn't be read) stays
 		// Redrawing after a save shouldn't jump back to the top of the sheet.
-		const scroll = this.gridEl?.isConnected ? { top: this.gridEl.scrollTop, left: this.gridEl.scrollLeft, sheet: this.sheetIndex } : null;
+		const scroll = this.gridEl?.isConnected && this.drawn === this.sheetIndex ? { top: this.gridEl.scrollTop, left: this.gridEl.scrollLeft } : { top: 0, left: 0 };
+		this.drawn = this.sheetIndex;
+		// Nor should it take you out of the find bar, or lose your place in what you're typing there.
+		const active = this.containerEl.doc.activeElement as HTMLElement | null;
+		const inFind = active && this.find?.el.contains(active) ? active : null;
+		const caret = inFind?.instanceOf(HTMLInputElement) ? [inFind.selectionStart, inFind.selectionEnd] as const : null;
 		this.window = null;
 		// The grid's scroll box is kept across redraws: a new one costs the browser far more memory than the table in it,
 		// and a phone redrawing after every edit runs out.
@@ -431,26 +446,23 @@ export class XlsxView extends FileView {
 		this.infoEl = info;
 		this.editing = null;
 
-		const findFocused = !!this.find?.el.contains(this.containerEl.doc.activeElement);
-		this.find = null;
 		this.gridEl = keep ?? this.makeGridWrap();
 		this.gridEl.empty();
 		this.contentEl.appendChild(this.gridEl);
-		if (this.findQuery !== null) {
-			this.find = new FindBar(this.contentEl, this.gridEl, this.findHost(), this.findQuery, { sheet: this.sheetIndex, ref: this.highlight });
-			if (findFocused) this.find.focus();
-		}
+		if (this.find) this.contentEl.insertBefore(this.find.el, this.gridEl);
 		this.renderGrid(sheet, info);
-		if (scroll && scroll.sheet === this.sheetIndex) {
-			this.gridEl.scrollTop = scroll.top;
-			this.gridEl.scrollLeft = scroll.left;
-			this.fill();
-		}
+		this.gridEl.scrollTop = scroll.top;
+		this.gridEl.scrollLeft = scroll.left;
+		this.fill();
 		this.applyMarks();
 		this.find?.refresh();
 		const selected = this.highlight ? this.cellEl(this.highlight) : null;
 		if (this.highlight && selected) this.select(sheet, this.highlight, selected, info, true);
 		this.takeFocus();
+		if (inFind) {
+			inFind.focus({ preventScroll: true });
+			if (caret && inFind.instanceOf(HTMLInputElement)) inFind.setSelectionRange(...caret);
+		}
 
 		const tabs = this.contentEl.createDiv({ cls: "ingot-tabs" });
 		wb.sheets.forEach((s, i) => {
@@ -900,6 +912,7 @@ export class XlsxView extends FileView {
 			this.contentEl.removeClass("ingot-is-editing");
 			viewport?.removeEventListener("resize", reveal);
 			td.removeClass("is-editing");
+			td.scrollLeft = 0; // a box wider than its cell scrolls it
 			// Typing back what's on screen still counts when a save under way is about to change it.
 			if (save && (input.value !== original || (typed && this.stale()))) {
 				// Only another tab on this file can have done that meanwhile.
@@ -992,7 +1005,7 @@ export class XlsxView extends FileView {
 		info.createSpan({ cls: "ingot-ref", text: `${sheet.name}!${ref}` });
 		const label = labelText(cellLabels(sheet, ref));
 		if (label) info.createSpan({ cls: "ingot-label", text: label });
-		if (cell?.formula) info.createSpan({ cls: "ingot-formula", text: `=${cell.formula}` });
+		if (cell?.formula) info.createSpan({ cls: "ingot-formula", text: `=${cell.formula}`, attr: { title: `=${cell.formula}` } });
 		const copy = info.createEl("button", { cls: "ingot-copy clickable-icon", attr: { "aria-label": "Copy link to this cell" } });
 		setIcon(copy, "link");
 		copy.onclick = async () => {
@@ -1012,7 +1025,7 @@ export class XlsxView extends FileView {
 		}
 		const comment = sheet.comments?.get(ref);
 		if (comment) {
-			const el = info.createSpan({ cls: "ingot-comment", text: commentText(comment) });
+			const el = info.createSpan({ cls: "ingot-comment", text: commentText(comment), attr: { title: commentText(comment) } });
 			setIcon(el.createSpan({ cls: "ingot-comment-icon", prepend: true }), "message-square");
 		}
 		const notes = this.marks.get(ref);
@@ -1756,10 +1769,7 @@ export class XlsxView extends FileView {
 
 	private openFind(): void {
 		if (!this.workbook) return;
-		if (!this.find) {
-			this.findQuery = "";
-			this.find = new FindBar(this.contentEl, this.gridEl, this.findHost(), "");
-		}
+		this.find ??= new FindBar(this.contentEl, this.gridEl, this.findHost());
 		this.find.focus();
 	}
 
@@ -1769,13 +1779,11 @@ export class XlsxView extends FileView {
 			show: (m: Match) => {
 				const sheet = this.workbook?.sheets[m.sheet];
 				if (!sheet) return;
-				this.findQuery = this.find?.query ?? this.findQuery;
 				this.highlight = m.ref;
 				this.extent = null;
 				if (m.sheet !== this.sheetIndex) {
 					this.sheetIndex = m.sheet;
 					this.render();
-					this.find?.focus();
 				}
 				this.reveal(m.row, "center");
 				const td = this.cellEl(m.ref);
@@ -1783,7 +1791,6 @@ export class XlsxView extends FileView {
 				td?.scrollIntoView({ block: "nearest", inline: "nearest" });
 			},
 			mark: (matches: Match[]) => {
-				this.findQuery = this.find?.query ?? this.findQuery;
 				this.matched = new Set(matches.filter((m) => m.sheet === this.sheetIndex).map((m) => m.ref));
 				this.gridEl?.querySelectorAll(".is-match").forEach((el) => el.removeClass("is-match"));
 				for (const ref of this.matched) this.cellEl(ref)?.addClass("is-match");
@@ -1812,7 +1819,6 @@ export class XlsxView extends FileView {
 			close: () => {
 				this.find?.el.remove();
 				this.find = null;
-				this.findQuery = null;
 				this.matched.clear();
 				this.gridEl?.querySelectorAll(".is-match").forEach((el) => el.removeClass("is-match"));
 				this.gridEl?.focus({ preventScroll: true });

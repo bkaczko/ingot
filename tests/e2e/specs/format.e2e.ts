@@ -578,6 +578,40 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.converted).toEqual({ path: "Data/people.xlsx", B4: 20, formula: "SUM(B2:B3)", format: true, csvSame: true });
 	});
 
+	it("follows the theme: light or dark, and its accent colour", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const settle = (window as any).__ingotSettle;
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await settle(800);
+			const view = app.workspace.getLeavesOfType("ingot-xlsx")[0]!.view as any;
+			const td = (ref: string) => view.contentEl.querySelector(`td[data-ref=${ref}]`) as HTMLElement;
+			const theme = async (name: string) => {
+				(app as any).changeTheme(name);
+				await settle(300);
+				return td("B4").style.color;
+			};
+			await theme("obsidian");
+			await view.format(view.workbook.sheets[0], { color: "#000000" }, { r1: 4, c1: 2, r2: 4, c2: 2 });
+			await settle(1000);
+			// Black text is left to the theme on a dark background, where it couldn't be read.
+			const colors = [td("B4").style.color, await theme("moonstone"), await theme("obsidian")];
+			document.body.style.setProperty("--interactive-accent", "rgb(255, 0, 0)");
+			td("B5").addClass("is-in-range");
+			const tint = getComputedStyle(td("B5")).backgroundImage;
+			td("B5").addClass("is-match");
+			document.body.style.setProperty("--color-yellow", "rgb(0, 0, 255)");
+			const match = getComputedStyle(td("B5")).backgroundImage;
+			document.body.style.removeProperty("--interactive-accent");
+			document.body.style.removeProperty("--color-yellow");
+			const icon = document.querySelector(".ingot-logo path");
+			return { colors, tint, match, icon: icon ? getComputedStyle(icon).stroke === getComputedStyle(icon.closest("svg")!).color : null };
+		});
+		expect(r.colors).toEqual(["", "rgb(0, 0, 0)", ""]);
+		expect(r.tint).toMatch(/rgb\(255, 0, 0\) 15%|srgb 1 0 0 \/ 0\.15/);
+		expect(r.match).toMatch(/rgb\(0, 0, 255\) 30%|srgb 0 0 1 \/ 0\.3/);
+		expect(r.icon).not.toBe(false);
+	});
+
 	it("raised no uncaught errors", async function () {
 		const errors = await browser.executeObsidian(() => (window as any).__ingotErrors as string[]);
 		expect(errors).toEqual([]);

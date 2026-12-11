@@ -16,12 +16,31 @@
 	min-height: 32px;
 }
 
+/* One line, however much it says: a taller bar would push the grid down between the two taps that open a cell. */
 .ingot-cellinfo {
 	display: flex;
-	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--size-4-1) var(--size-4-3);
-	width: 100%;
+	gap: var(--size-4-3);
+	flex: 1;
+	min-width: 0;
+	overflow-x: auto;
+	scrollbar-width: none;
+	white-space: nowrap;
+}
+
+.ingot-cellinfo::-webkit-scrollbar {
+	display: none;
+}
+
+.ingot-cellinfo > * {
+	flex: none;
+}
+
+.ingot-cellinfo > .ingot-label {
+	flex: 0 1 auto;
+	min-width: 3em;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .ingot-ref {
@@ -203,7 +222,7 @@
 	margin-left: auto;
 }
 
-.ingot-grid td.ingot-has-notes {
+.ingot-grid tbody td.ingot-has-notes:not(.is-frozen-col) {
 	position: relative;
 }
 
@@ -483,7 +502,7 @@
 
 /* Tints are images so they layer over a frozen cell's solid background. */
 .ingot-grid td.is-in-range {
-	background-image: linear-gradient(hsla(var(--interactive-accent-hsl), 0.15), hsla(var(--interactive-accent-hsl), 0.15));
+	background-image: linear-gradient(color-mix(in srgb, var(--interactive-accent) 15%, transparent), color-mix(in srgb, var(--interactive-accent) 15%, transparent));
 }
 
 .ingot-grid thead th,
@@ -537,7 +556,7 @@
 }
 
 .ingot-grid td.is-match {
-	background-image: linear-gradient(rgba(var(--color-yellow-rgb), 0.3), rgba(var(--color-yellow-rgb), 0.3));
+	background-image: linear-gradient(color-mix(in srgb, var(--color-yellow) 30%, transparent), color-mix(in srgb, var(--color-yellow) 30%, transparent));
 }
 
 /* Frozen rows and columns (View › Freeze Panes in the file) */
@@ -570,6 +589,24 @@
 
 .ingot-grid .is-last-frozen-col {
 	border-right: 2px solid var(--background-modifier-border-hover);
+}
+
+/* Safari paints a frozen cell's solid background over the grid's lines, so on iPhone and iPad the cell draws its own. */
+.is-ios .ingot-grid td.is-frozen-col,
+.is-ios .ingot-frozen-row > td {
+	box-shadow: inset -1px -1px 0 var(--background-modifier-border);
+}
+
+.is-ios .ingot-grid tr.is-last-frozen > td {
+	box-shadow: inset 0 -2px 0 var(--background-modifier-border-hover), inset -1px 0 0 var(--background-modifier-border);
+}
+
+.is-ios .ingot-grid td.is-last-frozen-col {
+	box-shadow: inset -2px 0 0 var(--background-modifier-border-hover), inset 0 -1px 0 var(--background-modifier-border);
+}
+
+.is-ios .ingot-grid tr.is-last-frozen > td.is-last-frozen-col {
+	box-shadow: inset -2px -2px 0 var(--background-modifier-border-hover);
 }
 
 /* Columns with set widths (from the file, or dragged): the widths hold however long the text is. */
@@ -623,7 +660,7 @@
 .ingot-col-grip.is-dragging,
 .ingot-row-grip:hover,
 .ingot-row-grip.is-dragging {
-	background: hsla(var(--interactive-accent-hsl), 0.4);
+	background: color-mix(in srgb, var(--interactive-accent) 40%, transparent);
 }
 
 /* Drag a row number's bottom edge to resize the row. */
@@ -730,4 +767,11 @@
 	font-weight: var(--font-semibold);
 	color: var(--text-muted);
 	font-size: var(--font-ui-small);
+}
+
+/* The logo is a long, low bar, so it's drawn larger than the square icons; the margin keeps its button their size. */
+.svg-icon.ingot-logo {
+	width: calc(var(--icon-size) * 1.35);
+	height: calc(var(--icon-size) * 1.35);
+	margin: calc(var(--icon-size) * -0.175);
 }

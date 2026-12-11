@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg">
+  <img src="images/logo-light.svg" alt="Ingot logo" height="46">
+</picture>
+
 # Ingot
 
 Ingot is an Obsidian plugin for spreadsheets. Create, open and edit `.xlsx` and `.csv` files in your vault, with working formulas, and see your formulas drawn as a graph so you can follow how a spreadsheet works.
@@ -5,6 +10,14 @@ Ingot is an Obsidian plugin for spreadsheets. Create, open and edit `.xlsx` and 
 Obsidian keeps notes local, as plain Markdown files with no proprietary format. Spreadsheets don't get that: they live in Excel or Google Sheets, so Microsoft or Google holds them. Obsidian can't open `.xlsx` or `.csv` files on its own.
 
 ![A budget workbook open in Obsidian, showing the selected cell's labels, its formula and the note that mentions it](images/screenshot.png)
+
+## Installing
+
+Settings → Community plugins → Browse, search for "Ingot". *(Not listed yet.)*
+
+Or add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
+
+Works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
 
 ## Formula graph
 
@@ -48,14 +61,6 @@ Mod is Cmd on macOS and Ctrl elsewhere.
 - Enter, F2 or just typing: edit the cell
 
 On a phone, tap a cell to select it and tap again to edit.
-
-## Installing
-
-Settings → Community plugins → Browse, search for "Ingot". *(Not listed yet.)*
-
-Or add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
-
-Works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
 
 ## Limitations
 

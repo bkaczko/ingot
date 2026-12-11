@@ -434,4 +434,63 @@ describe("Ingot and your data", function () {
 		});
 		expect(r).toEqual({ unlocked: ["still open", "still open"], cut: ["1\n", null, [1, "1"]], typing: true });
 	});
+
+	it("keeps the grid still while cells are selected, however much the bar says about them", async function () {
+		const tops = await browser.executeObsidian(async () => {
+			const w = window as any;
+			await w.$open("Data!A1");
+			await w.$type("C3", "=SUM(F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1,F1)");
+			const leaf = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-view")!;
+			leaf.style.width = "300px";
+			const at = (ref: string) => { w.$select(ref); return w.$grid().getBoundingClientRect().top as number; };
+			const tops = [at("H9"), at("B2"), at("C3"), at("F4")];
+			leaf.style.width = "";
+			return tops;
+		});
+		expect(tops.map((t) => Math.round(t - tops[0]!))).toEqual([0, 0, 0, 0]);
+	});
+
+	it("keeps frozen cells that a note mentions in place", async function () {
+		const places = await browser.executeObsidian(async ({ app }) => {
+			const w = window as any;
+			if (!app.vault.getAbstractFileByPath("Mentions.md")) await app.vault.create("Mentions.md", "[[Data.xlsx#Data!A1]] [[Data.xlsx#Data!B1]] [[Data.xlsx#Data!A2]]");
+			await w.__ingotSettle(1500);
+			await w.$open("Data!F1");
+			const view = app.workspace.getLeavesOfType("ingot-xlsx").map((l) => l.view as any).find((v) => v.file?.path === "Data.xlsx");
+			await view.freeze((await (app as any).plugins.plugins.ingot.workbooks.get(view.file)).sheets[0], 1, 1);
+			await w.__ingotSettle(1500);
+			return ["A1", "B1", "A2"].map((ref) => {
+				const td = w.$grid().querySelector(`td[data-ref=${ref}]`) as HTMLElement;
+				return [td.hasClass("ingot-has-notes"), getComputedStyle(td).position];
+			});
+		});
+		expect(places).toEqual([[true, "sticky"], [true, "sticky"], [true, "sticky"]]);
+	});
+
+	it("starts another sheet at its top, and find stays put when it jumps to one", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const w = window as any;
+			await w.$open("Locked!A1");
+			const view = app.workspace.getLeavesOfType("ingot-xlsx").map((l) => l.view as any).find((v) => v.file?.path === "Data.xlsx");
+			const tab = (i: number) => document.querySelectorAll<HTMLElement>(".workspace-leaf.mod-active .ingot-tab")[i]!.click();
+			w.$grid().style.maxHeight = "150px";
+			w.$grid().scrollTop = 200;
+			const before = w.$grid().scrollTop > 0;
+			tab(0);
+			const top = w.$grid().scrollTop;
+			tab(1);
+			view.openFind();
+			const boxes = () => [...document.querySelectorAll<HTMLInputElement>(".workspace-leaf.mod-active .ingot-find-input")];
+			const [find, replace] = boxes();
+			replace!.value = "new";
+			find!.value = "k";
+			find!.dispatchEvent(new Event("input", { bubbles: true }));
+			const [f, p] = boxes();
+			const out = { before, top, sheet: view.sheetIndex, selected: view.highlight, find: f!.value, caret: [f!.selectionStart, f!.selectionEnd], focused: document.activeElement === f, replace: p!.value };
+			w.$grid().style.maxHeight = "";
+			view.findHost().close();
+			return out;
+		});
+		expect(r).toEqual({ before: true, top: 0, sheet: 0, selected: "B2", find: "k", caret: [1, 1], focused: true, replace: "new" });
+	});
 });

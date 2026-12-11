@@ -65,13 +65,11 @@ export class FindBar {
 	private matches: Match[] = [];
 	private at = -1;
 
-	/** `from`: the cell selected, so stepping carries on from there after a redraw. */
-	constructor(parent: HTMLElement, before: HTMLElement | null, private host: FindHost, query = "", from?: { sheet: number; ref: string | null }) {
+	constructor(parent: HTMLElement, before: HTMLElement | null, private host: FindHost) {
 		this.el = createDiv({ cls: "ingot-find" });
 		parent.insertBefore(this.el, before);
 		const row = this.el.createDiv({ cls: "ingot-find-row" });
 		this.input = row.createEl("input", { cls: "ingot-find-input", attr: { type: "search", placeholder: "Find", spellcheck: "false", "aria-label": "Find" } });
-		this.input.value = query;
 		this.count = row.createSpan({ cls: "ingot-find-count" });
 		const button = (where: HTMLElement, icon: string, label: string, run: () => void) => {
 			const b = where.createEl("button", { cls: "clickable-icon", attr: { "aria-label": label } });
@@ -103,23 +101,11 @@ export class FindBar {
 		};
 		this.input.addEventListener("keydown", keys);
 		this.replaceInput.addEventListener("keydown", keys);
-		this.search(false);
-		if (from?.ref) {
-			const i = this.matches.findIndex((m) => m.sheet === from.sheet && m.ref === from.ref);
-			if (i >= 0) {
-				this.at = i;
-				this.update();
-			}
-		}
 	}
 
 	focus(): void {
 		this.input.focus();
 		this.input.select();
-	}
-
-	get query(): string {
-		return this.input.value;
 	}
 
 	/** Runs the search again (after the file changed), keeping the place. */
