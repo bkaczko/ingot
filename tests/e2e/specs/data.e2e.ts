@@ -523,6 +523,7 @@ describe("Ingot and your data", function () {
 			await sleep(600);
 			const during = where();
 			input.blur();
+			input.dispatchEvent(new FocusEvent("blur")); // a window without focus (CI) doesn't send its own
 			const after = where(), text = w.$td("B2").textContent, kept = w.$td("F1") === other;
 			await w.__ingotSettle(800);
 			return { before, during, after, text, kept, style: [w.$td("B2").style.minWidth, w.$td("B2").style.height], covers: box.width >= 120 && Math.abs(box.left - cell.left) < 2 && Math.abs(box.height - cell.height) < 3, onTop: at === input };
