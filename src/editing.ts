@@ -5,14 +5,12 @@ import { CellEdit, applyEdits } from "./xlsx-write";
 import { CellValue, Workbook, parseA1 } from "./xlsx";
 import type IngotPlugin from "./main";
 import { csvStyle, isCsv, readSheetFile, writeSheetFile } from "./files";
-import { parseXml } from "./xml";
+import { parseXml, serializeXml as serialize } from "./xml";
 import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
 import { Shift, parseRefBody, upperRefs } from "./refs";
 import { formatNumber } from "./format";
 import { applyNumberFormats, textCells } from "./styles";
 import { Typed, typedValue } from "./typed";
-
-const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
 
 /** Saves kept per workbook for undo. Each is a full copy of the file, so the list is short. */
 const UNDO_DEPTH = 20;

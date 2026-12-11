@@ -14,7 +14,7 @@ import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
-import { parseXml } from "./xml";
+import { parseXml, serializeXml as serialize } from "./xml";
 import { TypedContext, editText } from "./typed";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
@@ -27,8 +27,6 @@ const MAX_ROWS = 1_048_576;
 const WINDOW_AT = 1000;
 /** Rows drawn above and below the ones in view, so a fast scroll doesn't show blank space. */
 const OVERSCAN = 30;
-
-const serialize = (doc: Document): string => new XMLSerializer().serializeToString(doc);
 
 /** Number formats offered in the format menu, with what 1234.5 looks like in each. */
 const NUMBER_FORMATS: [string, string][] = [
@@ -1473,7 +1471,7 @@ export class XlsxView extends FileView {
 		if (!this.file || this.movingRows()) return;
 		this.refocus = true;
 		try {
-			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, parseXml, (doc) => new XMLSerializer().serializeToString(doc)));
+			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't freeze: ${(e as Error).message}`);
 		}
@@ -1506,7 +1504,7 @@ export class XlsxView extends FileView {
 		this.refocus = true;
 		const clip = this.clip;
 		try {
-			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, parseXml, (doc) => new XMLSerializer().serializeToString(doc)), shift);
+			await this.plugin.editor.replace(this.file, (before) => shiftStructure(before, shift, parseXml, serialize), shift);
 			// What was copied isn't where it was any more.
 			if (this.clip === clip) this.clip = null;
 		} catch (e) {

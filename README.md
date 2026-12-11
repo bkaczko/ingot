@@ -1,40 +1,38 @@
 <h1><picture><source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg"><img src="images/logo-light.svg" alt="" width="40" height="25"></picture> Ingot</h1>
 
-Ingot is an Obsidian plugin for spreadsheets. Create, open and edit `.xlsx` and `.csv` files in your vault, with working formulas, and see your formulas drawn as a graph so you can follow how a spreadsheet works.
+If you're going to take notes somewhere, Obsidian gives you that, and it's just Markdown files. But if you're going to make a spreadsheet somewhere, today you pretty much have to go to Excel or Google Sheets, and then Microsoft or Google holds your spreadsheets. Obsidian can't even open a `.xlsx` or `.csv` on its own.
 
-Obsidian keeps notes local, as plain Markdown files with no proprietary format. Spreadsheets don't get that: they live in Excel or Google Sheets, so Microsoft or Google holds them. Obsidian can't open `.xlsx` or `.csv` files on its own.
+Ingot fixes that. It's an Obsidian plugin that lets you create `.xlsx` files and open and edit `.xlsx` and `.csv` files right in your vault, with working formulas, and it draws your formulas as a graph so you can follow how a spreadsheet works.
 
 ![A budget workbook beside a note. Groceries for January is changed to -650, and the totals in the sheet and the live values in the note update](images/editing.gif)
 
 ## Installing
 
-Settings → Community plugins → Browse, search for "Ingot". *(Not listed yet.)*
+Once it's listed, go to Settings → Community plugins → Browse and search for "Ingot". *(It's not listed yet.)*
 
-Or add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
+Until then, you can add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
 
-Works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
+It works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
 
 ## Formula graph
+
+One of Obsidian's flashiest features is graph view, but because Obsidian doesn't support `.xlsx` or `.csv`, your spreadsheets don't get one. And a spreadsheet can be a lot more complicated than a Markdown file, so having graph view can actually help you understand what you're working with.
 
 Run **Ingot: Show formula graph**, or press the graph button on a spreadsheet.
 
 ![A rental property model opening its formula graph: assumptions at the top feed rent, costs and debt service, down through net operating income and cash flow to the after-tax results. Then the cash flow row is traced: it reads net operating income and debt service, and feeds tax and the summary totals](images/graph.gif)
 
-A column filled down with one formula is one node, so a model with thousands of formulas draws as a few dozen. Select a cell and press the trace button to see only what feeds it and what it feeds.
-
-An orange diamond is a number typed into several formulas, like a tax rate written as `0.0725` in five places. A dashed ring is a formula that picks its cells while it calculates (`INDIRECT`, `OFFSET`), so some of its inputs can't be drawn.
-
-The graph follows other sheets, named ranges, tables (`Sales[Amount]`), spills (`A1#`) and 3D references (`Jan:Mar!B4`).
+Select a cell and press the trace button to see just what feeds it and what it feeds. An orange diamond is a number typed into several formulas, and a dashed ring is a formula using `INDIRECT` or `OFFSET`, whose inputs can't all be drawn.
 
 ## Editing
 
-`.xlsx`, `.xlsm`, `.csv` and `.tsv` files open as spreadsheets. Formulas recalculate as you type. Copy and paste works with Excel, Google Sheets and Numbers.
+Ingot opens the spreadsheet files you already have (`.xlsx`, `.xlsm`, `.csv` and `.tsv`), or you can create your own in Obsidian. By and large it covers most of the basics of Excel and Google Sheets, including formulas, copy and paste, formatting, resizing, adding and removing rows or columns, find and replace, comments, etc.
 
-You can format cells, resize rows and columns, insert and delete rows and columns, freeze panes, find and replace, and add comments, including replies to Excel 365 threaded comments. Right-click a cell for the full menu.
-
-Ingot saves only what you change. Charts, macros and everything else in the file stay as they were.
+It saves on its own as you edit, like a note does, and it only changes what you edited, so charts, macros and everything else in the file stay as they were.
 
 ## Links
+
+You can link at the cell level, the range level or the spreadsheet level across Obsidian, both from your notes and from within the spreadsheet itself.
 
 ```markdown
 [[Finance/Budget.xlsx#Budget!E10]]          opens the workbook at E10
@@ -42,11 +40,11 @@ Ingot saves only what you change. Charts, macros and everything else in the file
 ![[Finance/Budget.xlsx#Budget!A1:F11]]      shows the range as a table
 ```
 
-Type `[[Groceries plan]]` into a cell and it links to that note, and shows up in graph view. **Ingot: Show linked cells** lists the cells that link to the open note.
+Type `[[Groceries plan]]` into a cell and it links to that note. **Ingot: Show linked cells** lists the cells that link to the open note.
 
 ## Keys
 
-Mod is Cmd on macOS and Ctrl elsewhere.
+Mod is Cmd on a Mac and Ctrl everywhere else.
 
 - Mod+C / X / V: copy, cut, paste
 - Mod+D / R: fill down, fill right
@@ -55,24 +53,24 @@ Mod is Cmd on macOS and Ctrl elsewhere.
 - Mod+Z, Mod+Shift+Z: undo, redo
 - Enter, F2 or just typing: edit the cell
 
-On a phone, tap a cell to select it and tap again to edit.
+On a phone, tap a cell to select it, and tap it again to edit.
 
 ## Limitations and plans
 
-- Formulas are calculated by [IronCalc](https://github.com/ironcalc/IronCalc), which doesn't have about 30 of Excel's functions. About 20 need an online service or an add-in (`STOCKHISTORY`, `WEBSERVICE`, the `CUBE` functions) and can't work offline. The rest, such as `AGGREGATE`, `GROUPBY` and `PIVOTBY`, will work once IronCalc adds them. Until then those cells keep the value Excel last saved, and Excel recalculates them next time it opens the file.
-- Charts are kept but not drawn yet. Drawing them is planned.
-- Macros are kept but never run. Running code from a file you downloaded isn't safe, and Excel for the web doesn't run them either.
-- `.xls` and `.ods` files don't open yet. Opening them is planned.
-- A CSV file only holds values: the format has no place for formatting. To format one, convert it to `.xlsx` from the file menu.
-- Inserting or deleting rows or columns is refused where it would split an array formula, a data table or a pivot table, and in a few table cases Ingot leaves to Excel. Handling more of these is planned.
+- Ingot can't draw charts yet. They stay in the file, and Excel still shows them.
+- Ingot can't open older file formats like `.xls` or `.ods` yet.
+- You can have macros in a spreadsheet, but they don't run in Ingot.
+- Some Excel functions are missing for now, because [IronCalc](https://github.com/ironcalc/IronCalc), which does the math, doesn't have them yet. Those cells keep the value Excel last saved.
+- A `.csv` can't hold formatting like bold or colors, so convert it to `.xlsx` if you want that.
+- In a few cases, like where it would break a pivot table, Ingot won't insert or delete rows or columns yet.
 
 ## Privacy
 
-Everything happens on your device. No network requests, no data collected.
+Everything happens on your device. Ingot doesn't make any network requests or collect any data.
 
 ## Issues and contributing
 
-[Open an issue](https://github.com/bkaczko/ingot/issues), with a small `.xlsx` that shows the problem if you can. For building and testing, see [CONTRIBUTING.md](CONTRIBUTING.md).
+If something's broken, [open an issue](https://github.com/bkaczko/ingot/issues), and if you can, attach a small `.xlsx` that shows the problem. For building and testing, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
