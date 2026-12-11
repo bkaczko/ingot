@@ -580,6 +580,10 @@ describe("Formatting, column widths and CSV files", function () {
 
 	it("follows the theme: light or dark, and its accent colour", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
+			// Any message Ingot shows meanwhile, to tell why a colour didn't save if this ever fails.
+			const notices: string[] = [];
+			const watch = new MutationObserver((changes) => changes.forEach((c) => c.addedNodes.forEach((n) => { if (n instanceof HTMLElement && n.matches(".notice")) notices.push(n.textContent ?? ""); })));
+			watch.observe(document.body, { childList: true, subtree: true });
 			const settle = (window as any).__ingotSettle;
 			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
 			await settle(800);
@@ -607,9 +611,10 @@ describe("Formatting, column widths and CSV files", function () {
 			document.body.style.removeProperty("--interactive-accent");
 			document.body.style.removeProperty("--color-yellow");
 			const icon = document.querySelector(".ingot-logo path");
-			return { colors, saved, tint, match, icon: icon ? getComputedStyle(icon).stroke === getComputedStyle(icon.closest("svg")!).color : null };
+			watch.disconnect();
+			return { notices, colors, saved, tint, match, icon: icon ? getComputedStyle(icon).stroke === getComputedStyle(icon.closest("svg")!).color : null };
 		});
-		expect(r.saved).toBe("#000000");
+		expect({ saved: r.saved, notices: r.notices }).toEqual({ saved: "#000000", notices: [] });
 		expect(r.colors).toEqual(["", "rgb(0, 0, 0)", ""]);
 		expect(r.tint).toMatch(/rgb\(255, 0, 0\) 15%|srgb 1 0 0 \/ 0\.15/);
 		expect(r.match).toMatch(/rgb\(0, 0, 255\) 30%|srgb 0 0 1 \/ 0\.3/);
