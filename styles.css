@@ -2,7 +2,10 @@
 .ingot-view {
 	display: flex;
 	flex-direction: column;
-	padding: 0 !important;
+}
+
+.workspace-leaf-content[data-type="ingot-xlsx"] .view-content {
+	padding: 0;
 }
 
 .ingot-bar {

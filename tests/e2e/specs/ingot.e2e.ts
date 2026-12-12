@@ -52,8 +52,11 @@ describe("Ingot", function () {
 				marked: [...document.querySelectorAll<HTMLElement>(".ingot-has-notes")].map((e) => e.dataset.ref),
 				links: document.querySelectorAll(".ingot-grid a.internal-link").length,
 				tabs: [...document.querySelectorAll<HTMLElement>(".ingot-tab")].map((e) => e.innerText),
+				padding: getComputedStyle(document.querySelector(".ingot-view")!).padding,
 			};
 		});
+		// The grid runs to the pane's edges: Obsidian's default view padding is off.
+		expect(grid.padding).toBe("0px");
 		expect(grid.bar).toContain("Groceries · Avg/mo");
 		expect(grid.bar).toContain("=AVERAGE(B4:D4)");
 		expect(grid.bar).toContain("Mentioned in Q1 money review");
