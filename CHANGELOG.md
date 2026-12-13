@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Removes old-browser code from a bundled library (JSZip) that Obsidian's plugin review flags.
+
 ## 0.1.0
 
 First release.

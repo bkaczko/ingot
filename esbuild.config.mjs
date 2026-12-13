@@ -20,10 +20,32 @@ const inlineWorker = {
 		build.onLoad({ filter: /.*/, namespace: 'worker' }, async (args) => {
 			const out = await esbuild.build({
 				entryPoints: [args.path], bundle: true, write: false, format: 'iife', target: 'es2021', minify: prod,
-				loader: { '.wasm': 'binary' }, logLevel: 'silent',
+				loader: { '.wasm': 'binary' }, plugins: [modernPolyfills], logLevel: 'silent',
 			});
 			return { contents: out.outputFiles[0].text, loader: 'text', watchFiles: [args.path] };
 		});
+	},
+};
+
+// JSZip's prebuilt browser file bundles `lie` (a Promise polyfill) and `setimmediate`, both written for old browsers:
+// they keep branches that inject <script> elements and call `new Function`, which never run in Obsidian but fail
+// Obsidian's plugin review. So JSZip is built from its source files, with native Promise for `lie`, the MessageChannel
+// version alone for `setimmediate`, and no Node streams (Ingot never asks JSZip for one).
+const SET_IMMEDIATE = `if (typeof globalThis.setImmediate !== "function") {
+	const queue = [];
+	const channel = new MessageChannel();
+	channel.port1.onmessage = () => { const task = queue.shift(); if (task) task.fn(...task.args); };
+	globalThis.setImmediate = (fn, ...args) => { queue.push({ fn, args }); channel.port2.postMessage(0); };
+}`;
+const modernPolyfills = {
+	name: 'modern-polyfills',
+	setup(build) {
+		build.onResolve({ filter: /^jszip$/ }, () => ({ path: path.join(import.meta.dirname, 'node_modules/jszip/lib/index.js') }));
+		build.onResolve({ filter: /^(lie|setimmediate|readable-stream)$/ }, (args) => ({ path: args.path, namespace: 'modern-polyfill' }));
+		build.onLoad({ filter: /.*/, namespace: 'modern-polyfill' }, (args) => ({
+			contents: { lie: 'module.exports = Promise;', setimmediate: SET_IMMEDIATE, 'readable-stream': 'module.exports = {};' }[args.path],
+			loader: 'js',
+		}));
 	},
 };
 
@@ -35,7 +57,7 @@ const context = await esbuild.context({
 	bundle: true,
 	// IronCalc's calculation engine, bundled into the calculation worker inside main.js.
 	loader: { '.wasm': 'binary' },
-	plugins: [inlineWorker],
+	plugins: [inlineWorker, modernPolyfills],
 	external: [
 		'obsidian',
 		'electron',
