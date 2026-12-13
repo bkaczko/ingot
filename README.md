@@ -8,9 +8,9 @@ Ingot fixes that. It's an Obsidian plugin that lets you create `.xlsx` files and
 
 ## Installing
 
-Once it's listed, go to Settings → Community plugins → Browse and search for "Ingot". *(It's not listed yet.)*
+In Obsidian, go to Settings → Community plugins → Browse and search for "Ingot", or open [its listing](https://community.obsidian.md/plugins/ingot) and click Add to Obsidian.
 
-Until then, you can add `bkaczko/ingot` in [BRAT](https://github.com/TfTHacker/obsidian42-brat), or copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
+You can also copy `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/bkaczko/ingot/releases/latest) into `<vault>/.obsidian/plugins/ingot/`.
 
 It works on desktop and mobile. If you use Obsidian Sync, turn on **Sync all other types** in its settings, or your spreadsheets won't sync.
 
