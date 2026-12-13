@@ -6,6 +6,7 @@
 import JSZip from "jszip";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
 import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { standardVmlPrefixes } from "./xml";
 import { MAX_COL, MAX_ROW, Shift, mapRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
 
 type ParseXml = (xml: string) => Document;
@@ -199,7 +200,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	}
 	for (const r of sheetRels.filter((x) => x.type.endsWith(REL.vml))) {
 		const xml = await read(r.target);
-		if (xml) setText(zip, find(r.target) ?? r.target, shiftVml(xml, shift));
+		if (xml) setText(zip, find(r.target) ?? r.target, shiftVml(standardVmlPrefixes(xml), shift));
 	}
 
 	// Pictures and charts placed on the sheet, and the ranges charts plot.

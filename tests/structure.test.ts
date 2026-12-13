@@ -326,3 +326,12 @@ test("references typed in lowercase move too, and names past the last cell don't
 		assert.equal(upperRefs(f), f);
 	}
 });
+
+test("inserting rows moves a note's box in a drawing saved with openpyxl's namespace names", async () => {
+	const p = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+	const ser = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const out = await shiftStructure(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), { sheet: "Budget", axis: "row", at: 2, count: 2 }, p, ser);
+	const vml = await (await JSZip.loadAsync(out)).file("xl/drawings/commentsDrawing1.vml")!.async("string");
+	const row = p(vml).getElementsByTagNameNS("urn:schemas-microsoft-com:office:excel", "Row")[0]?.textContent;
+	assert.equal(row, "3", "the A2 note's box follows it to A4");
+});

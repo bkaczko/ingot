@@ -172,3 +172,20 @@ test("a comment that @mentions someone isn't edited, since the mention is a posi
 	const data = await zip.generateAsync({ type: "uint8array" });
 	await assert.rejects(changeThread(data, "Budget", "B2", { edit: "{FB8EA27E-C1B6-4481-B034-193455CC7425}", text: "x" }, parseXml, serialize), /mentions/);
 });
+
+test("a note added to a drawing that names its namespaces ns0, ns1, ns2 (openpyxl) uses prefixes the drawing declares", async () => {
+	const before = fixture("openpyxl-budget.xlsx");
+	assert.match((await parts(before)).get("xl/drawings/commentsDrawing1.vml")!, /<ns1:shape\b/, "the fixture uses openpyxl's prefixes");
+	let data = await setComment(before, "Budget", "C4", "second", parseXml, serialize);
+	const vml = (await parts(data)).get("xl/drawings/commentsDrawing1.vml")!;
+	const doc = new DOMParser().parseFromString(vml, "text/xml") as unknown as Document;
+	const VML = "urn:schemas-microsoft-com:vml", EXCEL = "urn:schemas-microsoft-com:office:excel";
+	const shapes = Array.from(doc.getElementsByTagNameNS(VML, "shape"));
+	assert.equal(shapes.length, 2, "both boxes are VML shapes Excel can read");
+	assert.deepEqual(shapes.map((s) => [s.getElementsByTagNameNS(EXCEL, "Row")[0]?.textContent, s.getElementsByTagNameNS(EXCEL, "Column")[0]?.textContent]), [["1", "0"], ["3", "2"]]);
+	assert.equal(doc.getElementsByTagNameNS(VML, "shapetype").length, 1, "the note shape type isn't added twice");
+	assert.doesNotMatch(vml, /<\/?ns\d:/);
+	data = await setComment(data, "Budget", "A2", null, parseXml, serialize);
+	const after = new DOMParser().parseFromString((await parts(data)).get("xl/drawings/commentsDrawing1.vml")!, "text/xml") as unknown as Document;
+	assert.equal(after.getElementsByTagNameNS(VML, "shape").length, 1, "deleting the openpyxl note removes its box");
+});

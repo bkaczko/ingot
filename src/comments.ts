@@ -6,6 +6,7 @@ import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { insertInOrder, openPackage, save } from "./styles";
 import type { Pkg } from "./styles";
+import { standardVmlPrefixes } from "./xml";
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -89,7 +90,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	const legacyId = legacy?.getAttributeNS(NS_REL, "id") ?? legacy?.getAttribute("r:id");
 	const vmlRel = relList.find((r) => r.getAttribute("Id") === legacyId && r.getAttribute("Type") === REL_VML);
 	const vmlPath = vmlRel ? target(vmlRel) : freePath(pkg, "xl/drawings/vmlDrawing", ".vml");
-	let vml = (vmlRel ? await pkg.read(vmlPath) : null) ?? VML_EMPTY;
+	let vml = standardVmlPrefixes((vmlRel ? await pkg.read(vmlPath) : null) ?? VML_EMPTY);
 	vml = vml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => isNoteAt(shape, at.row - 1, at.col - 1) ? "" : shape);
 	if (text !== null) {
 		if (!/o:spt="202"/.test(vml)) vml = vml.replace(/<\/xml>\s*$/, `${VML_SHAPETYPE}</xml>`);
