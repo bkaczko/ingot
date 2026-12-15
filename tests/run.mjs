@@ -14,6 +14,8 @@ await build({
 	outdir: out,
 	bundle: true,
 	loader: { ".wasm": "binary" },
+	// The chart converter, as in esbuild.config.mjs.
+	alias: { "ingot-chart-convert": "./src/chart-convert/index.ts" },
 	platform: "node",
 	format: "esm",
 	outExtension: { ".js": ".mjs" },

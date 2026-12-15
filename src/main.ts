@@ -15,6 +15,7 @@ import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
 import { CSV_EXTENSIONS, SHEET_EXTENSIONS, convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
 import { parseXml } from "./xml";
 import { revokeWorkerUrl } from "./calc-client";
+import { stopChartWorker } from "./chart-client";
 
 
 interface EmbedRegistry {
@@ -287,6 +288,7 @@ export default class IngotPlugin extends Plugin {
 	onunload(): void {
 		this.editor.clear();
 		revokeWorkerUrl();
+		stopChartWorker();
 	}
 
 	async showLinkedCells(): Promise<void> {

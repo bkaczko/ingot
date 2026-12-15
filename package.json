@@ -6,7 +6,7 @@
 	"type": "module",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
-		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"build": "tsc -noEmit -skipLibCheck && tsc -noEmit -skipLibCheck -p tsconfig.charts.json && node esbuild.config.mjs production",
 		"test": "node tests/run.mjs",
 		"version": "node version-bump.mjs && git add manifest.json versions.json",
 		"lint": "eslint .",
@@ -66,6 +66,7 @@
 	"dependencies": {
 		"@ironcalc/wasm": "^0.9.1",
 		"d3-force": "^3.0.1",
+		"echarts": "6.1.0",
 		"jszip": "^3.10.1"
 	}
 }

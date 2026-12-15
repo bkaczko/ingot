@@ -602,6 +602,16 @@
 	border-right: 2px solid var(--background-modifier-border-hover);
 }
 
+/* Chromium and Safari draw the grid's lines with the table, not the cells, so a header or frozen cell that stays put
+   while the grid scrolls leaves its line's band empty, and on a phone or tablet the rows scrolled under it show through
+   there. The cell draws its line itself. A highlighted cell's outline still wins. */
+.ingot-grid thead tr > *,
+.ingot-grid tbody th,
+.ingot-grid .is-frozen-col {
+	outline: 1px solid var(--background-modifier-border);
+	outline-offset: -0.5px;
+}
+
 /* Safari paints a frozen cell's solid background over the grid's lines, so on iPhone and iPad the cell draws its own. */
 .is-ios .ingot-grid td.is-frozen-col,
 .is-ios .ingot-frozen-row > td {
@@ -785,4 +795,71 @@
 	width: calc(var(--icon-size) * 1.35);
 	height: calc(var(--icon-size) * 1.35);
 	margin: calc(var(--icon-size) * -0.175);
+}
+
+/* Charts, drawn over the cells where the file places them: above the cells, below the pinned headers. */
+.ingot-grid-wrap {
+	position: relative;
+}
+
+.ingot-charts {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 0;
+	height: 0;
+}
+
+/* Over the cells, under the row and column headers and frozen cells, as in Excel. Ingot only draws charts, so taps and
+   clicks go through to the cells beneath. */
+.ingot-chart {
+	position: absolute;
+	z-index: 0;
+	pointer-events: none;
+	background: #ffffff;
+	border: 1px solid #d9d9d9;
+	box-sizing: content-box;
+	overflow: hidden;
+}
+
+.ingot-chart-missing {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	padding: 8px;
+	box-sizing: border-box;
+	color: #595959;
+	font-size: var(--font-ui-small);
+	text-align: center;
+}
+
+.ingot-chart-missing .ingot-chart-title {
+	font-weight: bold;
+}
+
+.ingot-chart.is-hidden {
+	display: none;
+}
+
+/* A chart in the frozen rows stays with them, over their cells; one in the frozen columns stays beside the row numbers. */
+.ingot-chart.is-frozen-row {
+	z-index: 2;
+	translate: 0 var(--ingot-scroll-y, 0);
+}
+
+/* It's over the row numbers' layer, so as the grid scrolls sideways it's cut off where they end. */
+.ingot-chart.is-frozen-row:not(.is-frozen-col) {
+	clip-path: inset(0 0 0 max(0px, calc(var(--ingot-side, 0px) + var(--ingot-scroll-x, 0px) - var(--ingot-chart-left, 0px))));
+}
+
+.ingot-chart.is-frozen-col {
+	z-index: 1;
+	translate: var(--ingot-scroll-x, 0) 0;
+}
+
+.ingot-chart.is-frozen-row.is-frozen-col {
+	z-index: 2;
+	translate: var(--ingot-scroll-x, 0) var(--ingot-scroll-y, 0);
 }

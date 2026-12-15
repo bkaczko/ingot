@@ -32,6 +32,8 @@ To create a spreadsheet, run **Ingot: New spreadsheet** from the command palette
 
 It saves on its own as you edit, like a note does, and it only changes what you edited, so charts, macros and everything else in the file stay as they were.
 
+Charts show up where Excel puts them, and they update as you edit the cells they draw from. To change a chart itself, use Excel.
+
 ## Links
 
 You can link at the cell level, the range level or the spreadsheet level across Obsidian, both from your notes and from within the spreadsheet itself.
@@ -59,7 +61,7 @@ On a phone, tap a cell to select it, and tap it again to edit.
 
 ## Limitations and plans
 
-- Ingot can't draw charts yet. They stay in the file, and Excel still shows them.
+- Ingot can't change charts, and it doesn't draw a few newer kinds (like treemap or sunburst) or charts on a sheet of their own yet. They stay in the file, and Excel still shows them.
 - Ingot can't open older file formats like `.xls` or `.ods` yet.
 - You can have macros in a spreadsheet, but they don't run in Ingot.
 - Some Excel functions are missing for now, because [IronCalc](https://github.com/ironcalc/IronCalc), which does the math, doesn't have them yet. Those cells keep the value Excel last saved.
@@ -76,4 +78,4 @@ If something's broken, [open an issue](https://github.com/bkaczko/ingot/issues),
 
 ## License
 
-[MIT](LICENSE). Includes IronCalc, d3-force and JSZip under their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). Includes IronCalc, ECharts, excel-chart-echarts, d3-force and JSZip under their own licences: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

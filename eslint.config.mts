@@ -22,6 +22,8 @@ export default defineConfig(
 		'wdio.android.conf.mts',
 		'.obsidian-cache',
 		'.e2e-output',
+		// Third-party: the chart converter from excel-chart-echarts, type-checked with tsconfig.charts.json.
+		'src/chart-convert',
 	]),
 	{
 		languageOptions: {

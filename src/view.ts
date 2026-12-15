@@ -16,11 +16,17 @@ import { Allowance, emptyCellStyle, wholeLineUnlocked } from "./protection";
 import { BorderLine, BorderPreset, CellStyle, FormatChange, adjustDecimals, applyFormat, setColumnWidths, setRowHeights } from "./styles";
 import { parseXml, serializeXml as serialize } from "./xml";
 import { TypedContext, editText } from "./typed";
+import { drawChart } from "./charts";
+import type { ChartResult } from "./chart-read";
+import { readChartsInWorker } from "./chart-client";
+import { hasCharts } from "./chart-detect";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
 /** Rendering more columns than this makes the view slow; the rest are cut off with a note. */
 const MAX_COLS = 200;
+/** The narrowest a column and the shortest a row are drawn, in pixels, to know how many cells a chart covers. */
+const MIN_COL_PX = 64, MIN_ROW_PX = 20;
 /** Excel's last row. */
 const MAX_ROWS = 1_048_576;
 /** Sheets longer than this draw only the rows in view, and redraw them as the grid scrolls. */
@@ -172,6 +178,12 @@ export class XlsxView extends FileView {
 	private matched = new Set<string>();
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
 	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; cut: boolean } | null = null;
+	/** The file's charts, as last read, and the reading they're from. */
+	private charts: { reading: number; list: ChartResult[] } = { reading: 0, list: [] };
+	/** Frees the charts on screen. */
+	private chartsShown: { el: HTMLElement; chart: ChartResult; free: () => void }[] = [];
+	/** Charts read while a cell was being typed in, to draw when the edit ends. */
+	private chartsWaiting = false;
 
 	constructor(leaf: WorkspaceLeaf, private plugin: IngotPlugin) {
 		super(leaf);
@@ -195,6 +207,9 @@ export class XlsxView extends FileView {
 
 	onResize(): void {
 		this.pinFrozen();
+		// A tab drawn in the background had nothing laid out to measure: rows and charts take their places now.
+		this.fill();
+		this.placeCharts();
 	}
 
 	/** The sheet on screen, for keys handled through the view's scope. */
@@ -243,6 +258,7 @@ export class XlsxView extends FileView {
 				const ref = td.dataset.ref!;
 				paintStyle(td, this.styleOf(sheet, ref, sheet.cells.get(ref)));
 			});
+			this.placeCharts();
 		}));
 	}
 
@@ -268,6 +284,8 @@ export class XlsxView extends FileView {
 		this.sheetIndex = 0;
 		this.highlight = null;
 		this.drafts.clear();
+		this.freeCharts();
+		this.charts = { reading: 0, list: [] };
 		this.contentEl.empty();
 		// Once a save under way is done: it needs the worker, or may be about to start one.
 		void this.plugin.editor.idle().then(release);
@@ -299,6 +317,7 @@ export class XlsxView extends FileView {
 			this.sheetIndex = Math.min(this.sheetIndex, Math.max(0, this.workbook.sheets.length - 1));
 			// The file changed while a cell is being typed in (a sync, or another app): redrawing now would throw the
 			// typing away. Finishing the edit redraws with the new contents.
+			if (!isCsv(file)) void this.loadCharts(file, now.reading);
 			if (this.editing) return;
 			if (!this.patch()) this.render();
 		} catch (e) {
@@ -335,7 +354,7 @@ export class XlsxView extends FileView {
 	private patch(): boolean {
 		const wb = this.workbook, sheet = wb?.sheets[this.sheetIndex], grid = this.gridEl, info = this.infoEl;
 		if (!wb || !sheet || !grid?.isConnected || !info) return false;
-		const rows = Math.min(Math.max(sheet.rows + 20, 40), MAX_ROWS), cols = Math.min(Math.max(sheet.cols + 4, 12), MAX_COLS);
+		const { rows, cols } = this.gridSize(sheet);
 		if (rows !== this.size.rows || cols !== this.size.cols) return false;
 		const frozen = { rows: Math.min(sheet.frozen?.rows ?? 0, rows - 1, 50), cols: Math.min(sheet.frozen?.cols ?? 0, cols - 1, 20) };
 		if (frozen.rows !== this.frozen.rows || frozen.cols !== this.frozen.cols) return false;
@@ -420,6 +439,7 @@ export class XlsxView extends FileView {
 		this.window = null;
 		// The grid's scroll box is kept across redraws: a new one costs the browser far more memory than the table in it,
 		// and a phone redrawing after every edit runs out.
+		this.freeCharts();
 		const keep = this.gridEl;
 		keep?.detach();
 		this.contentEl.empty();
@@ -451,6 +471,7 @@ export class XlsxView extends FileView {
 		this.contentEl.appendChild(this.gridEl);
 		if (this.find) this.contentEl.insertBefore(this.find.el, this.gridEl);
 		this.renderGrid(sheet, info);
+		this.drawCharts(sheet);
 		this.gridEl.scrollTop = scroll.top;
 		this.gridEl.scrollLeft = scroll.left;
 		this.fill();
@@ -501,6 +522,7 @@ export class XlsxView extends FileView {
 			void this.paste(sheet, evt.clipboardData?.getData("text/plain") ?? "");
 		});
 		wrap.addEventListener("scroll", () => {
+			this.scrollCharts();
 			if (this.pending || !this.window) return;
 			this.pending = true;
 			window.requestAnimationFrame(() => {
@@ -512,10 +534,116 @@ export class XlsxView extends FileView {
 		return wrap;
 	}
 
+	/** How many rows and columns the grid shows: the sheet's, a margin past them to type into, and the cells its charts cover. */
+	private gridSize(sheet: Sheet): { rows: number; cols: number } {
+		let rows = Math.max(sheet.rows + 20, 40), cols = Math.max(sheet.cols + 4, 12);
+		for (const chart of this.charts.list) {
+			if (chart.sheet !== sheet.name || !chart.anchor) continue;
+			// A chart placed at a single cell: at least as many cells as it covers at their narrowest.
+			const end = chart.to ?? (chart.from && { col: chart.from.col + Math.ceil((chart.from.x + chart.width) / MIN_COL_PX), row: chart.from.row + Math.ceil((chart.from.y + chart.height) / MIN_ROW_PX) }) ?? parseA1(chart.anchor.split(":").pop()!);
+			if (!end) continue;
+			rows = Math.max(rows, end.row + 1);
+			cols = Math.max(cols, end.col + 1);
+		}
+		return { rows: Math.min(rows, MAX_ROWS), cols: Math.min(cols, MAX_COLS) };
+	}
+
+	/** Reads the file's charts after it's been read, and draws them once they're ready, if it's still the latest reading. */
+	private async loadCharts(file: TFile, reading: number): Promise<void> {
+		let list: ChartResult[] | null;
+		try {
+			const data = new Uint8Array(await this.app.vault.readBinary(file));
+			list = hasCharts(data) ? await readChartsInWorker(file.path, data) : [];
+		} catch {
+			list = null;
+		}
+		// Null when they couldn't be read this time (too slow, or the file was mid-change): what's shown stays.
+		if (!list || this.file !== file || reading !== this.shown.reading || reading < this.charts.reading) return;
+		const had = this.charts.list.length;
+		this.charts = { reading, list };
+		if (!had && !list.length) return;
+		// A typed cell's text box stays until the edit ends, which draws them.
+		if (this.editing) {
+			this.chartsWaiting = true;
+			return;
+		}
+		const sheet = this.workbook?.sheets[this.sheetIndex];
+		if (!sheet) return;
+		const size = this.gridSize(sheet);
+		if (size.rows !== this.size.rows || size.cols !== this.size.cols) this.render();
+		else this.drawCharts(sheet);
+	}
+
+	private freeCharts(): void {
+		for (const shown of this.chartsShown) shown.free();
+		this.chartsShown = [];
+		this.chartsWaiting = false;
+		this.gridEl?.querySelector(".ingot-charts")?.remove();
+	}
+
+	/** Draws the sheet's charts over the grid, each where the file places it. */
+	private drawCharts(sheet: Sheet): void {
+		this.freeCharts();
+		const grid = this.gridEl;
+		const charts = this.charts.list.filter((c) => c.sheet === sheet.name && (c.from || c.anchor));
+		if (!grid || !charts.length) return;
+		const layer = grid.createDiv({ cls: "ingot-charts" });
+		for (const chart of charts) {
+			const el = layer.createDiv({ cls: "ingot-chart", attr: { "aria-label": chart.title ?? chart.name ?? "Chart" } });
+			el.setCssStyles({ width: `${chart.width}px`, height: `${chart.height}px` });
+			this.chartsShown.push({ el, chart, free: drawChart(el, chart) });
+		}
+		this.placeCharts();
+	}
+
+	/** Puts each drawn chart at its cell, and as far into it as Excel does, as the grid is laid out now. A chart in the
+	 *  frozen rows or columns stays put with them as the grid scrolls. */
+	private placeCharts(): void {
+		const grid = this.gridEl, table = grid?.querySelector<HTMLElement>("table.ingot-grid");
+		const heads = table?.querySelector("thead tr")?.children;
+		if (!grid || !table || !heads || !this.chartsShown.length) return;
+		for (const { el, chart } of this.chartsShown) {
+			const from = chart.from ?? (() => {
+				const at = parseA1(chart.anchor!.split(":")[0]!);
+				return at ? { col: at.col, row: at.row, x: 0, y: 0 } : null;
+			})();
+			const head = from ? heads[from.col] as HTMLElement | undefined : undefined;
+			const top = from ? this.rowTop(table, from.row) : null;
+			el.toggleClass("is-hidden", !from || !head || top === null);
+			if (!from || !head || top === null) continue;
+			// A frozen column header is pinned, so its offset moves as the grid scrolls; where it's pinned doesn't.
+			const left = from.col <= this.frozen.cols ? this.frozenLefts[from.col] ?? head.offsetLeft : head.offsetLeft;
+			const rowH = table.querySelector<HTMLElement>(`tr[data-row="${from.row}"]`)?.offsetHeight ?? this.window?.rowH ?? 0;
+			el.setCssStyles({
+				left: `${table.offsetLeft + left + Math.min(from.x, head.offsetWidth)}px`,
+				top: `${top + Math.min(from.y, rowH)}px`,
+			});
+			el.style.setProperty("--ingot-chart-left", `${left + Math.min(from.x, head.offsetWidth)}px`);
+			el.toggleClass("is-frozen-row", from.row <= this.frozen.rows);
+			el.toggleClass("is-frozen-col", from.col <= this.frozen.cols);
+		}
+		this.scrollCharts();
+	}
+
+	/** Keeps charts in the frozen rows or columns in place as the grid scrolls. */
+	private scrollCharts(): void {
+		const grid = this.gridEl, layer = grid?.querySelector<HTMLElement>(".ingot-charts");
+		if (!grid || !layer || (!this.frozen.rows && !this.frozen.cols)) return;
+		layer.setCssProps({ "--ingot-scroll-x": `${grid.scrollLeft}px`, "--ingot-scroll-y": `${grid.scrollTop}px` });
+	}
+
+	/** Where a row starts, down from the top of the grid's scroll box, whether or not a long sheet has drawn it. */
+	private rowTop(table: HTMLElement, row: number): number | null {
+		const tr = table.querySelector<HTMLElement>(`tr[data-row="${row}"]`);
+		if (tr) return table.offsetTop + tr.offsetTop;
+		const w = this.window;
+		if (!w || row <= this.frozen.rows || row > w.rows) return null;
+		return table.offsetTop + w.headH + w.at.top(row);
+	}
+
 	private renderGrid(sheet: Sheet, info: HTMLElement): void {
 		// A margin of empty cells past the data, to type into.
-		const rows = Math.min(Math.max(sheet.rows + 20, 40), MAX_ROWS);
-		const cols = Math.min(Math.max(sheet.cols + 4, 12), MAX_COLS);
+		const { rows, cols } = this.gridSize(sheet);
 		const windowed = rows > WINDOW_AT;
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
 		if (windowed) table.addClass("is-windowed");
@@ -951,6 +1079,11 @@ export class XlsxView extends FileView {
 				this.save(file, sheet, ref, input.value);
 			} else if (this.drawn !== this.sheetIndex || !this.patch()) {
 				this.render();
+			} else if (this.chartsWaiting) {
+				// Charts read while typing; the grid may need to grow to hold them.
+				const now = this.workbook?.sheets[this.sheetIndex], size = now && this.gridSize(now);
+				if (now && size && (size.rows !== this.size.rows || size.cols !== this.size.cols)) this.render();
+				else if (now) this.drawCharts(now);
 			}
 			this.gridEl?.focus({ preventScroll: true });
 			if (dRow || dCol) this.move(sheet, dRow, dCol);

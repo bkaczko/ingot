@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Draws Excel charts over the grid where the file places them, and redraws them as you edit the cells they read. Bar, column, line, area, pie, doughnut, scatter, bubble, radar, stock, waterfall and funnel charts are drawn; others show what they are. Charts are only drawn: they're changed in Excel, and saved as they were.
+- Fixes rows scrolled under frozen rows showing through the frozen rows' lines on phones and tablets (iPhone, iPad, Android).
+
 ## 0.1.1
 
 - Removes old-browser code from a bundled library (JSZip) that Obsidian's plugin review flags.

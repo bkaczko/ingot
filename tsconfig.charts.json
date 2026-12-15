@@ -1,0 +1,9 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"noUncheckedIndexedAccess": false,
+		"noImplicitAny": false
+	},
+	"include": ["src/chart-convert/**/*.ts"],
+	"exclude": []
+}

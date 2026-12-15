@@ -12,6 +12,8 @@ npm run build   # type-check and production build
 
 To try it, link or copy `main.js`, `manifest.json` and `styles.css` into `<vault>/.obsidian/plugins/ingot/` and turn the plugin on.
 
+`src/chart-convert` is the chart converter from [excel-chart-echarts](https://github.com/fishstormX/excel-chart-echarts) (MIT), copied in with Ingot's changes marked "Ingot:". It's type-checked with `tsconfig.charts.json` and left out of linting; the rest of Ingot reaches it through `src/chart-convert.d.ts`.
+
 ## Tests
 
 ```bash

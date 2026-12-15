@@ -11,6 +11,9 @@ if you want to view the source, please visit the github repository of this plugi
 
 const prod = process.argv[2] === 'production';
 
+// The chart converter, type-checked on its own (tsconfig.charts.json).
+const CHART_ALIAS = { 'ingot-chart-convert': './src/chart-convert/index.ts' };
+
 // `import code from "worker:./calc-worker"` gives the bundled worker script as a string, so it can be started from a
 // Blob URL: plugins ship as a single main.js.
 const inlineWorker = {
@@ -20,7 +23,7 @@ const inlineWorker = {
 		build.onLoad({ filter: /.*/, namespace: 'worker' }, async (args) => {
 			const out = await esbuild.build({
 				entryPoints: [args.path], bundle: true, write: false, format: 'iife', target: 'es2021', minify: prod,
-				loader: { '.wasm': 'binary' }, plugins: [modernPolyfills], logLevel: 'silent',
+				loader: { '.wasm': 'binary' }, plugins: [modernPolyfills], logLevel: 'silent', alias: CHART_ALIAS,
 			});
 			return { contents: out.outputFiles[0].text, loader: 'text', watchFiles: [args.path] };
 		});
@@ -49,6 +52,21 @@ const modernPolyfills = {
 	},
 };
 
+// ECharts draws Ingot's charts. One of its functions, for exporting charts linked together as one picture, sets
+// innerHTML from a string: Ingot never calls it, and Obsidian's plugin review refuses the assignment, so it's left out.
+const chartSafe = {
+	name: 'chart-safe',
+	setup(build) {
+		build.onLoad({ filter: /node_modules[\\/]echarts[\\/]lib[\\/]core[\\/]echarts\.js$/ }, async (args) => {
+			const fs = await import('node:fs/promises');
+			const source = await fs.readFile(args.path, 'utf8');
+			const line = 'zr_1.painter.getSvgRoot().innerHTML = content_1;';
+			if (!source.includes(line)) throw new Error('echarts.js changed: check the innerHTML patch in esbuild.config.mjs');
+			return { contents: source.replace(line, "throw new Error('Not supported in Ingot');"), loader: 'js' };
+		});
+	},
+};
+
 const context = await esbuild.context({
 	banner: {
 		js: banner,
@@ -57,7 +75,8 @@ const context = await esbuild.context({
 	bundle: true,
 	// IronCalc's calculation engine, bundled into the calculation worker inside main.js.
 	loader: { '.wasm': 'binary' },
-	plugins: [inlineWorker, modernPolyfills],
+	plugins: [inlineWorker, modernPolyfills, chartSafe],
+	alias: CHART_ALIAS,
 	external: [
 		'obsidian',
 		'electron',
