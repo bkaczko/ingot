@@ -1,7 +1,7 @@
 {
 	"name": "obsidian-ingot",
 	"version": "0.1.1",
-	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas, and trace them in a formula graph. Link to cells and show live cell values and tables in your notes.",
+	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas and charts, and trace them in a formula graph. Edit .ods files and view .xls files. Link to cells and show live cell values and tables in your notes.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
@@ -67,6 +67,9 @@
 		"@ironcalc/wasm": "^0.9.1",
 		"d3-force": "^3.0.1",
 		"echarts": "6.1.0",
-		"jszip": "^3.10.1"
+		"echarts-gl": "2.1.0",
+		"jszip": "^3.10.1",
+		"pako": "^1.0.11",
+		"xlsx": "file:vendor/xlsx-0.20.3.tgz"
 	}
 }

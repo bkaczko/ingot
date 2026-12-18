@@ -128,14 +128,3 @@ export function prepare(option: any): any {
   delete o["x-numFmt"];
   return o;
 }
-
-/** Register the GeoJSON a regionMap option needs (option["x-geo"]) with echarts before setOption().
- *  opts.maps: {world|china|custom: FeatureCollection} used directly; otherwise fetched from `${baseUrl}${source}.json`. */
-export async function registerMaps(echarts: any, option: any, opts: { baseUrl?: string; maps?: Record<string, any>; geojson?: any } = {}): Promise<void> {
-  const g = option && option["x-geo"]; if (!g) return;
-  if (echarts.getMap && echarts.getMap(g.map) && g.source !== "custom") return;
-  let fc = g.source === "custom" && opts.geojson ? opts.geojson : opts.maps && opts.maps[g.source];
-  if (typeof fc === "string") fc = JSON.parse(fc);
-  if (!fc) { const r = await fetch((opts.baseUrl ?? "geo/") + g.source + ".json"); fc = await r.json(); }
-  echarts.registerMap(g.map, fc);
-}

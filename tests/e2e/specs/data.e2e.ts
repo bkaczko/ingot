@@ -576,4 +576,32 @@ describe("Ingot and your data", function () {
 		});
 		expect(r).toEqual({ before: true, top: 0, sheet: 0, selected: "B2", find: "k", caret: [1, 1], focused: true, replace: "new" });
 	});
+
+	it("works out a what-if data table again when what it depends on changes", async function () {
+		const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+		const main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+		const type = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+		const zip = new JSZip();
+		zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${type}.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${type}.worksheet+xml"/></Types>`);
+		zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+		zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook xmlns="${main}" xmlns:r="${rel}"><sheets><sheet name="What if" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+		zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+		// C2 = A2*B2; B5:B7 puts A5:A7 into A2 and shows C2 (through B4) for each.
+		zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet xmlns="${main}"><sheetData>`
+			+ '<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><f>A2*B2</f><v>2</v></c></row>'
+			+ '<row r="4"><c r="B4"><f>C2</f><v>2</v></c></row>'
+			+ '<row r="5"><c r="A5"><v>1</v></c><c r="B5"><f t="dataTable" ref="B5:B7" dt2D="0" dtr="0" r1="A2"/><v>2</v></c></row>'
+			+ '<row r="6"><c r="A6"><v>2</v></c><c r="B6"><v>4</v></c></row>'
+			+ '<row r="7"><c r="A7"><v>3</v></c><c r="B7"><v>6</v></c></row>'
+			+ "</sheetData></worksheet>");
+		const bytes = await zip.generateAsync({ type: "base64" });
+		const r = await browser.executeObsidian(async ({ app }, bytes) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = await app.vault.createBinary("What if.xlsx", Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)).buffer);
+			await p.editor.edit(f, "What if", "B2", "3");
+			const wb = await p.workbooks.get(f);
+			return ["B5", "B6", "B7", "A2"].map((ref) => wb.sheets[0].cells.get(ref)?.value);
+		}, bytes);
+		expect(r).toEqual([3, 6, 9, 1]);
+	});
 });

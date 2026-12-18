@@ -1,0 +1,145 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "fs";
+import JSZip from "jszip";
+import { DOMParser } from "@xmldom/xmldom";
+import { conditionalLooks, formulaJobs, listItems, onSheet, sheetConditions, sheetValidations, validationAt } from "../src/cond";
+import { Calculator } from "../src/calc";
+import { findSheet, readWorkbook } from "../src/xlsx";
+import type { Sheet } from "../src/xlsx";
+
+const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+const theme = ["FFFFFF", "000000", "E7E6E6", "44546A", "4472C4", "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47"];
+
+function sheetOf(values: Record<string, number | string | null>, extra: Partial<Sheet> = {}): Sheet {
+	const cells = new Map(Object.entries(values).map(([ref, v]) => [ref, { value: v, text: v === null ? "" : String(v) }]));
+	return { name: "S", cells, rows: 10, cols: 5, ...extra } as Sheet;
+}
+
+const CF = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xr="urn:xr"><sheetData/>
+<conditionalFormatting sqref="A1:A5" xr:uid="{1}"><cfRule type="cellIs" dxfId="0" priority="2" operator="greaterThan"><formula>30</formula></cfRule>
+<cfRule type="cellIs" dxfId="1" priority="1" operator="between"><formula>$C$1</formula><formula>45</formula></cfRule></conditionalFormatting>
+<conditionalFormatting sqref="B1:B5"><cfRule type="colorScale" priority="3"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FF000000"/></colorScale></cfRule></conditionalFormatting>
+<conditionalFormatting sqref="B1:B5"><cfRule type="dataBar" priority="4"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>
+<conditionalFormatting sqref="B1:B5"><cfRule type="iconSet" priority="5"><iconSet iconSet="3Arrows"><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet></cfRule></conditionalFormatting>
+<conditionalFormatting sqref="D1:D5"><cfRule type="duplicateValues" dxfId="0" priority="6"/><cfRule type="containsText" dxfId="1" priority="7" operator="containsText" text="pe"><formula>NOT(ISERROR(SEARCH("pe",D1)))</formula></cfRule></conditionalFormatting>
+<conditionalFormatting sqref="E1:E5"><cfRule type="expression" dxfId="0" priority="8"><formula>$A1&gt;40</formula></cfRule><cfRule type="top10" dxfId="1" priority="9" rank="1"/></conditionalFormatting>
+<dataValidations count="2"><dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" sqref="C2:C5" xr:uid="{2}"><formula1>"Yes,No,Maybe"</formula1></dataValidation>
+<dataValidation type="list" sqref="C6" error="Pick a fruit"><formula1>$D$1:$D$5</formula1></dataValidation></dataValidations>
+<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="cellIs" priority="10" operator="equal" id="{3}"><xm:f>Other!$A$1</xm:f><x14:dxf><fill><patternFill><bgColor rgb="FFFF0000"/></patternFill></fill></x14:dxf></x14:cfRule><xm:sqref>A1</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst></worksheet>`;
+
+const dxfs = [{ fill: "#ffc7ce", color: "#9c0006" }, { fill: "#c6efce", bold: true as const }];
+
+test("conditional formatting rules are read, Excel 2010's own ones too", () => {
+	const blocks = sheetConditions(CF, parseXml, theme);
+	assert.equal(blocks.length, 7);
+	assert.deepEqual(blocks[0]!.rules.map((r) => [r.type, r.operator, r.formulas]), [["cellIs", "greaterThan", ["30"]], ["cellIs", "between", ["$C$1", "45"]]]);
+	assert.deepEqual(blocks[1]!.rules[0]!.scale!.colors, ["#ffffff", "#000000"]);
+	assert.equal(blocks[3]!.rules[0]!.icons!.set, "3Arrows");
+	assert.deepEqual(blocks[6]!.ranges, [{ r1: 1, c1: 1, r2: 1, c2: 1 }]);
+	assert.deepEqual(blocks[6]!.rules[0]!.formulas, ["Other!$A$1"]);
+});
+
+test("rules are worked out as Excel does: priority, comparisons, scales, bars, icons, duplicates, text, top 10", () => {
+	const sheet = sheetOf({ A1: 10, A2: 35, A3: 50, A4: 20, C1: 15, B1: 0, B2: 50, B3: 100, D1: "apple", D2: "pear", D3: "apple", E1: 1, E2: 9, E3: 5 });
+	sheet.conditions = sheetConditions(CF, parseXml, theme);
+	const looks = conditionalLooks(sheet, dxfs, false);
+	// A2 = 35 is both > 30 (priority 2) and between 15 and 45 (priority 1): the first in priority order sets the fill.
+	assert.equal(looks.get("A2")?.fill, "#c6efce");
+	assert.equal(looks.get("A2")?.color, "#9c0006", "what the earlier rule doesn't set, the later one still can");
+	assert.equal(looks.get("A3")?.fill, "#ffc7ce");
+	assert.equal(looks.get("A1"), undefined);
+	assert.equal(looks.get("A4")?.fill, "#c6efce", "20 is between $C$1 (15) and 45");
+	assert.equal(looks.get("A5")?.fill, undefined, "an empty cell (0) isn't between 15 and 45");
+	assert.equal(looks.get("B1")?.fill, "#ffffff");
+	assert.equal(looks.get("B2")?.fill, "#808080");
+	assert.equal(looks.get("B3")?.fill, "#000000");
+	assert.equal(looks.get("B3")?.bar?.to, 0.9);
+	assert.equal(looks.get("B1")?.bar?.to, 0.1);
+	assert.deepEqual([looks.get("B1")?.icon?.glyph, looks.get("B2")?.icon?.glyph, looks.get("B3")?.icon?.glyph], ["↓", "→", "↑"]);
+	assert.equal(looks.get("D1")?.fill, "#ffc7ce", "apple comes up twice");
+	assert.equal(looks.get("D2")?.fill, "#c6efce", "pear contains pe");
+	assert.equal(looks.get("E2")?.bold, true, "the top 1 of E");
+	assert.equal(looks.get("E3")?.bold, undefined);
+	// The formula rule needs the engine; without its results it's left out.
+	assert.equal(looks.get("E3")?.fill, undefined);
+});
+
+test("formula rules are worked out by the engine for each cell, with references moved", () => {
+	const sheet = sheetOf({ A1: 10, A2: 35, A3: 50, E1: 1, E2: 9, E3: 5 });
+	sheet.conditions = sheetConditions(CF, parseXml, theme);
+	const jobs = formulaJobs(sheet);
+	const e3 = jobs.find((j) => j.at === "E3" && j.key.startsWith("5.0"))!;
+	assert.equal(e3.formula, "$A3>40");
+	assert.equal(onSheet(e3.formula, "S"), "'S'!$A3>40");
+	const calc = new Calculator({ sheets: [sheet], names: [], date1904: false });
+	const results = calc.evaluate(jobs.map((j) => onSheet(j.formula, j.sheet)));
+	const values = new Map(jobs.map((j, k) => [j.key, results[k] ?? null]));
+	const looks = conditionalLooks(sheet, dxfs, false, values);
+	assert.equal(looks.get("E3")?.fill, "#ffc7ce", "A3 is over 40");
+	assert.equal(looks.get("E2")?.fill, "#c6efce", "A2 is not over 40; E2 is only the top 1 of E");
+	assert.equal(calc.value("S", "E3"), 5, "the workbook itself is untouched");
+	calc.free();
+});
+
+test("dropdown lists are read, with their items written out or from cells", () => {
+	const sheet = sheetOf({ D1: "apple", D2: "pear", D3: "fig" });
+	sheet.validations = sheetValidations(CF, parseXml);
+	assert.equal(sheet.validations.length, 2);
+	assert.deepEqual(listItems(validationAt(sheet, "C3")!, sheet, [sheet], []), ["Yes", "No", "Maybe"]);
+	assert.deepEqual(listItems(validationAt(sheet, "C6")!, sheet, [sheet], []), ["apple", "pear", "fig"]);
+	assert.equal(validationAt(sheet, "C6")!.error, "Pick a fruit");
+	assert.equal(validationAt(sheet, "C1"), undefined);
+});
+
+test("a workbook's conditional formats and dropdowns are read with it", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/ironcalc-budget.xlsx"));
+	const ws = "xl/worksheets/sheet1.xml", st = "xl/styles.xml";
+	zip.file(ws, (await zip.file(ws)!.async("string")).replace("</sheetData>", '</sheetData><conditionalFormatting sqref="B2:C4"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>400</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="A5"><formula1>"x,y"</formula1></dataValidation></dataValidations>'));
+	zip.file(st, (await zip.file(st)!.async("string")).replace(/<dxfs[^>]*\/>|(?=<tableStyles)|(?=<\/styleSheet>)/, '<dxfs count="1"><dxf><font><b/><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf></dxfs>'));
+	const wb = await readWorkbook(await zip.generateAsync({ type: "uint8array" }), parseXml);
+	const s = findSheet(wb, "Budget")!;
+	assert.deepEqual(wb.dxfs, [{ bold: true, color: "#9c0006", fill: "#ffc7ce" }]);
+	const looks = conditionalLooks(s, wb.dxfs!, false);
+	assert.deepEqual([...looks.keys()].sort(), ["B2", "B3", "C2"]);
+	assert.equal(s.validations?.[0]?.formula1, '"x,y"');
+});
+
+test("an .ods file's conditional formats and validity lists look as the .xlsx they came from", async () => {
+	const { odsToXlsx } = await import("../src/ods");
+	const a = await readWorkbook(readFileSync("tests/fixtures/cond.xlsx"), parseXml);
+	const b = await readWorkbook(await odsToXlsx(readFileSync("tests/fixtures/libreoffice-cond.ods"), parseXml), parseXml);
+	const looks = (wb: typeof a) => {
+		const s = findSheet(wb, "Budget")!;
+		return JSON.stringify([...conditionalLooks(s, wb.dxfs ?? [], false)].sort());
+	};
+	assert.equal(looks(b), looks(a));
+	assert.deepEqual(formulaJobs(findSheet(b, "Budget")!).map((j) => j.formula), ["$D2<500", "$D3<500", "$D4<500"]);
+	const items = (wb: typeof a) => {
+		const s = findSheet(wb, "Budget")!;
+		return (s.validations ?? []).map((v) => [listItems(v, s, wb.sheets, wb.names), v.error ?? null]);
+	};
+	assert.deepEqual(items(b), items(a));
+	assert.deepEqual(items(b), [[["Yes", "No"], null], [["Rent", "Food", "Fun"], "Pick one"]]);
+});
+
+test("an .ods file with conditional formats and validity lists saves an edit and an inserted row", async () => {
+	const { odsToXlsx } = await import("../src/ods");
+	const { saveOds } = await import("../src/ods-write");
+	const { applyEdits } = await import("../src/xlsx-write");
+	const { shiftStructure } = await import("../src/structure");
+	const { XMLSerializer } = await import("@xmldom/xmldom");
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const ods = readFileSync("tests/fixtures/libreoffice-cond.ods");
+	const edited = await applyEdits(await odsToXlsx(ods, parseXml), [{ sheet: "Budget", ref: "B3", value: 2000 }], parseXml, serialize);
+	const saved = await saveOds(ods, edited, parseXml, serialize);
+	let wb = await readWorkbook(await odsToXlsx(saved, parseXml), parseXml);
+	let s = findSheet(wb, "Budget")!;
+	assert.equal(conditionalLooks(s, wb.dxfs!, false).get("B3")?.fill, "#ffc7ce", "2000 is over 1000");
+	const shift = { sheet: "Budget", axis: "row" as const, at: 2, count: 1 };
+	const inserted = await saveOds(ods, await shiftStructure(await odsToXlsx(ods, parseXml), shift, parseXml, serialize), parseXml, serialize, shift);
+	wb = await readWorkbook(await odsToXlsx(inserted, parseXml), parseXml);
+	s = findSheet(wb, "Budget")!;
+	assert.equal(conditionalLooks(s, wb.dxfs!, false).get("B3")?.fill, "#ffc7ce", "the rule moved down with its cells");
+	assert.deepEqual(s.validations?.[0]?.ranges.map((r) => r.r1), [3, 4, 5]);
+});

@@ -65,6 +65,18 @@ describe("Ingot", function () {
 		expect(grid.tabs).toEqual(["Budget", "Net Worth"]);
 	});
 
+	it("opens a link to a cell past the sheet's data at that cell, in the middle of the view", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!T60", "", false);
+			await (window as any).__ingotSettle(800);
+			const wrap = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!.getBoundingClientRect();
+			const td = document.querySelector<HTMLElement>(".workspace-leaf.mod-active td[data-ref=T60]");
+			const box = td?.getBoundingClientRect();
+			return { found: !!td, selected: !!td?.hasClass("is-highlighted"), inView: !!box && box.left >= wrap.left && box.right <= wrap.right && box.top >= wrap.top && box.bottom <= wrap.bottom, centered: !!box && Math.abs((box.top + box.bottom) / 2 - (wrap.top + wrap.bottom) / 2) <= 40 };
+		});
+		expect(r).toEqual({ found: true, selected: true, inView: true, centered: true });
+	});
+
 	for (const mode of ["preview", "source"] as const) {
 		const where = mode === "preview" ? "Reading view" : "Live Preview";
 

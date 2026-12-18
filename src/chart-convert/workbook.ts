@@ -1,5 +1,5 @@
 /** Minimal SpreadsheetML reader (port of xlsx2echarts/workbook.py — keep in sync). */
-import { El, parseXML } from "./xml.js";
+import { El, parseXML, unesc } from "./xml.js";
 import { Evaluator, FormulaError, Val, col2num, num2col, shiftFormula } from "./formula.js";
 import { openZip } from "./zip.js";
 import { formatNumber as ingotFormat } from "../format";
@@ -129,10 +129,64 @@ export class Sheet {
   errors = new Map<string, string>(); hiddenRows = new Set<number>(); hiddenCols = new Set<number>();
   defaultColWidth = 8.43; defaultRowHeight = 15.0; kind = "worksheet"; state = "visible";
   constructor(public wb: Workbook, public name: string, public part: string) {}
-  get cells() { if (!this._cells) this.load(); return this._cells!; }
+  get cells(): { get(key: string): Cell | undefined } {
+    if (!this._cells) this.load();
+    const scan = this.scan;
+    if (!scan) return this._cells!;
+    const cells = this._cells!;
+    return { get: (key: string) => { scan.row(parseInt(key, 10)); return cells.get(key); } };
+  }
+  /** Ingot: every cell, read: for tests. */
+  allCells(): Map<string, Cell> {
+    if (!this._cells) this.load();
+    this.scan?.readAll();
+    return this._cells!;
+  }
+  private scan: SheetScan | null = null;
+  /** Ingot: forgets the cells read so far, for the scan to read them all again in order. */
+  clearCells() { this._cells?.clear(); this.errors.clear(); }
+  /** Ingot: sheets bigger than this (in characters of XML) have their cells read by scanning the text, not by building a
+   *  tree of every cell, which took hundreds of megabytes for a sheet of 100,000 rows. */
+  static scanAt = 2_000_000;
   private load() {
+    const src = this.wb.files.get(this.part);
+    if (src !== undefined && src.length > Sheet.scanAt) { this.loadScan(src); return; }
+    this.loadTree(this.wb.xml(this.part));
+  }
+  private loadScan(src: string) {
+    // The sheet without its rows, for its column widths and default sizes; then the rows, scanned in the text.
+    const open = /<(?:[\w.-]+:)?sheetData\b(?:[^>"']|"[^"]*"|'[^']*')*?(\/?)>/.exec(src);
+    if (!open || open[1]) { this.loadTree(this.wb.xml(this.part)); return; }
+    const from = open.index + open[0].length;
+    const close = /<\/(?:[\w.-]+:)?sheetData\s*>/g; close.lastIndex = from;
+    const end = close.exec(src);
+    if (!end) { this.loadTree(parseXML(src.slice(0, from))); return; }
+    this.loadTree(parseXML(src.slice(0, from) + src.slice(end.index)));
+    this.scan = new SheetScan(src, from, end.index, this);
+  }
+  /** Ingot: notes one cell, as read from the sheet. */
+  setCell(rn: number, cn: number, t: string, s: number, v: string | null, hasV: boolean, inline: string | null, f: { text: string | null; shared: string | null } | null, shared: Map<string, [string, number, number]>) {
+    let val: Val = null;
+    if (t === "inlineStr") val = inline ?? "";
+    else if (hasV && v === null && t === "str") val = "";
+    else if (v !== null) {
+      if (t === "s") { const k = Number(v); val = Number.isInteger(k) && k >= 0 && k < this.wb.sharedStrings.length ? this.wb.sharedStrings[k] : null; }
+      else if (t === "str" || t === "e") { val = t === "str" ? v : null; if (t === "e") this.errors.set(`${rn},${cn}`, v); }
+      else if (t === "b") val = v === "1";
+      else { const x = v.trim() === "" ? NaN : Number(v); val = isNaN(x) ? v : x; }
+    }
+    let formula: string | null = null;
+    if (f) {
+      if (f.shared !== null) {
+        if (f.text) { shared.set(f.shared, [f.text, rn, cn]); formula = f.text; }
+        else if (shared.has(f.shared)) { const [f0, r0, c0] = shared.get(f.shared)!; formula = shiftFormula(f0, rn - r0, cn - c0); }
+      } else if (f.text) formula = f.text;
+    }
+    const hasCache = (hasV && (v !== null || t === "str")) || t === "inlineStr";
+    this._cells!.set(`${rn},${cn}`, [val, hasCache ? null : formula, s]);
+  }
+  private loadTree(root: El) {
     this._cells = new Map();
-    const root = this.wb.xml(this.part);
     const fmt = root.find(M + "sheetFormatPr");
     if (fmt) {
       if (fmt.get("defaultColWidth")) this.defaultColWidth = parseFloat(fmt.get("defaultColWidth")!);
@@ -152,41 +206,119 @@ export class Sheet {
       if (row.get("hidden") === "1" || row.get("hidden") === "true") this.hiddenRows.add(rn);
       let cn = 0;
       for (const c of row.findall(M + "c")) {
-        const ref = c.get("r");
-        if (ref) { const mm = /([A-Z]+)(\d+)/.exec(ref)!; cn = col2num(mm[1]); rn = parseInt(mm[2], 10); } else cn += 1;
+        const ref = c.get("r"), mm = ref ? /([A-Z]+)(\d+)/.exec(ref) : null;
+        if (mm) { cn = col2num(mm[1]); rn = parseInt(mm[2], 10); } else cn += 1;
         const t = c.get("t", "n")!;
-        const s = parseInt(c.get("s", "0") || "0", 10) || 0;
-        const ve = c.find(M + "v"), fe = c.find(M + "f");
-        let val: Val = null;
-        if (t === "inlineStr") {
-          const ie = c.find(M + "is");
-          val = ie ? [...ie.iter(M + "t")].map((x) => x.text ?? "").join("") : "";
-        } else if (ve && ve.text === null && t === "str") {
-          val = ""; // Ingot: a formula giving empty text (the XML reader drops empty text)
-        } else if (ve && ve.text !== null) {
-          const txt = ve.text;
-          if (t === "s") { const k = Number(txt); val = Number.isInteger(k) && k >= 0 && k < this.wb.sharedStrings.length ? this.wb.sharedStrings[k] : null; }
-          // Ingot: an error is noted, for charts reading their cells (Excel plots it as 0, #N/A as a gap, and labels show it).
-          else if (t === "str" || t === "e") { val = t === "str" ? txt : null; if (t === "e") this.errors.set(`${rn},${cn}`, txt); }
-          else if (t === "b") val = txt === "1";
-          else { const x = txt.trim() === "" ? NaN : Number(txt); val = isNaN(x) ? txt : x; }
-        }
-        let formula: string | null = null;
-        if (fe) {
-          if (fe.get("t") === "shared" && fe.get("si") !== undefined) {
-            const si = fe.get("si")!;
-            if (fe.text) { shared.set(si, [fe.text, rn, cn]); formula = fe.text; }
-            else if (shared.has(si)) { const [f0, r0, c0] = shared.get(si)!; formula = shiftFormula(f0, rn - r0, cn - c0); }
-          } else if (fe.text) formula = fe.text;
-        }
-        // Ingot: an empty <v/> is no value saved, except for a formula giving empty text (t="str").
-        const hasCache = (ve !== null && (ve.text !== null || t === "str")) || t === "inlineStr";
-        this._cells.set(`${rn},${cn}`, [val, hasCache ? null : formula, s]);
+        const st = parseInt(c.get("s", "0") || "0", 10) || 0;
+        const ve = c.find(M + "v"), fe = c.find(M + "f"), ie = c.find(M + "is");
+        const inline = ie ? [...ie.iter(M + "t")].map((x) => x.text ?? "").join("") : null;
+        const f = fe ? { text: fe.text, shared: fe.get("t") === "shared" && fe.get("si") !== undefined ? fe.get("si")! : null } : null;
+        this.setCell(rn, cn, t, st, ve ? ve.text : null, ve !== null, inline, f, shared);
       }
     }
   }
   colPx(c: number) { const w = this.colWidths.get(c) ?? this.defaultColWidth; return w > 0 ? Math.trunc(w * 7 + 5) : 0; }
   rowPx(r: number) { return (this.rowHeights.get(r) ?? this.defaultRowHeight) * 4 / 3; }
+}
+
+/** Ingot: a sheet's rows, read straight from its text (between `from` and `to`, its <sheetData>) with the same results
+ *  as reading them through the XML tree. Only the rows asked for are read; the whole sheet is read in order when a row
+ *  can't be read on its own (a row with no number, a cell outside its row, or a shared formula whose first cell is in
+ *  a row not read yet). */
+const P = "(?:[\\w.-]+:)?", ATTRS = "((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)";
+const ROW_OR_CELL = new RegExp(`<${P}(row|c)\\b${ATTRS}(\\/?)>`, "g");
+const CELL_END = new RegExp(`<\\/${P}c\\s*>`, "g");
+const childRe = (name: string, g = "") => new RegExp(`<${P}${name}\\b${ATTRS}(?:\\/>|>([\\s\\S]*?)<\\/${P}${name}\\s*>)`, g);
+const V = childRe("v"), F = childRe("f"), IS = childRe("is");
+function attrsOf(a: string) {
+  const out: Record<string, string> = {};
+  const re = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g; let m: RegExpExecArray | null;
+  while ((m = re.exec(a))) { const k = m[1].includes(":") ? m[1].slice(m[1].indexOf(":") + 1) : m[1]; if (!(k in out)) out[k] = unesc(m[3] ?? m[4] ?? ""); }
+  return out;
+}
+function textOf(inner: string): string | null {
+  const t = inner.includes("<![CDATA[") ? inner.replace(/<!\[CDATA\[([\s\S]*?)\]\]>|([^<]+)/g, (_, cd: string | undefined, plain: string | undefined) => cd ?? unesc(plain ?? "")) : unesc(inner);
+  return t === "" ? null : t;
+}
+function child(inner: string, re: RegExp): { attrs: Record<string, string>; text: string | null } | null {
+  const m = re.exec(inner);
+  return m ? { attrs: attrsOf(m[1]), text: m[2] === undefined ? null : textOf(m[2]) } : null;
+}
+
+export class SheetScan {
+  /** Where each row's cells are in the text, by row number; null when rows have to be read in order. */
+  private spans: Map<number, [number, number]> | null = new Map();
+  private read = new Set<number>(); private all = false;
+  private shared = new Map<string, [string, number, number]>();
+  constructor(private src: string, private from: number, private to: number, private sheet: Sheet) {
+    const tag = new RegExp(ROW_OR_CELL.source, "g"); tag.lastIndex = from;
+    let m: RegExpExecArray | null, rn = 0, start = 0;
+    while ((m = tag.exec(src)) && m.index < to) {
+      if (m[1] === "c") {
+        // Each cell has to be in its own row (by its reference) for a row to be read on its own.
+        const ref = /(?:^|\s)r\s*=\s*["'][A-Z]+(\d+)["']/.exec(m[2]);
+        if (this.spans && (!ref || parseInt(ref[1], 10) !== rn)) this.spans = null;
+        continue;
+      }
+      if (this.spans && rn) this.spans.set(rn, [start, m.index]);
+      const a = attrsOf(m[2]);
+      rn = parseInt(a.r || "0", 10) || 0; start = tag.lastIndex;
+      if (a.ht) sheet.rowHeights.set(rn, parseFloat(a.ht));
+      if (a.hidden === "1" || a.hidden === "true") sheet.hiddenRows.add(rn);
+      if (this.spans && (!rn || this.spans.has(rn))) this.spans = null;
+    }
+    if (this.spans && rn) this.spans.set(rn, [start, to]);
+  }
+  /** Reads row `rn`, if it isn't read yet. */
+  row(rn: number) {
+    if (this.all || this.read.has(rn)) return;
+    if (!this.spans) { this.readAll(); return; }
+    this.read.add(rn);
+    const span = this.spans.get(rn);
+    if (span && !this.cells(span[0], span[1], rn)) this.readAll();
+  }
+  readAll() {
+    if (this.all) return;
+    this.all = true;
+    this.sheet.clearCells(); this.shared.clear();
+    this.cells(this.from, this.to, null);
+  }
+  /** The cells between `from` and `to`: of one row (`only`), or of every row in order. False when one row's cells can't
+   *  be read on their own. */
+  private cells(from: number, to: number, only: number | null): boolean {
+    const src = this.src, tag = new RegExp(ROW_OR_CELL.source, "g");
+    tag.lastIndex = from;
+    let rn = only ?? 0, cn = 0, m: RegExpExecArray | null;
+    while ((m = tag.exec(src)) && m.index < to) {
+      const a = attrsOf(m[2]);
+      if (m[1] === "row") { rn = parseInt(a.r || "0", 10) || 0; cn = 0; continue; }
+      let inner = "";
+      if (!m[3]) {
+        CELL_END.lastIndex = tag.lastIndex;
+        const e = CELL_END.exec(src);
+        if (!e || e.index > to) break;
+        inner = src.slice(tag.lastIndex, e.index); tag.lastIndex = e.index + e[0].length;
+      }
+      const mm = a.r ? /([A-Z]+)(\d+)/.exec(a.r) : null;
+      if (mm) { cn = col2num(mm[1]); rn = parseInt(mm[2], 10); } else cn += 1;
+      if (only !== null && rn !== only) return false;
+      const t = a.t ?? "n", st = parseInt(a.s || "0", 10) || 0;
+      const ve = child(inner, V), fe = child(inner, F);
+      let inline: string | null = null;
+      const is = IS.exec(inner);
+      if (is) {
+        inline = "";
+        const tre = childRe("t", "g"); let tm: RegExpExecArray | null;
+        while ((tm = tre.exec(is[2] ?? ""))) inline += tm[2] === undefined ? "" : (textOf(tm[2]) ?? "");
+      }
+      const f = fe ? { text: fe.text, shared: fe.attrs.t === "shared" && fe.attrs.si !== undefined ? fe.attrs.si : null } : null;
+      const v = ve ? ve.text : null;
+      const hasCache = (ve !== null && (v !== null || t === "str")) || t === "inlineStr";
+      if (only !== null && f?.shared != null && !f.text && !hasCache && !this.shared.has(f.shared)) return false;
+      this.sheet.setCell(rn, cn, t, st, v, ve !== null, inline, f, this.shared);
+    }
+    return true;
+  }
 }
 
 export class Workbook {

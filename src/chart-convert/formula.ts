@@ -1,4 +1,5 @@
 /** Tiny Excel formula evaluator (port of xlsx2echarts/formula.py — keep in sync). */
+import { maxOf, minOf } from "./safe.js";
 export class FormulaError extends Error {}
 export type Val = number | string | boolean | null | Val[];
 
@@ -108,8 +109,8 @@ const FUNCS: Record<string, (...a: Val[]) => Val> = {
   COUNT: (...a) => numbers(a).length,
   COUNTA: (...a) => [...flat(a)].filter((x) => x !== null && x !== "").length,
   AVERAGE: (...a) => avg(numbers(a)),
-  MIN: (...a) => { const n = numbers(a); return n.length ? Math.min(...n) : 0; },
-  MAX: (...a) => { const n = numbers(a); return n.length ? Math.max(...n) : 0; },
+  MIN: (...a) => { const n = numbers(a); return n.length ? minOf(n) : 0; },
+  MAX: (...a) => { const n = numbers(a); return n.length ? maxOf(n) : 0; },
   ABS: (x) => Math.abs(num(x)),
   INT: (x) => Math.floor(num(x)),
   MOD: (a, b) => { const bb = num(b); if (bb === 0) throw new FormulaError("#DIV/0!"); const r = num(a) % bb; return r !== 0 && (r < 0) !== (bb < 0) ? r + bb : r; },

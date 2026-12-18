@@ -10,7 +10,7 @@ function revive(wb: CalcRequest & { type: "load" }): Workbook {
 	return {
 		names: wb.names,
 		date1904: wb.date1904,
-		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
+		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
 	};
 }
 
@@ -22,6 +22,9 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 			calc?.free();
 			calc = new Calculator(revive(req));
 			reply({ ok: true });
+		} else if (req.type === "evaluate") {
+			if (!calc) throw new Error("No workbook loaded.");
+			reply({ ok: true, results: calc.evaluate(req.formulas) });
 		} else if (req.type === "set") {
 			if (!calc) throw new Error("No workbook loaded.");
 			calc.setMany(req.sheet, req.inputs);

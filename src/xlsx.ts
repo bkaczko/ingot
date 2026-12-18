@@ -3,7 +3,8 @@ import JSZip from "jszip";
 import { formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
 import { moveFormula } from "./refs";
-import { CellStyle, ptToPx, readStyleSheet, sheetColumns } from "./styles";
+import { CellStyle, ptToPx, readDxfs, readStyleSheet, sheetColumns, themeColors } from "./styles";
+import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
 
 export type CellValue = string | number | boolean | null;
 
@@ -39,7 +40,31 @@ export interface Sheet {
 	comments?: Map<string, CellComment>;
 	/** Set when the sheet is protected (Review › Protect Sheet). */
 	protection?: Protection;
+	/** Merged cells (Home › Merge & Center), each drawn as one cell showing its top-left cell. */
+	merges?: { r1: number; c1: number; r2: number; c2: number }[];
+	/** Rows and columns hidden in the file (Hide), which aren't drawn. */
+	hiddenRows?: Set<number>;
+	hiddenCols?: Set<number>;
+	/** A sheet hidden in the file (Hide, or "very hidden" by a macro): no tab. */
+	hidden?: boolean;
+	/** Conditional formatting rules. */
+	conditions?: CondBlock[];
+	/** Dropdown lists and other checks on what's typed (Data › Data Validation). */
+	validations?: Validation[];
+	/** Hyperlinks (Insert › Link), by cell: a web address, or a place in the workbook ("Sheet2!A1"). */
+	hyperlinks?: Map<string, Hyperlink>;
+	/** What-if data tables (Excel's TABLE): their results are worked out again when what they depend on changes. */
+	dataTables?: DataTable[];
 }
+
+/**
+ * A what-if data table filling rows r1-r2 and columns c1-c2. One with a row input (`row`) takes its inputs from the row
+ * above and its formulas from the column to the left; one with a column input, the other way round. A two-way table
+ * puts the row above's values into `input1` and the left column's into `input2`, and its formula is at the corner.
+ */
+export interface DataTable { r1: number; c1: number; r2: number; c2: number; input1: string; input2?: string; twoD: boolean; row: boolean }
+
+export interface Hyperlink { url?: string; location?: string; tooltip?: string }
 
 /** A cell's comment: an Excel note, or a threaded comment with its replies. */
 export interface CellComment {
@@ -76,8 +101,12 @@ export interface Workbook {
 	tables?: TableDef[];
 	/** The file's cell formats, by the index cells refer to. */
 	styles?: CellStyle[];
+	/** The formats conditional formatting rules apply, by their dxfId. */
+	dxfs?: Partial<CellStyle>[];
 	/** Read from a .csv or .tsv file: one sheet, named after the file. */
 	csv?: boolean;
+	/** Sheets that hold just a chart, each with how many worksheets come before it in the file's tab order. */
+	chartSheets?: { name: string; at: number }[];
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -203,6 +232,38 @@ async function readText(parts: Parts, path: string): Promise<string | null> {
 	return f ? (await f.async("string")).replace(/^\uFEFF/, "") : null;
 }
 
+/** A sheet's hyperlinks: each cell's, from <hyperlinks>, with web addresses from the sheet's relationships. */
+async function sheetHyperlinks(zip: Parts, parseXml: ParseXml, part: string, xml: string): Promise<Map<string, Hyperlink>> {
+	const out = new Map<string, Hyperlink>();
+	const external = new Map<string, string>();
+	const relsXml = await readText(zip, relsPath(part));
+	for (const r of relsXml ? all(parseXml(relsXml), "Relationship") : []) {
+		if (r.getAttribute("TargetMode") === "External" && r.getAttribute("Id")) external.set(r.getAttribute("Id")!, r.getAttribute("Target") ?? "");
+	}
+	const attr = (tag: string, name: string) => {
+		const m = new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)')`).exec(tag);
+		return m ? unescapeText(m[2] ?? m[3] ?? "") : undefined;
+	};
+	for (const m of xml.matchAll(/<(?:\w+:)?hyperlink\b[^>]*>/g)) {
+		const tag = m[0];
+		const ref = attr(tag, "ref");
+		if (!ref) continue;
+		const id = attr(tag, "r:id") ?? attr(tag, "\\w+:id");
+		const link: Hyperlink = {};
+		const url = id ? external.get(id) : undefined;
+		if (url) link.url = url + (attr(tag, "location") ? `#${attr(tag, "location")}` : "");
+		else if (attr(tag, "location")) link.location = attr(tag, "location");
+		const tip = attr(tag, "tooltip");
+		if (tip) link.tooltip = tip;
+		if (!link.url && !link.location) continue;
+		const [a, b] = ref.replace(/\$/g, "").split(":");
+		const p = parseA1(a ?? ""), q = parseA1(b ?? a ?? "");
+		if (!p || !q) continue;
+		for (let r = p.row; r <= Math.min(q.row, p.row + 1000); r++) for (let c = p.col; c <= Math.min(q.col, p.col + 100); c++) out.set(`${indexToCol(c)}${r}`, link);
+	}
+	return out;
+}
+
 async function readRels(zip: Parts, parseXml: ParseXml, part: string): Promise<Map<string, { type: string; target: string }>> {
 	const out = new Map<string, { type: string; target: string }>();
 	const xml = await readText(zip, relsPath(part));
@@ -280,7 +341,10 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		} else if (r.type.endsWith("/styles")) stylesXml = await readText(zip, r.target);
 		else if (r.type.endsWith("/theme")) themeXml = await readText(zip, r.target);
 	}
-	const styles = readStyleSheet(stylesXml ? parseXml(stylesXml) : null, themeXml ? parseXml(themeXml) : null);
+	const stylesDoc = stylesXml ? parseXml(stylesXml) : null, themeDoc = themeXml ? parseXml(themeXml) : null;
+	const styles = readStyleSheet(stylesDoc, themeDoc);
+	const dxfs = readDxfs(stylesDoc, themeDoc);
+	const theme = themeColors(themeDoc);
 	const formats = styles.map((s) => s.fmt);
 	// Empty cells that show something or can be typed in.
 	const visible = new Set<number>();
@@ -288,10 +352,15 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 
 	const sheets: Sheet[] = [];
 	const tables: TableDef[] = [];
+	const chartSheets: { name: string; at: number }[] = [];
+	// A name's localSheetId counts every sheet in the tab order, chart sheets too; this is each one's worksheet index.
+	const worksheetAt: (number | undefined)[] = [];
 	for (const s of all(wb, "sheet")) {
+		worksheetAt.push(undefined);
 		const name = s.getAttribute("name") ?? `Sheet${sheets.length + 1}`;
 		const rid = s.getAttributeNS(NS_REL, "id") ?? s.getAttribute("r:id");
 		const target = rid ? rels.get(rid) : undefined;
+		if (target?.type.endsWith("/chartsheet")) chartSheets.push({ name, at: sheets.length });
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
 		const protection = xml !== null ? readProtection(xml) : undefined;
@@ -305,7 +374,20 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			const cols = sheetColumns(xml);
 			if (cols.widths.size) sheet.widths = cols.widths;
 			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
+			if (cols.hidden.size) sheet.hiddenCols = cols.hidden;
+			const merges = sheetMerges(xml);
+			if (merges.length) sheet.merges = merges;
+			const conditions = sheetConditions(xml, parseXml, theme);
+			if (conditions.length) sheet.conditions = conditions;
+			const validations = sheetValidations(xml, parseXml);
+			if (validations.length) sheet.validations = validations;
 		}
+		if (xml !== null && /<(?:\w+:)?hyperlink\b/.test(xml)) {
+			const links = await sheetHyperlinks(zip, parseXml, target.target, xml);
+			if (links.size) sheet.hyperlinks = links;
+		}
+		if (/^(hidden|veryHidden)$/.test(s.getAttribute("state") ?? "")) sheet.hidden = true;
+		worksheetAt[worksheetAt.length - 1] = sheets.length;
 		sheets.push(sheet);
 		const sheetRels = [...(await readRels(zip, parseXml, target.target)).values()];
 		const comments = await readComments(zip, parseXml, sheetRels, people);
@@ -331,9 +413,12 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		// Built-in names (print areas, filters) and hidden helper names aren't used in formulas.
 		if (!name || name.startsWith("_xlnm.") || !d.textContent) continue;
 		const local = d.getAttribute("localSheetId");
-		names.push({ name, scope: local === null ? undefined : Number(local), formula: d.textContent });
+		const scope = local === null ? undefined : worksheetAt[Number(local)];
+		// A name for a chart sheet (or a sheet that isn't there) can't be used in a worksheet's formulas.
+		if (local !== null && scope === undefined) continue;
+		names.push({ name, scope, formula: d.textContent });
 	}
-	return { sheets, names, date1904, tables, styles };
+	return { sheets, names, date1904, tables, styles, ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}) };
 }
 
 /** A sheet's notes and threaded comments. Excel also writes a note for each threaded comment, for older versions; the thread wins. */
@@ -402,6 +487,9 @@ function quickA1(ref: string): { row: number; col: number } | null {
 }
 
 /** What a <c> element holds, taken apart: the same whether it came from a parsed document or the fast scanner. */
+/** A data table's <f> attributes. */
+interface DataTableAttrs { dt2D: string | null; dtr: string | null; r1: string | null; r2: string | null }
+
 interface RawCell {
 	/** The cell's r, t and s attributes, null when missing. */
 	r: string | null;
@@ -410,7 +498,7 @@ interface RawCell {
 	/** Text of the first <v>, null when there's no <v>. */
 	v: string | null;
 	/** The first <f>: its text and attributes. */
-	f: { text: string; t: string | null; si: string | null; ref: string | null } | null;
+	f: { text: string; t: string | null; si: string | null; ref: string | null; table?: DataTableAttrs } | null;
 	/** Rich text of the first <is>, null when there's no <is>. */
 	is: string | null;
 }
@@ -430,7 +518,8 @@ class SheetBuilder {
 	row(r: string | null, ht: string | null = null, custom: string | null = null, hidden: string | null = null): void {
 		this.rowNum = Number(r ?? this.rowNum + 1);
 		this.colNum = 0;
-		if (ht !== null && (custom === "1" || custom === "true") && hidden !== "1" && hidden !== "true") {
+		if (hidden === "1" || hidden === "true") (this.sheet.hiddenRows ??= new Set()).add(this.rowNum);
+		else if (ht !== null && (custom === "1" || custom === "true")) {
 			const pt = Number(ht);
 			if (pt >= 0 && Number.isFinite(pt)) (this.sheet.heights ??= new Map()).set(this.rowNum, ptToPx(pt));
 		}
@@ -456,6 +545,19 @@ class SheetBuilder {
 		const rowNum = this.rowNum, colNum = this.colNum;
 		let formula: string | undefined;
 		const f = raw.f;
+		if (f?.table && f.ref) {
+			const [a, b = a] = f.ref.split(":");
+			const p = quickA1(a!), q = quickA1(b!);
+			const input1 = f.table.r1 ? quickA1(f.table.r1) : null, input2 = f.table.r2 ? quickA1(f.table.r2) : null;
+			const twoD = f.table.dt2D === "1" || f.table.dt2D === "true";
+			if (p && q && input1 && (!twoD || input2)) {
+				(this.sheet.dataTables ??= []).push({
+					r1: Math.min(p.row, q.row), c1: Math.min(p.col, q.col), r2: Math.max(p.row, q.row), c2: Math.max(p.col, q.col),
+					input1: `${indexToCol(input1.col)}${input1.row}`, ...input2 && twoD ? { input2: `${indexToCol(input2.col)}${input2.row}` } : {},
+					twoD, row: f.table.dtr === "1" || f.table.dtr === "true",
+				});
+			}
+		}
 		if (f) {
 			if (f.t === "shared") {
 				const si = f.si ?? "";
@@ -481,6 +583,21 @@ class SheetBuilder {
 }
 
 /** Frozen rows and columns, from the first sheet view's pane (which comes before the cells). */
+/** A sheet's merged cells, from its <mergeCells>; single cells and ranges past Excel's grid are left out. */
+export function sheetMerges(xml: string): { r1: number; c1: number; r2: number; c2: number }[] {
+	const out: { r1: number; c1: number; r2: number; c2: number }[] = [];
+	const at = xml.search(/<(?:\w+:)?mergeCells[\s>]/);
+	if (at < 0) return out;
+	for (const m of xml.slice(at).matchAll(/<(?:\w+:)?mergeCell\b[^>]*\bref\s*=\s*["']([^"']+)["']/g)) {
+		const [a, b] = m[1]!.replace(/\$/g, "").split(":");
+		const p = parseA1(a ?? ""), q = parseA1(b ?? a ?? "");
+		if (!p || !q) continue;
+		const rect = { r1: Math.min(p.row, q.row), c1: Math.min(p.col, q.col), r2: Math.max(p.row, q.row), c2: Math.max(p.col, q.col) };
+		if (rect.r1 !== rect.r2 || rect.c1 !== rect.c2) out.push(rect);
+	}
+	return out;
+}
+
 export function frozenPanes(xml: string): { rows: number; cols: number } | null {
 	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
 	const head = end < 0 ? xml : xml.slice(0, end);
@@ -504,7 +621,7 @@ function readSheet(name: string, doc: Document | null, shared: string[], formats
 			b.cell({
 				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"),
 				v: v ? text(v) : null,
-				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref") } : null,
+				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref"), ...f.getAttribute("t") === "dataTable" ? { table: { dt2D: f.getAttribute("dt2D"), dtr: f.getAttribute("dtr"), r1: f.getAttribute("r1"), r2: f.getAttribute("r2") } } : {} } : null,
 				is: is ? richText(is) : null,
 			});
 		}
@@ -605,7 +722,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 			if (dataDepth >= 0) {
 				if (depth === dataDepth + 2 && tag === "c" && cell) {
 					cell.v = hasV ? vText : null;
-					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null } : null;
+					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null, ...fAttrs!.get("t") === "dataTable" ? { table: { dt2D: fAttrs!.get("dt2D") ?? null, dtr: fAttrs!.get("dtr") ?? null, r1: fAttrs!.get("r1") ?? null, r2: fAttrs!.get("r2") ?? null } } : {} } : null;
 					cell.is = hasIs ? unescapeText(isText) : null;
 					b.cell(cell);
 					cell = null;

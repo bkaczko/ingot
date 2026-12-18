@@ -111,6 +111,31 @@ test("rejects unknown sheets and array formulas", async () => {
 	await applyEdits(array, [{ sheet: "Budget", ref: "D5", value: 1 }], parseXml, serialize);
 });
 
+test("a spilling formula is edited as in Excel: its own cell changes it, typing over a spilled cell blocks it", async () => {
+	// D2 holds a dynamic array (cm marks it) spilling into D2:D4, whose values are saved in D3 and D4.
+	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));
+	const sheetName = Object.keys(zip.files).find((n) => /worksheets\/sheet1\.xml$/.test(n))!;
+	const xml = (await zip.file(sheetName)!.async("string")).replace(/<c r="D2"([^>]*)><f>([^<]*)<\/f>/, '<c r="D2"$1 cm="1"><f t="array" ref="D2:D4">$2</f>').replace(/(<c r="D[34]"[^>]*>)<f>[^<]*<\/f>/g, "$1");
+	zip.file(sheetName, xml);
+	const spill = await zip.generateAsync({ type: "uint8array" });
+	const sheetXml = async (d: Uint8Array) => (await JSZip.loadAsync(d)).file(sheetName)!.async("string");
+	const cell = (x: string, ref: string) => x.match(new RegExp(`<c r="${ref}"[^>]*/>|<c r="${ref}"[^]*?</c>`))?.[0] ?? "";
+	// Delete on a spilled cell does nothing.
+	assert.equal(cell(await sheetXml(await applyEdits(spill, [{ sheet: "Budget", ref: "D3", value: null }], parseXml, serialize)), "D3"), cell(xml, "D3"));
+	// Its own cell: a new formula, still spilling; the old spilled values go until Excel works them out again.
+	let x = await sheetXml(await applyEdits(spill, [{ sheet: "Budget", ref: "D2", value: 7, formula: "SEQUENCE(3)" }], parseXml, serialize));
+	assert.match(cell(x, "D2"), /cm="1"[^>]*><f t="array" ref="D2">SEQUENCE\(3\)<\/f>/);
+	assert.doesNotMatch(cell(x, "D3") + cell(x, "D4"), /<v>/);
+	// Typing over a spilled cell: the value stays, and the formula shows #SPILL!.
+	x = await sheetXml(await applyEdits(spill, [{ sheet: "Budget", ref: "D4", value: 5 }], parseXml, serialize));
+	assert.match(cell(x, "D4"), /<v>5<\/v>/);
+	assert.match(cell(x, "D2"), /t="e"[^>]*><f t="array" ref="D2">[^<]*<\/f><v>#SPILL!<\/v>/);
+	assert.doesNotMatch(cell(x, "D3"), /<v>/);
+	// Clearing its own cell takes the spill away.
+	x = await sheetXml(await applyEdits(spill, [{ sheet: "Budget", ref: "D2", value: null }], parseXml, serialize));
+	assert.doesNotMatch(cell(x, "D2") + cell(x, "D3") + cell(x, "D4"), /<v>|<f/);
+});
+
 test("keeps an .xlsm file's macros and its macro-enabled workbook type", async () => {
 	// A macro workbook is an .xlsx package with a vbaProject.bin part and a different workbook content type.
 	const zip = await JSZip.loadAsync(fixture("ironcalc-budget.xlsx"));

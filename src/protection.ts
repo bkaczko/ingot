@@ -1,4 +1,5 @@
 // A protected sheet (Excel: Review › Protect Sheet): what it lets people change, as Excel decides it.
+import { sha1, sha256, sha384, sha512 } from "./crypt/sha";
 
 /** Changes a protected sheet can allow. */
 export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects";
@@ -10,6 +11,8 @@ export interface Protection {
 	cols: [number, number, number][];
 	/** Row formats (<row s customFormat="1">), by row number. */
 	rows: Map<number, number>;
+	/** Its password, to unprotect it. */
+	password: SheetPassword;
 }
 
 // In <sheetProtection>, an attribute that's true protects that thing. Most are protected unless the file says otherwise;
@@ -40,7 +43,7 @@ export function readProtection(xml: string): Protection | undefined {
 		const r = Number(attr(m[1]!, "r")), s = attr(m[1]!, "s");
 		if (r && s !== undefined && truthy(attr(m[1]!, "customFormat"))) rows.set(r, Number(s));
 	}
-	return { allowed, cols, rows };
+	return { allowed, cols, rows, password: sheetPassword(xml) };
 }
 
 /** The format an empty cell takes: its row's, else its column's, else the default. */
@@ -71,4 +74,92 @@ export function wholeLineUnlocked(p: Protection, axis: "row" | "col", n: number,
 	if (!unlocked(c)) return false;
 	// Rows with their own format override the column's.
 	return [...p.rows.values()].every(unlocked);
+}
+
+/** How a protected sheet's password is kept, if it has one. */
+export type SheetPassword =
+	| { kind: "none" }
+	| { kind: "legacy"; hash: string }
+	| { kind: "hashed"; algorithm: string; hash: string; salt: string; spin: number };
+
+/** The password on a sheet's <sheetProtection>. */
+export function sheetPassword(xml: string): SheetPassword {
+	const el = /<(?:\w+:)?sheetProtection\b([^>]*)>/.exec(xml)?.[1] ?? "";
+	const hash = attr(el, "hashValue"), salt = attr(el, "saltValue"), algorithm = attr(el, "algorithmName");
+	if (hash && salt !== undefined && algorithm) return { kind: "hashed", algorithm, hash, salt, spin: Number(attr(el, "spinCount") ?? 100000) };
+	const legacy = attr(el, "password");
+	return legacy ? { kind: "legacy", hash: legacy.toUpperCase() } : { kind: "none" };
+}
+
+/** Excel's old 16-bit password hash (as hex), from before 2010, over the password's bytes. */
+function hash16(bytes: number[]): string {
+	let h = 0;
+	for (let i = bytes.length - 1; i >= 0; i--) {
+		h = ((h >> 14) & 1) | ((h << 1) & 0x7fff);
+		h = (h ^ bytes[i]!) & 0xffff;
+	}
+	h = ((h >> 14) & 1) | ((h << 1) & 0x7fff);
+	h ^= bytes.length;
+	h ^= 0xce4b;
+	return h.toString(16).toUpperCase().padStart(4, "0");
+}
+
+/**
+ * The old hash as Excel works it out (each character as one byte: its low byte, or its high one if that's 0) and as
+ * LibreOffice does (the password's UTF-8 bytes, each taken as a signed number). For ASCII passwords they're the same.
+ */
+export function legacyHashes(password: string): string[] {
+	const excel = [...password].map((c) => (c.charCodeAt(0) & 0xff) || c.charCodeAt(0) >> 8);
+	const libre = [...new TextEncoder().encode(password)].map((b) => (b >= 128 ? b - 256 : b));
+	return [hash16(excel), hash16(libre)];
+}
+
+const DIGESTS: Record<string, (d: Uint8Array) => Uint8Array> = { "SHA-512": sha512, "SHA-384": sha384, "SHA-256": sha256, "SHA-1": sha1, SHA512: sha512, SHA384: sha384, SHA256: sha256, SHA1: sha1 };
+
+const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+/** Whether Ingot can check a sheet's password (it knows the hash it was kept with). */
+export function checkablePassword(p: SheetPassword): boolean {
+	return p.kind !== "hashed" || !!(DIGESTS[p.algorithm.replace(/^ODF-/, "").toUpperCase()] ?? DIGESTS[p.algorithm.replace(/^ODF-/, "")]);
+}
+
+/** Whether a password opens a protected sheet, as Excel checks it. Undefined when its hash is one Ingot can't work out. */
+export function sheetPasswordMatches(p: SheetPassword, password: string): boolean | undefined {
+	if (p.kind === "none") return true;
+	if (p.kind === "legacy") return legacyHashes(password).includes(p.hash.padStart(4, "0"));
+	// LibreOffice's: one hash of the password's UTF-8, no salt.
+	if (p.kind === "hashed" && p.algorithm.startsWith("ODF-")) {
+		const digest = DIGESTS[p.algorithm.slice(4)];
+		if (!digest) return undefined;
+		// LibreOffice hashes the password's UTF-16 (as Excel's own files do); the OpenDocument standard says UTF-8.
+		const utf16 = new Uint8Array(password.length * 2);
+		for (let i = 0; i < password.length; i++) {
+			utf16[i * 2] = password.charCodeAt(i) & 0xff;
+			utf16[i * 2 + 1] = password.charCodeAt(i) >> 8;
+		}
+		return [utf16, new TextEncoder().encode(password)].some((bytes) => b64(digest(bytes)) === p.hash);
+	}
+	const digest = DIGESTS[p.algorithm.toUpperCase()] ?? DIGESTS[p.algorithm];
+	if (!digest) return undefined;
+	const utf16 = new Uint8Array(password.length * 2);
+	for (let i = 0; i < password.length; i++) {
+		utf16[i * 2] = password.charCodeAt(i) & 0xff;
+		utf16[i * 2 + 1] = password.charCodeAt(i) >> 8;
+	}
+	const salt = unb64(p.salt);
+	const first = new Uint8Array(salt.length + utf16.length);
+	first.set(salt);
+	first.set(utf16, salt.length);
+	let h = digest(first);
+	const buf = new Uint8Array(h.length + 4);
+	for (let i = 0; i < Math.min(p.spin, 10_000_000); i++) {
+		buf.set(h);
+		buf[h.length] = i & 0xff;
+		buf[h.length + 1] = (i >>> 8) & 0xff;
+		buf[h.length + 2] = (i >>> 16) & 0xff;
+		buf[h.length + 3] = (i >>> 24) & 0xff;
+		h = digest(buf);
+	}
+	return b64(h) === p.hash;
 }

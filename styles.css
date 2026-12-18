@@ -97,13 +97,13 @@
 .ingot-grid tbody th {
 	position: sticky;
 	left: 0;
-	z-index: 1;
+	z-index: 3;
 	min-width: 40px;
 }
 
 .ingot-grid .ingot-corner {
 	left: 0;
-	z-index: 3;
+	z-index: 7;
 }
 
 .ingot-grid td {
@@ -577,13 +577,13 @@
 
 .ingot-grid thead tr.ingot-frozen-row > th {
 	left: 0;
-	z-index: 3;
+	z-index: 7;
 }
 
 .ingot-grid .is-frozen-col {
 	position: sticky;
 	left: var(--ingot-left, 0);
-	z-index: 1;
+	z-index: 3;
 }
 
 .ingot-grid td.is-frozen-col {
@@ -591,7 +591,7 @@
 }
 
 .ingot-grid thead .is-frozen-col {
-	z-index: 3;
+	z-index: 5;
 }
 
 .ingot-grid tr.is-last-frozen > * {
@@ -802,24 +802,44 @@
 	position: relative;
 }
 
+/* Spans the grid; each chart sits at its place in it by its margins. */
 .ingot-charts {
 	position: absolute;
 	top: 0;
 	left: 0;
-	width: 0;
-	height: 0;
+	display: grid;
+	grid-template: 100% / 100%;
+	pointer-events: none;
 }
 
 /* Over the cells, under the row and column headers and frozen cells, as in Excel. Ingot only draws charts, so taps and
    clicks go through to the cells beneath. */
-.ingot-chart {
-	position: absolute;
-	z-index: 0;
+.ingot-chart,
+.ingot-chart-pane {
+	grid-area: 1 / 1;
+	align-self: start;
+	justify-self: start;
 	pointer-events: none;
 	background: #ffffff;
 	border: 1px solid #d9d9d9;
 	box-sizing: content-box;
 	overflow: hidden;
+}
+
+.ingot-chart {
+	position: relative;
+	z-index: 0;
+}
+
+/* The part of a chart in the frozen rows or columns, pinned with them: over their cells, under the row numbers, column
+   letters and other frozen cells as the rest of the grid passes beneath. */
+.ingot-chart-pane {
+	position: sticky;
+	z-index: 4;
+}
+
+.ingot-chart-pane.is-frozen-row.is-frozen-col {
+	z-index: 6;
 }
 
 .ingot-chart-missing {
@@ -843,23 +863,226 @@
 	display: none;
 }
 
-/* A chart in the frozen rows stays with them, over their cells; one in the frozen columns stays beside the row numbers. */
-.ingot-chart.is-frozen-row {
-	z-index: 2;
-	translate: 0 var(--ingot-scroll-y, 0);
+/* A chart sheet: its one chart, in place of the grid. */
+.ingot-chartsheet {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: 16px;
 }
 
-/* It's over the row numbers' layer, so as the grid scrolls sideways it's cut off where they end. */
-.ingot-chart.is-frozen-row:not(.is-frozen-col) {
-	clip-path: inset(0 0 0 max(0px, calc(var(--ingot-side, 0px) + var(--ingot-scroll-x, 0px) - var(--ingot-chart-left, 0px))));
+/* A password-protected workbook, before it's unlocked. */
+.ingot-unlock {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: var(--size-4-3);
+	max-width: 22rem;
+	margin: 15vh auto 0;
+	padding: 0 var(--size-4-4);
+	text-align: center;
 }
 
-.ingot-chart.is-frozen-col {
+.ingot-unlock-title {
+	font-weight: var(--font-semibold);
+}
+
+.ingot-unlock input {
+	width: 100%;
+}
+
+.ingot-unlock-note {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.ingot-unlock-note.mod-warning {
+	color: var(--text-error);
+}
+
+/* The window that sets, changes or removes a workbook's password. */
+.ingot-password-input {
+	display: block;
+	width: 100%;
+	margin-bottom: var(--size-4-2);
+}
+
+.ingot-password-note {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.ingot-password-note.mod-warning {
+	color: var(--text-error);
+}
+
+/* A chart's Edit chart button, at its top right. The chart lets clicks through to the cells; the button takes them. */
+.ingot-chart-edit {
+	position: absolute;
+	top: 4px;
+	right: 4px;
 	z-index: 1;
-	translate: var(--ingot-scroll-x, 0) 0;
+	pointer-events: auto;
+	opacity: 0.55;
+	background: var(--background-primary);
+	--icon-size: var(--icon-s);
 }
 
-.ingot-chart.is-frozen-row.is-frozen-col {
+.ingot-chart-edit:hover,
+.ingot-chart-edit:focus-visible {
+	opacity: 1;
+}
+
+.ingot-chart-error:empty,
+.ingot-chart-why:empty {
+	display: none;
+}
+
+.ingot-chart-error {
+	color: var(--text-error);
+	margin-bottom: 8px;
+}
+
+.ingot-chart-data {
+	width: 14em;
+}
+
+/* An .ods file's "Convert to .xlsx", in the bar above the grid. */
+.ingot-convert {
+	flex: none;
+	font-size: var(--font-ui-small);
+	padding: 2px 10px;
+	height: auto;
+}
+
+/* Merged cells: the grid's lines inside a merge are hidden, and the top-left cell's contents fill the merge. */
+.ingot-grid td.mg-l { border-left-color: transparent; }
+.ingot-grid td.mg-r { border-right-color: transparent; }
+.ingot-grid td.mg-t { border-top-color: transparent; }
+.ingot-grid td.mg-b { border-bottom-color: transparent; }
+.ingot-grid tbody td.ingot-merge-anchor:not(.is-frozen-col) {
+	position: relative;
+	z-index: 1;
+}
+.ingot-grid td.ingot-merge-anchor {
+	overflow: visible;
+}
+.ingot-merge-box {
+	position: absolute;
+	top: 0;
+	left: 0;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	padding: 2px 8px;
+	box-sizing: border-box;
+	overflow: hidden;
+	pointer-events: none;
+	background-color: inherit;
+}
+.ingot-merge-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ingot-grid td.ingot-wrap .ingot-merge-text {
+	white-space: normal;
+}
+.ingot-grid td.ingot-merge-anchor.is-highlighted {
+	outline: none;
+}
+.ingot-grid td.ingot-merge-anchor.is-highlighted > .ingot-merge-box {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+
+/* Hidden rows and columns aren't drawn; the heading after one gets a double line, as in Excel. */
+.ingot-grid tr.is-hidden-row {
+	display: none;
+}
+.ingot-grid th.is-hidden-col,
+.ingot-grid td.is-hidden-col {
+	width: 0;
+	min-width: 0;
+	max-width: 0;
+	padding: 0;
+	border-width: 0;
+	font-size: 0;
+	overflow: hidden;
+}
+.ingot-grid thead th.is-after-hidden {
+	box-shadow: inset 3px 0 0 -1px var(--background-modifier-border-hover);
+}
+.ingot-grid tbody th.is-after-hidden {
+	box-shadow: inset 0 3px 0 -1px var(--background-modifier-border-hover);
+}
+/* A merge in frozen rows or columns lies over its frozen neighbours, still under the headings. */
+.ingot-grid thead td.ingot-merge-anchor:not(.is-frozen-col) {
+	z-index: 3;
+}
+.ingot-grid td.ingot-merge-anchor.is-frozen-col {
+	z-index: 4;
+}
+
+/* Undo and redo on phones and tablets, left of the format and actions buttons. */
+.ingot-undo {
+	margin-left: auto;
+	flex: none;
+}
+.ingot-redo {
+	flex: none;
+}
+.ingot-undo ~ .ingot-format,
+.ingot-undo ~ .ingot-more {
+	margin-left: 0;
+}
+
+/* Conditional formatting's data bars and icons. */
+.ingot-grid td.ingot-cf-bar {
+	background-image: linear-gradient(90deg, color-mix(in srgb, var(--ingot-bar) 55%, transparent) 0 var(--ingot-bar-to), transparent var(--ingot-bar-to));
+}
+.ingot-cf-icon {
+	display: inline-block;
+	min-width: 1.1em;
+	margin-right: 4px;
+	font-weight: bold;
+	text-align: center;
+	float: left;
+}
+
+/* The arrow on a selected cell that has a list to pick from. */
+.ingot-grid tbody td.is-highlighted:has(> .ingot-dropdown):not(.is-frozen-col) {
+	position: relative;
+}
+.ingot-dropdown {
+	position: absolute;
+	right: 1px;
+	top: 50%;
+	transform: translateY(-50%);
+	padding: 0 2px;
+	height: calc(100% - 2px);
+	min-height: 0;
 	z-index: 2;
-	translate: var(--ingot-scroll-x, 0) var(--ingot-scroll-y, 0);
+	background-color: var(--background-secondary);
+}
+
+/* A picture placed over the cells, stretched to the size the file gives it, as Excel draws it. */
+.ingot-picture img {
+	display: block;
+	width: 100%;
+	height: 100%;
+	object-fit: fill;
+	user-select: none;
+	-webkit-user-select: none;
+}
+.ingot-chart.ingot-picture,
+.ingot-chart-pane.ingot-picture {
+	background: none;
+	border: none;
+}
+
+/* A wide sheet's columns out of view: one empty cell spanning them, so the grid keeps its width. */
+.ingot-grid .ingot-col-gap {
+	padding: 0;
+	border: none;
+	background: none;
 }

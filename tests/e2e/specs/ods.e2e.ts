@@ -1,0 +1,174 @@
+// .ods files in a real Obsidian: shown with their values and formats, edited and saved into the file, and converted to .xlsx.
+import { browser, expect } from "@wdio/globals";
+import { obsidianPage } from "wdio-obsidian-service";
+import { readFileSync } from "fs";
+
+const device = () => String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop");
+
+describe(".ods files", function () {
+	before(async function () {
+		await browser.executeObsidian(async ({ plugins }) => {
+			const w = window as any;
+			w.__ingotErrors = [];
+			window.addEventListener("error", (e) => w.__ingotErrors.push(String(e.message)));
+			window.addEventListener("unhandledrejection", (e) => w.__ingotErrors.push(String(e.reason)));
+			await (plugins as any).ingot.saveData({ askedAboutGraph: true });
+		});
+	});
+
+	beforeEach(async function () {
+		await obsidianPage.resetVault();
+	});
+
+	it("edits an .ods file in place, undoes, inserts a row, freezes and comments, shows it in notes, refuses what it can't save, and converts it to .xlsx", async function () {
+		const book = readFileSync("tests/fixtures/budget.ods").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Budget.ods", bytes.buffer);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const el = () => (leaf.view as any).contentEl as HTMLElement;
+			const cellText = (ref: string) => el().querySelector<HTMLElement>(`td[data-ref=${ref}]`)?.innerText.trim() ?? "";
+			const opened = await until(() => cellText("A2") === "Rent");
+			const viewType = leaf.view.getViewType();
+			const amount = cellText("B2");
+			const info = el().querySelector(".ingot-cellinfo")?.textContent ?? "";
+			const formatShown = !!el().querySelector(".ingot-format");
+			// Typing into a cell saves it into the .ods file.
+			el().querySelector<HTMLElement>("td[data-ref=A2]")!.click();
+			el().querySelector(".ingot-grid-wrap")!.dispatchEvent(new KeyboardEvent("keydown", { key: "H", bubbles: true }));
+			const input = await until(() => document.querySelector<HTMLInputElement>(".workspace-leaf.mod-active .ingot-input"));
+			input!.value = "Housing";
+			input!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			const edited = await until(() => cellText("A2") === "Housing");
+			await (plugins as any).ingot.editor.idle();
+			const saved = new Uint8Array(await app.vault.readBinary(file));
+			// Still an OpenDocument file: its type stored first.
+			const stillOds = new TextDecoder().decode(saved.subarray(30, 84)) === "mimetypeapplication/vnd.oasis.opendocument.spreadsheet";
+			// Read again from the file, in a fresh view.
+			const again = app.workspace.getLeaf("split");
+			await again.openFile(file);
+			leaf.detach();
+			const el2 = () => (again.view as any).contentEl as HTMLElement;
+			const reread = await until(() => el2().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() === "Housing");
+			// Undo puts the file's contents back.
+			await (plugins as any).ingot.editor.undo(file);
+			const undone = await until(() => el2().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() === "Rent");
+			// Inserting a row moves the cells below it, in the .ods file; undo puts the file back exactly as it was.
+			const now = new Uint8Array(await app.vault.readBinary(file)).join(",");
+			const view = again.view as any;
+			await view.restructure(view.workbook.sheets[0], { sheet: view.workbook.sheets[0].name, axis: "row", at: 2, count: 1 });
+			await (plugins as any).ingot.editor.idle();
+			const inserted = await until(() => el2().querySelector<HTMLElement>("td[data-ref=A3]")?.innerText.trim() === "Rent")
+				&& (el2().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() ?? "") === ""
+				&& new TextDecoder().decode(new Uint8Array(await app.vault.readBinary(file)).subarray(30, 84)) === "mimetypeapplication/vnd.oasis.opendocument.spreadsheet";
+			await (plugins as any).ingot.editor.undo(file);
+			await (plugins as any).ingot.editor.idle();
+			const notice = Array.from(document.querySelectorAll(".notice")).map((n) => n.textContent).join(" ");
+			const untouched = await until(() => el2().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() === "Rent")
+				&& new Uint8Array(await app.vault.readBinary(file)).join(",") === now;
+			// Freezing the top row and adding a comment are saved into the .ods file, and read back from it in a fresh view.
+			await view.freeze(view.workbook.sheets[0], 1, 0);
+			await (plugins as any).ingot.editor.idle();
+			await view.comment(view.workbook.sheets[0], "C2", "Checked");
+			await (plugins as any).ingot.editor.idle();
+			const third = app.workspace.getLeaf("split");
+			await third.openFile(file);
+			const wb3 = await until(() => (third.view as any).workbook);
+			const kept = { frozen: wb3?.sheets[0].frozen, comment: wb3?.sheets[0].comments?.get("C2")?.text, ods: new TextDecoder().decode(new Uint8Array(await app.vault.readBinary(file)).subarray(30, 84)) };
+			third.detach();
+			// In a note: a live value and a table.
+			await app.vault.create("Note.md", "Rent is `cell: Budget.ods#Budget!B2`.\n\n![[Budget.ods#Budget!A1:C3]]\n");
+			const noteLeaf = app.workspace.getLeaf("split");
+			await noteLeaf.openFile(app.vault.getAbstractFileByPath("Note.md") as any, { state: { mode: "preview" } } as any);
+			const noteEl = (noteLeaf.view as any).containerEl as HTMLElement;
+			const live = await until(() => Array.from(noteEl.querySelectorAll<HTMLElement>(".ingot-cell")).map((c) => c.textContent ?? "").find((t) => /1,500/.test(t)) ?? "");
+			const table = await until(() => noteEl.querySelector("table")?.textContent ?? "");
+			noteLeaf.detach();
+			// The command still saves a copy as .xlsx.
+			app.workspace.setActiveLeaf(again, { focus: true });
+			(app as any).commands.executeCommandById("ingot:convert-to-xlsx");
+			const converted = await until(() => !!app.vault.getAbstractFileByPath("Budget.xlsx"));
+			return { opened, viewType, amount, info, formatShown, edited, stillOds, reread, undone, inserted, notice, untouched, kept, live, table, converted, errors: (window as any).__ingotErrors };
+		}, book);
+		await browser.saveScreenshot(`.e2e-output/${device()}-ods.png`);
+		expect(r.errors).toEqual([]);
+		expect(r.opened).toBe(true);
+		expect(r.viewType).toBe("ingot-xlsx");
+		expect(r.amount).toContain("1,500");
+		expect(r.info.toLowerCase()).not.toContain("read-only");
+		expect(r.formatShown).toBe(true);
+		expect(r.edited).toBe(true);
+		expect(r.stillOds).toBe(true);
+		expect(r.reread).toBe(true);
+		expect(r.undone).toBe(true);
+		expect(r.inserted).toBe(true);
+		expect(r.notice).not.toContain("can't");
+		expect(r.untouched).toBe(true);
+		expect(r.kept).toEqual({ frozen: { rows: 1, cols: 0 }, comment: "Checked", ods: "mimetypeapplication/vnd.oasis.opendocument.spreadsheet" });
+		expect(r.live).toContain("1,500");
+		expect(r.table).toContain("Rent");
+		expect(r.converted).toBe(true);
+	});
+
+	it("says why a damaged .ods file can't be shown, and asks for a password-protected one's password", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const zipOf = async (files: Record<string, string>) => {
+				// A stored (uncompressed) zip, built by hand so the test needs nothing in the page.
+				const enc = new TextEncoder();
+				const parts: Uint8Array[] = [], central: Uint8Array[] = [];
+				let offset = 0;
+				const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+				const crc = (b: Uint8Array) => { let c = 0xffffffff; for (const x of b) c = crcTable[(c ^ x) & 0xff]! ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+				for (const [name, text] of Object.entries(files)) {
+					const n = enc.encode(name), d = enc.encode(text), c = crc(d);
+					const h = new DataView(new ArrayBuffer(30));
+					h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint32(14, c, true); h.setUint32(18, d.length, true); h.setUint32(22, d.length, true); h.setUint16(26, n.length, true);
+					const ch = new DataView(new ArrayBuffer(46));
+					ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint32(16, c, true); ch.setUint32(20, d.length, true); ch.setUint32(24, d.length, true); ch.setUint16(28, n.length, true); ch.setUint32(42, offset, true);
+					parts.push(new Uint8Array(h.buffer), n, d);
+					central.push(new Uint8Array(ch.buffer), n);
+					offset += 30 + n.length + d.length;
+				}
+				const size = central.reduce((a, b) => a + b.length, 0);
+				const end = new DataView(new ArrayBuffer(22));
+				end.setUint32(0, 0x06054b50, true); end.setUint16(8, Object.keys(files).length, true); end.setUint16(10, Object.keys(files).length, true); end.setUint32(12, size, true); end.setUint32(16, offset, true);
+				const all = [...parts, ...central, new Uint8Array(end.buffer)];
+				const out = new Uint8Array(all.reduce((a, b) => a + b.length, 0));
+				let at = 0;
+				for (const p of all) { out.set(p, at); at += p.length; }
+				return out.buffer;
+			};
+			const message = async (name: string, data: ArrayBuffer) => {
+				const file = await app.vault.createBinary(name, data);
+				const leaf = app.workspace.getLeaf(false);
+				await leaf.openFile(file);
+				for (let t = 0; t < 8000; t += 100) {
+					const el = (leaf.view as any).contentEl as HTMLElement;
+					const text = el.querySelector(".ingot-error")?.textContent;
+					if (text) return text as string;
+					if (el.querySelector("form.ingot-unlock")) return "asks for its password";
+					await (window as any).__ingotSettle(100);
+				}
+				return "";
+			};
+			return {
+				locked: await message("Locked.ods", await zipOf({ mimetype: "application/vnd.oasis.opendocument.spreadsheet", "META-INF/manifest.xml": '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="content.xml"><manifest:encryption-data/></manifest:file-entry></manifest:manifest>', "content.xml": "x" })),
+				damaged: await message("Damaged.ods", new Uint8Array([80, 75, 3, 4, 1, 2, 3]).buffer),
+				broken: await message("Broken.ods", await zipOf({ mimetype: "application/vnd.oasis.opendocument.spreadsheet", "content.xml": "<office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0'><office:body><office:spreadsheet><unclosed></office:spreadsheet>" })),
+				errors: (window as any).__ingotErrors,
+			};
+		});
+		expect(r.locked).toBe("asks for its password");
+		expect(r.damaged).toContain("damaged");
+		expect(r.broken).toContain("damaged");
+	});
+});

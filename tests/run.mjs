@@ -3,6 +3,7 @@ import { build } from "esbuild";
 import { mkdirSync, readdirSync, rmSync } from "fs";
 import { join } from "path";
 import { spawnSync } from "child_process";
+import { glImports } from "../scripts/gl-imports.mjs";
 
 const out = ".test-build";
 rmSync(out, { recursive: true, force: true });
@@ -16,6 +17,7 @@ await build({
 	loader: { ".wasm": "binary" },
 	// The chart converter, as in esbuild.config.mjs.
 	alias: { "ingot-chart-convert": "./src/chart-convert/index.ts" },
+	plugins: [glImports],
 	platform: "node",
 	format: "esm",
 	outExtension: { ".js": ".mjs" },

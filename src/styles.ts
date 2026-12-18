@@ -283,6 +283,53 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 	});
 }
 
+/** The formats conditional formatting rules apply (<dxfs>): only what each sets. */
+export function readDxfs(doc: Document | null, theme: Document | null): Partial<CellStyle>[] {
+	const dxfs = doc ? children(doc.documentElement, "dxfs")[0] : undefined;
+	if (!dxfs) return [];
+	const colors = themeColors(theme);
+	return children(dxfs, "dxf").map((dxf) => {
+		const out: Partial<CellStyle> = {};
+		const font = children(dxf, "font")[0];
+		if (font) {
+			const flag = (name: string) => {
+				const c = children(font, name)[0];
+				if (!c) return undefined;
+				const v = c.getAttribute("val");
+				return v !== "0" && v !== "false" && v !== "none";
+			};
+			if (flag("b")) out.bold = true;
+			if (flag("i")) out.italic = true;
+			if (flag("u")) out.underline = true;
+			if (flag("strike")) out.strike = true;
+			// Explicitly off, so a rule can take bold away (kept as false and applied as normal weight).
+			if (flag("b") === false) (out as Record<string, unknown>).bold = false;
+			if (flag("i") === false) (out as Record<string, unknown>).italic = false;
+			const color = cssColor(children(font, "color")[0], colors, "text");
+			if (color) out.color = color;
+		}
+		// A rule's solid fill is its background colour (bgColor), unlike a cell's.
+		const p = children(dxf, "fill")[0] ? children(children(dxf, "fill")[0]!, "patternFill")[0] : undefined;
+		if (p && p.getAttribute("patternType") !== "none") {
+			const fill = cssColor(children(p, "bgColor")[0], colors, "fill") ?? cssColor(children(p, "fgColor")[0], colors, "fill");
+			if (fill) out.fill = fill;
+		}
+		const nf = children(dxf, "numFmt")[0]?.getAttribute("formatCode");
+		if (nf) out.fmt = nf;
+		const b = children(dxf, "border")[0];
+		for (const c of b ? children(b) : []) {
+			const side = SIDE_NAMES[c.localName];
+			const style = c.getAttribute("style");
+			if (!side || !style || style === "none") continue;
+			const line: BorderLine = { style };
+			const color = cssColor(children(c, "color")[0], colors, "text");
+			if (color) line.color = color;
+			(out.border ??= {})[side] = line;
+		}
+		return out;
+	});
+}
+
 const SIDE_NAMES: Record<string, Side> = { left: "left", start: "left", right: "right", end: "right", top: "top", bottom: "bottom" };
 
 function fontName(el: Element | undefined): string | undefined {
@@ -295,22 +342,26 @@ function fontSize(el: Element | undefined): number | undefined {
 }
 
 /** Column widths in pixels set in a worksheet's <cols>, and its default width, read from the text before the cells. */
-export function sheetColumns(xml: string): { widths: Map<number, number>; defaultWidth?: number } {
-	const widths = new Map<number, number>();
+export function sheetColumns(xml: string): { widths: Map<number, number>; defaultWidth?: number; hidden: Set<number> } {
+	const widths = new Map<number, number>(), hidden = new Set<number>();
 	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
 	const head = end < 0 ? xml : xml.slice(0, end);
 	const attr = (src: string, n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(src)?.[1];
 	for (const m of head.matchAll(/<(?:\w+:)?col\b([^>]*)>/g)) {
 		const src = m[1]!;
 		const min = Number(attr(src, "min")), max = Number(attr(src, "max")), w = attr(src, "width");
-		if (!min || !max || w === undefined || /\bhidden\s*=\s*["'](1|true)["']/.test(src)) continue;
+		if (min && max && /\bhidden\s*=\s*["'](1|true)["']/.test(src)) {
+			for (let c = min; c <= Math.min(max, 16384); c++) hidden.add(c);
+			continue;
+		}
+		if (!min || !max || w === undefined) continue;
 		const px = widthToPx(Number(w));
 		// Styling a whole sheet's columns gives one <col> up to 16384; only the columns Ingot can draw matter.
 		for (let c = min; c <= Math.min(max, 1000); c++) widths.set(c, px);
 	}
 	const pr = /<(?:\w+:)?sheetFormatPr\b([^>]*)>/.exec(head)?.[1];
 	const dw = pr ? attr(pr, "defaultColWidth") : undefined;
-	return dw ? { widths, defaultWidth: widthToPx(Number(dw)) } : { widths };
+	return dw ? { widths, defaultWidth: widthToPx(Number(dw)), hidden } : { widths, hidden };
 }
 
 /** Row heights are stored in points. */
@@ -578,6 +629,87 @@ function rowElements(doc: Document): { get: (r: number) => Element | undefined; 
 }
 
 /** Sets the width of some columns of one sheet, in pixels. */
+/** Takes a sheet's protection away (Review › Unprotect Sheet); the password has been checked already. */
+export async function unprotectSheet(data: ArrayBuffer | Uint8Array, sheetName: string, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
+	for (const el of children(doc.documentElement, "sheetProtection")) doc.documentElement.removeChild(el);
+	pkg.zip.file(sheetZip, serialize(doc));
+	return save(pkg.zip);
+}
+
+/** Hides rows or columns (Excel's Hide), or shows them again (Unhide). */
+export async function setHidden(data: ArrayBuffer | Uint8Array, sheetName: string, axis: "row" | "col", lines: number[], hidden: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
+	const ws = doc.documentElement;
+	if (axis === "row") {
+		const rows = rowElements(doc);
+		for (const r of new Set(lines)) {
+			const el = rows.get(r) ?? (hidden ? rows.add(r) : undefined);
+			if (!el) continue;
+			if (hidden) el.setAttribute("hidden", "1");
+			else el.removeAttribute("hidden");
+		}
+	} else {
+		let colsEl = children(ws, "cols")[0];
+		if (!colsEl && !hidden) return new Uint8Array(data instanceof Uint8Array ? data : new Uint8Array(data));
+		if (!colsEl) {
+			colsEl = newElement(doc, "cols");
+			const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews", "sheetFormatPr"].includes(c.localName));
+			ws.insertBefore(colsEl, after ?? null);
+		}
+		for (const c of [...new Set(lines)].sort((a, b) => a - b)) {
+			const el = columnElement(doc, colsEl, c, !hidden);
+			if (!el) continue;
+			if (hidden) el.setAttribute("hidden", "1");
+			else el.removeAttribute("hidden");
+			// Excel always gives a <col> a width; a column hidden by giving it none comes back at the sheet's default.
+			if (!el.getAttribute("width") || (!hidden && Number(el.getAttribute("width")) === 0)) el.setAttribute("width", defaultColWidth(ws));
+		}
+		if (!children(colsEl, "col").length) ws.removeChild(colsEl);
+	}
+	pkg.zip.file(sheetZip, serialize(doc));
+	return save(pkg.zip);
+}
+
+/** The sheet's default column width in Excel's units: its own, else Excel's for Calibri 11. */
+function defaultColWidth(ws: Element): string {
+	const pr = children(ws, "sheetFormatPr")[0];
+	const w = pr?.getAttribute("defaultColWidth") ?? (pr?.getAttribute("baseColWidth") ? String(Number(pr.getAttribute("baseColWidth")) + 0.7109375) : null);
+	return w && Number(w) > 0 ? w : "8.7109375";
+}
+
+/** The <col> for one column, split out of any range covering it; a new one, unless `existing`. */
+function columnElement(doc: Document, colsEl: Element, c: number, existing = false): Element | undefined {
+	const covering = children(colsEl, "col").find((el) => Number(el.getAttribute("min")) <= c && Number(el.getAttribute("max")) >= c);
+	if (covering) {
+		const min = Number(covering.getAttribute("min")), max = Number(covering.getAttribute("max"));
+		if (min < c) {
+			const before = covering.cloneNode(true) as Element;
+			before.setAttribute("max", String(c - 1));
+			colsEl.insertBefore(before, covering);
+		}
+		if (max > c) {
+			const after = covering.cloneNode(true) as Element;
+			after.setAttribute("min", String(c + 1));
+			colsEl.insertBefore(after, covering.nextSibling);
+		}
+		covering.setAttribute("min", String(c));
+		covering.setAttribute("max", String(c));
+		return covering;
+	}
+	if (existing) return undefined;
+	const el = newElement(doc, "col");
+	el.setAttribute("min", String(c));
+	el.setAttribute("max", String(c));
+	const next = children(colsEl, "col").find((x) => Number(x.getAttribute("min")) > c);
+	colsEl.insertBefore(el, next ?? null);
+	return el;
+}
+
 export async function setColumnWidths(data: ArrayBuffer | Uint8Array, sheetName: string, cols: number[], px: number, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const pkg = await openPackage(data, parseXml);
 	const sheetZip = await pkg.sheetPath(sheetName);

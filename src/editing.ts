@@ -2,9 +2,9 @@ import { Notice, TFile } from "obsidian";
 import { withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { CellEdit, applyEdits } from "./xlsx-write";
-import { CellValue, Workbook, parseA1 } from "./xlsx";
+import { CellValue, Workbook, parseA1, readWorkbook } from "./xlsx";
 import type IngotPlugin from "./main";
-import { csvStyle, isCsv, readSheetFile, writeSheetFile } from "./files";
+import { csvStyle, isCsv, isOdsFile, readSheetFile, setSavePassword, writeSheetFile } from "./files";
 import { parseXml, serializeXml as serialize } from "./xml";
 import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
 import { Shift, parseRefBody, upperRefs } from "./refs";
@@ -50,6 +50,27 @@ export class WorkbookEditor {
 	/** Sets a cell as if typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear it. */
 	edit(file: TFile, sheet: string, ref: string, input: string): Promise<void> {
 		return this.editMany(file, sheet, [{ ref, input }]);
+	}
+
+	/**
+	 * Works out formulas (conditional formatting's) in the workbook's calculator, starting it if need be. Null when it
+	 * can't: the workbook is too slow to calculate, or the engine failed.
+	 */
+	async evaluate(file: TFile, wb: Workbook, formulas: string[]): Promise<CellValue[] | null> {
+		if (this.tooSlow.has(file.path) || !formulas.length) return null;
+		try {
+			let entry = this.calcs.get(file.path);
+			if (!entry || entry.mtime !== file.stat.mtime || entry.client.dead) {
+				this.forget(file.path);
+				entry = { mtime: file.stat.mtime, client: new CalcClient() };
+				this.calcs.set(file.path, entry);
+				await entry.client.load(wb);
+			}
+			return (await entry.client.evaluate(formulas)).results ?? null;
+		} catch {
+			this.forget(file.path);
+			return null;
+		}
 	}
 
 	/** Sets several cells of one sheet as if typed (a paste, a cleared range, a fill), as one save and one undo step. */
@@ -108,7 +129,7 @@ export class WorkbookEditor {
 		}
 		const stack = from.get(file.path)!;
 		const step = stack[stack.length - 1]!;
-		const current: Step = { bytes: await readSheetFile(this.plugin.app.vault, file), own: this.csvSizes.get(file.path), moves: step.moves };
+		const current: Step = { bytes: await this.snapshot(file, await readSheetFile(this.plugin.app.vault, file)), own: this.csvSizes.get(file.path), moves: step.moves };
 		this.forget(file.path);
 		if (step.moves) landing?.();
 		await this.write(file, step.bytes);
@@ -120,28 +141,72 @@ export class WorkbookEditor {
 		return true;
 	}
 
+	/**
+	 * A workbook just given hidden rows, or shown again, with the results of the formulas that leave hidden rows out
+	 * (SUBTOTAL 101-111, AGGREGATE) worked out again, as Excel does on Hide; as it was if they can't be.
+	 */
+	async afterHiding(bytes: Uint8Array): Promise<Uint8Array> {
+		const wb = await readWorkbook(bytes, parseXml);
+		const cells = wb.sheets.flatMap((s) => [...s.cells].filter(([, c]) => c.formula && /\b(?:SUBTOTAL|AGGREGATE)\s*\(/i.test(c.formula)).map(([ref]) => ({ sheet: s.name, ref })));
+		if (!cells.length || cells.length > 5000) return bytes;
+		const client = new CalcClient();
+		try {
+			await client.load(wb);
+			const r = await client.evaluate(cells.map((c) => `'${c.sheet.replace(/'/g, "''")}'!${c.ref}`));
+			const edits: CellEdit[] = [];
+			cells.forEach((c, i) => {
+				const value = r.results?.[i];
+				if (value !== undefined && value !== null) edits.push({ sheet: c.sheet, ref: c.ref, value, resultOnly: true });
+			});
+			return edits.length ? await applyEdits(bytes, edits, parseXml, serialize) : bytes;
+		} catch {
+			return bytes;
+		} finally {
+			client.terminate();
+		}
+	}
+
 	/** Saves a whole new copy of a file (formatting, or the rows or columns in `shift` inserted or deleted) as one undo step. */
 	replace(file: TFile, make: (before: Uint8Array) => Promise<Uint8Array>, shift?: Shift): Promise<void> {
 		const job = async (landing?: () => void) => {
 			await this.changedOutside(file);
 			const before = await readSheetFile(this.plugin.app.vault, file);
+			const undo = await this.snapshot(file, before);
 			const after = await make(before);
 			this.forget(file.path);
 			const was = shift?.axis === "col" && isCsv(file) ? await csvWidths(before, parseXml) : null;
 			landing?.();
-			await this.write(file, after, was ? (w) => ({ ...w, rows: was.rows, short: shiftShort(was.short, shift!) }) : undefined);
-			this.saved(file.path, before, !!shift);
+			await this.write(file, after, was ? (w) => ({ ...w, rows: was.rows, short: shiftShort(was.short, shift!) }) : undefined, shift);
+			this.saved(file.path, undo, !!shift);
 			this.csvSizes.delete(file.path);
 		};
 		return shift ? this.moving(file.path, job) : this.enqueue(() => job());
 	}
 
+	/**
+	 * Saves the workbook with a new password, or with "" none. Not an undo step: undo and redo keep the password the
+	 * workbook has now, as in Excel.
+	 */
+	setPassword(file: TFile, password: string): Promise<void> {
+		return this.enqueue(async () => {
+			await this.changedOutside(file);
+			const bytes = await readSheetFile(this.plugin.app.vault, file);
+			const putBack = setSavePassword(file, password);
+			try {
+				await this.write(file, bytes);
+			} catch (e) {
+				putBack();
+				throw e;
+			}
+		});
+	}
+
 	/** Saves the file and notes what it now holds. */
-	private async write(file: TFile, bytes: Uint8Array, fit?: (widths: CsvWidths) => CsvWidths): Promise<void> {
+	private async write(file: TFile, bytes: Uint8Array, fit?: (widths: CsvWidths) => CsvWidths, shift?: Shift): Promise<void> {
 		const { vault } = this.plugin.app;
 		const style = isCsv(file) ? this.csvStyles.get(file.path) ?? await csvStyle(vault, file) : undefined;
 		try {
-			await writeSheetFile(vault, file, bytes, style, fit);
+			await writeSheetFile(vault, file, bytes, style, fit, shift);
 		} catch (e) {
 			this.forget(file.path); // the calculator may already have the change
 			throw e;
@@ -163,7 +228,15 @@ export class WorkbookEditor {
 		return true;
 	}
 
-	private saved(path: string, before: Uint8Array, moves = false): void {
+	/**
+	 * What an undo step keeps of the file: its .xlsx copy, or for an .ods file the file itself, put back as it was. An
+	 * .ods file is saved by comparing, which can't take back inserted or deleted rows.
+	 */
+	private async snapshot(file: TFile, xlsx: Uint8Array): Promise<Uint8Array> {
+		return isOdsFile(file) ? new Uint8Array(await this.plugin.app.vault.readBinary(file)) : xlsx;
+	}
+
+		private saved(path: string, before: Uint8Array, moves = false): void {
 		push(this.undoStack, path, { bytes: before, own: this.csvSizes.get(path), moves });
 		this.redoStack.delete(path);
 	}
@@ -234,6 +307,7 @@ export class WorkbookEditor {
 		const { vault } = this.plugin.app;
 		await this.changedOutside(file);
 		const before = await readSheetFile(vault, file);
+		const undo = await this.snapshot(file, before);
 		const wb = await this.plugin.workbooks.get(file);
 		check?.(wb);
 		const target = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
@@ -274,6 +348,9 @@ export class WorkbookEditor {
 		let recalculated = false;
 		let stale = false;
 		if (!this.tooSlow.has(file.path)) {
+			// A heavy workbook takes a while: a note says so, until it's done.
+			let working: Notice | null = null;
+			const slow = window.setTimeout(() => { working = new Notice(`Recalculating ${file.basename}…`, 0); }, 3000);
 			try {
 				// The calculator mirrors the file; reload it if the file changed outside Ingot.
 				let entry = this.calcs.get(file.path);
@@ -306,6 +383,9 @@ export class WorkbookEditor {
 				} else {
 					new Notice(`Ingot couldn't recalculate ${file.basename} (${(e as Error).message}). Your edit is saved without recalculating.`);
 				}
+			} finally {
+				window.clearTimeout(slow);
+				(working as Notice | null)?.hide();
 			}
 		}
 		if (!recalculated) for (const t of todo) edits.push({ ...editFor(target.name, t, null, false), ...styleFor(t) });
@@ -326,7 +406,7 @@ export class WorkbookEditor {
 		const own = csv ? this.csvSizes.get(file.path) ?? await csvWidths(before, parseXml) : null;
 		await this.write(file, after, own ? (w) => withoutAdded(w, own) : undefined);
 		if (own) this.csvSizes.set(file.path, own);
-		this.saved(file.path, before);
+		this.saved(file.path, undo);
 		const entry = this.calcs.get(file.path);
 		if (entry) entry.mtime = file.stat.mtime;
 	}

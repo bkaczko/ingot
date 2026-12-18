@@ -136,6 +136,23 @@ test("refuses to split an array formula", async () => {
 	await assert.rejects(shiftStructure(data, { sheet: "Report", axis: "row", at: 2, count: 1 }, parseXml, serialize), StructureError);
 });
 
+test("a dynamic array's spill grows and shrinks with rows and columns, and goes with its formula", async () => {
+	const zip = await JSZip.loadAsync(await book());
+	const spill = '<c r="D1" cm="1"><f t="array" ref="D1:D3">SEQUENCE(3)</f><v>1</v></c>';
+	const s = (await zip.file("xl/worksheets/sheet2.xml")!.async("string")).replace('<c r="C1">', `${spill}<c r="C1">`).replace("</sheetData>", '<row r="2"><c r="D2" s="1"><v>2</v></c></row><row r="3"><c r="D3"><v>3</v></c></row></sheetData>');
+	assert.match(s, /<row r="2"><c r="D2"/, "the fixture has no row 2 or 3 of its own");
+	zip.file("xl/worksheets/sheet2.xml", s);
+	const data = await zip.generateAsync({ type: "uint8array" });
+	const report = async (out: Uint8Array) => xml(out, "xl/worksheets/sheet2.xml");
+	assert.match(await report(await shiftStructure(data, { sheet: "Report", axis: "row", at: 2, count: 1 }, parseXml, serialize)), /<f t="array" ref="D1:D4">SEQUENCE\(3\)<\/f>/);
+	assert.match(await report(await shiftStructure(data, { sheet: "Report", axis: "row", at: 2, count: -1 }, parseXml, serialize)), /<f t="array" ref="D1:D2">/);
+	assert.match(await report(await shiftStructure(data, { sheet: "Report", axis: "col", at: 4, count: 1 }, parseXml, serialize)), /<c r="E1" cm="1"><f t="array" ref="E1:E3">/);
+	// The formula's row deleted: what it filled is emptied, keeping its formatting.
+	const gone = await report(await shiftStructure(data, { sheet: "Report", axis: "row", at: 1, count: -1 }, parseXml, serialize));
+	assert.doesNotMatch(gone, /SEQUENCE|<v>2<\/v>|<v>3<\/v>/);
+	assert.match(gone, /<c r="D1" s="1"\/>/);
+});
+
 test("refuses to separate a data table from its inputs and formulas", async () => {
 	const zip = await JSZip.loadAsync(await book());
 	// A one-row data table in E5:I5; its formula sits in D5, just left of the block.
@@ -180,12 +197,15 @@ test("a pivot table moves with its sheet's cells; only changes that cut through 
 	}
 });
 
-test("refuses to add or remove a column inside a pivot table's source, but moves the source past an insert", async () => {
+test("a pivot table's source grows or shrinks with columns inside it and moves past an insert; its fields wait for a refresh", async () => {
 	const zip = await JSZip.loadAsync(await book());
-	zip.file("xl/pivotCache/pivotCacheDefinition1.xml", `<?xml version="1.0"?><pivotCacheDefinition ${NS}><cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource></pivotCacheDefinition>`);
+	zip.file("xl/pivotCache/pivotCacheDefinition1.xml", `<?xml version="1.0"?><pivotCacheDefinition ${NS}><cacheSource type="worksheet"><worksheetSource ref="A1:C6" sheet="Data"/></cacheSource><cacheFields count="3"><cacheField name="a"/><cacheField name="b"/><cacheField name="c"/></cacheFields></pivotCacheDefinition>`);
 	const data = await zip.generateAsync({ type: "uint8array" });
-	await assert.rejects(shiftStructure(data, { sheet: "Data", axis: "col", at: 2, count: 1 }, parseXml, serialize), StructureError);
-	await assert.rejects(shiftStructure(data, { sheet: "Data", axis: "col", at: 3, count: -1 }, parseXml, serialize), StructureError);
+	const wider = await xml(await shiftStructure(data, { sheet: "Data", axis: "col", at: 2, count: 1 }, parseXml, serialize), "xl/pivotCache/pivotCacheDefinition1.xml");
+	assert.match(wider, /ref="A1:D6"/);
+	assert.match(wider, /<cacheFields count="3">/, "as in Excel, the fields change when the pivot table is refreshed");
+	assert.match(await xml(await shiftStructure(data, { sheet: "Data", axis: "col", at: 3, count: -1 }, parseXml, serialize), "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="A1:B6"/);
+	await assert.rejects(shiftStructure(data, { sheet: "Data", axis: "col", at: 1, count: -3 }, parseXml, serialize), /pivot table reads/);
 	const rows = await shiftStructure(data, { sheet: "Data", axis: "row", at: 3, count: 2 }, parseXml, serialize);
 	assert.match(await xml(rows, "xl/pivotCache/pivotCacheDefinition1.xml"), /ref="A1:C8"/);
 	const moved = await shiftStructure(data, { sheet: "Data", axis: "col", at: 1, count: 1 }, parseXml, serialize);
@@ -334,4 +354,30 @@ test("inserting rows moves a note's box in a drawing saved with openpyxl's names
 	const vml = await (await JSZip.loadAsync(out)).file("xl/drawings/commentsDrawing1.vml")!.async("string");
 	const row = p(vml).getElementsByTagNameNS("urn:schemas-microsoft-com:office:excel", "Row")[0]?.textContent;
 	assert.equal(row, "3", "the A2 note's box follows it to A4");
+});
+
+test("columns of a table a query fills, a slicer filters or a pivot table reads can change, as in Excel", async () => {
+	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/references.xlsx"));
+	const xml = async (d: Uint8Array, part: string) => (await JSZip.loadAsync(d)).file(part)!.async("string");
+	const table = (await zip.file("xl/tables/table1.xml")!.async("string")).replace('<table id="1"', '<table id="1" tableType="queryTable"');
+	zip.file("xl/tables/table1.xml", table);
+	zip.file("xl/tables/_rels/table1.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable" Target="../queryTables/queryTable1.xml"/></Relationships>`);
+	zip.file("xl/queryTables/queryTable1.xml", `<?xml version="1.0"?><queryTable xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="Q" connectionId="1"><queryTableRefresh nextId="5"><queryTableFields count="4"><queryTableField id="1" name="Item" tableColumnId="1"/><queryTableField id="2" name="Qty" tableColumnId="2"/><queryTableField id="3" name="Price" tableColumnId="3"/><queryTableField id="4" name="Total" tableColumnId="4"/></queryTableFields></queryTableRefresh></queryTable>`);
+	zip.file("xl/slicerCaches/slicerCache1.xml", `<?xml version="1.0"?><slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="Slicer_Item" sourceName="Item"><extLst><x:ext xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" uri="{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}"><x15:tableSlicerCache xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" tableId="1" column="1"/></x:ext></extLst></slicerCacheDefinition>`);
+	zip.file("xl/pivotCache/pivotCacheDefinition1.xml", `<?xml version="1.0"?><pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="worksheet"><worksheetSource name="Sales"/></cacheSource></pivotCacheDefinition>`);
+	const book = await zip.generateAsync({ type: "uint8array" });
+	const run = (data: Uint8Array, at: number, count: number) => shiftStructure(data, { sheet: "Sales", axis: "col", at, count }, parseXml, serialize);
+
+	// A new column is one the query doesn't fill.
+	const grown = await run(book, 3, 1);
+	const query = await xml(grown, "xl/queryTables/queryTable1.xml");
+	assert.match(query, /<queryTableRefresh nextId="6"><queryTableFields count="5">.*<queryTableField id="5" name="Column1" dataBound="0" tableColumnId="5"\/><\/queryTableFields>/);
+	// Deleting one the query fills lists it as deleted, so a refresh doesn't bring it back; the added one just goes.
+	const shrunk = await xml(await run(grown, 3, -2), "xl/queryTables/queryTable1.xml");
+	assert.match(shrunk, /<queryTableFields count="3">/);
+	assert.doesNotMatch(shrunk, /queryTableField [^>]*name="(Price|Column1)"/);
+	assert.match(shrunk, /<\/queryTableFields><queryTableDeletedFields count="1"><deletedField name="Price"\/><\/queryTableDeletedFields>/);
+	// The slicer filters Item: that column can't go, but the others can.
+	await assert.rejects(run(book, 1, -1), /slicer filters its column "Item"/);
+	assert.match(await xml(await run(book, 2, -1), "xl/tables/table1.xml"), /<tableColumns count="3">/);
 });

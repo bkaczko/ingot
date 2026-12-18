@@ -147,6 +147,13 @@ const VML_SHAPETYPE = '<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:s
 const VML_EMPTY = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">'
 	+ '<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout></xml>';
 
+/** A new sheet's VML drawing with a hidden note box at each cell (1-based row and column). */
+export function notesVml(cells: { row: number; col: number }[]): string {
+	const vml = VML_EMPTY.replace(/<\/xml>$/, `${VML_SHAPETYPE}</xml>`);
+	const shapes = cells.map((c, k) => noteShape(`_x0000_s${1024 + k}`, c.row - 1, c.col - 1));
+	return vml.replace(/<\/xml>$/, `${shapes.join("")}</xml>`);
+}
+
 const lines = (s: string) => s.replace(/\r\n?/g, "\n");
 
 /** "xl/comments1.xml", or the next number not taken. */

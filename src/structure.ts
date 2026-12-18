@@ -1,7 +1,7 @@
 // Inserts and deletes whole rows and columns in an .xlsx file, as Excel does: cells below or to the right move, and every
 // reference to them follows (formulas on every sheet, defined names, merged cells, links, conditional formats, data
 // validations, filters, tables, comments, pictures and chart ranges). Changes Excel itself refuses, or that Ingot can't
-// make safely (cutting through an array formula or a pivot table, changing the columns a pivot table, slicer or formula
+// make safely (cutting through an old array formula, a data table or a pivot table, changing the columns a pivot table, slicer or formula
 // span reads), are refused with a reason. Formulas that read a deleted table column by name show #REF!, as in Excel.
 import JSZip from "jszip";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
@@ -138,20 +138,25 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	let uses: TableUses | null = null;
 	if (!row && tableRels.length) {
 		const pivotSources = new Set<string>();
-		const slicerTables = new Set<string>();
+		const slicerTables = new Map<string, string[]>();
 		for (const [path, name] of names) {
 			if (!/^xl\/(pivotcache|slicercaches)\/[^/]*\.xml$/.test(path)) continue;
 			const xml = await read(name);
 			if (!xml) continue;
 			for (const m of xml.matchAll(/<(?:\w+:)?worksheetSource\b[^>]*\bname="([^"]*)"/g)) pivotSources.add(decodeXml(m[1]!).toLowerCase());
-			for (const m of xml.matchAll(/<(?:\w+:)?tableSlicerCache\b[^>]*\btableId="(\d+)"/g)) slicerTables.add(m[1]!);
+			for (const m of xml.matchAll(/<(?:\w+:)?tableSlicerCache\b[^>]*>/g)) {
+				const table = /\btableId="(\d+)"/.exec(m[0])?.[1], column = /\bcolumn="(\d+)"/.exec(m[0])?.[1];
+				if (table && column) slicerTables.set(table, [...(slicerTables.get(table) ?? []), column]);
+			}
 		}
 		uses = { pivotSources, slicerTables, removed: [] };
 	}
 	const sheetDoc = await load(target.path);
 	for (const r of tableRels) {
 		const doc = await load(r.target);
-		if (doc) shiftTable(doc, shift, uses, sheetDoc);
+		// A table filled by a query lists which of its columns the query fills.
+		const query = (await rels(r.target)).find((x) => x.type.endsWith("/queryTable"));
+		if (doc) shiftTable(doc, shift, uses, sheetDoc, query ? await load(query.target) : null);
 	}
 	// Formulas that read a deleted table column by name now show #REF!, as in Excel: in cells, names, conditional formats,
 	// validations and other tables' column formulas. Anything else still naming one is left to Excel.
@@ -225,9 +230,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 			if ((src.getAttribute("sheet") ?? "").toLowerCase() !== sheetName.toLowerCase() || !src.getAttribute("ref")) continue;
 			const moved = shiftRefBody(src.getAttribute("ref")!, shift.axis, shift.at, shift.count);
 			if (moved === "#REF!") throw new StructureError(`A pivot table reads the ${what} being deleted. Change it in Excel.`);
-			// Each column of the source is one of the pivot table's fields; adding or taking one away is Excel's job.
-			const width = (ref: string) => { const p = parseRefBody(ref); return p && p.c1 !== undefined ? p.c2! - p.c1 : null; };
-			if (shift.axis === "col" && width(moved) !== width(src.getAttribute("ref")!)) throw new StructureError("A pivot table reads these columns. Insert or delete them in Excel.");
+			// As in Excel, the pivot table keeps the fields it last read until it's refreshed, which reads the columns afresh.
 			src.setAttribute("ref", moved);
 		}
 	}
@@ -276,13 +279,21 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	const deleting = s.count < 0;
 	const end = s.at - s.count - 1;
 
-	// Array formulas and data tables fill a block that can't be split, as in Excel.
+	// Old (Ctrl+Shift+Enter) array formulas and data tables fill a block that can't be split, as in Excel. A dynamic
+	// array's spill can: its block grows or shrinks with the rows or columns, and Excel fills it afresh on opening.
+	// One whose formula's own cell goes leaves its results behind, which go too.
+	const orphaned: { r1: number; c1: number; r2: number; c2: number }[] = [];
 	if (sheetData) {
 		for (const f of Array.from(sheetData.getElementsByTagNameNS("*", "f"))) {
 			const t = f.getAttribute("t");
 			if ((t !== "array" && t !== "dataTable") || !f.getAttribute("ref")) continue;
 			const p = parseRefBody(f.getAttribute("ref")!);
 			if (!p || p.r1 === undefined || p.c1 === undefined) continue;
+			if (t === "array" && (f.parentNode as Element | null)?.getAttribute("cm")) {
+				const anchor = rowAxis ? p.r1 : p.c1;
+				if (deleting && anchor >= s.at && anchor <= end) orphaned.push({ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! });
+				continue;
+			}
 			// A data table's block also takes in the row above and the column to its left: its inputs and formulas.
 			const table = t === "dataTable" ? 1 : 0;
 			const [lo, hi] = rowAxis ? [p.r1 - table, p.r2!] : [p.c1 - table, p.c2!];
@@ -326,6 +337,14 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 					continue;
 				}
 				c.setAttribute("r", moved);
+				const row = rowAxis ? p.row : n;
+				if (orphaned.some((o) => row >= o.r1 && row <= o.r2 && p.col >= o.c1 && p.col <= o.c2)) {
+					// Keeps its formatting, as Excel does.
+					for (const k of Array.from(c.childNodes)) c.removeChild(k);
+					c.removeAttribute("t");
+					c.removeAttribute("vm");
+					c.removeAttribute("cm");
+				}
 				const f = first(c, "f");
 				for (const attr of ["ref", "r1", "r2"]) {
 					const v = f?.getAttribute(attr);
@@ -506,7 +525,8 @@ function shiftPivot(doc: Document, s: Shift, what: string): void {
  *  the tables pivot tables read by name, and the ids of tables with slicers. */
 interface TableUses {
 	pivotSources: Set<string>;
-	slicerTables: Set<string>;
+	/** Table ids, each with the ids of the columns its slicers filter. */
+	slicerTables: Map<string, string[]>;
 	/** Table columns deleted, for the formulas that read them. */
 	removed: Removed[];
 }
@@ -522,7 +542,7 @@ interface Removed {
 /** A table on the shifted sheet. Rows within it grow or shrink it. Columns inserted inside it become new table columns
  *  ("Column1", ...) with their header written, as in Excel; columns deleted from it take their table columns with them,
  *  unless a formula, pivot table or slicer still reads one by name, which is left to Excel. */
-function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: Document | null): void {
+function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: Document | null, query: Document | null): void {
 	const table = doc.documentElement;
 	const ref = table.getAttribute("ref");
 	const p = ref ? parseRefBody(ref) : null;
@@ -532,7 +552,7 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 	const end = s.at - s.count - 1;
 	if (s.axis === "col") {
 		const touches = s.count > 0 ? lo < s.at && hi >= s.at : !(end < lo || s.at > hi);
-		if (touches) changeTableColumns(doc, s, name, p, uses, sheetDoc);
+		if (touches) changeTableColumns(doc, s, name, p, uses, sheetDoc, query);
 	} else if (s.count < 0) {
 		const headers = Number(table.getAttribute("headerRowCount") ?? 1);
 		if (headers > 0 && p.r1 >= s.at && p.r1 <= end) throw new StructureError(`That would delete the header row of table ${name}.`);
@@ -576,23 +596,29 @@ function shiftFilters(filters: Element[], s: Shift, first: number): void {
 }
 
 /** Adds or removes table columns for sheet columns inserted or deleted inside the table whose range is `p`. */
-function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: number; c1?: number; c2?: number }, uses: TableUses | null, sheetDoc: Document | null): void {
+function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: number; c1?: number; c2?: number }, uses: TableUses | null, sheetDoc: Document | null, query: Document | null): void {
 	const table = doc.documentElement;
 	const refuse = (why: string) => new StructureError(`${why} Change the columns of table ${name} in Excel.`);
-	const type = table.getAttribute("tableType");
-	if (type && type !== "worksheet") throw refuse("This table is linked to a query or an XML map.");
 	const list = table.getElementsByTagNameNS("*", "tableColumns")[0];
 	const cols = list ? children(list, "tableColumn") : [];
 	if (!list || cols.length !== p.c2! - p.c1! + 1) throw refuse("This table's column list doesn't match its range.");
-	if (uses?.slicerTables.has(table.getAttribute("id") ?? "")) throw refuse("A slicer reads this table.");
-	if (uses && [table.getAttribute("name"), table.getAttribute("displayName")].some((n) => n && uses.pivotSources.has(n.toLowerCase()))) throw refuse("A pivot table reads this table.");
+	// A query fills its table's columns by their ids, listed in the query table's fields.
+	const refresh = query ? first(query.documentElement, "queryTableRefresh") : null;
+	const fieldList = refresh ? first(refresh, "queryTableFields") : null;
+	if (table.getAttribute("tableType") === "queryTable" && !fieldList) throw refuse("This table's query doesn't list its columns.");
+	// Pivot tables reading the table keep what they last read until refreshed, as in Excel. A slicer filters one column,
+	// by its id, which stays as columns come and go; only deleting that column would leave the slicer without one.
+	const slicing = uses?.slicerTables.get(table.getAttribute("id") ?? "") ?? [];
 	// Filters on the table's columns, numbered from 0 at its first column.
 	const filters = Array.from(doc.getElementsByTagNameNS("*", "filterColumn")).filter((f) => (f.parentNode as Element | null)?.localName === "autoFilter");
 	if (s.count < 0) {
 		const from = Math.max(s.at, p.c1!) - p.c1!, to = Math.min(s.at - s.count - 1, p.c2!) - p.c1!;
 		if (from === 0 && to === cols.length - 1) throw new StructureError(`That would delete every column of table ${name}.`);
 		const gone = cols.slice(from, to + 1);
+		const sliced = gone.find((c) => slicing.includes(c.getAttribute("id") ?? ""));
+		if (sliced) throw refuse(`A slicer filters its column "${sliced.getAttribute("name")}".`);
 		for (const col of gone) list.removeChild(col);
+		if (refresh && fieldList) dropQueryFields(refresh, fieldList, gone.map((c) => c.getAttribute("id") ?? ""));
 		const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
 		uses?.removed.push({ name, tables, cols: gone.map((c) => (c.getAttribute("name") ?? "").toLowerCase()) });
 	} else {
@@ -609,11 +635,50 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 			col.setAttribute("id", String(++id));
 			col.setAttribute("name", colName);
 			list.insertBefore(col, cols[at] ?? null);
+			if (refresh && fieldList) addQueryField(refresh, fieldList, String(id), colName);
 			if (headerRow !== null && sheetDoc) setHeaderCell(sheetDoc, headerRow, s.at + k, colName, s.at - 1);
 		}
 	}
 	shiftFilters(filters, s, p.c1!);
 	list.setAttribute("count", String(children(list, "tableColumn").length));
+}
+
+/** A column added to a query's table: one the query doesn't fill, as Excel adds it. */
+function addQueryField(refresh: Element, list: Element, columnId: string, name: string): void {
+	const fields = children(list, "queryTableField");
+	const id = Number(refresh.getAttribute("nextId")) || Math.max(0, ...fields.map((f) => Number(f.getAttribute("id")) || 0)) + 1;
+	const field = list.ownerDocument.createElementNS(list.namespaceURI, "queryTableField");
+	field.setAttribute("id", String(id));
+	field.setAttribute("name", name);
+	field.setAttribute("dataBound", "0");
+	field.setAttribute("tableColumnId", columnId);
+	list.appendChild(field);
+	list.setAttribute("count", String(fields.length + 1));
+	refresh.setAttribute("nextId", String(id + 1));
+}
+
+/** Columns deleted from a query's table. One the query filled is listed as deleted, so refreshing doesn't bring it back. */
+function dropQueryFields(refresh: Element, list: Element, columnIds: string[]): void {
+	const doc = list.ownerDocument;
+	const deleted: string[] = [];
+	for (const f of children(list, "queryTableField")) {
+		if (!columnIds.includes(f.getAttribute("tableColumnId") ?? "")) continue;
+		list.removeChild(f);
+		if (f.getAttribute("dataBound") !== "0" && f.getAttribute("name")) deleted.push(f.getAttribute("name")!);
+	}
+	list.setAttribute("count", String(children(list, "queryTableField").length));
+	if (!deleted.length) return;
+	let del = first(refresh, "queryTableDeletedFields");
+	if (!del) {
+		del = doc.createElementNS(list.namespaceURI, "queryTableDeletedFields");
+		refresh.insertBefore(del, list.nextSibling);
+	}
+	for (const name of deleted) {
+		const d = doc.createElementNS(list.namespaceURI, "deletedField");
+		d.setAttribute("name", name);
+		del.appendChild(d);
+	}
+	del.setAttribute("count", String(children(del, "deletedField").length));
 }
 
 /** A formula with each structured reference to a deleted table column ("Sales[Qty]", "Sales[[#This Row],[Qty]]",

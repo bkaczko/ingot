@@ -1,7 +1,7 @@
 // The spreadsheet view's layout at phone and tablet sizes: nothing hidden under Obsidian's toolbar, and the cell being
 // edited stays visible once the on-screen keyboard takes its share of the screen. Desktop runs skip these.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { inflateSync } from "zlib";
+import { decodePng } from "../png";
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
@@ -39,28 +39,6 @@ async function snapshot(state: string, extra: Record<string, unknown> = {}): Pro
 	const size = await browser.execute(() => ({ width: window.innerWidth, height: window.innerHeight }));
 	writeFileSync(`.e2e-output/webkit/${device()}-${state}.html`, html);
 	writeFileSync(`.e2e-output/webkit/${device()}-${state}.json`, JSON.stringify({ device: device(), state, ...size, ...extra }));
-}
-
-/** A screenshot's pixels: decodes the 8-bit RGB or RGBA PNG that Chrome returns. */
-function decodePng(png: Buffer): { width: number; height: number; px: (x: number, y: number) => [number, number, number] } {
-	const width = png.readUInt32BE(16), height = png.readUInt32BE(20), type = png[25]!, bpp = type === 6 ? 4 : 3;
-	const idat: Buffer[] = [];
-	for (let at = 8; at < png.length;) {
-		const len = png.readUInt32BE(at), kind = png.toString("ascii", at + 4, at + 8);
-		if (kind === "IDAT") idat.push(png.subarray(at + 8, at + 8 + len));
-		at += 12 + len;
-	}
-	const raw = inflateSync(Buffer.concat(idat)), stride = width * bpp, out = Buffer.alloc(stride * height);
-	for (let y = 0; y < height; y++) {
-		const f = raw[y * (stride + 1)]!, row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-		for (let i = 0; i < stride; i++) {
-			const a = i >= bpp ? out[y * stride + i - bpp]! : 0, b = y ? out[(y - 1) * stride + i]! : 0, c = y && i >= bpp ? out[(y - 1) * stride + i - bpp]! : 0;
-			const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
-			const pred = f === 1 ? a : f === 2 ? b : f === 3 ? (a + b) >> 1 : f === 4 ? (pa <= pb && pa <= pc ? a : pb <= pc ? b : c) : 0;
-			out[y * stride + i] = (row[i]! + pred) & 0xff;
-		}
-	}
-	return { width, height, px: (x, y) => { const i = y * stride + x * bpp; return [out[i]!, out[i + 1]!, out[i + 2]!]; } };
 }
 
 const visual = () => typeof (browser as unknown as { checkScreen?: unknown }).checkScreen === "function";

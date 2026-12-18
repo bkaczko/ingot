@@ -1,10 +1,12 @@
 /** Office 2016+ chartEx parts (port of xlsx2echarts/chartex.py — keep both in sync; see tests/parity). */
+import { maxOf, minOf } from "./safe.js";
 import { El } from "./xml.js";
 import { fillColor, lineProps, noFill, pyRound, resolveColor } from "./colors.js";
-import { match as geoMatch } from "./geo.js";
+import { cachedRegions, match as geoMatch } from "./geo.js";
 import { FormulaError, Val, splitRef } from "./formula.js";
 import { fsum, mean, median, quantile, sig, stdev } from "./stats.js";
 import { Workbook, fixedHalfUp, formatNumber, jnum, jstr } from "./workbook.js";
+import { MAX_POINTS, lastIdx } from "./safe.js";
 
 export const CXNS = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 const CX = `{${CXNS}}`, A = "{http://schemas.openxmlformats.org/drawingml/2006/main}";
@@ -57,8 +59,8 @@ export class ChartEx {
     let levels: any[][] = [], fmt: string | null = null;
     for (const lvl of d.findall(CX + "lvl")) {
       const pts = lvl.findall(CX + "pt");
-      let n = parseInt(lvl.get("ptCount") || "0", 10) || 0;
-      if (!n && pts.length) n = Math.max(...pts.map((p) => parseInt(p.get("idx")!, 10))) + 1;
+      let n = Math.min(parseInt(lvl.get("ptCount") || "0", 10) || 0, MAX_POINTS);
+      if (!n && pts.length) n = Math.min(lastIdx(pts) + 1, MAX_POINTS);
       const arr: any[] = new Array(n).fill(null);
       for (const p of pts) { const i = parseInt(p.get("idx")!, 10); if (i < n) arr[i] = num ? toF(p.text) : (p.text ?? null); }
       if (fmt === null && lvl.get("formatCode")) fmt = lvl.get("formatCode")!;
@@ -149,21 +151,36 @@ export class ChartEx {
     const vals: any[] = val && val.levels.length ? val.levels[0] : [];
     let names: any[] = cat && cat.levels.length ? [...cat.levels[0]] : [];
     names = names.slice(0, vals.length); while (names.length < vals.length) names.push(null);
+    const lp = s.find(CX + "layoutPr");
+    // Excel keeps each region's outline in the chart; each point names its region by Bing's entity id.
+    const shapes = cachedRegions(lp ? lp.find(CX + "geography") : null);
+    const did = s.find(CX + "dataId");
+    const ids = (this.data.get(did ? did.get("val") : undefined) || []).find((d) => d.type === "entityId");
+    let m: ReturnType<typeof geoMatch> = null;
+    if (shapes && ids && ids.levels.length) {
+      const res = names.map((_, k) => { const id = ids.levels[0]![k]; return typeof id === "string" && shapes.has(id) ? id : null; });
+      if (res.some((r) => r !== null)) {
+        m = ["excel-region-map", "Excel's", null, res];
+        this.option["x-geojson"] = { type: "FeatureCollection", features: [...shapes.values()] };
+      }
+    }
     const gj = (this.wb as any).geojson;
-    const m = geoMatch(names, gj);
+    if (m === null) m = geoMatch(names, gj);
     if (m === null) {
       this.warnings.push("regionMap: none of the region names matched " + (gj !== undefined && gj !== null ? "the supplied GeoJSON or " : "") + "the bundled China-province / world-country maps" + " — supply your own GeoJSON (geojson option / --geojson)");
       return false;
     }
     const [key, src, prop, res] = m;
     const data: Obj[] = [], unmatched: string[] = [];
-    const lp = s.find(CX + "layoutPr");
     const rl = lp ? lp.find(CX + "regionLabelLayout") : null;
     const showLab = (rl ? rl.get("val") : "bestFitOnly") !== "none";
     names.forEach((nm, k) => {
       const f = res[k], v = vals[k];
       if (f === null) { if (nm !== null && nm !== undefined) unmatched.push(jstr(nm)); return; }
-      const d: Obj = { name: f, value: v }; if (showLab) d.label = { show: true }; data.push(d);
+      const d: Obj = { name: f, value: v };
+      // Excel's shapes are named by entity id: the label shows the sheet's name for the region instead.
+      if (showLab) d.label = src === "Excel's" ? { show: true, formatter: String(nm ?? "").replace(/[{}]/g, "") } : { show: true };
+      data.push(d);
     });
     if (unmatched.length) this.warnings.push(`regionMap: ${unmatched.length} region name(s) not found on the ${src} map: ` + unmatched.slice(0, 10).join(", ") + (unmatched.length > 10 ? " …" : ""));
     const c = this.color(s, 0);
@@ -179,7 +196,7 @@ export class ChartEx {
       colors = ["#" + rgb.map((x) => (x + Math.floor(((255 - x) * 85 + 50) / 100)).toString(16).toUpperCase().padStart(2, "0")).join(""), c];
     }
     const nums = data.map((d) => d.value).filter((v) => typeof v === "number");
-    let mn = nums.length ? Math.min(...nums) : 0, mx = nums.length ? Math.max(...nums) : 1;
+    let mn = nums.length ? minOf(nums) : 0, mx = nums.length ? maxOf(nums) : 1;
     if (mx === mn) mx = mn + 1;
     const e: Obj = { name: this.name(s, 0), type: "map", map: key };
     if (prop && prop !== "name") e.nameProperty = prop;
@@ -190,6 +207,8 @@ export class ChartEx {
     const fmt = (lab && lab.fmt) || (val ? val.fmt : null);
     if (fmt && fmt !== "General") this.h.formats.push({ path: "series.0.tooltip", formatCode: fmt, tooltip: true });
     this.option["x-geo"] = { map: key, source: src };
+    // A map drawn on a sheet doesn't pan or zoom: the wheel scrolls the sheet.
+    if (src === "Excel's") e.roam = false;
     return true;
   }
   seriesDims(s: El): [Dim | null, Dim | null] {

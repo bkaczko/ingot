@@ -1,7 +1,8 @@
-import { Component, TFile } from "obsidian";
+import { Component, Events, TFile } from "obsidian";
 import { cellSubpath, findSheet, indexToCol, parseTarget } from "./xlsx";
 import { renderLinks } from "./cell-links";
 import type IngotPlugin from "./main";
+import { UNLOCKED } from "./files";
 
 /** Embeds without a range show the top-left of the first sheet, so a big workbook doesn't flood the note. */
 const DEFAULT_ROWS = 20;
@@ -29,6 +30,9 @@ export class XlsxEmbed extends Component {
 	onload(): void {
 		this.registerEvent(this.plugin.app.vault.on("modify", (f) => {
 			if (f.path === this.file.path) void this.loadFile();
+		}));
+		this.registerEvent((this.plugin.app.workspace as Events).on(UNLOCKED, (f: unknown) => {
+			if (f === this.file) void this.loadFile();
 		}));
 	}
 

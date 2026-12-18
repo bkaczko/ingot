@@ -2,11 +2,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
+import { Deflate, deflateRaw } from "pako/lib/deflate";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { applyEdits } from "../src/xlsx-write";
 import { hasCharts, readCharts } from "../src/chart-read";
 import type { ChartResult } from "../src/chart-read";
 import { notDrawn } from "../src/charts";
+import { decodeRing } from "../src/chart-convert/geo";
+import { readWorkbook } from "../src/xlsx";
+import { NEWER_KINDS, SURFACE_ROW, chartKindsBook, solidChart, surfaceLiteral } from "./chart-kinds";
+import { solidOption } from "../src/chart-3d";
+import { prepare } from "../src/chart-convert/index";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -52,10 +58,11 @@ test("uses the values saved with a chart when its cells can't be read", async ()
 });
 
 test("says why a chart isn't drawn", () => {
-	const base: ChartResult = { part: "xl/charts/chartEx1.xml", sheet: "S", anchor: "A1", name: null, title: "Sales", width: 400, height: 300, types: ["sunburst"], warnings: [], option: { series: [{ type: "sunburst" }] } };
+	const base: ChartResult = { part: "xl/charts/chartEx1.xml", sheet: "S", anchor: "A1", name: null, title: "Sales", width: 400, height: 300, types: ["regionMap"], warnings: [], option: { series: [{ type: "map" }] } };
 	assert.match(notDrawn(base) ?? "", /can't draw this kind of chart/);
 	assert.match(notDrawn({ ...base, option: null }) ?? "", /couldn't be read/);
 	assert.equal(notDrawn({ ...base, option: { series: [{ type: "bar" }, { type: "line" }] } }), null);
+	for (const type of ["treemap", "sunburst", "boxplot", "heatmap"]) assert.equal(notDrawn({ ...base, option: { series: [{ type }] } }), null);
 });
 
 test("a series named by its cells shows their text as formatted", async () => {
@@ -157,4 +164,210 @@ test("a stock chart draws its high-low lines", async () => {
 	const hl = series.find((s) => s.type === "custom");
 	assert.ok(hl, "high-low series");
 	assert.equal(hl.data.length, 3);
+});
+
+test("draws Excel 2016's treemap, sunburst and box charts, and a chart sheet's chart", async () => {
+	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	const charts = await readCharts(book);
+	for (const { layout, row } of NEWER_KINDS) {
+		const chart = charts.find((c) => c.types.includes(layout as never));
+		assert.ok(chart, layout);
+		assert.equal(chart.sheet, "Budget");
+		assert.match(chart.anchor ?? "", new RegExp(`^G${row + 1}(:|$)`));
+		assert.equal(notDrawn(chart), null, layout);
+	}
+	// A surface chart, seen from above: January and February by category, coloured by which $500 band they fall in.
+	const surface = charts.find((c) => c.types.includes("surfaceChart" as never));
+	assert.ok(surface);
+	assert.match(surface.anchor ?? "", new RegExp(`^G${SURFACE_ROW + 1}(:|$)`));
+	assert.equal(notDrawn(surface), null);
+	const heat = (surface.option!.series as { type: string; data: number[][] }[])[0]!;
+	assert.equal(heat.type, "heatmap");
+	assert.deepEqual(heat.data, [[0, 0, 1500], [1, 0, 420.5], [2, 0, 200], [0, 1, 1500], [1, 1, 380.25], [2, 1, 260]]);
+	const bands = (surface.option!.visualMap as { pieces: { gte: number }[] }).pieces.map((p) => p.gte);
+	assert.deepEqual(bands, [1500, 1000, 500, 0]);
+	assert.equal((surface.option!.legend as { show: boolean }).show, false);
+	const sheetChart = charts.find((c) => c.sheet === "Chart1");
+	assert.ok(sheetChart);
+	assert.equal(sheetChart.anchor, null);
+	assert.equal(notDrawn(sheetChart), null);
+	assert.deepEqual(values(sheetChart), [1500, 420.5, 200]);
+	const wb = await readWorkbook(book, parseXml);
+	assert.deepEqual(wb.sheets.map((s) => s.name), ["Budget", "Net Worth"]);
+	assert.deepEqual(wb.chartSheets, [{ name: "Chart1", at: 1 }]);
+});
+
+test("a name scoped to a sheet after a chart sheet stays with that sheet; one scoped to a chart sheet is left out", async () => {
+	const book = await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")));
+	const zip = await JSZip.loadAsync(book);
+	let xml = await zip.file("xl/workbook.xml")!.async("string");
+	const defs = `<definedName name="Total" localSheetId="2">'Net Worth'!$B$2</definedName><definedName name="OnChart" localSheetId="1">Budget!$A$1</definedName><definedName name="First" localSheetId="0">Budget!$A$1</definedName>`;
+	xml = /<definedNames>/.test(xml) ? xml.replace("<definedNames>", `<definedNames>${defs}`) : xml.replace("</sheets>", `</sheets><definedNames>${defs}</definedNames>`);
+	zip.file("xl/workbook.xml", xml);
+	const wb = await readWorkbook(await zip.generateAsync({ type: "uint8array" }), parseXml);
+	const scoped = Object.fromEntries(wb.names.filter((n) => ["Total", "OnChart", "First"].includes(n.name)).map((n) => [n.name, n.scope]));
+	assert.deepEqual(scoped, { Total: 1, First: 0 });
+});
+
+test("saving an edit or a formula keeps every chart, chart sheet and drawing part byte for byte", async () => {
+	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	const before = await JSZip.loadAsync(book);
+	const kept = Object.keys(before.files).filter((p) => !before.files[p]!.dir && /^xl\/(charts|chartsheets|drawings)\/|^\[Content_Types\]\.xml$/.test(p));
+	assert.ok(kept.length >= 10, kept.join(" "));
+	for (const edits of [[{ sheet: "Budget", ref: "B3", value: 999 }], [{ sheet: "Net Worth", ref: "A9", value: 1, formula: "SUM(Budget!B2:B4)" }]]) {
+		const after = await JSZip.loadAsync(await applyEdits(book, edits, parseXml, serialize));
+		for (const p of kept) assert.equal(await after.file(p)!.async("string"), await before.file(p)!.async("string"), p);
+	}
+});
+
+test("surface charts: negatives, equal values, blanks, odd axes, band colours, the 3-D kind", async () => {
+	type Surface = { data: number[][]; pieces: { gte: number; lt?: number; lte?: number; label: string; color: string }[] };
+	const draw = async (o: Parameters<typeof surfaceLiteral>[0], outside: number[] = []): Promise<Surface> => {
+		const charts = await readCharts(await chartKindsBook(fixture("openpyxl-budget.xlsx"), surfaceLiteral(o)));
+		const c = charts.find((x) => x.types.some((t) => /surface/.test(t)))!;
+		assert.ok(c, "surface chart read");
+		assert.equal(notDrawn(c), null);
+		const heat = (c.option!.series as { type: string; data: number[][] }[]).find((s) => s.type === "heatmap")!;
+		const pieces = (c.option!.visualMap as { pieces: Surface["pieces"] }).pieces;
+		// Every value falls in exactly one band, and the bands don't overlap or leave gaps.
+		// (Past a fixed minimum or maximum, the surface is cut off, as Excel cuts it.)
+		for (const [, , v] of heat.data) assert.equal(pieces.filter((p) => v! >= p.gte && (p.lt !== undefined ? v! < p.lt : v! <= p.lte!)).length, outside.includes(v!) ? 0 : 1, `value ${v}`);
+		const asc = [...pieces].reverse();
+		asc.slice(1).forEach((p, i) => assert.ok(Math.abs(p.gte - (asc[i]!.lt ?? asc[i]!.lte!)) < 1e-9, "bands meet"));
+		assert.ok(pieces.length >= 1 && pieces.length <= 40);
+		return { data: heat.data, pieces };
+	};
+
+	// Negatives and positives: the bands run from below zero.
+	let s = await draw({ rows: [[-35, 10, 80], [-5, 0, 42]] });
+	assert.ok(s.pieces.at(-1)!.gte < -35 + 1e-9 && s.pieces[0]!.lte! >= 80);
+	// All negative.
+	s = await draw({ rows: [[-1, -2], [-3, -4]] });
+	assert.ok(s.pieces.at(-1)!.gte <= -4 && s.pieces[0]!.lte! >= -1);
+	// Every value the same, and all zero.
+	s = await draw({ rows: [[7, 7], [7, 7]] });
+	assert.equal(s.data.length, 4);
+	s = await draw({ rows: [[0, 0], [0, 0]] });
+	assert.equal(s.data.length, 4);
+	// Blanks are left out, not drawn as zero; one series alone.
+	s = await draw({ rows: [[1, null, 3]] });
+	assert.deepEqual(s.data, [[0, 0, 1], [2, 0, 3]]);
+	// Tiny values, and fractions with a percent format.
+	s = await draw({ rows: [[0.001, 0.004], [0.002, 0.003]] });
+	assert.ok(s.pieces[0]!.lte! >= 0.004);
+	s = await draw({ rows: [[0.1, 0.25], [0.5, 0.9]], fmt: "0%" });
+	assert.match(s.pieces[0]!.label, /%/);
+	// A major unit so small it would make thousands of bands: a sensible one instead.
+	s = await draw({ rows: [[0, 1000]], valAx: `<c:scaling><c:orientation val="minMax"/></c:scaling><c:majorUnit val="0.01"/>` });
+	assert.ok(s.pieces.length <= 40);
+	// A fixed min and max, with a value outside them; a max below the min.
+	s = await draw({ rows: [[5, 50, 500]], valAx: `<c:scaling><c:orientation val="minMax"/><c:max val="100"/><c:min val="0"/></c:scaling><c:majorUnit val="25"/>` }, [500]);
+	assert.deepEqual(s.pieces.map((p) => p.gte), [75, 50, 25, 0]);
+	await draw({ rows: [[1, 2]], valAx: `<c:scaling><c:orientation val="minMax"/><c:max val="0"/><c:min val="10"/></c:scaling>` }, [1, 2]);
+	// The file's own band colours, then automatic ones.
+	s = await draw({ rows: [[0, 1500]], valAx: `<c:scaling><c:orientation val="minMax"/></c:scaling><c:majorUnit val="500"/>`, bandFmts: `<c:bandFmt><c:idx val="0"/><c:spPr><a:solidFill><a:srgbClr val="123456"/></a:solidFill></c:spPr></c:bandFmt>` });
+	assert.equal(s.pieces.at(-1)!.color.toLowerCase(), "#123456");
+	assert.notEqual(s.pieces.at(-2)!.color.toLowerCase(), "#123456");
+	// The 3-D kind and the wireframe kind draw the same way.
+	await draw({ rows: [[1, 2], [3, 4]], tag: "surface3DChart" });
+	await draw({ rows: [[1, 2], [3, 4]], wireframe: true });
+});
+
+/** Bing's point compression of [longitude, latitude] points, written from its published description. */
+function encodeRing(points: number[][]): string {
+	const SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+	let x = 0, y = 0, out = "";
+	for (const [lon, lat] of points) {
+		const nx = Math.round(lon! * 1e5), ny = Math.round(lat! * 1e5);
+		const dx = nx - x, dy = ny - y;
+		x = nx;
+		y = ny;
+		const a = dx < 0 ? -2 * dx - 1 : 2 * dx, b = dy < 0 ? -2 * dy - 1 : 2 * dy;
+		let n = ((a + b) * (a + b + 1)) / 2 + b;
+		do {
+			const digit = n % 32;
+			n = Math.floor(n / 32);
+			out += SAFE[digit + (n ? 32 : 0)];
+		} while (n);
+	}
+	return out;
+}
+
+test("draws an Excel map chart from the region outlines saved in it", async () => {
+	// Bing's published example.
+	assert.deepEqual(decodeRing("vx1vilihnM6hR7mEl2Q"), [[-110.72522, 35.89431], [-110.72578, 35.89393], [-110.72606, 35.89374], [-110.72662, 35.89337]]);
+	assert.equal(decodeRing("!"), null);
+	const CX = "http://schemas.microsoft.com/office/drawing/2014/chartex";
+	const square = (x: number, y: number) => [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1], [x, y]];
+	const cache = `<cx:geoCache xmlns:cx="${CX}"><cx:clear>`
+		+ ["Rent", "Food", "Fun"].map((name, i) => `<cx:geoData entityId="E${i}" entityName="${name} land"><cx:geoPolygons><cx:geoPolygon polygonId="1" numPoints="5" pcaRings="1,${encodeRing(square(i * 2, 0))}"/></cx:geoPolygons></cx:geoData>`).join("")
+		+ `</cx:clear></cx:geoCache>`;
+	const zipped = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+	// Office's stream is raw DEFLATE, sometimes flushed without a last block.
+	const flushed = new Deflate({ raw: true });
+	flushed.push(new TextEncoder().encode(cache), 2);
+	const kinds = [`<cx:clear>${cache.replace(/^<cx:geoCache[^>]*><cx:clear>|<\/cx:clear><\/cx:geoCache>$/g, "")}</cx:clear>`, `<cx:binary>${zipped(deflateRaw(new TextEncoder().encode(cache)))}</cx:binary>`, `<cx:binary>${zipped(flushed.result as Uint8Array)}</cx:binary>`];
+	for (const kind of kinds) {
+		const zip = await JSZip.loadAsync(await chartKindsBook(fixture("openpyxl-budget.xlsx")));
+		zip.file("xl/charts/chartEx1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cx:chartSpace xmlns:cx="${CX}"><cx:chartData><cx:data id="0">`
+			+ `<cx:strDim type="cat"><cx:f>_xlchart.v1.0</cx:f></cx:strDim><cx:numDim type="colorVal"><cx:f>_xlchart.v1.2</cx:f></cx:numDim>`
+			+ `<cx:strDim type="entityId"><cx:lvl ptCount="3"><cx:pt idx="0">E0</cx:pt><cx:pt idx="1">E1</cx:pt><cx:pt idx="2">E9</cx:pt></cx:lvl></cx:strDim>`
+			+ `</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="regionMap"><cx:dataId val="0"/>`
+			+ `<cx:layoutPr><cx:geography projectionType="mercator" cultureLanguage="en-US" cultureRegion="US">${kind.startsWith("<cx:clear>") ? `<cx:geoCache provider="x">${kind}</cx:geoCache>` : `<cx:geoCache provider="x">${kind}</cx:geoCache>`}</cx:geography></cx:layoutPr>`
+			+ `</cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>`);
+		const charts = await readCharts(await zip.generateAsync({ type: "uint8array" }));
+		const map = charts.find((c) => c.types.includes("regionMap" as never))!;
+		assert.equal(notDrawn(map), null, kind.slice(0, 12));
+		const series = (map.option!.series as { type: string; data: { name: string; value: number; label?: { formatter: string } }[] }[])[0]!;
+		assert.equal(series.type, "map");
+		// The third point's region isn't in the cache, so it's left off, as Excel leaves off a place it can't find.
+		assert.deepEqual(series.data.map((d) => [d.name, d.value, d.label?.formatter]), [["E0", 1500, "Rent"], ["E1", 420.5, "Food"]]);
+		const shapes = map.option!["x-geojson"] as { features: { properties: { name: string }; geometry: { coordinates: number[][][][] } }[] };
+		assert.deepEqual(shapes.features[1]!.geometry.coordinates, [[square(2, 0)]]);
+	}
+});
+
+test("3-D charts keep their flat drawing and draw in 3-D as Excel views them", async () => {
+	const solid = async (kind: string, extra = "", view?: string) => {
+		const charts = await readCharts(await chartKindsBook(fixture("openpyxl-budget.xlsx"), solidChart(kind, extra, view)));
+		const chart = charts.find((c) => c.part.endsWith("chart3.xml"))!;
+		assert.equal(notDrawn(chart), null, kind);
+		return { chart, gl: solidOption(prepare(chart.option!)) as Record<string, any> | null };
+	};
+	const types = (gl: Record<string, any> | null) => (gl?.series as { type: string }[]).map((s) => s.type);
+
+	const bar = await solid("bar", '<c:barDir val="col"/><c:grouping val="standard"/>');
+	assert.equal((bar.chart.option!.series as { type: string }[])[0]!.type, "bar", "the flat drawing stays, for where WebGL isn't");
+	assert.deepEqual(types(bar.gl), ["bar3D", "bar3D"]);
+	assert.deepEqual(bar.gl!.series[1].data, [[0, 1, 1500], [1, 1, 380.25], [2, 1, 260]], "each series a row deeper");
+	assert.deepEqual([bar.gl!.grid3D.viewControl.alpha, bar.gl!.grid3D.viewControl.beta, bar.gl!.grid3D.viewControl.projection], [15, 20, "perspective"]);
+	assert.deepEqual(bar.gl!.xAxis3D.data, ["Rent", "Food", "Fun"]);
+	assert.deepEqual(bar.gl!.yAxis3D.data, ["Jan", "Feb"]);
+
+	const percent = await solid("bar", '<c:barDir val="col"/><c:grouping val="percentStacked"/><c:overlap val="100"/>');
+	assert.deepEqual(percent.gl!.series.map((s: { stack: string; data: number[][] }) => [s.stack, s.data[0]![2]]), [["all", 50], ["all", 50]]);
+	assert.equal((await solid("bar", '<c:barDir val="bar"/><c:grouping val="clustered"/>')).gl, null, "horizontal 3-D bars stay flat");
+
+	assert.deepEqual(types((await solid("line", '<c:grouping val="standard"/>')).gl), ["line3D", "line3D"]);
+	const area = await solid("area", '<c:grouping val="stacked"/>');
+	assert.deepEqual(types(area.gl), ["surface", "surface"]);
+	const top = area.gl!.series[1].parametricEquation;
+	assert.equal(top.z(1, 1), 420.5 + 380.25, "stacked areas sit on the one below");
+	assert.equal(top.z(0.5, 0), (1500 + 420.5) / 2, "and run straight between categories");
+
+	const pie = await solid("pie", '<c:varyColors val="1"/>', `<c:view3D><c:rotX val="30"/><c:rotY val="0"/><c:rAngAx val="0"/><c:perspective val="0"/></c:view3D>`);
+	assert.deepEqual(pie.gl!.series.map((s: { name: string }) => s.name), ["Rent", "Food", "Fun"]);
+	assert.equal(pie.gl!.grid3D.viewControl.projection, "orthographic");
+	const rent = pie.gl!.series[0].parametricEquation;
+	assert.ok(Math.abs(rent.x(0.15, 1) - Math.cos(Math.PI / 2 - (1500 / 2120.5) * Math.PI * 2)) < 1e-9, "the first slice starts at twelve o'clock, clockwise");
+
+	const surface = await solid("surface", '<c:wireframe val="0"/>');
+	const sheet = surface.gl!.series[0];
+	assert.equal(sheet.type, "surface");
+	assert.equal(sheet.data.length, sheet.dataShape[0] * sheet.dataShape[1]);
+	assert.deepEqual(sheet.data[0], [0, 0, 1500]);
+	assert.deepEqual(sheet.data.at(-1), [2, 1, 260]);
+	assert.ok(surface.gl!.visualMap.pieces.length >= 2, "coloured by Excel's value bands");
+	const wire = await solid("surface", '<c:wireframe val="1"/>');
+	assert.deepEqual(types(wire.gl), ["line3D", "line3D", "line3D", "line3D", "line3D"], "a wireframe is its two rows and three columns of lines");
 });

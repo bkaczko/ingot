@@ -26,13 +26,15 @@ Select a cell and press the trace button to see just what feeds it and what it f
 
 ## Editing
 
-Ingot opens the spreadsheet files you already have (`.xlsx`, `.xlsm`, `.csv` and `.tsv`), or you can create your own in Obsidian. By and large it covers most of the basics of Excel and Google Sheets, including formulas, copy and paste, formatting, resizing, adding and removing rows or columns, find and replace, comments, etc.
+Ingot opens the spreadsheet files you already have (`.xlsx`, `.xlsm`, `.csv` and `.tsv`), or you can create your own in Obsidian. It shows `.ods` and old `.xls` files too, and opens password-protected workbooks once you type the password. By and large it covers most of the basics of Excel and Google Sheets, including formulas, copy and paste, formatting, resizing, adding and removing rows or columns, find and replace, comments, etc.
 
 To create a spreadsheet, run **Ingot: New spreadsheet** from the command palette (Mod+P, or pull down from the top on a phone), or right-click a folder (long-press on a phone) and choose **New spreadsheet**. It makes an `Untitled spreadsheet.xlsx` and opens it.
 
 It saves on its own as you edit, like a note does, and it only changes what you edited, so charts, macros and everything else in the file stay as they were.
 
-Charts show up where Excel puts them, and they update as you edit the cells they draw from. To change a chart itself, use Excel.
+Charts show up where Excel puts them, and they update as you edit the cells they draw from. The pencil on a chart changes its title, its kind (column, bar, line, area, pie or doughnut) and the cells it draws from.
+
+A password-protected workbook asks for its password when you open it, and saves your changes with the same password. Ingot keeps it unlocked until Obsidian closes, and never stores the password. To give a workbook a password, or change or remove one, choose **Set password** from the file's menu.
 
 ## Links
 
@@ -61,12 +63,12 @@ On a phone, tap a cell to select it, and tap it again to edit.
 
 ## Limitations and plans
 
-- Ingot can't change charts, and it doesn't draw a few newer kinds (like treemap or sunburst) or charts on a sheet of their own yet. They stay in the file, and Excel still shows them.
-- Ingot can't open older file formats like `.xls` or `.ods` yet.
-- You can have macros in a spreadsheet, but they don't run in Ingot.
-- Some Excel functions are missing for now, because [IronCalc](https://github.com/ironcalc/IronCalc), which does the math, doesn't have them yet. Those cells keep the value Excel last saved.
-- A `.csv` can't hold formatting like bold or colors, so convert it to `.xlsx` if you want that.
-- In a few cases, like where it would break a pivot table, Ingot won't insert or delete rows or columns yet.
+- For Excel's newer chart kinds (waterfall, funnel, histogram, treemap, sunburst, box and whisker and map), Ingot can change only the title; use Excel for the rest. On a device without 3-D graphics (WebGL), 3-D charts are drawn flat. Every chart stays in the file, and Excel still shows it.
+- Ingot shows `.xls` and `.xlsb` files but doesn't save them: choose **Convert to .xlsx** from the file's menu to edit one.
+- A few Excel functions are missing for now, because [IronCalc](https://github.com/ironcalc/IronCalc), which does the math, doesn't have them yet, and links to other workbooks don't recalculate. Those cells keep the value Excel last saved.
+- Like Excel, Ingot won't insert or delete rows or columns through a pivot table, an old Ctrl+Shift+Enter array formula or a data table. Unlike Excel, it also won't delete every cell a pivot table reads, which would leave the pivot table nothing to refresh from. In an `.ods` file it also won't while LibreOffice is tracking changes.
+
+Some things are up to the file format, not Ingot: a `.csv` can't hold formatting like bold or colors (convert it to `.xlsx` if you want that), and macros in a spreadsheet don't run, just like in Excel for the web.
 
 ## Privacy
 

@@ -1,0 +1,582 @@
+// Conditional formatting (Home › Conditional Formatting) and dropdown lists (Data › Data Validation), read from a
+// sheet's XML and worked out for its cells. Rules that are formulas are worked out by the calculation engine; the rest
+// (comparisons, text, top/bottom, averages, duplicates, dates, colour scales, data bars, icon sets) here.
+import type { CellStyle } from "./styles";
+import { MAX_COL, MAX_ROW, mapRefs, moveFormula, parseRefBody } from "./refs";
+import { indexToCol, parseA1 } from "./xlsx";
+import type { CellValue, ParseXml, Sheet } from "./xlsx";
+
+export interface Rect { r1: number; c1: number; r2: number; c2: number }
+
+/** One threshold of a colour scale, data bar or icon set. */
+export interface Cfvo { type: string; val?: string; gte: boolean }
+
+export interface CondRule {
+	type: string;
+	priority: number;
+	stopIfTrue?: boolean;
+	dxf?: number;
+	operator?: string;
+	formulas: string[];
+	text?: string;
+	rank?: number;
+	percent?: boolean;
+	bottom?: boolean;
+	aboveAverage?: boolean;
+	equalAverage?: boolean;
+	stdDev?: number;
+	timePeriod?: string;
+	scale?: { cfvo: Cfvo[]; colors: string[] };
+	bar?: { cfvo: Cfvo[]; color: string; showValue: boolean };
+	icons?: { set: string; cfvo: Cfvo[]; reverse: boolean; showValue: boolean };
+}
+
+export interface CondBlock { ranges: Rect[]; rules: CondRule[] }
+
+/** A dropdown list (or other check) on some cells. */
+export interface Validation {
+	ranges: Rect[];
+	type: string;
+	/** The list's items, as written ("a,b,c"), or a formula (a range or name) giving them. */
+	formula1?: string;
+	formula2?: string;
+	operator?: string;
+	/** Excel shows no arrow when this is set (its showDropDown="1" means hide it). */
+	noArrow: boolean;
+	allowBlank: boolean;
+	/** "stop" refuses a wrong entry; "warning" and "information" only warn. */
+	errorStyle: string;
+	error?: string;
+	errorTitle?: string;
+}
+
+/** What conditional formatting changes about a cell. */
+export interface CondLook {
+	fill?: string;
+	color?: string;
+	bold?: boolean;
+	italic?: boolean;
+	underline?: boolean;
+	strike?: boolean;
+	fmt?: string;
+	border?: CellStyle["border"];
+	/** A data bar: how far across the cell (0 to 1) and its colour. */
+	bar?: { to: number; color: string };
+	icon?: { glyph: string; color: string };
+	/** The rule shows only the bar or icon. */
+	hideValue?: boolean;
+}
+
+const ATTR = (el: Element, name: string) => el.getAttribute(name) ?? undefined;
+const kids = (el: Element, name: string) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === name);
+
+/** "A1:B3 D5" as rectangles. */
+export function sqrefRects(sqref: string): Rect[] {
+	const out: Rect[] = [];
+	for (const part of sqref.trim().split(/\s+/)) {
+		const p = parseRefBody(part.replace(/\$/g, ""));
+		if (!p) continue;
+		out.push({ r1: p.r1 ?? 1, c1: p.c1 ?? 1, r2: p.r2 ?? MAX_ROW, c2: p.c2 ?? MAX_COL });
+	}
+	return out;
+}
+
+/** The colour of a <color> element as CSS, for colour scales and bars. */
+function argbCss(el: Element | undefined, theme: string[]): string {
+	if (!el) return "#638ec6";
+	const rgb = el.getAttribute("rgb");
+	let hex = rgb ? (rgb.length === 8 ? rgb.slice(2) : rgb) : undefined;
+	const th = el.getAttribute("theme");
+	if (!hex && th !== null) hex = theme[Number(th)];
+	if (!hex || !/^[0-9a-f]{6}$/i.test(hex)) return "#638ec6";
+	const tint = Number(el.getAttribute("tint") ?? 0);
+	if (tint) {
+		const mix = (c: number) => Math.round(tint < 0 ? c * (1 + tint) : c + (255 - c) * tint);
+		hex = [0, 2, 4].map((i) => mix(parseInt(hex!.slice(i, i + 2), 16)).toString(16).padStart(2, "0")).join("");
+	}
+	return `#${hex.toLowerCase()}`;
+}
+
+/** Pulls each <tag>…</tag> (or <tag/>) out of a long sheet XML without parsing all of it. */
+function sections(xml: string, tag: string): string[] {
+	const out: string[] = [];
+	const open = new RegExp(`<((?:\\w+:)?${tag})\\b`, "g");
+	for (let m; (m = open.exec(xml));) {
+		const name = m[1]!;
+		const selfClose = xml.indexOf(">", m.index);
+		if (selfClose > 0 && xml[selfClose - 1] === "/") {
+			out.push(xml.slice(m.index, selfClose + 1));
+			continue;
+		}
+		const end = xml.indexOf(`</${name}>`, m.index);
+		if (end < 0) break;
+		out.push(xml.slice(m.index, end + name.length + 3));
+		open.lastIndex = end;
+	}
+	return out;
+}
+
+/** Wraps a piece of sheet XML so it parses on its own, whatever prefixes it uses. */
+function fragment(parseXml: ParseXml, xml: string, root: string): Element | undefined {
+	// Excel adds attributes like xr:uid whose prefix the sheet's root declares; each gets a stand-in here.
+	const known: Record<string, string> = { xm: "http://schemas.microsoft.com/office/excel/2006/main", x14: "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" };
+	for (const m of xml.matchAll(/[<\s/](\w+):[\w-]+/g)) if (m[1] !== "xmlns" && m[1] !== "xml" && !known[m[1]!]) known[m[1]!] = `urn:ingot-${m[1]}`;
+	for (const m of xml.matchAll(/xmlns:(\w+)=/g)) delete known[m[1]!];
+	const decl = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ${Object.entries(known).map(([k, v]) => `xmlns:${k}="${v}"`).join(" ")}`;
+	try {
+		const doc = parseXml(`<r ${decl}>${xml}</r>`);
+		return Array.from(doc.documentElement.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).localName === root);
+	} catch {
+		return undefined;
+	}
+}
+
+function readCfvo(el: Element): Cfvo {
+	const v = ATTR(el, "val") ?? kids(el, "f")[0]?.textContent ?? undefined;
+	return { type: ATTR(el, "type") ?? "num", ...(v !== undefined ? { val: v } : {}), gte: ATTR(el, "gte") !== "0" };
+}
+
+/** A sheet's conditional formatting rules, from its XML. `theme` gives the theme's colours for scales and bars. */
+export function sheetConditions(xml: string, parseXml: ParseXml, theme: string[]): CondBlock[] {
+	const out: CondBlock[] = [];
+	if (!/<(?:\w+:)?conditionalFormatting\b/.test(xml)) return out;
+	for (const sec of sections(xml, "conditionalFormatting")) {
+		const el = fragment(parseXml, sec, "conditionalFormatting");
+		if (!el) continue;
+		// Excel 2010's own rules (in the sheet's extLst) give their range in <xm:sqref> and formulas in <xm:f>.
+		const sqref = ATTR(el, "sqref") ?? kids(el, "sqref")[0]?.textContent ?? "";
+		const ranges = sqrefRects(sqref);
+		if (!ranges.length) continue;
+		const rules: CondRule[] = [];
+		for (const r of kids(el, "cfRule")) {
+			const type = ATTR(r, "type");
+			if (!type) continue;
+			const rule: CondRule = {
+				type,
+				priority: Number(ATTR(r, "priority") ?? 1e9),
+				formulas: kids(r, "formula").concat(kids(r, "f")).map((f) => f.textContent ?? ""),
+			};
+			if (ATTR(r, "stopIfTrue") === "1" || ATTR(r, "stopIfTrue") === "true") rule.stopIfTrue = true;
+			const dxf = ATTR(r, "dxfId");
+			if (dxf !== undefined) rule.dxf = Number(dxf);
+			const op = ATTR(r, "operator");
+			if (op) rule.operator = op;
+			const text = ATTR(r, "text");
+			if (text !== undefined) rule.text = text;
+			if (ATTR(r, "rank")) rule.rank = Number(ATTR(r, "rank"));
+			if (ATTR(r, "percent") === "1") rule.percent = true;
+			if (ATTR(r, "bottom") === "1") rule.bottom = true;
+			if (ATTR(r, "aboveAverage") === "0") rule.aboveAverage = false;
+			if (ATTR(r, "equalAverage") === "1") rule.equalAverage = true;
+			if (ATTR(r, "stdDev")) rule.stdDev = Number(ATTR(r, "stdDev"));
+			const tp = ATTR(r, "timePeriod");
+			if (tp) rule.timePeriod = tp;
+			const cs = kids(r, "colorScale")[0];
+			if (cs) rule.scale = { cfvo: kids(cs, "cfvo").map(readCfvo), colors: kids(cs, "color").map((c) => argbCss(c, theme)) };
+			const db = kids(r, "dataBar")[0];
+			if (db) rule.bar = { cfvo: kids(db, "cfvo").map(readCfvo), color: argbCss(kids(db, "color")[0], theme), showValue: ATTR(db, "showValue") !== "0" };
+			const is = kids(r, "iconSet")[0];
+			if (is) rule.icons = { set: ATTR(is, "iconSet") ?? "3TrafficLights1", cfvo: kids(is, "cfvo").map(readCfvo), reverse: ATTR(is, "reverse") === "1", showValue: ATTR(is, "showValue") !== "0" };
+			rules.push(rule);
+		}
+		if (rules.length) out.push({ ranges, rules });
+	}
+	return out;
+}
+
+/** A sheet's data validation (dropdown lists and checks on what's typed), from its XML. */
+export function sheetValidations(xml: string, parseXml: ParseXml): Validation[] {
+	const out: Validation[] = [];
+	if (!/<(?:\w+:)?dataValidation\b/.test(xml)) return out;
+	for (const sec of sections(xml, "dataValidation")) {
+		const el = fragment(parseXml, sec, "dataValidation");
+		if (!el) continue;
+		const ranges = sqrefRects(ATTR(el, "sqref") ?? kids(el, "sqref")[0]?.textContent ?? "");
+		const type = ATTR(el, "type") ?? "none";
+		if (!ranges.length || type === "none") continue;
+		const f = (n: string) => {
+			const e = kids(el, n)[0];
+			return e ? (kids(e, "f")[0]?.textContent ?? e.textContent ?? undefined) : undefined;
+		};
+		const v: Validation = {
+			ranges,
+			type,
+			noArrow: ATTR(el, "showDropDown") === "1" || ATTR(el, "showDropDown") === "true",
+			allowBlank: ATTR(el, "allowBlank") === "1" || ATTR(el, "allowBlank") === "true",
+			errorStyle: ATTR(el, "errorStyle") ?? "stop",
+		};
+		const f1 = f("formula1"), f2 = f("formula2");
+		if (f1 !== undefined) v.formula1 = f1;
+		if (f2 !== undefined) v.formula2 = f2;
+		if (ATTR(el, "operator")) v.operator = ATTR(el, "operator");
+		if (ATTR(el, "showErrorMessage") !== "0" && ATTR(el, "error")) v.error = ATTR(el, "error");
+		if (ATTR(el, "errorTitle")) v.errorTitle = ATTR(el, "errorTitle");
+		// A check whose error message is turned off doesn't stop anything.
+		if (ATTR(el, "showErrorMessage") === "0") v.errorStyle = "none";
+		out.push(v);
+	}
+	return out;
+}
+
+export const inRect = (r: Rect, row: number, col: number): boolean => row >= r.r1 && row <= r.r2 && col >= r.c1 && col <= r.c2;
+
+/** The validation on a cell, if any. */
+export function validationAt(sheet: Sheet, ref: string): Validation | undefined {
+	const p = parseA1(ref);
+	if (!p || !sheet.validations) return undefined;
+	return sheet.validations.find((v) => v.ranges.some((r) => inRect(r, p.row, p.col)));
+}
+
+/** A dropdown's items: written out ("Yes,No") or from cells (a range or a name that is one). */
+export function listItems(v: Validation, sheet: Sheet, sheets: Sheet[], names: { name: string; formula: string; scope?: number | null }[]): string[] {
+	let f = (v.formula1 ?? "").trim();
+	if (/^".*"$/s.test(f)) return f.slice(1, -1).replace(/""/g, '"').split(",").map((s) => s.trim()).filter((s) => s !== "");
+	for (let depth = 0; depth < 3; depth++) {
+		const name = names.find((n) => n.name.toLowerCase() === f.replace(/^=/, "").toLowerCase());
+		if (!name) break;
+		f = name.formula;
+	}
+	f = f.replace(/^=/, "");
+	const m = /^(?:(?:'((?:[^']|'')+)'|([^'!:]+))!)?(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)$/i.exec(f);
+	if (!m) return [];
+	const from = m[1]?.replace(/''/g, "'") ?? m[2];
+	const src = from ? sheets.find((s) => s.name.toLowerCase() === from.toLowerCase()) : sheet;
+	const p = parseRefBody(m[3]!.replace(/\$/g, ""));
+	if (!src || !p || p.r1 === undefined || p.c1 === undefined) return [];
+	const items: string[] = [];
+	for (let r = p.r1; r <= Math.min(p.r2!, p.r1 + 5000); r++) {
+		for (let c = p.c1; c <= Math.min(p.c2!, p.c1 + 50); c++) {
+			const cell = src.cells.get(`${indexToCol(c)}${r}`);
+			if (cell && cell.text !== "") items.push(cell.text);
+		}
+	}
+	return items;
+}
+
+// ---------- working rules out ----------
+
+/** A rule's formula worked out for one cell, by the calculation engine. */
+export interface FormulaJob { key: string; sheet: string; at: string; formula: string }
+
+/** Cells a sheet's rules cover are worked out for at most this many; past it, rules apply only within. */
+const MAX_CELLS = 100_000;
+
+/** The cells a block covers, within what the sheet uses. */
+function* cellsOf(block: CondBlock, sheet: Sheet): Generator<[number, number]> {
+	let n = 0;
+	for (const r of block.ranges) {
+		for (let row = r.r1; row <= Math.min(r.r2, Math.max(sheet.rows, r.r1)); row++) {
+			for (let col = r.c1; col <= Math.min(r.c2, Math.max(sheet.cols, r.c1)); col++) {
+				if (++n > MAX_CELLS) return;
+				yield [row, col];
+			}
+		}
+	}
+}
+
+/** Formula rules are worked out for at most this many cells a sheet; the engine does them all in one go. */
+const MAX_JOBS = 20_000;
+
+/** A literal operand ("5", "\"Yes\"", "TRUE", "$B$1") worked out here; undefined when it needs the engine. */
+function simpleOperand(formula: string, sheet: Sheet, dRow: number, dCol: number): { v: CellValue } | undefined {
+	const f = formula.trim().replace(/^=/, "");
+	if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:E[-+]?\d+)?$/i.test(f)) return { v: Number(f) };
+	if (/^"(?:[^"]|"")*"$/.test(f)) return { v: f.slice(1, -1).replace(/""/g, '"') };
+	if (/^(TRUE|FALSE)$/i.test(f)) return { v: f.toUpperCase() === "TRUE" };
+	const ref = /^\$?[A-Z]{1,3}\$?\d+$/i.exec(f);
+	if (ref) {
+		const moved = moveFormula(f, dRow, dCol).replace(/\$/g, "");
+		const cell = sheet.cells.get(moved.toUpperCase());
+		return { v: cell?.value ?? null };
+	}
+	return undefined;
+}
+
+/** A rule's formula as written for the top-left cell of its first range, moved to cell (row, col). */
+function formulaFor(f: string, block: CondBlock, row: number, col: number): string {
+	const at = `${indexToCol(col)}${row}`;
+	// ROW() and COLUMN() with nothing in them mean the cell itself, wherever the formula is worked out.
+	return moveFormula(f.replace(/^=/, ""), row - block.ranges[0]!.r1, col - block.ranges[0]!.c1).replace(/\b(ROW|COLUMN)\(\s*\)/gi, `$1(${at})`);
+}
+
+/** Every reference in a formula made to point at `sheet`, so it can be worked out on another one. */
+export function onSheet(formula: string, sheet: string): string {
+	const q = `'${sheet.replace(/'/g, "''")}'!`;
+	return mapRefs(formula, (t) => (t.sheet === undefined && parseRefBody(t.body) ? q + t.body : t.prefix + t.body));
+}
+
+/** The formulas a sheet's rules need the engine for, one per cell. */
+export function formulaJobs(sheet: Sheet): FormulaJob[] {
+	const jobs: FormulaJob[] = [];
+	(sheet.conditions ?? []).forEach((block, b) => {
+		block.rules.forEach((rule, i) => {
+			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : [];
+			for (const k of needs) {
+				const f = rule.formulas[k];
+				if (f === undefined) continue;
+				for (const [row, col] of cellsOf(block, sheet)) {
+					if (rule.type === "cellIs" && simpleOperand(f, sheet, row - block.ranges[0]!.r1, col - block.ranges[0]!.c1)) break;
+					if (jobs.length >= MAX_JOBS) return;
+					jobs.push({ key: `${b}.${i}.${k}@${indexToCol(col)}${row}`, sheet: sheet.name, at: `${indexToCol(col)}${row}`, formula: formulaFor(f, block, row, col) });
+				}
+			}
+		});
+	});
+	return jobs;
+}
+
+const num = (v: CellValue | undefined): number | undefined => (typeof v === "number" ? v : undefined);
+
+function compare(a: CellValue, b: CellValue): number {
+	// Excel: numbers before text before logicals; text ignores case. An empty cell counts as 0 or "".
+	const rank = (v: CellValue) => (typeof v === "number" ? 0 : typeof v === "string" ? 1 : 2);
+	if (a === null) a = typeof b === "string" ? "" : 0;
+	if (b === null) b = typeof a === "string" ? "" : 0;
+	if (rank(a) !== rank(b)) return rank(a) - rank(b);
+	if (typeof a === "string") return a.toLowerCase().localeCompare((b as string).toLowerCase());
+	return Number(a) - Number(b);
+}
+
+function truthy(v: CellValue | undefined): boolean {
+	return v === true || (typeof v === "number" && v !== 0);
+}
+
+function percentile(sorted: number[], p: number): number {
+	if (!sorted.length) return 0;
+	const at = (sorted.length - 1) * Math.min(1, Math.max(0, p));
+	const lo = Math.floor(at), hi = Math.ceil(at);
+	return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+}
+
+/** A threshold's value among `sorted` numbers. */
+function threshold(c: Cfvo, sorted: number[], sheet: Sheet): number | undefined {
+	const min = sorted[0] ?? 0, max = sorted[sorted.length - 1] ?? 0;
+	const val = c.val !== undefined ? simpleOperand(c.val, sheet, 0, 0)?.v : undefined;
+	const n = typeof val === "number" ? val : Number(c.val);
+	switch (c.type) {
+		case "min": case "autoMin": return min;
+		case "max": case "autoMax": return max;
+		case "percent": return Number.isFinite(n) ? min + ((max - min) * n) / 100 : undefined;
+		case "percentile": return Number.isFinite(n) ? percentile(sorted, n / 100) : undefined;
+		default: return Number.isFinite(n) ? n : undefined;
+	}
+}
+
+function mixColor(a: string, b: string, t: number): string {
+	const p = (s: string, i: number) => parseInt(s.slice(1 + i * 2, 3 + i * 2), 16);
+	return `#${[0, 1, 2].map((i) => Math.round(p(a, i) + (p(b, i) - p(a, i)) * t).toString(16).padStart(2, "0")).join("")}`;
+}
+
+const RED = "#e5484d", YELLOW = "#f5b800", GREEN = "#30a46c", GRAY = "#8b8d98", BLACK = "#3a3a3a", GOLD = "#f0b400", BLUE = "#3e7bd6";
+
+/** An icon set's icons, lowest first. */
+function iconsOf(set: string): { glyph: string; color: string }[] {
+	const n = Number(set[0]) || 3;
+	const gray = /Gray/.test(set);
+	const tone = (cs: string[]) => cs.map((c) => (gray ? GRAY : c));
+	if (/Arrows/.test(set)) {
+		const g = n === 3 ? ["↓", "→", "↑"] : n === 4 ? ["↓", "↘", "↗", "↑"] : ["↓", "↘", "→", "↗", "↑"];
+		const c = tone(n === 3 ? [RED, YELLOW, GREEN] : n === 4 ? [RED, YELLOW, YELLOW, GREEN] : [RED, YELLOW, YELLOW, YELLOW, GREEN]);
+		return g.map((glyph, i) => ({ glyph, color: c[i]! }));
+	}
+	if (/Triangles/.test(set)) return [{ glyph: "▼", color: RED }, { glyph: "▬", color: YELLOW }, { glyph: "▲", color: GREEN }];
+	if (/Symbols/.test(set)) return [{ glyph: "✖", color: RED }, { glyph: "!", color: YELLOW }, { glyph: "✔", color: GREEN }];
+	if (/Flags/.test(set)) return [{ glyph: "⚑", color: RED }, { glyph: "⚑", color: YELLOW }, { glyph: "⚑", color: GREEN }];
+	if (/Stars/.test(set)) return [{ glyph: "☆", color: GOLD }, { glyph: "✬", color: GOLD }, { glyph: "★", color: GOLD }];
+	if (/Rating/.test(set)) return ["▁", "▃", "▅", "▇", "█"].slice(5 - n).map((glyph) => ({ glyph, color: BLUE }));
+	if (/Quarters/.test(set)) return ["○", "◔", "◑", "◕", "●"].map((glyph) => ({ glyph, color: BLACK }));
+	if (/Boxes/.test(set)) return ["□", "▖", "▚", "▙", "■"].map((glyph) => ({ glyph, color: BLUE }));
+	if (set === "4RedToBlack") return [BLACK, GRAY, "#e8a0a0", RED].map((color) => ({ glyph: "●", color }));
+	if (set === "4TrafficLights") return [BLACK, RED, YELLOW, GREEN].map((color) => ({ glyph: "●", color }));
+	return [RED, YELLOW, GREEN].map((color) => ({ glyph: "●", color }));
+}
+
+/** Days since 1900 (or 1904) for a date, as Excel counts them. */
+function serialOf(d: Date, date1904: boolean): number {
+	const utc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+	return Math.round(utc / 86400000) + (date1904 ? 24107 : 25569);
+}
+
+function inPeriod(v: number, period: string, date1904: boolean, now = new Date()): boolean {
+	const day = Math.floor(v), today = serialOf(now, date1904);
+	const startOfWeek = today - now.getDay();
+	const month = (offset: number) => {
+		const a = new Date(now.getFullYear(), now.getMonth() + offset, 1), b = new Date(now.getFullYear(), now.getMonth() + offset + 1, 1);
+		return day >= serialOf(a, date1904) && day < serialOf(b, date1904);
+	};
+	switch (period) {
+		case "today": return day === today;
+		case "yesterday": return day === today - 1;
+		case "tomorrow": return day === today + 1;
+		case "last7Days": return day > today - 7 && day <= today;
+		case "thisWeek": return day >= startOfWeek && day < startOfWeek + 7;
+		case "lastWeek": return day >= startOfWeek - 7 && day < startOfWeek;
+		case "nextWeek": return day >= startOfWeek + 7 && day < startOfWeek + 14;
+		case "thisMonth": return month(0);
+		case "lastMonth": return month(-1);
+		case "nextMonth": return month(1);
+		default: return false;
+	}
+}
+
+/**
+ * What each cell of a sheet looks like under its conditional formatting. `values` holds what the engine worked out for
+ * the formula rules (by FormulaJob key); a rule whose formulas aren't there yet is left out.
+ */
+export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1904: boolean, values?: Map<string, CellValue>): Map<string, CondLook> {
+	const looks = new Map<string, CondLook>();
+	const blocks = sheet.conditions ?? [];
+	if (!blocks.length) return looks;
+	const all: { block: CondBlock; b: number; rule: CondRule; i: number }[] = [];
+	blocks.forEach((block, b) => block.rules.forEach((rule, i) => all.push({ block, b, rule, i })));
+	all.sort((x, y) => x.rule.priority - y.rule.priority);
+	const stopped = new Set<string>();
+	const valueAt = (row: number, col: number) => sheet.cells.get(`${indexToCol(col)}${row}`);
+
+	for (const { block, b, rule, i } of all) {
+		const cells = [...cellsOf(block, sheet)];
+		// What rules over the whole range need: its numbers in order, and how often each value comes up.
+		let sorted: number[] | undefined;
+		const numbers = () => (sorted ??= cells.map(([r, c]) => num(valueAt(r, c)?.value)).filter((n): n is number => n !== undefined).sort((a, z) => a - z));
+		let counts: Map<string, number> | undefined;
+		const keyOf = (v: CellValue) => (typeof v === "string" ? `s${v.toLowerCase()}` : `${typeof v}${String(v)}`);
+		const countOf = (v: CellValue) => {
+			if (!counts) {
+				counts = new Map();
+				for (const [r, c] of cells) {
+					const x = valueAt(r, c)?.value;
+					if (x !== null && x !== undefined && x !== "") counts.set(keyOf(x), (counts.get(keyOf(x)) ?? 0) + 1);
+				}
+			}
+			return counts.get(keyOf(v)) ?? 0;
+		};
+		let stats: { avg: number; sd: number } | undefined;
+		const statsOf = () => {
+			if (stats) return stats;
+			const ns = numbers();
+			const avg = ns.reduce((a, z) => a + z, 0) / (ns.length || 1);
+			const sd = Math.sqrt(ns.reduce((a, z) => a + (z - avg) ** 2, 0) / Math.max(1, ns.length - 1));
+			return (stats = { avg, sd });
+		};
+
+		for (const [row, col] of cells) {
+			const ref = `${indexToCol(col)}${row}`;
+			if (stopped.has(ref)) continue;
+			const cell = valueAt(row, col);
+			const v = cell?.value ?? null;
+			const job = (k: number) => values?.get(`${b}.${i}.${k}@${ref}`);
+			const operand = (k: number): CellValue | undefined => {
+				const f = rule.formulas[k];
+				if (f === undefined) return undefined;
+				const simple = simpleOperand(f, sheet, row - block.ranges[0]!.r1, col - block.ranges[0]!.c1);
+				return simple ? simple.v : job(k);
+			};
+			let hit = false;
+			const look: CondLook = {};
+			switch (rule.type) {
+				case "cellIs": {
+					const a = operand(0), z = operand(1);
+					if (a === undefined || cell?.error) break;
+					const c = compare(v, a);
+					switch (rule.operator) {
+						case "equal": hit = c === 0; break;
+						case "notEqual": hit = c !== 0; break;
+						case "greaterThan": hit = c > 0; break;
+						case "greaterThanOrEqual": hit = c >= 0; break;
+						case "lessThan": hit = c < 0; break;
+						case "lessThanOrEqual": hit = c <= 0; break;
+						case "between": case "notBetween": {
+							if (z === undefined) break;
+							const [lo, hi] = compare(a, z) <= 0 ? [a, z] : [z, a];
+							const inside = compare(v, lo) >= 0 && compare(v, hi) <= 0;
+							hit = rule.operator === "between" ? inside : !inside;
+						}
+					}
+					break;
+				}
+				case "expression": hit = truthy(job(0)); break;
+				case "containsText": case "notContainsText": case "beginsWith": case "endsWith": {
+					const t = (rule.text ?? "").toLowerCase(), s = (cell?.text ?? "").toLowerCase();
+					hit = rule.type === "containsText" ? s.includes(t) : rule.type === "notContainsText" ? !s.includes(t) : rule.type === "beginsWith" ? s.startsWith(t) : s.endsWith(t);
+					break;
+				}
+				case "containsBlanks": hit = v === null || (typeof v === "string" && v.trim() === ""); break;
+				case "notContainsBlanks": hit = !(v === null || (typeof v === "string" && v.trim() === "")); break;
+				case "containsErrors": hit = !!cell?.error; break;
+				case "notContainsErrors": hit = !cell?.error; break;
+				case "duplicateValues": hit = v !== null && v !== "" && countOf(v) > 1; break;
+				case "uniqueValues": hit = v !== null && v !== "" && countOf(v) === 1; break;
+				case "top10": {
+					if (typeof v !== "number") break;
+					const ns = numbers();
+					const n = Math.max(1, rule.percent ? Math.floor((ns.length * (rule.rank ?? 10)) / 100) : (rule.rank ?? 10));
+					hit = rule.bottom ? v <= (ns[Math.min(n, ns.length) - 1] ?? -Infinity) : v >= (ns[Math.max(0, ns.length - n)] ?? Infinity);
+					break;
+				}
+				case "aboveAverage": {
+					if (typeof v !== "number") break;
+					const { avg, sd } = statsOf();
+					const above = rule.aboveAverage !== false, edge = avg + (above ? 1 : -1) * (rule.stdDev ?? 0) * sd;
+					hit = above ? (rule.equalAverage ? v >= edge : v > edge) : (rule.equalAverage ? v <= edge : v < edge);
+					break;
+				}
+				case "timePeriod": hit = typeof v === "number" && inPeriod(v, rule.timePeriod ?? "", date1904); break;
+				case "colorScale": {
+					const s = rule.scale;
+					if (typeof v !== "number" || !s || s.colors.length < 2) break;
+					const ns = numbers();
+					const t = s.cfvo.map((c) => threshold(c, ns, sheet));
+					if (t.some((x) => x === undefined)) break;
+					const th = t as number[];
+					let fill: string;
+					if (th.length >= 3 && s.colors.length >= 3) {
+						fill = v <= th[1]! ? mixColor(s.colors[0]!, s.colors[1]!, th[1] === th[0] ? 1 : Math.max(0, (v - th[0]!) / (th[1]! - th[0]!))) : mixColor(s.colors[1]!, s.colors[2]!, th[2] === th[1] ? 1 : Math.min(1, (v - th[1]!) / (th[2]! - th[1]!)));
+					} else fill = mixColor(s.colors[0]!, s.colors[1]!, th[1] === th[0] ? 1 : Math.min(1, Math.max(0, (v - th[0]!) / (th[1]! - th[0]!))));
+					look.fill = fill;
+					hit = true;
+					break;
+				}
+				case "dataBar": {
+					const d = rule.bar;
+					if (typeof v !== "number" || !d) break;
+					const ns = numbers();
+					const lo = threshold(d.cfvo[0] ?? { type: "min", gte: true }, ns, sheet) ?? 0, hi = threshold(d.cfvo[1] ?? { type: "max", gte: true }, ns, sheet) ?? 0;
+					const t = hi === lo ? 1 : Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+					// Excel 2007's bars run from a tenth of the cell to nine tenths.
+					look.bar = { to: 0.1 + 0.8 * t, color: d.color };
+					if (!d.showValue) look.hideValue = true;
+					hit = true;
+					break;
+				}
+				case "iconSet": {
+					const s = rule.icons;
+					if (typeof v !== "number" || !s) break;
+					const icons = iconsOf(s.set);
+					const ns = numbers();
+					let level = 0;
+					s.cfvo.forEach((c, k) => {
+						if (!k) return;
+						const t = threshold(c, ns, sheet);
+						if (t !== undefined && (c.gte ? v >= t : v > t)) level = k;
+					});
+					const icon = icons[s.reverse ? icons.length - 1 - level : level] ?? icons[0]!;
+					look.icon = icon;
+					if (!s.showValue) look.hideValue = true;
+					hit = true;
+					break;
+				}
+			}
+			if (!hit) continue;
+			if (rule.dxf !== undefined) {
+				const d = dxfs[rule.dxf];
+				if (d) Object.assign(look, d);
+			}
+			// A rule earlier in the order (lower priority number) keeps what it set.
+			const have = looks.get(ref) ?? {};
+			for (const [k, x] of Object.entries(look)) if (x !== undefined && (have as Record<string, unknown>)[k] === undefined) (have as Record<string, unknown>)[k] = x;
+			looks.set(ref, have);
+			if (rule.stopIfTrue) stopped.add(ref);
+		}
+	}
+	return looks;
+}

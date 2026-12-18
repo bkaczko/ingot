@@ -357,3 +357,72 @@ function readable(f: string): number | null {
 	if (!value) return null;
 	return open.length;
 }
+
+/** AGGREGATE's functions by number: 1-13 take references, 14-19 an array and k. */
+const AGGREGATE_FNS = ["", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT", "STDEV.S", "STDEV.P", "SUM", "VAR.S", "VAR.P",
+	"MEDIAN", "MODE.SNGL", "LARGE", "SMALL", "PERCENTILE.INC", "QUARTILE.INC", "PERCENTILE.EXC", "QUARTILE.EXC"];
+
+/**
+ * A typed formula as IronCalc calculates it. IronCalc has no AGGREGATE, so one with a plain function number and options
+ * becomes the function it names, skipping errors when the options ask: AGGREGATE(9,6,A1:A9) as SUM(IFERROR(A1:A9,"")).
+ * Hidden rows are skipped through SUBTOTAL (options 1 and 5); hidden rows with errors, and nested subtotals, can't be; a result that differs from the one Excel saved isn't trusted (see
+ * Calculator), and a file with AGGREGATE asks Excel to recalculate when it next opens it.
+ */
+export function engineFormula(formula: string): string {
+	if (!/AGGREGATE\s*\(/i.test(formula)) return formula;
+	const t = lex(formula);
+	const write = (a: number, b: number): string => {
+		let out = "";
+		for (let i = a; i < b; i++) {
+			const tok = at(t, i);
+			if (tok.k === "name" && tok.v.toUpperCase() === "AGGREGATE" && at(t, i + 1).k === "(") {
+				const close = closing(t, i + 1);
+				const parts = args(t, i + 1).map(([x, y]) => write(x, y).trim());
+				const rewritten = aggregate(parts);
+				if (rewritten && at(t, close).k === ")") {
+					out += rewritten;
+					i = close;
+					continue;
+				}
+			}
+			out += tok.v;
+		}
+		return out;
+	};
+	return write(0, t.length);
+}
+
+function aggregate(parts: string[]): string | null {
+	const [fnText, optText, ...refs] = parts;
+	if (!fnText || !optText || !refs.length || refs.some((r) => !r)) return null;
+	const literal = (x: string) => /^\d+$/.test(x);
+	// Skipping errors in a whole column or row (IFERROR over a million cells), or writing out every choice for one, takes
+	// IronCalc seconds a time; such a cell keeps the value Excel saved, as before.
+	const whole = refs.some((r) => /^(?:.*!)?\$?(?:[A-Z]{1,3}:\$?[A-Z]{1,3}|\d+:\$?\d+)$/i.test(r));
+	// With the function or options in a cell, every choice is written out and the cell picks one.
+	if (!literal(fnText) || !literal(optText)) {
+		if (whole) return null;
+		const skipping = literal(optText) ? String([2, 3, 6, 7].includes(Number(optText))) : `OR(${optText}=2,${optText}=3,${optText}=6,${optText}=7)`;
+		const each = (skip: boolean) => `CHOOSE(${fnText},${AGGREGATE_FNS.slice(1).map((_, i) => aggregateCall(i + 1, skip, refs) ?? "NA()").join(",")})`;
+		return `IF(${skipping},${each(true)},${each(false)})`;
+	}
+	const fn = Number(fnText), opt = Number(optText);
+	if (opt > 7) return null;
+	// Skipping hidden rows (options 1 and 5): SUBTOTAL's 101-111, the same functions in the same order, skip them too.
+	if ((opt === 1 || opt === 5) && fn >= 1 && fn <= 11) return `SUBTOTAL(${100 + fn},${refs.join(",")})`;
+	const skip = opt === 2 || opt === 3 || opt === 6 || opt === 7;
+	if (skip && whole) return null;
+	return aggregateCall(fn, skip, refs);
+}
+
+function aggregateCall(fn: number, skipErrors: boolean, refs: string[]): string | null {
+	const name = AGGREGATE_FNS[fn];
+	if (!name) return null;
+	const wrap = (r: string) => (skipErrors ? `IFERROR(${r},"")` : r);
+	if (fn >= 14) return refs.length === 2 ? `${name}(${wrap(refs[0]!)},${refs[1]})` : null;
+	if (fn === 2) return `COUNT(${refs.join(",")})`; // COUNT skips errors anyway
+	if (fn === 3 && skipErrors) return `(${refs.map((r) => `COUNT(${r})+COUNTIF(${r},"*")+COUNTIF(${r},TRUE)+COUNTIF(${r},FALSE)`).join("+")})`;
+	// IronCalc's PRODUCT doesn't take an array, so it can't skip errors: an error among the cells comes through.
+	if (fn === 6) return `PRODUCT(${refs.join(",")})`;
+	return `${name}(${refs.map(wrap).join(",")})`;
+}

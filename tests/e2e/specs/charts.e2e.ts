@@ -3,6 +3,8 @@ import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
 import { mkdirSync, readFileSync } from "fs";
+import { decodePng } from "../png";
+import { chartKindsBook } from "../../chart-kinds";
 
 const device = () => String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop");
 
@@ -116,7 +118,7 @@ describe("Charts", function () {
 				return get();
 			};
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
-			await until(() => grid().querySelector(".ingot-chart svg"));
+			await until(() => grid().querySelector(".ingot-chart svg:not(.svg-icon)"));
 			await (window as any).__ingotSettle(300);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const el = grid().querySelector<HTMLElement>(".ingot-chart")!;
@@ -145,7 +147,7 @@ describe("Charts", function () {
 				return get();
 			};
 			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
-			await until(() => grid().querySelector(".ingot-chart svg"));
+			await until(() => grid().querySelector(".ingot-chart svg:not(.svg-icon)"));
 			await (window as any).__ingotSettle(300);
 			document.querySelectorAll(".notice").forEach((n) => n.remove());
 			const chart = grid().querySelector<HTMLElement>(".ingot-chart")!;
@@ -157,24 +159,60 @@ describe("Charts", function () {
 			await (window as any).__ingotSettle(200);
 			const seen = chart.getBoundingClientRect();
 			const under = document.elementFromPoint(seen.left + 10, seen.top + 10);
+			// Its part in the frozen rows is pinned with them.
+			const pane = grid().querySelector<HTMLElement>(".ingot-chart-pane.is-frozen-row")!;
+			const pinned = pane.getBoundingClientRect();
+			// Frozen cells cover the chart's own Edit chart button there, so the pinned copy's takes the tap.
+			const wrapRight = grid().getBoundingClientRect().right;
+			grid().scrollLeft += Math.max(0, pane.getBoundingClientRect().right - wrapRight + 40);
+			await (window as any).__ingotSettle(300);
+			const pencil = pane.querySelector<HTMLElement>(".ingot-chart-edit")!.getBoundingClientRect();
+			const tapped = document.elementFromPoint(pencil.left + pencil.width / 2, pencil.top + pencil.height / 2)?.closest<HTMLElement>(".ingot-chart-edit");
+			tapped?.click();
+			const editOpened = !!(await until(() => document.querySelector(".modal .ingot-chart-form")));
+			Array.from(document.querySelectorAll<HTMLButtonElement>(".modal button")).find((b) => b.textContent === "Cancel")?.click();
+			await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			await (window as any).__ingotSettle(300);
 			grid().scrollTop = 3000;
 			await (window as any).__ingotSettle(300);
-			const scrolled = chart.getBoundingClientRect();
-			// Scrolled sideways past the row numbers (as far as the sheet goes), it's cut off where they end rather than covering them.
+			const scrolled = pane.getBoundingClientRect();
+			const head = grid().querySelector<HTMLElement>("thead tr.is-last-frozen > th")!.getBoundingClientRect().bottom;
+			// Scrolled sideways past the row numbers (as far as the sheet goes), it stays under them. Painted solid red, to
+			// look for in a screenshot.
 			const side = grid().querySelector<HTMLElement>("tbody tr[data-row] th")!.getBoundingClientRect().right;
 			grid().scrollLeft += scrolled.left - side + 60;
+			const style = document.createElement("style");
+			style.id = "ingot-test-red";
+			style.textContent = ".ingot-chart, .ingot-chart-pane { background: #ff0000 !important; } .ingot-chart > *, .ingot-chart-pane > * { visibility: hidden; }";
+			document.head.appendChild(style);
 			await (window as any).__ingotSettle(300);
-			const clip = getComputedStyle(chart).clipPath, cut = Number(/(-?[\d.]+)px\)$/.exec(clip)?.[1] ?? NaN);
-			const at = chart.getBoundingClientRect().left, visible = Math.round(at + cut - Math.max(side, at));
-			return { visible, clip, dx: Math.round(box.left - g.left), dy: Math.round(box.top - row2.top), under: (under as HTMLElement | null)?.closest("td")?.dataset.ref ?? under?.className, moved: Math.round(scrolled.top - box.top), errors: (window as any).__ingotErrors };
+			const now = pane.getBoundingClientRect(), wrap = grid().getBoundingClientRect();
+			const band = { left: wrap.left, side, right: Math.min(wrap.right, innerWidth), top: Math.max(now.top, wrap.top), bottom: Math.min(head, wrap.bottom), below: Math.min(now.bottom, wrap.bottom), w: innerWidth };
+			return { editOpened, band, dx: Math.round(box.left - g.left), dy: Math.round(box.top - row2.top), under: (under as HTMLElement | null)?.closest("td")?.dataset.ref ?? under?.className, moved: Math.round(scrolled.top - pinned.top), paneTop: Math.round(pinned.top - box.top), errors: (window as any).__ingotErrors };
 		}, book);
+		const shot = decodePng(Buffer.from(await browser.takeScreenshot(), "base64")), k = shot.width / r.band.w;
+		await browser.execute(() => document.getElementById("ingot-test-red")?.remove());
 		await browser.saveScreenshot(`.e2e-output/charts/${device()}-frozen.png`);
+		const red = (x0: number, x1: number, y0 = r.band.top, y1 = r.band.bottom) => {
+			let n = 0;
+			for (let y = Math.ceil(y0 * k) + 2; y < Math.floor(y1 * k) - 2; y++) {
+				for (let x = Math.ceil(x0 * k); x < Math.floor(x1 * k); x++) {
+					const [cr, cg, cb] = shot.px(x, y);
+					if (cr > 200 && cg < 60 && cb < 60) n++;
+				}
+			}
+			return n;
+		};
+		expect(r.editOpened).toBe(true);
+		expect(red(r.band.left, r.band.side - 1)).toBe(0); // none over the row numbers
+		expect(red(r.band.side + 1, r.band.right)).toBeGreaterThan(100); // and it is there
 		expect(r.errors).toEqual([]);
 		expect(Math.abs(r.dx - 30)).toBeLessThanOrEqual(2);
 		expect(Math.abs(r.dy - 15)).toBeLessThanOrEqual(2);
 		expect(r.under).toMatch(/^[G-Z][0-9]+$/);
 		expect(r.moved).toBe(0);
-		expect(Math.abs(r.visible)).toBeLessThanOrEqual(2);
+		expect(r.paneTop).toBe(0); // the pinned part lies over the chart
+		expect(red(r.band.left, r.band.right, r.band.bottom, r.band.below)).toBe(0); // and ends with the frozen rows
 	});
 
 	it("puts charts in place in a tab that was redrawn in the background", async function () {
@@ -193,7 +231,7 @@ describe("Charts", function () {
 				}
 				return get();
 			};
-			await until(() => view.contentEl.querySelector(".ingot-chart svg"));
+			await until(() => view.contentEl.querySelector(".ingot-chart svg:not(.svg-icon)"));
 			// Another tab comes to the front, and the workbook changes (a sync) while its tab is hidden.
 			const note = await app.vault.create("Other.md", "Other");
 			await app.workspace.getLeaf(true).openFile(note);
@@ -214,5 +252,204 @@ describe("Charts", function () {
 		expect(r.hidden).toBe(true);
 		expect(Math.abs(r.dx)).toBeLessThanOrEqual(2);
 		expect(Math.abs(r.dy)).toBeLessThanOrEqual(2);
+	});
+
+	it("draws treemap, sunburst and box charts, and a chart sheet in its own tab", async function () {
+		const book = Buffer.from(await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")))).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Finance/Kinds.xlsx", bytes.buffer);
+			const leaf = app.workspace.getLeaf(true);
+			await leaf.openFile(file);
+			const view = leaf.view as any;
+			const until = async <T>(get: () => T, ms = 8000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const el = view.contentEl as HTMLElement;
+			await until(() => el.querySelectorAll(".ingot-grid-wrap .ingot-chart svg:not(.svg-icon)").length >= 5);
+			const drawn = el.querySelectorAll(".ingot-grid-wrap .ingot-chart svg:not(.svg-icon)").length;
+			const missing = el.querySelectorAll(".ingot-chart-missing").length;
+			const tabs = Array.from(el.querySelectorAll<HTMLElement>(".ingot-tab")).map((t) => t.textContent);
+			el.querySelectorAll<HTMLElement>(".ingot-tab")[1]!.click();
+			const sheetChart = await until(() => el.querySelector<HTMLElement>(".ingot-chartsheet .ingot-chart svg:not(.svg-icon)"));
+			const box = el.querySelector<HTMLElement>(".ingot-chartsheet .ingot-chart")?.getBoundingClientRect();
+			const page = el.getBoundingClientRect();
+			const active = el.querySelector(".ingot-tab.is-active")?.textContent;
+			const grid = !!el.querySelector(".ingot-grid-wrap");
+			el.querySelectorAll<HTMLElement>(".ingot-tab")[2]!.click();
+			await until(() => el.querySelector(".ingot-grid-wrap"));
+			const back = el.querySelector(".ingot-tab.is-active")?.textContent;
+			// An edit in a workbook with a chart sheet updates the cells on screen, not the whole grid: a phone that redraws
+			// after every edit runs out of memory.
+			const table = el.querySelector("table.ingot-grid");
+			el.querySelector<HTMLElement>("td[data-ref=A1]")!.click();
+			el.querySelector(".ingot-grid-wrap")!.dispatchEvent(new KeyboardEvent("keydown", { key: "7", bubbles: true }));
+			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
+			input.value = "77";
+			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			const typed = await until(() => el.querySelector<HTMLElement>("td[data-ref=A1]")?.innerText.trim() === "77");
+			await (window as any).__ingotSettle(1500);
+			const patched = el.querySelector("table.ingot-grid") === table;
+			const tabsAfter = Array.from(el.querySelectorAll<HTMLElement>(".ingot-tab")).map((t) => t.textContent);
+			return { drawn, missing, tabs, sheetChart: !!sheetChart, fits: !!box && box.width > 200 && box.right <= page.right + 1, active, grid, back, typed, patched, tabsAfter, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r.drawn).toBe(5); // the bar chart, the three newer kinds and the surface chart
+		expect(r.missing).toBe(0);
+		expect(r.tabs).toEqual(["Budget", "Chart1", "Net Worth"]);
+		expect(r.sheetChart).toBe(true);
+		expect(r.fits).toBe(true);
+		expect(r.active).toBe("Chart1");
+		expect(r.grid).toBe(false);
+		expect(r.back).toBe("Net Worth");
+		expect(r.typed).toBe(true);
+		expect(r.patched).toBe(true);
+		expect(r.tabsAfter).toEqual(["Budget", "Chart1", "Net Worth"]);
+		await browser.saveScreenshot(`.e2e-output/charts/${device()}-kinds.png`);
+	});
+
+	it("edits a chart's title, kind and data from its button, refuses a wrong range, and undoes", async function () {
+		const book = await chartBook();
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Finance/Edit.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Edit.xlsx#Budget!A1", "", false);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const chartEl = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-chart:not(.ingot-chart-pane)");
+			const button = await until(() => chartEl()?.querySelector<HTMLButtonElement>(".ingot-chart-edit"));
+			const buttonClickable = !!button && getComputedStyle(button).pointerEvents === "auto";
+			// The button is the topmost thing at its own centre, so a click or tap lands on it.
+			button!.scrollIntoView({ block: "center", inline: "center" });
+			await (window as any).__ingotSettle(300);
+			const box = button!.getBoundingClientRect();
+			const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+			const onTop = hit?.closest(".ingot-chart-edit") === button;
+			const hitWas = `${hit?.tagName}.${hit?.className} at ${Math.round(box.left)},${Math.round(box.top)} of ${innerWidth}x${innerHeight}`;
+			button!.click();
+			let modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+			// Cancel leaves the file as it was, after a change typed (on phones the window animates closed, and a
+			// button that also submitted the form would save).
+			const mtime0 = file.stat.mtime;
+			const titleInput = modal!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!;
+			titleInput.value = "Not saved";
+			titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+			Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Cancel")!.click();
+			await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			await (window as any).__ingotSettle(1000);
+			await (plugins as any).ingot.editor.idle();
+			const cancelKept = file.stat.mtime === mtime0;
+			button!.click();
+			modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+			const setInput = (el: HTMLInputElement | HTMLSelectElement, v: string) => {
+				el.value = v;
+				el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+			};
+			const title = modal!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!;
+			const kind = modal!.querySelector<HTMLSelectElement>(".ingot-chart-kind")!;
+			const data = modal!.querySelector<HTMLInputElement>(".ingot-chart-data")!;
+			const before = { title: title.value, kind: kind.value, data: data.value };
+			const save = () => Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Save")!.click();
+			// A wrong range: the window stays open and says why, and the file is untouched.
+			setInput(data, "Nowhere!A1:B2");
+			const mtime = file.stat.mtime;
+			save();
+			const why = await until(() => modal!.querySelector(".ingot-chart-error")?.textContent ?? "");
+			const stillOpen = !!document.querySelector(".modal .ingot-chart-form");
+			const untouched = file.stat.mtime === mtime;
+			setInput(title, "Spending by month");
+			setInput(kind, "line");
+			setInput(data, "Budget!A1:C4");
+			save();
+			const closed = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			// The chart is drawn again from the saved file: a line per month.
+			const redrawn = await until(() => {
+				const el = chartEl();
+				return el?.getAttribute("aria-label") === "Spending by month" && el.querySelectorAll("path").length > 0 ? el : null;
+			});
+			await (plugins as any).ingot.editor.idle();
+			const zip = await (window as any).JSZip?.loadAsync?.(await app.vault.readBinary(file));
+			const raw = new Uint8Array(await app.vault.readBinary(file));
+			// Undo puts the column chart back.
+			const undone = await (plugins as any).ingot.editor.undo(file);
+			const backLabel = await until(() => chartEl()?.getAttribute("aria-label") !== "Spending by month" ? chartEl()!.getAttribute("aria-label") : "");
+			return { cancelKept, hitWas, buttonClickable, onTop, before, why, stillOpen, untouched, closed, redrawn: !!redrawn, saved: Array.from(raw), undone, backLabel, hadZip: !!zip, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r.cancelKept).toBe(true);
+		expect(r.buttonClickable).toBe(true);
+		expect(r.onTop ? true : r.hitWas).toBe(true);
+		expect(r.before).toEqual({ title: "", kind: "column", data: "Budget!B1:B4" });
+		expect(r.why).toContain("no sheet named");
+		expect(r.stillOpen).toBe(true);
+		expect(r.untouched).toBe(true);
+		expect(r.closed).toBe(true);
+		expect(r.redrawn).toBe(true);
+		const chart = await (await JSZip.loadAsync(new Uint8Array(r.saved))).file("xl/charts/chart1.xml")!.async("string");
+		expect(chart).toContain("<lineChart>");
+		expect(chart).toContain("Spending by month");
+		expect(chart).toContain("Budget!$C$2:$C$4");
+		expect(r.undone).toBe(true);
+		expect(r.backLabel).not.toBe("Spending by month");
+		await browser.saveScreenshot(`.e2e-output/charts/${device()}-edited.png`);
+	});
+
+	it("won't edit a chart on a protected sheet", async function () {
+		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/openpyxl-budget.xlsx"));
+		const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+		zip.file("xl/worksheets/sheet1.xml", sheet.replace("</sheetData>", '</sheetData><sheetProtection sheet="1" objects="1"/>'));
+		const book = Buffer.from(await zip.generateAsync({ type: "uint8array" })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			await app.vault.createBinary("Locked chart.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Locked chart.xlsx", "", false);
+			let button: HTMLButtonElement | null = null;
+			for (let t = 0; t < 10000 && !button; t += 100) {
+				button = document.querySelector<HTMLButtonElement>(".workspace-leaf.mod-active .ingot-chart .ingot-chart-edit");
+				await (window as any).__ingotSettle(100);
+			}
+			button?.click();
+			await (window as any).__ingotSettle(500);
+			return { found: !!button, modal: !!document.querySelector(".modal .ingot-chart-form"), notice: Array.from(document.querySelectorAll(".notice")).map((n) => n.textContent).join(" ") };
+		}, book);
+		expect(r.found).toBe(true);
+		expect(r.modal).toBe(false);
+		expect(r.notice).toContain("protected");
+	});
+
+	it("shows the Edit chart window, fitting the screen", async function () {
+		const book = await chartBook();
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			await app.vault.createBinary("Window.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Window.xlsx", "", false);
+			let button: HTMLButtonElement | null = null;
+			for (let t = 0; t < 10000 && !button; t += 100) {
+				button = document.querySelector<HTMLButtonElement>(".workspace-leaf.mod-active .ingot-chart .ingot-chart-edit");
+				await (window as any).__ingotSettle(100);
+			}
+			button!.click();
+			await (window as any).__ingotSettle(500);
+			const modal = document.querySelector<HTMLElement>(".modal")!;
+			const box = modal.getBoundingClientRect();
+			const inputs = Array.from(modal.querySelectorAll<HTMLElement>("input, select, button")).map((e) => e.getBoundingClientRect());
+			return { fits: box.left >= 0 && box.right <= innerWidth + 1, inside: inputs.every((b) => b.left >= box.left - 1 && b.right <= box.right + 1), focused: document.activeElement?.classList.contains("ingot-chart-title-input") ?? false };
+		}, book);
+		await browser.saveScreenshot(`.e2e-output/charts/${device()}-edit-window.png`);
+		expect(r.fits).toBe(true);
+		expect(r.inside).toBe(true);
+		if (device() === "desktop") expect(r.focused).toBe(true);
+		await browser.keys("Escape");
 	});
 });

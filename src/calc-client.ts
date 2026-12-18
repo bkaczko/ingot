@@ -1,10 +1,11 @@
 import code from "worker:./calc-worker";
 import type { Recalculated } from "./calc";
-import type { CellValue, DefinedName, Workbook } from "./xlsx";
+import type { CellValue, DataTable, DefinedName, Workbook } from "./xlsx";
 
 type Request =
-	| { type: "load"; sheets: { name: string; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean }
-	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] };
+	| { type: "load"; sheets: { name: string; hiddenRows?: number[]; dataTables?: DataTable[]; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean }
+	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
+	| { type: "evaluate"; formulas: string[] };
 
 export type CalcRequest = Request & { id: number };
 
@@ -15,12 +16,14 @@ export interface CalcResponse {
 	/** Each set cell's new value, in the order given. */
 	values?: { value: CellValue; isError: boolean }[];
 	changed?: Recalculated[];
+	/** Each formula's result, for "evaluate"; null for an error. */
+	results?: CellValue[];
 }
 
 export class CalcTimeout extends Error {}
 
-/** Longest Ingot waits for a recalculation before saving the edit without it. */
-const LIMIT_MS = 8000;
+/** Longest Ingot waits for a recalculation before saving the edit without it (a "Recalculating…" notice shows meanwhile). */
+const LIMIT_MS = 30_000;
 
 let url: string | null = null;
 
@@ -55,12 +58,16 @@ export class CalcClient {
 			type: "load",
 			names: wb.names,
 			date1904: wb.date1904,
-			sheets: wb.sheets.map((s) => ({ name: s.name, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
+			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
 		});
 	}
 
 	set(sheet: string, inputs: { ref: string; input: string }[]): Promise<CalcResponse> {
 		return this.send({ type: "set", sheet, inputs });
+	}
+
+	evaluate(formulas: string[]): Promise<CalcResponse> {
+		return this.send({ type: "evaluate", formulas });
 	}
 
 	terminate(): void {

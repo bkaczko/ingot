@@ -1,4 +1,5 @@
 /** DrawingML chart → ECharts option (port of xlsx2echarts/converter.py — keep both in sync; see tests/parity). */
+import { MAX_POINTS, lastIdx, maxOf, minOf, pushAll } from "./safe.js";
 import { El } from "./xml.js";
 import { A, fillColor, lineProps, local, noFill, pyRound, resolveColor } from "./colors.js";
 import { FormulaError, Val, num2col, splitRef } from "./formula.js";
@@ -12,7 +13,7 @@ const GROUP_TAGS = ["barChart", "bar3DChart", "lineChart", "line3DChart", "areaC
 const AX_TAGS = ["catAx", "valAx", "dateAx", "serAx"];
 const SYMBOLS: Record<string, string> = { circle: "circle", square: "rect", diamond: "diamond", triangle: "triangle", x: "path://M0,0L10,10M10,0L0,10", star: "path://M5,0L5,10M0,5L10,5M1.5,1.5L8.5,8.5M8.5,1.5L1.5,8.5", plus: "path://M5,0L5,10M0,5L10,5", dash: "path://M0,4h10v2h-10z", dot: "circle", picture: "rect" };
 const LEGACY_MARKERS = ["diamond", "rect", "triangle", SYMBOLS.x, SYMBOLS.star, "circle", SYMBOLS.plus];
-const ALIAS_FN: Record<string, string> = { bar3DChart: "barChart", line3DChart: "lineChart", area3DChart: "areaChart", pie3DChart: "pieChart", ofPieChart: "pieChart" };
+const ALIAS_FN: Record<string, string> = { surface3DChart: "surfaceChart", bar3DChart: "barChart", line3DChart: "lineChart", area3DChart: "areaChart", pie3DChart: "pieChart", ofPieChart: "pieChart" };
 
 type Obj = Record<string, any>;
 const isNum = (x: any): x is number => typeof x === "number";
@@ -44,7 +45,7 @@ class ChartConverter {
   root: El; theme: Record<string, string>; warnings: string[] = []; formats: Obj[] = []; chartEl: El; modern: boolean; baseFont: Obj;
   size: [number, number] = [600, 360]; // Ingot: chart size in px, for Excel's default bubble size
   axes = new Map<string | null, [string, El]>(); dispBlanks = "gap"; option: Obj = {}; xaxes: Obj[] = []; yaxes: Obj[] = [];
-  axmap = new Map<string | null, [string, number]>(); pieLike = false; usedFormulaFallback = false;
+  axmap = new Map<string | null, [string, number]>(); pieLike = false; surface = 0; usedFormulaFallback = false;
   errPending: [Obj, Obj | null][] = []; tipFmt = new Map<Obj, string | [string, string]>(); autoAxes: [string, number, number | null, number | null, number | null][] = []; dateAxes = new Map<string, string>(); autoNames = new Set<string>(); trendPending: Obj[] = []; barDim = new Map<Obj, string>();
   constructor(public wb: Workbook, public part: string, public excelCompat = true) {
     this.root = wb.xml(part); this.theme = wb.theme; this.chartEl = this.root.find(C + "chart")!;
@@ -111,7 +112,7 @@ class ChartConverter {
       const cache = kind.endsWith("Ref") ? src.find(C + ({ numRef: "numCache", strRef: "strCache", multiLvlStrRef: "multiLvlStrCache" } as Obj)[kind]) : src;
       let fmt: string | null = null; let vals: Val[] = [];
       if (cache && kind === "multiLvlStrRef") {
-        const lvls = cache.findall(C + "lvl"); const n = _v(cache, C + "ptCount", 0, "int");
+        const lvls = cache.findall(C + "lvl"); const n = Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS);
         if (lvls.length && n) {
           const levels = lvls.map((lvl) => { const arr: (string | null)[] = new Array(n).fill(null); for (const pt of lvl.findall(C + "pt")) { const i = parseInt(pt.get("idx")!, 10); if (i < n) arr[i] = pt.findtext(C + "v"); } return arr; });
           const outer = levels.slice(1);
@@ -121,9 +122,9 @@ class ChartConverter {
         }
       }
       if (cache && (cache.find(C + "ptCount") || cache.findall(C + "pt").length)) {
-        let n = _v(cache, C + "ptCount", 0, "int");
+        let n = Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS);
         const pts = cache.findall(C + "pt");
-        if (n === 0 && pts.length) n = Math.max(...pts.map((p) => parseInt(p.get("idx")!, 10))) + 1;
+        if (n === 0 && pts.length) n = Math.min(lastIdx(pts) + 1, MAX_POINTS);
         if (pts.length || n) {
           fmt = cache.findtext(C + "formatCode");
           const arr: Val[] = new Array(n).fill(null);
@@ -226,7 +227,7 @@ class ChartConverter {
     for (const g of groups) {
       const t = local(g.tag); types.push(t);
       const sers = g.findall(C + "ser").map((s, i) => [s, i] as [El, number]).sort((a, b) => (_v(a[0], C + "order", 0, "int") - _v(b[0], C + "order", 0, "int")) || a[1] - b[1]).map((x) => x[0]);
-      allSeries.push(...sers);
+      pushAll(allSeries, sers);
       const name = "g_" + (ALIAS_FN[t] ?? t);
       let fn = (this as any)[name];
       if (!fn) { this.warnings.push(`${t} is not supported — rendered as line chart`); fn = this.g_lineChart; }
@@ -234,7 +235,7 @@ class ChartConverter {
       fn.call(this, g, sers);
     }
     this.finalizeErrbars();
-    this.option.series.push(...this.trendPending);
+    pushAll(this.option.series, this.trendPending);
     this.autoScale();
     let auto: string | null = null;
     if (allSeries.length === 1) auto = this.seriesName(allSeries[0], 0); else if (allSeries.length) auto = "Chart Title";
@@ -245,6 +246,21 @@ class ChartConverter {
       if (mxy) [this.option.title.left, this.option.title.top] = mxy;
     }
     this.legend(ch.find(C + "legend"));
+    // Ingot: a surface chart's legend is its value bands (the visual map), not its series.
+    if (this.surface) this.option.legend = { show: false };
+    // Ingot: a 3-D chart keeps its flat drawing, for where 3-D can't be drawn, and says how Excel views it.
+    const solid = groups.map((g) => local(g.tag)).filter((t) => t.endsWith("3DChart"));
+    if (solid.length === groups.length && solid.length) {
+      const v = ch.find(C + "view3D"), g = groups[0];
+      const kind = solid[0].replace("3DChart", "");
+      this.option["x-3d"] = {
+        kind, rotX: _v(v, C + "rotX", kind === "pie" ? 30 : 15, "int"), rotY: _v(v, C + "rotY", kind === "pie" ? 0 : 20, "int"),
+        perspective: _v(v, C + "perspective", 30, "int"), rAngAx: _bool(v, C + "rAngAx", kind === "bar"), depth: _v(v, C + "depthPercent", 100, "int"),
+        grouping: _v(g, C + "grouping", "standard"), bar: _v(g, C + "barDir", "col"), shape: _v(g, C + "shape", "box"),
+        wireframe: _bool(g, C + "wireframe", false), gapDepth: _v(g, C + "gapDepth", 150, "int"), gapWidth: _v(g, C + "gapWidth", 150, "int"),
+        series: g.findall(C + "axId").length > 2,
+      };
+    }
     if (!this.option.legend.show && this.autoNames.size) {
       for (const s of this.option.series) {
         if (this.autoNames.has(s.name)) s.name = "";
@@ -270,7 +286,8 @@ class ChartConverter {
       if (this.xaxes.some((ax) => ax.name)) grid.bottom += 24;
       this.option.grid = grid;
       this.option.tooltip = { trigger: "axis", axisPointer: { type: types.some((x) => x.includes("bar")) ? "shadow" : "line" } };
-      if (types.some((x) => x === "scatterChart" || x === "bubbleChart")) this.option.tooltip = { trigger: "item" };
+      if (types.some((x) => x === "scatterChart" || x === "bubbleChart" || x.startsWith("surface"))) this.option.tooltip = { trigger: "item" };
+      if (this.surface) grid.right = this.surface;
     }
     if ("legend" in this.option) delete this.option.legend._pos;
     if (this.formats.length) this.option["x-numFmt"] = this.formats;
@@ -379,8 +396,8 @@ class ChartConverter {
       let vals: any[] = [], all: any[] = [];
       for (const s of this.option.series) {
         if ((s[dim + "AxisIndex"] ?? 0) !== idx) continue;
-        const v = this.axisVals(s, dim); all.push(...v);
-        if (!s.stack) vals.push(...v);
+        const v = this.axisVals(s, dim); pushAll(all, v);
+        if (!s.stack) pushAll(vals, v);
       }
       vals = vals.filter((v) => typeof v === "number" && isFinite(v));
       all = all.filter((v) => typeof v === "number" && isFinite(v));
@@ -390,8 +407,8 @@ class ChartConverter {
       // zero), then the ends round out to whole steps of the smallest 1, 2 or 5 times a power of ten that needs no
       // more than 10 of them. Stacked series add up, so ECharts sizes those itself, with the headroom.
       const stacked = all.length !== vals.length;
-      if (stacked) { ax.boundaryGap = [mnFixed === null && Math.min(...all) < 0 ? "5%" : "0%", mxFixed === null && Math.max(...all) > 0 ? "5%" : "0%"]; }
-      let lo = Math.min(...(stacked ? all : vals)), hi = Math.max(...(stacked ? all : vals));
+      if (stacked) { ax.boundaryGap = [mnFixed === null && minOf(all) < 0 ? "5%" : "0%", mxFixed === null && maxOf(all) > 0 ? "5%" : "0%"]; }
+      let lo = minOf((stacked ? all : vals)), hi = maxOf((stacked ? all : vals));
       if (mxFixed !== null) hi = Math.max(hi, mxFixed);
       // A minimum of zero unless the values sit in the top sixth of the range (Excel's 5/6 rule).
       let mn: number | null = null;
@@ -438,7 +455,7 @@ class ChartConverter {
     if ([...d.iter(C15 + "showDataLabelsRange")].some((x) => x.get("val") === "1" || x.get("val") === "true")) {
       const cache = ser.iter(C15 + "dlblRangeCache").next().value;
       if (cache) {
-        const n = _v(cache, C + "ptCount", 0, "int"); rng = new Array(n).fill(null);
+        const n = Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS); rng = new Array(n).fill(null);
         for (const pt of cache.findall(C + "pt")) { const k = parseInt(pt.get("idx")!, 10); if (k < n) { const t = pt.findtext(C + "v"); rng[k] = t == null ? null : t.replace(/\r\n?/g, "\n"); } }
       }
     }
@@ -520,7 +537,7 @@ class ChartConverter {
   categories(sers: El[], axId: string | null): [string[], (number | null)[] | null, string] {
     let cats: Val[] = [], fmt: string | null = null;
     for (const s of sers) { [cats, fmt] = this.readData(s.find(C + "cat")); if (cats.length) break; }
-    const n = Math.max(...sers.map((s) => this.readData(s.find(C + "val"))[0].length), cats.length);
+    const n = maxOf(sers.map((s) => this.readData(s.find(C + "val"))[0].length), cats.length);
     const ent = this.axes.get(axId); const tag = ent ? ent[0] : "catAx"; const ax = ent ? ent[1] : null;
     const nf = ax ? ax.find(C + "numFmt") : null;
     if (nf && (nf.get("sourceLinked") === "0" || nf.get("sourceLinked") === "false")) fmt = nf.get("formatCode") || fmt;
@@ -639,14 +656,14 @@ class ChartConverter {
       let p = x.data[k]; if (p !== null && typeof p === "object" && !Array.isArray(p)) p = p.value;
       return Array.isArray(p) ? [p[0], p[1]] : [k, p];
     };
-    const n = Math.max(...ss.map((x: Obj) => x.data.length));
+    const n = maxOf(ss.map((x: Obj) => x.data.length));
     const time = ss.some((x: Obj) => x.data.some((p: any) => Array.isArray(p)));
     const base: Obj = { name: ss[0].name, type: "custom", xAxisIndex: ss[0].xAxisIndex ?? 0, yAxisIndex: ss[0].yAxisIndex ?? 0, silent: true, tooltip: { show: false } };
     if (hl) {
       const data: any[] = [];
       for (let k = 0; k < n; k++) {
         const ys = ss.map((x: Obj) => (k < x.data.length ? pt(x, k)[1] : null)).filter(isNum) as number[];
-        if (ys.length >= 2) data.push([pt(ss[0], k)[0], ys[0], Math.min(...ys), Math.max(...ys)]);
+        if (ys.length >= 2) data.push([pt(ss[0], k)[0], ys[0], minOf(ys), maxOf(ys)]);
       }
       const [col, w] = lineProps(hl.find(C + "spPr"), this.theme);
       this.option.series.push({ ...base, "x-renderItem": "errorBar", "x-cfg": { dir: "v", cap: false, color: col || "#000000", width: w || 1 }, data, encode: { x: [0], y: [1, 2, 3] }, z: 1 });
@@ -693,8 +710,8 @@ class ChartConverter {
       if (between && ds.length) {
         // Ingot: each date in the middle of its day, month or year, so the axis runs half of one past each end.
         const unit = cent ? _v(cent[1], C + "baseTimeUnit", "days") : "days", half = unit === "years" ? 182.625 : unit === "months" ? 15.22 : 0.5;
-        this.xaxes[ci].min = isoLocal(serialToDate(Math.min(...ds) - half, this.wb.date1904));
-        this.xaxes[ci].max = isoLocal(serialToDate(Math.max(...ds) + half, this.wb.date1904));
+        this.xaxes[ci].min = isoLocal(serialToDate(minOf(ds) - half, this.wb.date1904));
+        this.xaxes[ci].max = isoLocal(serialToDate(maxOf(ds) + half, this.wb.date1904));
       }
     } else ci = this.axisFor(catId, "x", "category", { categories: labels, boundaryGap: between });
     const vi = this.axisFor(valId, "y", "value", { valFmt, percent });
@@ -792,8 +809,8 @@ class ChartConverter {
     const ys = sers.map((s) => this.values(s, "yVal"));
     const yi = this.axisFor(yId, "y", "value", { valFmt: ys.find(([, f]) => f)?.[1] ?? null });
     let allSizes: number[] = [];
-    if (bubble) for (const s of sers) allSizes.push(...(this.values(s, "bubbleSize")[0].filter(isNum) as number[]));
-    const smax = Math.max(...allSizes.map(Math.abs), 1);
+    if (bubble) for (const s of sers) pushAll(allSizes, (this.values(s, "bubbleSize")[0].filter(isNum) as number[]));
+    const smax = maxOf(allSizes.map(Math.abs), 1);
     const scale = _v(g, C + "bubbleScale", 100, "int") / 100;
     // Ingot: Excel's largest bubble is a quarter of the plot area's shorter side (estimated from the chart size).
     const maxD = 0.25 * Math.max(Math.min(this.size[0] - 100, this.size[1] - 100), 80);
@@ -849,7 +866,7 @@ class ChartConverter {
     for (const p of pts) sx += p[0]; for (const p of pts) sy += p[1]; for (const p of pts) sxx += p[0] ** 2; for (const p of pts) sxy += p[0] * p[1];
     const den = n * sxx - sx * sx; if (!den) return null;
     const k = (n * sxy - sx * sy) / den, b = (sy - k * sx) / n;
-    const x0 = Math.min(...pts.map((p) => p[0])), x1 = Math.max(...pts.map((p) => p[0]));
+    const x0 = minOf(pts.map((p) => p[0])), x1 = maxOf(pts.map((p) => p[0]));
     return { silent: true, symbol: "none", lineStyle: { color, type: "dashed" }, data: [[{ coord: [x0, sig(k * x0 + b)] }, { coord: [x1, sig(k * x1 + b)] }]] };
   }
   errBars(s: El, parent: Obj, xs: any[], vals: any[], centers: any[], mode: string, horizontal = false) {
@@ -954,9 +971,9 @@ class ChartConverter {
         if (!f) { this.warnings.push(`${nm}: cannot fit ${typ} trendline to this data`); continue; }
         if (category) data = ys.map((_, j) => sig(f(j + 1)));
         else {
-          let x0 = Math.min(...pts.map((p) => p[0])) - _v(tl, C + "backward", 0, "float");
-          const x1 = Math.max(...pts.map((p) => p[0])) + _v(tl, C + "forward", 0, "float");
-          if ((typ === "log" || typ === "power") && x0 <= 0) x0 = Math.min(...pts.map((p) => p[0]));
+          let x0 = minOf(pts.map((p) => p[0])) - _v(tl, C + "backward", 0, "float");
+          const x1 = maxOf(pts.map((p) => p[0])) + _v(tl, C + "forward", 0, "float");
+          if ((typ === "log" || typ === "power") && x0 <= 0) x0 = minOf(pts.map((p) => p[0]));
           const steps = typ === "linear" ? 1 : 40;
           data = [];
           for (let i = 0; i <= steps; i++) { const x = x0 + (x1 - x0) * i / steps; data.push([sig(x), sig(f(x))]); }
@@ -1014,8 +1031,8 @@ class ChartConverter {
     const sc = ax ? ax.find(C + "scaling") : null;
     let mx = _v(sc, C + "max", null, "float"), mn = _v(sc, C + "min", null, "float");
     const allv = valsAll.flatMap(([v]) => v.filter(isNum) as number[]);
-    if (mx === null) mx = niceMax(Math.max(...allv, 1));
-    if (mn === null) mn = Math.min(0, Math.min(...allv, 0));
+    if (mx === null) mx = niceMax(maxOf(allv, 1));
+    if (mn === null) mn = Math.min(0, minOf(allv, 0));
     const font = this.font(null, this.baseFont.fontSize * 3 / 4);
     // Ingot: Excel goes round clockwise from the top, with the value axis's numbers up the first spoke.
     const indicator: Obj[] = labels.map((l) => ({ name: l, max: mx, min: mn }));
@@ -1039,6 +1056,42 @@ class ChartConverter {
     });
     this.option.series.push({ type: "radar", data });
   }
+  // Ingot: a surface chart drawn from above, as Excel's contour view shows it: a square per point in the colour of the
+  // band its value falls in (the value axis's major unit wide, as Excel bands it), with the bands as the legend.
+  g_surfaceChart(g: El, sers: El[]) {
+    const [catId, valId, serId] = g.findall(C + "axId").map((a) => a.get("val") ?? null);
+    const [labels] = this.categories(sers, catId ?? null);
+    const names = sers.map((s, i) => this.seriesName(s, i));
+    const valsAll = sers.map((s) => this.values(s));
+    const all = valsAll.flatMap(([v]) => v.filter(isNum) as number[]);
+    const ax = this.axes.get(valId ?? null)?.[1] ?? null;
+    const sc = ax ? ax.find(C + "scaling") : null;
+    let mn: number | null = _v(sc, C + "min", null, "float"), mx: number | null = _v(sc, C + "max", null, "float");
+    let unit: number | null = _v(ax, C + "majorUnit", null, "float");
+    const lo = minOf(all, 0), hi = maxOf(all, 1);
+    if (mn === null) mn = lo >= 0 ? 0 : -niceMax(-lo);
+    if (mx === null) mx = hi <= 0 ? 0 : niceMax(hi);
+    if (mx <= mn) mx = mn + 1;
+    if (!unit || unit <= 0 || (mx - mn) / unit > 40) unit = niceMax((mx - mn) / 5);
+    const fmtCode = valsAll.find(([, f]) => f)?.[1] ?? null;
+    const fmt = (x: number) => formatNumber(Number(x.toPrecision(12)), fmtCode && fmtCode !== "General" ? fmtCode : null);
+    const bandFills = new Map(g.findall(C + "bandFmts/" + C + "bandFmt").map((b) => [_v(b, C + "idx", -1, "int"), fillColor(b.find(C + "spPr"), this.theme)]));
+    const pieces: Obj[] = [];
+    for (let i = 0, from = mn; from < mx - unit * 1e-9 && i < 40; i++, from += unit) {
+      const to = Math.min(from + unit, mx);
+      pieces.push({ gte: from, ...(to >= mx ? { lte: to } : { lt: to }), label: `${fmt(from)}-${fmt(to)}`, color: bandFills.get(i) || this.autoColor(i) });
+    }
+    const font = this.font(null, this.baseFont.fontSize * 3 / 4);
+    // Excel lists the bands with the highest first.
+    this.option.visualMap = { type: "piecewise", pieces: pieces.reverse(), dimension: 2, orient: "vertical", right: 10, top: "middle", itemWidth: 10, itemHeight: 10, itemSymbol: "rect", align: "left", textStyle: { color: font.color, fontSize: font.fontSize }, selectedMode: false, outOfRange: { color: "transparent" } };
+    const xi = this.axisFor(catId ?? null, "x", "category", { categories: labels });
+    const yi = this.axisFor(serId ?? null, "y", "category", { categories: names, boundaryGap: true });
+    const data: [number, number, number][] = [];
+    valsAll.forEach(([vals], si) => vals.forEach((v, k) => { if (isNum(v)) data.push([k, si, v]); }));
+    this.option.series.push({ type: "heatmap", name: "", data, xAxisIndex: xi, yAxisIndex: yi, progressive: 0, itemStyle: { borderWidth: 0 }, emphasis: { disabled: true } });
+    // Room at the right for the bands' labels, as wide as the longest.
+    this.surface = 40 + Math.ceil(maxOf(pieces.map((p) => p.label.length), 4) * font.fontSize * 0.6);
+  }
   g_stockChart(g: El, sers: El[]) { this.warnings.push("stockChart rendered as line series"); this.g_lineChart(g, sers); }
   legend(lg: El | null) {
     if (!lg) { this.option.legend = { show: false }; return; }
@@ -1055,7 +1108,7 @@ class ChartConverter {
     if (deleted.size) {
       let names: string[] = [];
       if (this.pieLike) names = this.option.series.length ? this.option.series[0].data.map((d: Obj) => d.name) : [];
-      else for (const s of this.option.series) { if (s.type === "radar") names.push(...s.data.map((d: Obj) => d.name)); else names.push(s.name); }
+      else for (const s of this.option.series) { if (s.type === "radar") pushAll(names, s.data.map((d: Obj) => d.name)); else names.push(s.name); }
       e.data = names.filter((_, i) => !deleted.has(i));
     }
     this.option.legend = e;
@@ -1113,7 +1166,7 @@ const MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}";
 function anchors(droot: El): El[] {
   const out: El[] = [];
   for (const a of droot.children) {
-    if (a.tag === MC + "AlternateContent") { const ch = a.find(MC + "Choice") ?? a.find(MC + "Fallback"); if (ch) out.push(...ch.children); }
+    if (a.tag === MC + "AlternateContent") { const ch = a.find(MC + "Choice") ?? a.find(MC + "Fallback"); if (ch) pushAll(out, ch.children); }
     else out.push(a);
   }
   return out;

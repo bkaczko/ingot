@@ -164,22 +164,42 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 		const pos = parseA1(e.ref);
 		if (!pos) throw new Error(`"${e.ref}" isn't a cell reference.`);
 		const ref = `${indexToCol(pos.col)}${pos.row}`;
-		// Like Excel, a cell in an array formula's or data table's range can't be changed on its own.
-		if (!e.resultOnly && locked.some((r) => pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1)) {
-			throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
+		const hit = e.resultOnly ? undefined : locked.find((r) => pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
+		// Like Excel, a cell in an old (Ctrl+Shift+Enter) array formula's or a data table's range can't be changed on its own.
+		if (hit && !hit.spill) throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
+		let spilling: string | null = null;
+		if (hit?.spill) {
+			const top = pos.row === hit.r0 && pos.col === hit.c0;
+			// Delete on a cell a formula spills into does nothing, as in Excel: its value is the formula's.
+			if (!top && e.value === null && !e.formula) continue;
+			locked.splice(locked.indexOf(hit), 1);
+			// The values it spilled go. Excel works them out again when it opens the file (Ingot's engine doesn't spill).
+			clearSpill(doc, sheetData, hit, ref, colStyles);
+			if (top) spilling = hit.spill;
+			else {
+				// Typing over a spilled cell blocks the spill: the formula shows #SPILL! until the cell is cleared, as in Excel.
+				const anchor = hit.f.parentNode as Element;
+				hit.f.setAttribute("ref", `${indexToCol(hit.c0)}${hit.r0}`);
+				for (const n of Array.from(anchor.childNodes)) if (n !== hit.f) anchor.removeChild(n);
+				anchor.setAttribute("t", "e");
+				appendV(doc, anchor, "#SPILL!");
+				formulas = true;
+			}
 		}
 		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula, colStyles);
 		if (!c) continue; // clearing a cell that doesn't exist
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
-			if (!oldF) continue; // the formula is gone; nothing to update
+			// A data table's results are in its cells, with the TABLE formula only on the first.
+			const inTable = !oldF && locked.some((r) => r.f.getAttribute("t") === "dataTable" && pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
+			if (!oldF && !inTable) continue; // the formula is gone; nothing to update
 			for (const n of Array.from(c.childNodes)) if (n !== oldF) c.removeChild(n);
 			c.removeAttribute("t");
 			c.removeAttribute("vm");
-			writeValue(doc, c, e.value, true);
+			writeValue(doc, c, e.value, !!oldF);
 			continue;
 		}
-		if (oldF?.getAttribute("t") === "array" || oldF?.getAttribute("t") === "dataTable") {
+		if (!spilling && (oldF?.getAttribute("t") === "array" || oldF?.getAttribute("t") === "dataTable")) {
 			throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
 		}
 		if (oldF?.getAttribute("t") === "shared" && oldF.getAttribute("ref")) expandSharedFormula(doc, sheetData, oldF.getAttribute("si") ?? "");
@@ -200,6 +220,12 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 			// eslint-disable-next-line no-control-regex -- characters XML can't hold, which a formula has no use for
 			f.textContent = e.formula.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
 			c.appendChild(f);
+			// A spilling formula's cell changed to another formula still spills, if its result is more than one value.
+			if (spilling) {
+				f.setAttribute("t", "array");
+				f.setAttribute("ref", ref);
+				c.setAttribute("cm", spilling);
+			}
 		}
 		writeValue(doc, c, e.value, !!e.formula);
 		growDimension(ws, pos.row, pos.col);
@@ -207,16 +233,36 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 	return formulas;
 }
 
-/** The ranges filled by array formulas and data tables on a sheet. */
-function lockedRanges(sheetData: Element): { r0: number; c0: number; r1: number; c1: number }[] {
-	const out: { r0: number; c0: number; r1: number; c1: number }[] = [];
+type Locked = { r0: number; c0: number; r1: number; c1: number; f: Element; spill?: string };
+
+/** Empties the cells a formula spilled into, apart from its own and `keep`. */
+function clearSpill(doc: Document, sheetData: Element, r: Locked, keep: string, colStyles: ColumnStyle[]): void {
+	for (let row = r.r0; row <= Math.min(r.r1, r.r0 + 100_000); row++) {
+		for (let col = r.c0; col <= r.c1; col++) {
+			if (row === r.r0 && col === r.c0) continue;
+			const ref = `${indexToCol(col)}${row}`;
+			if (ref === keep) continue;
+			const c = findOrCreateCell(doc, sheetData, row, col, ref, true, colStyles);
+			if (!c || child(c, "f")) continue;
+			for (const n of Array.from(c.childNodes)) c.removeChild(n);
+			c.removeAttribute("t");
+			c.removeAttribute("vm");
+		}
+	}
+}
+
+/** The ranges filled by array formulas and data tables on a sheet; `spill` (its cell metadata) marks a dynamic array. */
+function lockedRanges(sheetData: Element): Locked[] {
+	const out: Locked[] = [];
 	for (const f of Array.from(sheetData.getElementsByTagNameNS("*", "f"))) {
 		const t = f.getAttribute("t");
 		if (t !== "array" && t !== "dataTable") continue;
 		const [a, b] = (f.getAttribute("ref") ?? "").split(":");
 		const p = a ? parseA1(a) : null;
 		const q = b ? parseA1(b) : p;
-		if (p && q) out.push({ r0: Math.min(p.row, q.row), c0: Math.min(p.col, q.col), r1: Math.max(p.row, q.row), c1: Math.max(p.col, q.col) });
+		// Excel marks a dynamic array (one that spills) with cell metadata; an old array formula has none.
+		const cm = t === "array" ? (f.parentNode as Element | null)?.getAttribute("cm") : null;
+		if (p && q) out.push({ r0: Math.min(p.row, q.row), c0: Math.min(p.col, q.col), r1: Math.max(p.row, q.row), c1: Math.max(p.col, q.col), f, ...(cm ? { spill: cm } : {}) });
 	}
 	return out;
 }

@@ -12,7 +12,8 @@ import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
-import { CSV_EXTENSIONS, SHEET_EXTENSIONS, convertToXlsx, isCsv, isSheetFile, isSheetPath, readSheetFile } from "./files";
+import { CSV_EXTENSIONS, Locked, ODS_EXTENSIONS, READ_ONLY_EXTENSIONS, SHEET_EXTENSIONS, UNLOCKED, convertToXlsx, hasPassword, isCsv, isOdsFile, isReadOnly, isSheetFile, isSheetPath, readSheetFile } from "./files";
+import { PasswordModal } from "./password-modal";
 import { parseXml } from "./xml";
 import { revokeWorkerUrl } from "./calc-client";
 import { stopChartWorker } from "./chart-client";
@@ -110,6 +111,29 @@ export default class IngotPlugin extends Plugin {
 		}
 	}
 
+	/** Whether the file is a workbook that can have a password (not a CSV, .ods or .xls file). */
+	private canHavePassword(file: TFile): boolean {
+		return isSheetFile(file) && !isCsv(file) && !isReadOnly(file) && !isOdsFile(file);
+	}
+
+	/** Asks for the workbook's new password (or whether to remove it) and saves it with that. */
+	async changePassword(file: TFile): Promise<void> {
+		try {
+			// It has to be readable first: unlocked, if it has a password.
+			await readSheetFile(this.app.vault, file);
+		} catch (e) {
+			new Notice(e instanceof Locked ? `Open ${file.name} and type its password first.` : `Couldn't read ${file.name}: ${(e as Error).message}`);
+			return;
+		}
+		const had = hasPassword(file);
+		new PasswordModal(this.app, file.name, had, (password) => {
+			this.editor.setPassword(file, password).then(
+				() => new Notice(password ? `${file.name} now asks for its ${had ? "new " : ""}password to open.` : `${file.name} no longer asks for a password.`),
+				(e: Error) => new Notice(`Couldn't save ${file.name}: ${e.message}`),
+			);
+		}).open();
+	}
+
 	async onload(): Promise<void> {
 		this.registerView(VIEW_TYPE_XLSX, (leaf) => new XlsxView(leaf, this));
 		this.registerView(VIEW_TYPE_LINKED_CELLS, (leaf) => new LinkedCellsView(leaf, this));
@@ -139,20 +163,45 @@ export default class IngotPlugin extends Plugin {
 				return true;
 			},
 		});
+		for (const [id, name, redo] of [["undo", "Undo last change to the spreadsheet", false], ["redo", "Redo last change to the spreadsheet", true]] as const) {
+			this.addCommand({
+				id,
+				name,
+				checkCallback: (checking) => {
+					const view = this.app.workspace.getActiveViewOfType(XlsxView);
+					if (!view?.file || isReadOnly(view.file)) return false;
+					if (!checking) view.undoRedo(redo);
+					return true;
+				},
+			});
+		}
 		this.addCommand({
 			id: "convert-to-xlsx",
-			name: "Convert CSV file to .xlsx",
+			name: "Convert CSV, .ods or .xls file to .xlsx",
 			checkCallback: (checking) => {
 				const file = this.app.workspace.getActiveFile();
-				if (!isSheetFile(file) || !isCsv(file)) return false;
+				if (!isSheetFile(file) || !(isCsv(file) || isReadOnly(file) || isOdsFile(file))) return false;
 				if (!checking) void this.convertToXlsx(file);
 				return true;
 			},
 		});
+		this.addCommand({
+			id: "set-password",
+			name: "Set, change or remove the workbook's password",
+			checkCallback: (checking) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!file || !this.canHavePassword(file)) return false;
+				if (!checking) void this.changePassword(file);
+				return true;
+			},
+		});
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+			if (file instanceof TFile && this.canHavePassword(file)) {
+				menu.addItem((item) => item.setTitle(hasPassword(file) ? "Change password" : "Set password").setIcon("lock").onClick(() => void this.changePassword(file)));
+			}
 			if (isSheetFile(file)) {
 				menu.addItem((item) => item.setTitle("Show formula graph").setIcon("waypoints").onClick(() => void this.showGraph(file)));
-				if (isCsv(file)) menu.addItem((item) => item.setTitle("Convert to .xlsx").setIcon("file-spreadsheet").onClick(() => void this.convertToXlsx(file)));
+				if (isCsv(file) || isReadOnly(file) || isOdsFile(file)) menu.addItem((item) => item.setTitle("Convert to .xlsx").setIcon("file-spreadsheet").onClick(() => void this.convertToXlsx(file)));
 			}
 			if (!(file instanceof TFolder)) return;
 			menu.addItem((item) => item.setTitle("New spreadsheet").setIcon("sheet").onClick(() => void this.newSpreadsheet(file)));
@@ -163,7 +212,7 @@ export default class IngotPlugin extends Plugin {
 			new Notice("Ingot: another plugin already opens .xlsx files. Disable it to open spreadsheets with Ingot.");
 		}
 		// Macro workbooks and CSV files too, unless another plugin (a CSV editor) already opens them.
-		for (const ext of ["xlsm", ...CSV_EXTENSIONS]) {
+		for (const ext of ["xlsm", "xltx", "xltm", ...CSV_EXTENSIONS, ...ODS_EXTENSIONS, ...READ_ONLY_EXTENSIONS]) {
 			try {
 				this.registerExtensions([ext], VIEW_TYPE_XLSX);
 			} catch {
@@ -187,13 +236,7 @@ export default class IngotPlugin extends Plugin {
 		// Hovering a link in the grid shows Obsidian's page preview (with the usual modifier-key setting).
 		this.registerHoverLinkSource(VIEW_TYPE_XLSX, { display: "Ingot spreadsheets", defaultMod: true });
 
-		const refresh = (f: TAbstractFile) => {
-			if (!isSheetFile(f)) return;
-			this.workbooks.forget(f.path);
-			for (const cell of this.liveCells) if (cell.file?.path === f.path) void cell.update();
-			this.refreshEditors();
-			void this.links.update(f);
-		};
+		const refresh = (f: TAbstractFile) => this.sheetChanged(f);
 		// Notes that point at a workbook by name only find it once it exists, so re-check them when workbooks come and go.
 		const rescanNotes = debounce(() => void this.noteRefs.indexAll(), 500, true);
 		this.registerEvent(this.app.vault.on("modify", refresh));
@@ -268,6 +311,21 @@ export default class IngotPlugin extends Plugin {
 				console.error("Ingot: couldn't redraw an open note", e);
 			}
 		}
+	}
+
+	/** Shows a workbook's new contents wherever it's shown: cell values in notes, its links. */
+	private sheetChanged(f: TAbstractFile): void {
+		if (!isSheetFile(f)) return;
+		this.workbooks.forget(f.path);
+		for (const cell of this.liveCells) if (cell.file?.path === f.path) void cell.update();
+		this.refreshEditors();
+		void this.links.update(f);
+	}
+
+	/** A password-protected workbook was just unlocked: what it holds can be shown everywhere it was locked. */
+	unlocked(file: TFile): void {
+		this.sheetChanged(file);
+		this.app.workspace.trigger(UNLOCKED, file);
 	}
 
 	/** Creates "Untitled spreadsheet.xlsx" (numbered if taken) where new notes go, or in the given folder, and opens it. */
