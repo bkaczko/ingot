@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - Draws Excel charts over the grid where the file places them, and redraws them as you edit the cells they read. Bar, column, line, area, pie, doughnut, scatter, bubble, radar, stock, surface, waterfall, funnel, histogram, Pareto, treemap, sunburst and box and whisker charts are drawn, and a chart sheet shows in its own tab. 3-D charts are drawn in 3-D, turned as Excel shows them (flat on a device without WebGL), and map charts are drawn from the region outlines Excel saves with them. Ingot keeps charts in the file, and inserting or deleting rows or columns moves the cells they read, as in Excel.
 - Edit a chart from the pencil on it: its title, its kind (column, bar, line, area, pie or doughnut), the cells it draws from, its series or slice colours, data labels, legend, and its axes' titles, minimum and maximum. Everything else about the chart is kept, and Undo puts it back.
