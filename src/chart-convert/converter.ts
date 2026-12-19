@@ -951,10 +951,11 @@ class ChartConverter {
       const period = _v(tl, C + "period", 2, "int"), order = _v(tl, C + "order", 2, "int");
       let nm = tl.findtext(C + "name");
       if (!nm) nm = typ === "movingAvg" ? `${period} per. ${label} (${sname})` : `${label} (${sname})`;
-      if (_bool(tl, C + "dispEq") || _bool(tl, C + "dispRSqr")) this.warnings.push("trendline equation / R² label is not rendered");
+      const showEq = _bool(tl, C + "dispEq"), showR2 = _bool(tl, C + "dispRSqr");
       const pts: [number, number][] = [];
       for (let j = 0; j < Math.min(xs.length, ys.length); j++) if (isNum(xs[j]) && isNum(ys[j])) pts.push([xs[j], ys[j]]);
       let data: any[];
+      let fit: TrendFit | null = null;
       if (typ === "movingAvg") {
         if (category) {
           data = ys.map((_, j) => {
@@ -969,6 +970,7 @@ class ChartConverter {
       } else {
         const f = this.trendFn(typ, pts, order, _v(tl, C + "intercept", null, "float"));
         if (!f) { this.warnings.push(`${nm}: cannot fit ${typ} trendline to this data`); continue; }
+        fit = f;
         if (category) data = ys.map((_, j) => sig(f(j + 1)));
         else {
           let x0 = minOf(pts.map((p) => p[0])) - _v(tl, C + "backward", 0, "float");
@@ -984,40 +986,77 @@ class ChartConverter {
       const e: Obj = { name: nm, type: "line", data, xAxisIndex: parent.xAxisIndex ?? 0, yAxisIndex: parent.yAxisIndex ?? 0, symbol: "none", showSymbol: false,
         smooth: typ !== "linear" && typ !== "movingAvg" && category, lineStyle: ls, itemStyle: { color: lc || color }, silent: true, z: 4, tooltip: { show: false } };
       if (typ === "movingAvg" || category) e.connectNulls = false;
+      // Ingot: the equation and R² Excel shows by the line's end ("Display Equation on chart", "Display R-squared").
+      if (fit && (showEq || showR2)) {
+        const lbl = tl.find(C + "trendlineLbl");
+        const code = lbl?.find(C + "numFmt")?.get("formatCode");
+        const n = (v: number) => trendNumber(v, code);
+        const text = [showEq ? fit.equation(n) : "", showR2 ? `R² = ${n(fit.r2)}` : ""].filter(Boolean).join("\n");
+        const last = [...data].reverse().find((p) => (Array.isArray(p) ? isNum(p[1]) : isNum(p)));
+        const at = last === undefined ? null : Array.isArray(last) ? last : [data.lastIndexOf(last), last];
+        if (at) {
+          const font = this.font(lbl?.find(C + "txPr") ?? null, this.baseFont.fontSize * 3 / 4);
+          e.markPoint = { silent: true, symbol: "circle", symbolSize: 0, animation: false,
+            data: [{ coord: at, label: { show: true, position: "top", align: "right", formatter: text, color: font.color, fontSize: font.fontSize, fontWeight: font.fontWeight, lineHeight: font.fontSize * 1.2 } }] };
+        }
+      }
       this.trendPending.push(e);
     }
   }
-  trendFn(typ: string, pts: [number, number][], order: number, intercept: number | null): ((x: number) => number) | null {
+  trendFn(typ: string, pts: [number, number][], order: number, intercept: number | null): TrendFit | null {
     if (pts.length < 2) return null;
     const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    // R² as Excel gives it: of the straight-line fit it makes, so in log terms for the exponential and power fits.
+    const r2 = (f: (x: number) => number, ty = (v: number) => v) => {
+      const yy = ys.map(ty), m = fsum(yy) / yy.length;
+      let res = 0, tot = 0;
+      for (let i = 0; i < xs.length; i++) { const p = ty(f(xs[i])); res += (yy[i] - p) ** 2; tot += (yy[i] - m) ** 2; }
+      return tot ? 1 - res / tot : 1;
+    };
+    const fit = (f: (x: number) => number, equation: (n: (v: number) => string) => string, rr: number): TrendFit => Object.assign(f, { equation, r2: rr });
     if (typ === "linear") {
       if (intercept !== null) {
         let sxx = 0, sxy = 0;
         for (let i = 0; i < xs.length; i++) { sxx += xs[i] * xs[i]; sxy += xs[i] * (ys[i] - intercept); }
         if (!sxx) return null;
-        const k = sxy / sxx; return (x) => k * x + intercept;
+        const k = sxy / sxx, f = (x: number) => k * x + intercept;
+        return fit(f, (n) => `y = ${n(k)}x${signed(intercept, n)}`, r2(f));
       }
       const r = linreg(xs, ys); if (!r) return null;
-      const [k, b] = r; return (x) => k * x + b;
+      const [k, b] = r, f = (x: number) => k * x + b;
+      return fit(f, (n) => `y = ${n(k)}x${signed(b, n)}`, r2(f));
     }
     if (typ === "exp") {
       if (ys.some((y) => y <= 0)) return null;
       const r = linreg(xs, ys.map((y) => Math.log(y))); if (!r) return null;
-      const [k, b] = r, a = Math.exp(b); return (x) => a * Math.exp(k * x);
+      const [k, b] = r, a = Math.exp(b), f = (x: number) => a * Math.exp(k * x);
+      return fit(f, (n) => `y = ${n(a)}e${sup(`${n(k)}x`)}`, r2(f, Math.log));
     }
     if (typ === "log") {
       if (xs.some((x) => x <= 0)) return null;
       const r = linreg(xs.map((x) => Math.log(x)), ys); if (!r) return null;
-      const [k, b] = r; return (x) => k * Math.log(x) + b;
+      const [k, b] = r, f = (x: number) => k * Math.log(x) + b;
+      return fit(f, (n) => `y = ${n(k)}ln(x)${signed(b, n)}`, r2(f));
     }
     if (typ === "power") {
       if (xs.some((x) => x <= 0) || ys.some((y) => y <= 0)) return null;
       const r = linreg(xs.map((x) => Math.log(x)), ys.map((y) => Math.log(y))); if (!r) return null;
-      const [k, b] = r, a = Math.exp(b); return (x) => a * x ** k;
+      const [k, b] = r, a = Math.exp(b), f = (x: number) => a * x ** k;
+      return fit(f, (n) => `y = ${n(a)}x${sup(n(k))}`, r2(f, Math.log));
     }
     if (typ === "poly") {
       const coef = polyfit(xs, ys, Math.max(2, Math.min(6, order))); if (!coef) return null;
-      return (x) => polyval(coef, x);
+      const f = (x: number) => polyval(coef, x);
+      return fit(f, (n) => {
+        let out = "";
+        for (let p = coef.length - 1; p >= 0; p--) {
+          const c = coef[p];
+          if (!c && p) continue;
+          const term = p === 0 ? "" : p === 1 ? "x" : `x${sup(String(p))}`;
+          out += out ? signed(c, n) + term : `${n(c)}${term}`;
+        }
+        return `y = ${out}`;
+      }, r2(f));
     }
     return null;
   }
@@ -1092,7 +1131,8 @@ class ChartConverter {
     // Room at the right for the bands' labels, as wide as the longest.
     this.surface = 40 + Math.ceil(maxOf(pieces.map((p) => p.label.length), 4) * font.fontSize * 0.6);
   }
-  g_stockChart(g: El, sers: El[]) { this.warnings.push("stockChart rendered as line series"); this.g_lineChart(g, sers); }
+  // A stock chart is a line chart whose lines Excel hides, with its high-low lines and up/down bars.
+  g_stockChart(g: El, sers: El[]) { this.g_lineChart(g, sers); }
   legend(lg: El | null) {
     if (!lg) { this.option.legend = { show: false }; return; }
     const pos = _v(lg, C + "legendPos", "r");
@@ -1232,3 +1272,26 @@ export async function convertXlsx(src: Input, opts: { excelCompat?: boolean; geo
   if (wb.failedFormulas.length) warnings.push(`${wb.failedFormulas.length} formula(s) could not be evaluated: ` + wb.failedFormulas.slice(0, 5).join("; "));
   return { charts, warnings, sheets: wb.sheetOrder.map((s) => s.name), evaluatedFormulas: wb.evaluatedFormulas };
 }
+
+/** A trendline's fit: the line itself, its equation as Excel writes it (numbers in the label's format) and its R². */
+type TrendFit = ((x: number) => number) & { equation: (n: (v: number) => string) => string; r2: number };
+
+/** A trendline label's number: in its own format, or as Excel's General shows it there (up to 5 significant digits). */
+function trendNumber(v: number, code: string | null | undefined): string {
+  if (code && code !== "General") return formatNumber(v, code);
+  if (!Number.isFinite(v)) return String(v);
+  if (v === 0) return "0";
+  const a = Math.abs(v);
+  if (a >= 1e10 || a < 1e-4) return v.toExponential(4).replace(/\.?0+e/, "E").replace(/E\+?/, "E+").replace("E+-", "E-");
+  return String(Number(v.toPrecision(5)));
+}
+
+/** " + 3" or " - 3", as Excel joins an equation's terms. */
+function signed(v: number, n: (v: number) => string): string {
+  const t = n(Math.abs(v));
+  return t === "0" ? "" : v < 0 ? ` - ${t}` : ` + ${t}`;
+}
+
+const SUP: Record<string, string> = { "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹", "-": "⁻", "+": "⁺", x: "ˣ", ".": "·", E: "ᴱ" };
+/** Text raised, as Excel sets a power. */
+function sup(t: string): string { return [...t].map((ch) => SUP[ch] ?? ch).join(""); }

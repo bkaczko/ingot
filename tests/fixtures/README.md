@@ -23,3 +23,16 @@ formatting and dropdown lists.
 32822.xls) are from the same test data: an .xls workbook with conditional formats, and one with dropdown lists.
 `libreoffice-data-table.xlsx` and `libreoffice-data-table-2d.xlsx` are LibreOffice's test files `data-table/one-variable.xlsx`
 and `data-table/multi-table.xlsx` (MPL 2.0): what-if data tables with one input and two.
+
+`poi-links.xlsx` (POI's ref2-56737.xlsx, Apache License 2.0) links to two other workbooks: their cells, a name of one of
+their sheets and a name of the whole workbook, with the values Excel kept of them.
+
+`poi-getpivotdata.xlsx` (POI's 54436.xlsx, Apache License 2.0) has a pivot table and a GETPIVOTDATA formula reading it.
+
+`poi-strict.xlsx` (POI's SimpleStrict.xlsx, Apache License 2.0) is saved as Strict Open XML.
+
+`pivot-showas.xlsx` was made in LibreOffice (scratch script, made for Ingot): one pivot table per sheet of the Data sheet's
+amounts by region and city (rows) and month (columns), each showing values another way ("Show values as": % of total,
+difference from an item, running total and so on). `pivot-showas-x14.xlsx` is a copy whose first six use Excel 2010's
+kinds (% of parent, rank, % running total), saved in their extension. The values Excel shows for both, after Refresh in
+Excel for the web, are the ones the tests check.

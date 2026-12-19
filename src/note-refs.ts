@@ -60,6 +60,41 @@ export class NoteRefIndex {
 		if (this.byNote.delete(path)) this.plugin.refreshMarks();
 	}
 
+	/**
+	 * After a sheet is renamed, notes that point at its cells point at its new name: links, embeds and `cell:` values,
+	 * as Obsidian updates links when a file is renamed. Returns how many notes changed.
+	 */
+	async renameSheet(workbook: string, from: string, to: string): Promise<number> {
+		const { metadataCache, vault } = this.plugin.app;
+		const notes = [...this.byNote].filter(([, refs]) => refs.some((r) => r.workbook === workbook && r.sheet?.toLowerCase() === from.toLowerCase())).map(([note]) => note);
+		let changed = 0;
+		for (const path of notes) {
+			const note = vault.getFileByPath(path);
+			if (!note) continue;
+			// Inside a link's or cell value's target: "Book.xlsx#Sheet!A1" or "#'Sheet'!A1".
+			const fix = (spec: string) => {
+				const hash = spec.indexOf("#");
+				if (hash < 0 || metadataCache.getFirstLinkpathDest(spec.slice(0, hash).trim(), path)?.path !== workbook) return spec;
+				const rest = spec.slice(hash + 1), bang = rest.lastIndexOf("!");
+				if (bang < 0) return spec;
+				const sheet = rest.slice(0, bang), quoted = /^'.*'$/.test(sheet);
+				if (sheet.replace(/^'(.*)'$/, "$1").replace(/''/g, "'").toLowerCase() !== from.toLowerCase()) return spec;
+				const name = quoted || to.includes("'") ? `'${to.replace(/'/g, "''")}'` : to;
+				return `${spec.slice(0, hash + 1)}${name}${rest.slice(bang)}`;
+			};
+			let did = false;
+			await vault.process(note, (text) => {
+				const out = text
+					.replace(/(!?\[\[)([^\]|]+)/g, (m: string, open: string, spec: string) => open + fix(spec))
+					.replace(/(`cell:\s*)([^`]+)/gi, (m: string, open: string, spec: string) => open + fix(spec));
+				did = out !== text;
+				return out;
+			});
+			if (did) changed++;
+		}
+		return changed;
+	}
+
 	/** Notes pointing at cells of one sheet, keyed by cell reference. */
 	refsFor(workbook: string, sheet: string, firstSheet: string): Map<string, string[]> {
 		const out = new Map<string, string[]>();

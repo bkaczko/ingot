@@ -1,9 +1,14 @@
-// Pictures placed over a sheet's cells (Insert › Pictures), read from each sheet's drawing: where each sits and its
-// image. Charts in the same drawing are read by the chart converter; pictures Excel keeps in a cell, and formats a
+// Pictures and shapes placed over a sheet's cells (Insert › Pictures, Insert › Shapes, text boxes), read from each
+// sheet's drawing: where each sits and its image; a shape, or a group, is drawn as an SVG image. Charts in the same
+// drawing are read by the chart converter, and slicers by slicers.ts; pictures Excel keeps in a cell, and formats a
 // browser can't show (EMF, WMF, TIFF), are left out.
 import JSZip from "jszip";
 import { relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
+import { ptToPx, sheetColumns, themeColors } from "./styles";
+import { shapeSvg } from "./shapes";
+import { readSlicer, readTimeline, slicerLayout, slicerSvg, timelineLayout, timelineSvg } from "./slicers";
+import type { Workbook } from "./xlsx";
 
 export interface Picture {
 	sheet: string;
@@ -14,6 +19,9 @@ export interface Picture {
 	mime: string;
 	data: Uint8Array;
 	name?: string;
+	/** A slicer: what it filters (a table's column, or the pivot tables of a slicer cache), and where each of its buttons
+	 *  is in the picture (`item` is a pivot slicer's item in its pivot cache). */
+	slicer?: { table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
 }
 
 const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml", webp: "image/webp" };
@@ -39,10 +47,9 @@ async function rels(zip: JSZip, part: string, parseXml: ParseXml): Promise<Map<s
 }
 
 /** The pictures on each sheet of an .xlsx or .xlsm file. */
-export async function readPictures(data: Uint8Array, parseXml: ParseXml): Promise<Picture[]> {
+export async function readPictures(data: Uint8Array, parseXml: ParseXml, workbook?: Workbook): Promise<Picture[]> {
 	const zip = await JSZip.loadAsync(data);
 	const out: Picture[] = [];
-	if (!Object.keys(zip.files).some((n) => /^xl\/media\//i.test(n))) return out;
 	const root = await zip.file("_rels/.rels")?.async("string");
 	const main = root ? all(parseXml(root), "Relationship").find((r) => (r.getAttribute("Type") ?? "").endsWith("/officeDocument"))?.getAttribute("Target") : null;
 	const wbPart = main ? resolveTarget("", main) : "xl/workbook.xml";
@@ -50,50 +57,177 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml): Promis
 	if (!wbXml) return out;
 	const wbRels = await rels(zip, wbPart, parseXml);
 	let bytes = 0;
+	let theme: Record<string, string> | null = null;
+	const themeOf = async () => {
+		if (theme) return theme;
+		const part = [...wbRels.values()].find((r) => r.type.endsWith("/theme"))?.target;
+		const xml = part ? await zip.file(part)?.async("string") : undefined;
+		const names = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+		const colors = themeColors(xml ? parseXml(xml) : null);
+		theme = Object.fromEntries(names.map((n, i) => [n, colors[i]!]));
+		return theme;
+	};
 	for (const s of all(parseXml(wbXml), "sheet")) {
-		const name = s.getAttribute("name") ?? "";
+		const sheetName = s.getAttribute("name") ?? "";
 		const id = s.getAttribute("r:id") ?? s.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id") ?? "";
 		const part = wbRels.get(id)?.target;
 		if (!part || !zip.file(part)) continue;
+		// Where columns and rows end, for a shape the file sizes only by the cells its corners are in.
+		let grid: { col: (c: number) => number; row: (r: number) => number } | null = null;
+		const gridOf = async () => {
+			if (grid) return grid;
+			const sx = (await zip.file(part)!.async("string")).replace(/<(?:\w+:)?sheetData[\s>][\s\S]*?<\/(?:\w+:)?sheetData>/, (m) => m.replace(/<(?:\w+:)?c\b[\s\S]*?(?:\/>|<\/(?:\w+:)?c>)/g, ""));
+			const cols = sheetColumns(sx);
+			const defW = cols.defaultWidth ?? 64;
+			const pr = /<(?:\w+:)?sheetFormatPr\b([^>]*)>/.exec(sx)?.[1] ?? "";
+			const defH = ptToPx(Number(/\bdefaultRowHeight\s*=\s*"([\d.]+)"/.exec(pr)?.[1] ?? 15));
+			const heights = new Map<number, number>();
+			for (const m of sx.matchAll(/<(?:\w+:)?row\b([^>]*)>/g)) {
+				const r = Number(/\br\s*=\s*"(\d+)"/.exec(m[1]!)?.[1]);
+				const ht = /\bht\s*=\s*"([\d.]+)"/.exec(m[1]!)?.[1];
+				if (r) heights.set(r, /\bhidden\s*=\s*"(1|true)"/.test(m[1]!) ? 0 : ht ? ptToPx(Number(ht)) : defH);
+			}
+			grid = {
+				col: (c) => (cols.hidden.has(c) ? 0 : cols.widths.get(c) ?? defW),
+				row: (r) => heights.get(r) ?? defH,
+			};
+			return grid;
+		};
 		for (const d of (await rels(zip, part, parseXml)).values()) {
 			if (!d.type.endsWith("/drawing") || d.external) continue;
 			const xml = await zip.file(d.target)?.async("string");
-			if (!xml || !/<(?:\w+:)?pic\b/.test(xml)) continue;
+			if (!xml || !/<(?:\w+:)?(?:pic|sp|cxnSp|slicer|timeslicer)\b/.test(xml)) continue;
 			const drawingRels = await rels(zip, d.target, parseXml);
 			const doc = parseXml(xml);
-			for (const anchor of [...all(doc, "twoCellAnchor"), ...all(doc, "oneCellAnchor"), ...all(doc, "absoluteAnchor")]) {
-				// A picture of its own, or the pictures in a group.
-				for (const pic of all(anchor, "pic")) {
-					const embed = all(pic, "blip")[0];
-					const rid = embed?.getAttribute("r:embed") ?? embed?.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "embed");
-					const img = rid ? drawingRels.get(rid) : undefined;
-					if (!img || img.external) continue;
-					const ext = /\.(\w+)$/.exec(img.target)?.[1]?.toLowerCase() ?? "";
-					const mime = MIME[ext];
-					const file = zip.file(img.target);
-					if (!mime || !file) continue;
-					const corner = (el: Element | undefined) => {
-						const num = (n: string) => Number(kids(el!, n)[0]?.textContent ?? 0);
-						return el ? { col: num("col") + 1, row: num("row") + 1, x: Math.round(num("colOff") / EMU_PER_PX), y: Math.round(num("rowOff") / EMU_PER_PX) } : undefined;
-					};
-					// The picture's own size; a group's pictures are placed at the group's corner.
-					const xfrm = all(pic, "xfrm")[0];
-					const size = (xfrm && kids(xfrm, "ext")[0]) ?? kids(anchor, "ext")[0];
-					let from = corner(kids(anchor, "from")[0]);
-					if (!from) {
-						// An absolute anchor gives a position in the sheet, not a cell: placed at the top left.
-						from = { col: 1, row: 1, x: 0, y: 0 };
+			const image = async (pic: Element): Promise<{ mime: string; data: Uint8Array } | null> => {
+				const embed = all(pic, "blip")[0];
+				const rid = embed?.getAttribute("r:embed") ?? embed?.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "embed");
+				const img = rid ? drawingRels.get(rid) : undefined;
+				if (!img || img.external) return null;
+				const mime = MIME[/\.(\w+)$/.exec(img.target)?.[1]?.toLowerCase() ?? ""];
+				const file = zip.file(img.target);
+				if (!mime || !file) return null;
+				const bin = await file.async("uint8array");
+				bytes += bin.length;
+				return bytes > MAX_BYTES ? null : { mime, data: bin };
+			};
+			const sizeOf = (el: Element, anchor: Element) => {
+				const xfrm = all(el, "xfrm")[0];
+				const ext = (xfrm && kids(xfrm, "ext")[0]) ?? kids(anchor, "ext")[0];
+				return { w: Math.round(Number(ext?.getAttribute("cx") ?? 0) / EMU_PER_PX), h: Math.round(Number(ext?.getAttribute("cy") ?? 0) / EMU_PER_PX) };
+			};
+			// An anchor in an mc:Fallback is the stand-in for the one in its Choice.
+			const inFallback = (el: Element) => { for (let p = el.parentNode as Element | null; p && p.nodeType === 1; p = p.parentNode as Element | null) if (p.localName === "Fallback") return true; return false; };
+			for (const anchor of [...all(doc, "twoCellAnchor"), ...all(doc, "oneCellAnchor"), ...all(doc, "absoluteAnchor")].filter((a) => !inFallback(a))) {
+				const corner = (el: Element | undefined) => {
+					const num = (n: string) => Number(kids(el!, n)[0]?.textContent ?? 0);
+					return el ? { col: num("col") + 1, row: num("row") + 1, x: Math.round(num("colOff") / EMU_PER_PX), y: Math.round(num("rowOff") / EMU_PER_PX) } : undefined;
+				};
+				// An absolute anchor gives a position in the sheet, not a cell: placed at the top left.
+				const from = corner(kids(anchor, "from")[0]) ?? { col: 1, row: 1, x: 0, y: 0 };
+				for (const el of drawn(anchor)) {
+					const label = all(el, "cNvPr")[0];
+					// Hidden: a form control's stand-in, or a shape hidden in Excel's Selection pane.
+					if (label?.getAttribute("hidden") === "1" || label?.getAttribute("hidden") === "true") continue;
+					const ext = sizeOf(el, anchor);
+					let { w, h } = ext;
+					const to = corner(kids(anchor, "to")[0]);
+					// A shape's box is the cells its anchor spans (a picture keeps its own size).
+					if (to && (el.localName !== "pic" || w <= 0 || h <= 0)) {
+						const g = await gridOf();
+						const span = (a: number, b: number, size: (n: number) => number) => { let n = 0; for (let i = a; i < b; i++) n += size(i); return n; };
+						w = span(from.col, to.col, g.col) - from.x + to.x;
+						h = span(from.row, to.row, g.row) - from.y + to.y;
 					}
-					const width = Math.round(Number(size?.getAttribute("cx") ?? 0) / EMU_PER_PX), height = Math.round(Number(size?.getAttribute("cy") ?? 0) / EMU_PER_PX);
-					if (width <= 0 || height <= 0) continue;
-					const bin = await file.async("uint8array");
-					bytes += bin.length;
-					if (bytes > MAX_BYTES) return out;
-					const label = all(pic, "cNvPr")[0];
-					out.push({ sheet: name, from, width, height, mime, data: bin, ...(label?.getAttribute("descr") || label?.getAttribute("name") ? { name: label.getAttribute("descr") || label.getAttribute("name")! } : {}) });
+					if (w <= 0 || h <= 0) continue;
+					const name = label?.getAttribute("descr") || label?.getAttribute("name") || undefined;
+					if (el.localName === "pic") {
+						const img = await image(el);
+						if (!img) { if (bytes > MAX_BYTES) return out; continue; }
+						out.push({ sheet: sheetName, from, width: w, height: h, ...img, ...(name ? { name } : {}) });
+						continue;
+					}
+					if (el.localName === "graphicFrame" && all(el, "timeslicer").length) {
+						const name = all(el, "timeslicer")[0]!.getAttribute("name");
+						const timeline = name ? await readTimeline(zip, name, parseXml).catch(() => null) : null;
+						if (!timeline) continue;
+						const svg = timelineSvg(timeline, w, h, (await themeOf()).accent1);
+						const day = (d: Date) => d.toISOString().slice(0, 10);
+						// Each period's bar is a button: a click picks that period.
+						const buttons = timelineLayout(timeline, w, h).map((b) => ({ text: b.period.label, picked: !timeline.picked || (b.period.end >= timeline.picked.start && b.period.start <= timeline.picked.end), x: b.x, y: b.y, w: b.w, h: b.h, start: day(b.period.start), end: day(b.period.end) }));
+						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: timeline.caption,
+							...(timeline.cache ? { slicer: { timeline: timeline.cache, buttons } } : {}) });
+						continue;
+					}
+					if (el.localName === "graphicFrame") {
+						const name = all(el, "slicer")[0]?.getAttribute("name");
+						const slicer = name ? await readSlicer(zip, name, parseXml, workbook).catch(() => null) : null;
+						if (!slicer) continue;
+						const svg = slicerSvg(slicer, w, h, (await themeOf()).accent1);
+						const buttons = slicerLayout(slicer, w, h).map((b) => ({ text: b.item.text, picked: b.item.picked, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.item.x !== undefined ? { item: b.item.x } : {}) }));
+						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: slicer.caption,
+							...(slicer.table ? { slicer: { table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons } } : slicer.pivot ? { slicer: { pivot: slicer.pivot, buttons } } : {}) });
+						continue;
+					}
+					// A shape, line or group, drawn as SVG.
+					const svg = el.localName === "grpSp" ? await groupSvg(el, w, h, await themeOf(), image) : shapeSvg(el, w, h, { theme: await themeOf(), inner: ext });
+					if (!svg) continue;
+					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}) });
 				}
 			}
 		}
 	}
 	return out;
+}
+
+const BASE64 = (data: Uint8Array) => {
+	let bin = "";
+	for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
+	return btoa(bin);
+};
+
+/**
+ * What an anchor draws: a picture, shape, line or group. Newer drawing features come in mc:AlternateContent, whose
+ * first choice is used when it holds a shape; one holding a slicer, timeline or newer chart is drawn elsewhere, so its
+ * stand-in box ("This shape represents a slicer…") isn't.
+ */
+function drawn(parent: Element): Element[] {
+	const out: Element[] = [];
+	for (const el of Array.from(parent.childNodes).filter((n): n is Element => n.nodeType === 1)) {
+		if (["pic", "sp", "cxnSp", "grpSp"].includes(el.localName)) out.push(el);
+		// A slicer; a chart's frame is drawn by the chart converter.
+		else if (el.localName === "graphicFrame" && (all(el, "slicer").length || all(el, "timeslicer").length)) out.push(el);
+		else if (el.localName === "AlternateContent") {
+			const choice = kids(el, "Choice")[0];
+			if (choice) out.push(...drawn(choice));
+		}
+	}
+	return out;
+}
+
+/** A group: its shapes and pictures as one SVG, each where the group's own coordinates put it, scaled to w by h. */
+async function groupSvg(group: Element, w: number, h: number, theme: Record<string, string>, image: (pic: Element) => Promise<{ mime: string; data: Uint8Array } | null>): Promise<string | null> {
+	const xfrm = all(kids(group, "grpSpPr")[0] ?? group, "xfrm")[0];
+	const num = (el: Element | undefined, a: string) => Number(el?.getAttribute(a) ?? 0);
+	const chOff = xfrm ? kids(xfrm, "chOff")[0] : undefined, chExt = xfrm ? kids(xfrm, "chExt")[0] : undefined;
+	const ox = num(chOff, "x"), oy = num(chOff, "y");
+	const sx = chExt && num(chExt, "cx") ? w / (num(chExt, "cx") / EMU_PER_PX) : 1, sy = chExt && num(chExt, "cy") ? h / (num(chExt, "cy") / EMU_PER_PX) : 1;
+	const parts: string[] = [];
+	for (const el of drawn(group)) {
+		const own = el.localName === "grpSp" ? all(kids(el, "grpSpPr")[0] ?? el, "xfrm")[0] : all(kids(el, el.localName === "pic" ? "spPr" : "spPr")[0] ?? el, "xfrm")[0];
+		const off = own ? kids(own, "off")[0] : undefined, ext = own ? kids(own, "ext")[0] : undefined;
+		if (!off || !ext) continue;
+		const x = ((num(off, "x") - ox) / EMU_PER_PX) * sx, y = ((num(off, "y") - oy) / EMU_PER_PX) * sy;
+		const cw = (num(ext, "cx") / EMU_PER_PX) * sx, ch = (num(ext, "cy") / EMU_PER_PX) * sy;
+		if (cw <= 0 && ch <= 0) continue;
+		const r = (n: number) => Math.round(n * 100) / 100;
+		if (el.localName === "pic") {
+			const img = await image(el);
+			if (img && img.mime !== "image/svg+xml") parts.push(`<image x="${r(x)}" y="${r(y)}" width="${r(cw)}" height="${r(ch)}" preserveAspectRatio="none" href="data:${img.mime};base64,${BASE64(img.data)}"/>`);
+			continue;
+		}
+		const inner = el.localName === "grpSp" ? await groupSvg(el, Math.max(1, cw), Math.max(1, ch), theme, image) : shapeSvg(el, Math.max(1, cw), Math.max(1, ch), { theme });
+		if (inner) parts.push(inner.replace(/^<svg /, `<svg x="${r(x)}" y="${r(y)}" `));
+	}
+	return parts.length ? `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" overflow="visible">${parts.join("")}</svg>` : null;
 }

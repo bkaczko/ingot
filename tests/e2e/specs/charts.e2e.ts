@@ -405,6 +405,116 @@ describe("Charts", function () {
 		await browser.saveScreenshot(`.e2e-output/charts/${device()}-edited.png`);
 	});
 
+	it("inserts a chart of the cells around the one picked, from the cell menu, and undoes", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Insert.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Insert.xlsx#Budget!B3", "", false);
+			const p = (plugins as any).ingot;
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const charts = () => document.querySelectorAll(".workspace-leaf.mod-active .ingot-chart:not(.ingot-chart-pane)").length;
+			await until(() => charts() === 1);
+			const td = (ref: string) => document.querySelector<HTMLElement>(`.workspace-leaf.mod-active td[data-ref=${ref}]`)!;
+			if (!td("B3").hasClass("is-highlighted")) td("B3").click();
+			td("B3").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+			await (window as any).__ingotSettle(300);
+			const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Insert chart");
+			item?.click();
+			const modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+			const heading = document.querySelector(".modal .modal-title")?.textContent;
+			const data = modal!.querySelector<HTMLInputElement>(".ingot-chart-data")!.value;
+			const set = (el: HTMLInputElement | HTMLSelectElement, v: string) => {
+				el.value = v;
+				el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+			};
+			set(modal!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!, "Jan and Feb");
+			set(modal!.querySelector<HTMLSelectElement>(".ingot-chart-kind")!, "line");
+			set(modal!.querySelector<HTMLInputElement>(".ingot-chart-data")!, "Budget!A1:C4");
+			Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Insert")!.click();
+			const closed = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			const drawn = await until(() => [...document.querySelectorAll<HTMLElement>(".workspace-leaf.mod-active .ingot-chart:not(.ingot-chart-pane)")].some((el) => el.getAttribute("aria-label") === "Jan and Feb" && el.querySelectorAll("path").length > 0));
+			await p.editor.idle();
+			const saved = Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			const undone = await p.editor.undo(file);
+			const back = await until(() => charts() === 1);
+			return { item: !!item, heading, data, closed, drawn, saved, undone, back, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r.item).toBe(true);
+		expect(r.heading).toBe("Insert chart");
+		// The block around B3: the headings, three rows, and the total and share columns.
+		expect(r.data).toBe("Budget!A1:E4");
+		expect(r.closed).toBe(true);
+		expect(r.drawn).toBe(true);
+		const zip = await JSZip.loadAsync(new Uint8Array(r.saved));
+		const chart = await zip.file("xl/charts/chart2.xml")!.async("string");
+		expect(chart).toContain("<c:lineChart>");
+		expect(chart).toContain("Budget!$C$2:$C$4");
+		expect(r.undone).toBe(true);
+		expect(r.back).toBe(true);
+		await browser.saveScreenshot(`.e2e-output/charts/${device()}-inserted.png`);
+	});
+
+	it("changes the cells a treemap draws from, from its button", async function () {
+		const book = Buffer.from(await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")))).toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Finance/Treemap.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Treemap.xlsx#Budget!A1", "", false);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const root = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap");
+			await until(() => (root()?.querySelectorAll(".ingot-chart svg:not(.svg-icon)").length ?? 0) >= 5);
+			const buttons = Array.from(root()!.querySelectorAll<HTMLButtonElement>(".ingot-chart-edit"));
+			// The treemap: a data box, and its kind in the kind list.
+			let modal: HTMLElement | null = null, at = -1;
+			for (const [i, b] of buttons.entries()) {
+				b.click();
+				modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+				if (modal?.querySelector(".ingot-chart-data") && modal.querySelector<HTMLSelectElement>(".ingot-chart-kind")?.value === "treemap") { at = i; break; }
+				Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((x) => x.textContent === "Cancel")!.click();
+				await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			}
+			const data = modal!.querySelector<HTMLInputElement>(".ingot-chart-data")!;
+			const before = data.value;
+			data.value = "Budget!A1:B3";
+			data.dispatchEvent(new Event("input", { bubbles: true }));
+			// Its look too: a treemap has no series colours to pick, only labels and a legend.
+			const colours = modal!.querySelectorAll(".ingot-chart-color").length;
+			const legend = modal!.querySelector<HTMLSelectElement>(".ingot-chart-legend")!;
+			legend.value = "bottom";
+			legend.dispatchEvent(new Event("change", { bubbles: true }));
+			Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((x) => x.textContent === "Save")!.click();
+			const closed = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			await (plugins as any).ingot.editor.idle();
+			await until(() => (root()?.querySelectorAll(".ingot-chart svg:not(.svg-icon)").length ?? 0) >= 5);
+			const saved = Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			return { at, before, colours, closed, saved, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r.at).toBeGreaterThan(-1);
+		expect(r.colours).toBe(0);
+		expect(r.before).toBe("Budget!A1:B4");
+		expect(r.closed).toBe(true);
+		const zip = await JSZip.loadAsync(new Uint8Array(r.saved));
+		expect(await zip.file("xl/workbook.xml")!.async("string")).toContain("Budget!$B$2:$B$3");
+		expect(await zip.file("xl/charts/chartEx1.xml")!.async("string")).toContain('<cx:legend pos="b"');
+	});
+
 	it("won't edit a chart on a protected sheet", async function () {
 		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/openpyxl-budget.xlsx"));
 		const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");

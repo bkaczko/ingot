@@ -365,10 +365,14 @@ const AGGREGATE_FNS = ["", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT"
 /**
  * A typed formula as IronCalc calculates it. IronCalc has no AGGREGATE, so one with a plain function number and options
  * becomes the function it names, skipping errors when the options ask: AGGREGATE(9,6,A1:A9) as SUM(IFERROR(A1:A9,"")).
- * Hidden rows are skipped through SUBTOTAL (options 1 and 5); hidden rows with errors, and nested subtotals, can't be; a result that differs from the one Excel saved isn't trusted (see
- * Calculator), and a file with AGGREGATE asks Excel to recalculate when it next opens it.
+ * Hidden rows are skipped through SUBTOTAL (options 1 and 5). `keep`, where given, says which cells of a reference to use
+ * (an array like {TRUE;FALSE}), or null for all of them: options 0-3 skip cells that hold SUBTOTAL or AGGREGATE themselves,
+ * and options 1, 3, 5 and 7 hidden rows. A result that differs from the one Excel saved isn't trusted (see Calculator),
+ * and a file with AGGREGATE asks Excel to recalculate when it next opens it.
  */
-export function engineFormula(formula: string): string {
+/** `mask` is null when every cell is kept; `cells` lists the kept ones. Null for a reference it can't read. */
+export type KeepCells = (ref: string, nested: boolean, hidden: boolean) => { mask: string | null; cells: string[] } | null;
+export function engineFormula(formula: string, keep?: KeepCells): string {
 	if (!/AGGREGATE\s*\(/i.test(formula)) return formula;
 	const t = lex(formula);
 	const write = (a: number, b: number): string => {
@@ -378,7 +382,7 @@ export function engineFormula(formula: string): string {
 			if (tok.k === "name" && tok.v.toUpperCase() === "AGGREGATE" && at(t, i + 1).k === "(") {
 				const close = closing(t, i + 1);
 				const parts = args(t, i + 1).map(([x, y]) => write(x, y).trim());
-				const rewritten = aggregate(parts);
+				const rewritten = aggregate(parts, keep);
 				if (rewritten && at(t, close).k === ")") {
 					out += rewritten;
 					i = close;
@@ -392,10 +396,26 @@ export function engineFormula(formula: string): string {
 	return write(0, t.length);
 }
 
-function aggregate(parts: string[]): string | null {
+function aggregate(parts: string[], keep?: KeepCells): string | null {
 	const [fnText, optText, ...refs] = parts;
 	if (!fnText || !optText || !refs.length || refs.some((r) => !r)) return null;
 	const literal = (x: string) => /^\d+$/.test(x);
+	// Cells some option would leave out: each option's call is written out with its own cells.
+	const masks = (opt: number) => refs.map((r) => keep?.(r, opt <= 3, [1, 3, 5, 7].includes(opt)) ?? null);
+	const masked = Array.from({ length: 8 }, (_, o) => masks(o)).some((m) => m.some((x) => x?.mask));
+	// PRODUCT skipping errors goes cell by cell too.
+	const product = keep && (!literal(fnText) || fnText === "6") && (!literal(optText) || [2, 3, 6, 7].includes(Number(optText))) && masks(6).every((x) => x);
+	if (masked || product) {
+		const forFn = (fn: number, opt: number) => {
+			const m = masks(opt);
+			const skip = [2, 3, 6, 7].includes(opt);
+			if (!(fn === 6 && skip && m.every((x) => x)) && m.every((x) => !x?.mask)) return (opt === 1 || opt === 5) && fn <= 11 ? `SUBTOTAL(${100 + fn},${refs.join(",")})` : aggregateCall(fn, skip, refs);
+			return maskedCall(fn, skip, refs, m);
+		};
+		const forOpt = (opt: number) => literal(fnText) ? forFn(Number(fnText), opt) ?? "NA()" : `CHOOSE(${fnText},${AGGREGATE_FNS.slice(1).map((_, i) => forFn(i + 1, opt) ?? "NA()").join(",")})`;
+		if (literal(optText)) return Number(optText) > 7 ? null : literal(fnText) ? forFn(Number(fnText), Number(optText)) : forOpt(Number(optText));
+		return `CHOOSE(${optText}+1,${Array.from({ length: 8 }, (_, o) => forOpt(o)).join(",")})`;
+	}
 	// Skipping errors in a whole column or row (IFERROR over a million cells), or writing out every choice for one, takes
 	// IronCalc seconds a time; such a cell keeps the value Excel saved, as before.
 	const whole = refs.some((r) => /^(?:.*!)?\$?(?:[A-Z]{1,3}:\$?[A-Z]{1,3}|\d+:\$?\d+)$/i.test(r));
@@ -425,4 +445,309 @@ function aggregateCall(fn: number, skipErrors: boolean, refs: string[]): string 
 	// IronCalc's PRODUCT doesn't take an array, so it can't skip errors: an error among the cells comes through.
 	if (fn === 6) return `PRODUCT(${refs.join(",")})`;
 	return `${name}(${refs.map(wrap).join(",")})`;
+}
+
+/**
+ * An AGGREGATE call over only the cells `keep` keeps: through an array the shape of each reference (TRUE to use a cell),
+ * or cell by cell for COUNT, COUNTA and PRODUCT, which in IronCalc don't take an array.
+ */
+function maskedCall(fn: number, skipErrors: boolean, refs: string[], keep: ({ mask: string | null; cells: string[] } | null)[]): string | null {
+	const name = AGGREGATE_FNS[fn];
+	if (!name) return null;
+	if (fn === 2 || fn === 3 || fn === 6) {
+		const cells = refs.flatMap((r, i) => keep[i]?.cells ?? [r]);
+		if (!cells.length) return "0";
+		if (cells.length > 255) return null;
+		if (fn === 2) return `COUNT(${cells.join(",")})`;
+		if (fn === 3) return skipErrors ? `(COUNTA(${cells.join(",")})-(${cells.map((c) => `ISERROR(${c})`).join("+")}))` : `COUNTA(${cells.join(",")})`;
+		return `PRODUCT(${cells.map((c) => (skipErrors ? `IFERROR(${c},1)` : c)).join(",")})`;
+	}
+	const cells = (r: string, i: number) => {
+		const v = skipErrors ? `IFERROR(${r},"")` : r;
+		return keep[i]?.mask ? `IF(${keep[i].mask},${v},"")` : v;
+	};
+	if (fn >= 14) return refs.length === 2 ? `${name}(${cells(refs[0]!, 0)},${refs[1]})` : null;
+	return `${name}(${refs.map(cells).join(",")})`;
+}
+
+/**
+ * A formula with its links to other workbooks ([1]Sheet1!A1, '[1]My sheet'!A1:B2, [1]!Rate) pointed elsewhere: `sheet`
+ * gives what to write for a linked workbook's sheet and `name` for one of its names, or null to leave a link as it is.
+ */
+export function relink(formula: string, sheet: (book: number, name: string) => string | null, name: (book: number, name: string, sheet?: string) => string | null): string {
+	if (!formula.includes("[")) return formula;
+	// Text in quotes is left alone.
+	return formula.split(/("(?:[^"]|"")*")/).map((part, i) => i % 2 ? part : part.replace(
+		// What comes before a link can't be part of a name or a table's column (Sales[Qty]).
+		/(^|[^\w\].])(?:'\[(\d+)\]((?:[^']|'')+)'!|\[(\d+)\]([^\s!'[\](),;:+\-*/^&=<>"{}]+)!|\[(\d+)\]!([A-Za-z_\\][\w.\\?]*))([A-Za-z_\\][\w.\\?]*(?![\w(]))?/g,
+		(m: string, before: string, qb: string, qs: string, ub: string, us: string, nb: string, nn: string, after: string | undefined) => {
+			after ??= "";
+			if (nb) { const to = name(Number(nb), nn); return to === null ? m : before + to + after; }
+			const book = Number(qb ?? ub), sheetName = qs ? qs.replace(/''/g, "'") : us;
+			// A name of that sheet, [1]Sheet1!Rate, rather than its cells (A1, $B:$B, R1C1 aren't names).
+			if (after && !/^\$?[A-Za-z]{1,3}\$?\d*$|^R\d*C\d*$/i.test(after)) {
+				const to = name(book, after, sheetName);
+				return to === null ? m : before + to;
+			}
+			const to = sheet(book, sheetName);
+			return to === null ? m : `${before}${to}!${after}`;
+		})).join("");
+}
+
+/** A formula with each GETPIVOTDATA call replaced by what `rewrite` makes of its arguments' text, where it makes one. */
+export function rewritePivotCalls(formula: string, rewrite: (args: string[]) => string | null): string {
+	if (!/GETPIVOTDATA\s*\(/i.test(formula)) return formula;
+	const t = lex(formula);
+	const write = (a: number, b: number): string => {
+		let out = "";
+		for (let i = a; i < b; i++) {
+			const tok = at(t, i);
+			if (tok.k === "name" && /^(?:_xlfn\.)?GETPIVOTDATA$/i.test(tok.v) && at(t, i + 1).k === "(") {
+				const close = closing(t, i + 1);
+				const parts = args(t, i + 1).map(([x, y]) => write(x, y).trim());
+				const done = at(t, close).k === ")" ? rewrite(parts) : null;
+				if (done !== null) {
+					out += done;
+					i = close;
+					continue;
+				}
+			}
+			out += tok.v;
+		}
+		return out;
+	};
+	return write(0, t.length);
+}
+
+const RANGE_END = /^\$?(?:[A-Za-z]{1,3}\$?\d*|\d+)$/;
+
+/**
+ * An old formula (not an array formula) as Excel reads it: a range used where one value goes, outside any function's
+ * arguments (=B:B, =A1:A9*2), takes the cell in the formula's own row or column, as "@" asks. Ranges inside a call are
+ * left: whether one is taken whole depends on the function. A formula with a union (A1:A2,B1:B2) is left too.
+ */
+export function legacyIntersect(formula: string): string {
+	const t = lex(formula);
+	const at0 = (i: number) => at(t, i);
+	// What each open "(" is: a call's or a grouping's.
+	const stack: boolean[] = [];
+	let out = "", changed = false, spaced = false, expectOperand = true;
+	for (let i = 0; i < t.length; i++) {
+		const tok = at0(i);
+		const inCall = stack.includes(true);
+		if (!inCall && expectOperand && (tok.k === "name" || tok.k === "num" || tok.k === "sheet")) {
+			let end = operandEnd(t, i);
+			// Rows (3:5, Sheet1!3:5), which a reference's parts don't cover.
+			const first = tok.k === "num" ? i : at0(i + 1).k === "!" && at0(i + 2).k === "num" ? i + 2 : -1;
+			if (first >= 0 && at0(first + 1).k === ":" && at0(first + 2).k === "num") end = first + 3;
+			const text = t.slice(i, end).map((x) => x.v).join("");
+			const ref = text.replace(/^(?:'(?:[^']|'')*'|[^'!]+)!/, "");
+			const parts = ref.split(":");
+			if (parts.length === 2 && parts.every((p) => RANGE_END.test(p)) && at0(end).k !== "(" && at0(end).k !== "#") {
+				// Both ends rows, or both columns, or both cells: a real range, not a name like A:B that isn't one.
+				const kind = (p: string) => (/^\$?\d+$/.test(p) ? "row" : /\d/.test(p) ? "cell" : "col");
+				const [a, b] = parts.map(kind);
+				if (a === b) {
+					out += `@${text}`;
+					changed = true;
+					i = end - 1;
+					expectOperand = false;
+					continue;
+				}
+			}
+		}
+		if (tok.k === "(") {
+			stack.push(i > 0 && at0(i - 1).k === "name");
+			expectOperand = true;
+		} else if (tok.k === ")") {
+			stack.pop();
+			expectOperand = false;
+		} else if (tok.k === ",") {
+			if (!stack.length) return formula;
+			expectOperand = true;
+		} else if (tok.k === "@") {
+			// Already intersected: what follows is left as it is.
+			expectOperand = false;
+		} else if (tok.k === "other") {
+			expectOperand = tok.v !== "%" && tok.v !== "}";
+		} else if (tok.k === "ws") {
+			// A space between references intersects them; left as it is.
+			if (!inCall) spaced = true;
+		} else {
+			expectOperand = false;
+		}
+		out += tok.v;
+	}
+	return changed && !spaced ? out : formula;
+}
+
+/**
+ * SUBTOTAL(1-11, …) as SUBTOTAL(101-111, …): the same when every hidden row of the sheets it reads was hidden by a
+ * filter, which both skip. `filteredOnly` says that of a sheet (lowercase; "" for the formula's own).
+ */
+export function filteredSubtotals(formula: string, filteredOnly: (sheet: string) => boolean): string {
+	const t = lex(formula);
+	let changed = false;
+	for (let i = 0; i < t.length; i++) {
+		const tok = at(t, i);
+		if (tok.k !== "name" || !/^(?:_xlfn\.)?SUBTOTAL$/i.test(tok.v) || at(t, i + 1).k !== "(") continue;
+		const n = next(t, i + 2);
+		const num = at(t, n);
+		// The sheets its other arguments read: a reference without one reads the formula's own.
+		const close = closing(t, i + 1);
+		const sheets = new Set<string>();
+		let own = false;
+		for (let j = next(t, n + 1) + 1; j < close; j++) {
+			const x = at(t, j);
+			if ((x.k === "sheet" || x.k === "name") && at(t, j + 1).k === "!") {
+				sheets.add(x.v.replace(/^'(.*)'$/, "$1").split("''").join("'").toLowerCase());
+				// The rest of the reference (B2:B8) is on that sheet too.
+				j = Math.max(j + 1, operandEnd(t, j) - 1);
+			} else if (x.k === "name" && at(t, j + 1).k !== "(") own = true;
+		}
+		if (own) sheets.add("");
+		if (num.k === "num" && /^(?:[1-9]|1[01])$/.test(num.v) && at(t, next(t, n + 1)).k === "," && [...sheets].every(filteredOnly)) {
+			t[n] = { k: "num", v: String(Number(num.v) + 100) };
+			changed = true;
+		}
+	}
+	return changed ? t.map((x) => x.v).join("") : formula;
+}
+
+/** A table, where it sits: what a reference to it (Table1[Sales]) needs to become cells. */
+export interface TablePlace { name: string; sheet: string; r1: number; c1: number; r2: number; c2: number; columns: string[]; headerRows: number; totalsRows: number }
+
+/** One [name] of a table reference starting at `i`, with ' escaping the next character: its text and where it ends. */
+function tableItem(s: string, i: number): [string, number] | null {
+	if (s[i] !== "[") return null;
+	let j = i + 1, text = "";
+	for (; j < s.length && s[j] !== "]"; j++) {
+		if (s[j] === "'") j++;
+		text += s[j] ?? "";
+	}
+	return j < s.length ? [text, j + 1] : null;
+}
+
+/** The parts of a table a reference can name besides its columns. */
+const SPECIALS = new Set(["#all", "#data", "#headers", "#totals", "#this row"]);
+
+/** The items of a reference's brackets: "[#Headers],[Qty]:[Price]" → ["#Headers", ["Qty", "Price"]]; null if unreadable. */
+function tableItems(inner: string): (string | [string, string])[] | null {
+	const unescape = (x: string) => x.replace(/'(.)/g, "$1");
+	const s = inner.trim();
+	if (!s.startsWith("[")) {
+		// Table1[Qty], Table1[#All], Table1[@Qty], Table1[@[Unit price]], Table1[@]
+		if (s.startsWith("@")) {
+			const rest = s.slice(1).trim();
+			const col = rest.startsWith("[") ? tableItem(rest, 0) : null;
+			if (col) return ["#This Row", [col[0], col[0]]];
+			return rest ? ["#This Row", [unescape(rest), unescape(rest)]] : ["#This Row"];
+		}
+		if (SPECIALS.has(s.toLowerCase())) return [s];
+		return s ? [[unescape(s), unescape(s)]] : [];
+	}
+	const out: (string | [string, string])[] = [];
+	let i = 0;
+	while (i < s.length) {
+		while (s[i] === " " || s[i] === ",") i++;
+		if (i >= s.length) break;
+		const a = tableItem(s, i);
+		if (!a) return null;
+		i = a[1];
+		while (s[i] === " ") i++;
+		if (SPECIALS.has(a[0].toLowerCase()) && s[i - a[0].length - 1] !== "'") {
+			out.push(a[0]);
+			continue;
+		}
+		if (s[i] === ":") {
+			i++;
+			while (s[i] === " ") i++;
+			const b = tableItem(s, i);
+			if (!b) return null;
+			i = b[1];
+			out.push([a[0], b[0]]);
+		} else out.push([a[0], a[0]]);
+	}
+	return out;
+}
+
+/**
+ * Table references (Table1[Sales], Table1[[#This Row],[Qty]], Table1[[#Headers],[A]:[C]]) as the cells they stand for,
+ * for a formula in `row`. A table the list doesn't have is left as it is.
+ */
+export function tableRefs(formula: string, tables: TablePlace[], row: number | undefined): string {
+	if (!tables.length) return formula;
+	const t = lex(formula);
+	let out = "", changed = false;
+	for (let i = 0; i < t.length; i++) {
+		const tok = at(t, i), b = at(t, i + 1);
+		// A table's name on its own (ROWS(Table1)) is its data.
+		const alone = b.k !== "bracket" && b.k !== "(" && b.k !== "!";
+		const table = tok.k === "name" && at(t, i - 1).k !== "!" ? tables.find((x) => x.name.toLowerCase() === tok.v.toLowerCase()) : undefined;
+		const items = !table ? null : alone ? [] : b.k === "bracket" ? tableItems(b.v.slice(1, -1)) : null;
+		if (!table || !items) {
+			out += tok.v;
+			continue;
+		}
+		const dataFrom = table.r1 + table.headerRows, dataTo = table.r2 - table.totalsRows;
+		const specials = items.filter((x): x is string => typeof x === "string").map((x) => x.toLowerCase());
+		const cols = items.filter((x): x is [string, string] => typeof x !== "string");
+		let r1 = dataFrom, r2 = dataTo, bad = false;
+		if (specials.length) {
+			const parts: [number, number][] = [];
+			for (const sp of specials) {
+				if (sp === "#all") parts.push([table.r1, table.r2]);
+				else if (sp === "#data") parts.push([dataFrom, dataTo]);
+				else if (sp === "#headers" && table.headerRows) parts.push([table.r1, dataFrom - 1]);
+				else if (sp === "#totals" && table.totalsRows) parts.push([dataTo + 1, table.r2]);
+				else if (sp === "#this row" && row !== undefined && row >= dataFrom && row <= dataTo) parts.push([row, row]);
+				else bad = true;
+			}
+			if (!bad) {
+				r1 = Math.min(...parts.map((p) => p[0]));
+				r2 = Math.max(...parts.map((p) => p[1]));
+			}
+		}
+		let c1 = table.c1, c2 = table.c2;
+		if (cols.length) {
+			const idx = (n: string) => table.columns.findIndex((c) => c.toLowerCase() === n.toLowerCase());
+			const found = cols.flatMap(([a, z]) => [idx(a), idx(z)]);
+			if (found.some((x) => x < 0)) bad = true;
+			else {
+				c1 = table.c1 + Math.min(...found);
+				c2 = table.c1 + Math.max(...found);
+			}
+		}
+		if (r1 > r2) bad = true;
+		const cell = (r: number, c: number) => `$${columnName(c)}$${r}`;
+		out += bad ? "#REF!" : `'${table.sheet.split("'").join("''")}'!${cell(r1, c1)}${r1 === r2 && c1 === c2 ? "" : `:${cell(r2, c2)}`}`;
+		changed = true;
+		if (!alone) i++;
+	}
+	return changed ? out : formula;
+}
+
+function columnName(n: number): string {
+	let s = "";
+	for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+	return s;
+}
+
+/**
+ * A formula with its 3-D references (SUM(Jan:Dec!B5), the same cells on a run of sheets) written out sheet by sheet:
+ * SUM(Jan!B5,Feb!B5,…). Excel takes them only in functions like SUM, AVERAGE, COUNT, MAX and MIN, where that's the same.
+ * `sheets` is the workbook's sheets in order; a reference naming a sheet it doesn't have is left as it is.
+ */
+export function expandSheetRuns(formula: string, sheets: string[]): string {
+	if (!formula.includes(":") || !formula.includes("!")) return formula;
+	const lower = sheets.map((s) => s.toLowerCase());
+	const quote = (s: string) => (/^[A-Za-z_][\w.]*$/.test(s) && !/^[A-Za-z]{1,3}\d+$/.test(s) ? s : `'${s.split("'").join("''")}'`);
+	return formula.split(/("(?:[^"]|"")*")/).map((part, i) => i % 2 ? part : part.replace(
+		/(^|[(,;\s])(?:'((?:[^']|'')+):((?:[^']|'')+)'|([A-Za-z_][\w.]*):([A-Za-z_][\w.]*))!(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)(?![\w(])/g,
+		(m: string, before: string, qa: string, qb: string, ua: string, ub: string, cells: string) => {
+			const a = lower.indexOf((qa ?? ua).split("''").join("'").toLowerCase()), b = lower.indexOf((qb ?? ub).split("''").join("'").toLowerCase());
+			if (a < 0 || b < 0) return m;
+			const run = sheets.slice(Math.min(a, b), Math.max(a, b) + 1);
+			return before + run.map((s) => `${quote(s)}!${cells}`).join(",");
+		})).join("");
 }

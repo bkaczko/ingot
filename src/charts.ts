@@ -1,6 +1,6 @@
 // Excel charts, drawn over the grid where the file places them. chart-read.ts turns the chart XML into ECharts options,
-// in a worker, and ECharts draws them here as SVG. Charts are only drawn: changing one is left to Excel, and the file's
-// chart parts are saved as they were.
+// in a worker, and ECharts draws them here as SVG. The pencil on a chart changes its part through chart-edit.ts; other
+// charts' parts are saved as they were.
 import { BarChart, BoxplotChart, CustomChart, HeatmapChart, LineChart, MapChart, PieChart, RadarChart, ScatterChart, SunburstChart, TreemapChart } from "echarts/charts";
 import { GridComponent, LegendComponent, MarkLineComponent, RadarComponent, TitleComponent, VisualMapContinuousComponent, VisualMapPiecewiseComponent } from "echarts/components";
 import * as echarts from "echarts/core";

@@ -71,6 +71,7 @@ The LibreOffice checks need LibreOffice in `/Applications`.
 1. `npm version patch` (or `minor`) updates `manifest.json` and `versions.json`.
 2. Push the tag. The release workflow builds and attaches `main.js`, `manifest.json` and `styles.css` to a draft release.
 3. Write the release notes, then publish.
+4. On the plugin's page at community.obsidian.md/account/plugins, choose **Check for new releases**. The directory doesn't always notice a new release on its own, and it lists the new version only once that release's scan passes.
 
 Tags are the bare version (`0.2.0`), with no `v`, as Obsidian expects.
 

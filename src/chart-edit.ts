@@ -7,13 +7,29 @@ import JSZip from "jszip";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { indexToCol, parseTarget } from "./xlsx";
+import { isDateFormat } from "./format";
 import type { Workbook } from "./xlsx";
+import { newerKindOf, remakeChart } from "./chart-kind";
+import { fromStrict, isStrict, transitionally } from "./strict";
 
 const C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A = "http://schemas.openxmlformats.org/drawingml/2006/main";
-const CX = "http://schemas.microsoft.com/office/drawing/2014/chartex";
+export const CX = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 
 export type ChartKind = "column" | "bar" | "line" | "area" | "pie" | "doughnut";
+/** Excel's newer kinds (Excel 2016's chartex charts). */
+export type NewerKind = "waterfall" | "funnel" | "histogram" | "pareto" | "boxWhisker" | "treemap" | "sunburst";
+export type AnyKind = ChartKind | NewerKind;
+export const NEWER_KINDS_LIST: { kind: NewerKind; label: string }[] = [
+	{ kind: "waterfall", label: "Waterfall" },
+	{ kind: "funnel", label: "Funnel" },
+	{ kind: "histogram", label: "Histogram" },
+	{ kind: "pareto", label: "Pareto" },
+	{ kind: "boxWhisker", label: "Box and whisker" },
+	{ kind: "treemap", label: "Treemap" },
+	{ kind: "sunburst", label: "Sunburst" },
+];
+export const isNewerKind = (k: string | null | undefined): k is NewerKind => NEWER_KINDS_LIST.some((x) => x.kind === k);
 export const CHART_KINDS: { kind: ChartKind; label: string }[] = [
 	{ kind: "column", label: "Column" },
 	{ kind: "bar", label: "Bar" },
@@ -44,7 +60,7 @@ export interface AxisChange {
 export interface ChartChange {
 	/** The new title; "" for none. Left as it is when not given. */
 	title?: string;
-	kind?: ChartKind;
+	kind?: AnyKind;
 	/** The cells to chart, as "Budget!A1:C4": series down the columns or along the rows, as Excel picks them. */
 	data?: string;
 	/** A colour ("#rrggbb") for each series, or each slice of a pie; null leaves one as it is. */
@@ -70,14 +86,19 @@ export interface ChartLook {
 /** What can be changed about a chart, as it is in the file. */
 export interface ChartFacts {
 	title: string;
-	/** null when its kind and data can't be changed here (a combined, 3-D, scatter or newer kind of chart). */
-	kind: ChartKind | null;
+	/** null when it isn't one of the kinds Ingot lists (a combined, 3-D or scatter chart, a map…). */
+	kind: AnyKind | null;
+	/** What it is, when it isn't one of the kinds listed (Scatter, 3-D column, Combined…): its cells can change, and its
+	 *  kind by making it again as one of those. */
+	current?: string;
 	/** The cells it charts, when they form one block; "" when they don't. */
 	data: string;
 	/** Why the kind and data can't be changed, when they can't. */
 	why?: string;
-	/** null for the newer kinds of chart, whose look Ingot doesn't change. */
+	/** null for a map, whose look Ingot doesn't change. */
 	look: ChartLook | null;
+	/** A newer kind of chart (treemap, waterfall…) whose cells can change, though its kind can't. */
+	dataOnly?: boolean;
 }
 
 export class ChartEditError extends Error {}
@@ -138,22 +159,56 @@ function titleText(title: Element | undefined): string {
 	return Array.from(title.getElementsByTagNameNS(C, "v")).concat(Array.from(title.getElementsByTagNameNS(CX, "v"))).map((v) => v.textContent ?? "").join("");
 }
 
-function quoteSheet(name: string): string {
+export function quoteSheet(name: string): string {
 	return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
 }
 
 /** The block of cells a chart's series cover, when they're one block. */
-function dataOf(group: Element): string {
-	const refs: { sheet: string; r0: number; c0: number; r1: number; c1: number }[] = [];
-	for (const ser of kids(group, C, "ser")) {
-		for (const part of ["tx", "cat", "val"]) {
-			const f = kid(ser, C, part)?.getElementsByTagNameNS(C, "f")[0]?.textContent;
-			if (!f) continue;
-			const t = parseTarget(f.replace(/\$/g, ""));
-			// Not one block of one sheet of this workbook: several ranges, or cells in another workbook ([1]Data!A1).
-			if (!t?.sheet || f.includes(",") || t.sheet.startsWith("[")) return "";
-			refs.push({ sheet: t.sheet, r0: t.start.row, c0: t.start.col, r1: t.end.row, c1: t.end.col });
+function dataOf(...groups: Element[]): string {
+	const fs: string[] = [];
+	const labels = new Set<string>();
+	for (const group of groups) {
+		for (const ser of kids(group, C, "ser")) {
+			for (const part of ["tx", "cat", "val", "xVal", "yVal", "bubbleSize"]) {
+				const f = kid(ser, C, part)?.getElementsByTagNameNS(C, "f")[0]?.textContent;
+				if (f) fs.push(f);
+				if (f && (part === "cat" || part === "xVal")) labels.add(f.replace(/\$/g, "").toLowerCase());
+			}
 		}
+	}
+	// Series with labels of their own (a second axis's) aren't one block's, as Excel's Select Data finds too.
+	return labels.size > 1 ? "" : blockOf(fs);
+}
+
+/** What a chart Ingot doesn't list is, in Excel's words. */
+function otherKind(groups: Element[]): string {
+	if (groups.length > 1) return "Combined";
+	const g = groups[0]!;
+	const dir = val(kid(g, C, "barDir")) === "bar" ? "bar" : "column";
+	switch (g.localName) {
+		case "bar3DChart": return `3-D ${dir}`;
+		case "line3DChart": return "3-D line";
+		case "area3DChart": return "3-D area";
+		case "pie3DChart": return "3-D pie";
+		case "ofPieChart": return val(kid(g, C, "ofPieType")) === "bar" ? "Bar of pie" : "Pie of pie";
+		case "scatterChart": return "Scatter";
+		case "bubbleChart": return "Bubble";
+		case "radarChart": return "Radar";
+		case "stockChart": return "Stock";
+		case "surfaceChart": return "Contour";
+		case "surface3DChart": return "Surface";
+		default: return "Chart";
+	}
+}
+
+/** The one block of cells some references fill, or "" when they don't fill one. */
+export function blockOf(fs: string[]): string {
+	const refs: { sheet: string; r0: number; c0: number; r1: number; c1: number }[] = [];
+	for (const f of fs) {
+		const t = parseTarget(f.replace(/\$/g, ""));
+		// Not one block of one sheet of this workbook: several ranges, or cells in another workbook ([1]Data!A1).
+		if (!t?.sheet || f.includes(",") || t.sheet.startsWith("[")) return "";
+		refs.push({ sheet: t.sheet.replace(/^'(.*)'$/, "$1").replace(/''/g, "'"), r0: t.start.row, c0: t.start.col, r1: t.end.row, c1: t.end.col });
 	}
 	if (!refs.length || refs.some((r) => r.sheet !== refs[0]!.sheet)) return "";
 	const r0 = Math.min(...refs.map((r) => r.r0)), c0 = Math.min(...refs.map((r) => r.c0));
@@ -167,9 +222,11 @@ function dataOf(group: Element): string {
 }
 
 export function chartFacts(xml: string, parseXml: ParseXml): ChartFacts {
+	// A Strict Open XML workbook's chart, read in the usual form.
+	if (/purl\.oclc\.org\/ooxml/.test(xml)) xml = fromStrict(xml, true);
 	const doc = parseXml(xml);
 	if (doc.documentElement.namespaceURI === CX) {
-		return { title: titleText(kid(kid(doc.documentElement, CX, "chart"), CX, "title")), kind: null, data: "", why: "Only the title of this kind of chart can be changed in Ingot.", look: null };
+		return { title: titleText(kid(kid(doc.documentElement, CX, "chart"), CX, "title")), kind: null, data: "", why: "Only the title of this kind of chart can be changed in Ingot.", look: chartExLook(doc) };
 	}
 	const chart = kid(doc.documentElement, C, "chart");
 	const title = titleText(kid(chart, C, "title"));
@@ -178,15 +235,18 @@ export function chartFacts(xml: string, parseXml: ParseXml): ChartFacts {
 	const kind = group ? kindOf(group) : null;
 	const look = plot?.groups.length ? lookOf(doc) : null;
 	if (!group || !kind) {
-		const why = (plot?.groups.length ?? 0) > 1 ? "This chart combines kinds, so its kind and data can't be changed in Ingot." : "This kind of chart's kind and data can't be changed in Ingot.";
-		return { title, kind: null, data: "", why, look };
+		const groups = plot?.groups ?? [];
+		if (!groups.length) return { title, kind: null, data: "", why: "This chart has nothing in it to change but its title.", look };
+		const data = dataOf(...groups);
+		if (!data) return { title, kind: null, data: "", current: otherKind(groups), why: "This chart's cells aren't one block, so they can't be changed in Ingot.", look };
+		return { title, kind: null, data, current: otherKind(groups), look };
 	}
 	return { title, kind, data: dataOf(group), look };
 }
 
 // ---------- the title ----------
 
-function setTitle(doc: Document, text: string): void {
+export function setTitle(doc: Document, text: string): void {
 	if (doc.documentElement.namespaceURI === CX) return setChartExTitle(doc, text);
 	const chart = kid(doc.documentElement, C, "chart")!;
 	const old = kid(chart, C, "title");
@@ -403,11 +463,51 @@ function grid(range: string, wb: Workbook): Grid {
 	};
 }
 
+const C15 = "http://schemas.microsoft.com/office/drawing/2012/chart";
+
+/**
+ * A series' label cells (c15:datalabelsRange) moved to the rows (or columns) its new values take, with their texts, as
+ * an extLst to put back; null when it had none, or they don't line up with the values.
+ */
+function labelRange(ser: Element, valsRef: string, wb: Workbook): Element | null {
+	const range = ser.getElementsByTagNameNS(C15, "datalabelsRange")[0];
+	const f = range?.getElementsByTagNameNS(C15, "f")[0];
+	const from = parseTarget((f?.textContent ?? "").replace(/\$/g, "")), vals = parseTarget(valsRef.replace(/\$/g, ""));
+	if (!range || !f || !from || !vals) return null;
+	const sheet = wb.sheets.find((x) => x.name.toLowerCase() === (from.sheet ?? vals.sheet ?? "").toLowerCase());
+	if (!sheet) return null;
+	const down = vals.start.col === vals.end.col && from.start.col === from.end.col;
+	const across = vals.start.row === vals.end.row && from.start.row === from.end.row;
+	if (!down && !across) return null;
+	const cells: [number, number][] = [];
+	if (down) for (let r = vals.start.row; r <= vals.end.row; r++) cells.push([r, from.start.col]);
+	else for (let c = vals.start.col; c <= vals.end.col; c++) cells.push([from.start.row, c]);
+	const doc = ser.ownerDocument;
+	const at = (r: number, c: number) => `$${indexToCol(c)}$${r}`;
+	const name = /^[A-Za-z_][\w.]*$/.test(sheet.name) ? sheet.name : `'${sheet.name.replace(/'/g, "''")}'`;
+	f.textContent = `${name}!${at(...cells[0]!)}:${at(...cells[cells.length - 1]!)}`;
+	const old = range.getElementsByTagNameNS(C15, "dlblRangeCache")[0];
+	const prefix = range.prefix ? `${range.prefix}:` : "";
+	const cache = doc.createElementNS(C15, `${prefix}dlblRangeCache`);
+	cache.appendChild(make(doc, C, "ptCount", { val: String(cells.length) }));
+	cells.forEach(([r, c], i) => {
+		const text = sheet.cells.get(`${indexToCol(c)}${r}`)?.text ?? "";
+		if (text) cache.appendChild(make(doc, C, "pt", { idx: String(i) }, make(doc, C, "v", {}, text)));
+	});
+	if (old) range.replaceChild(cache, old);
+	else range.appendChild(cache);
+	const ext = range.parentNode as Element;
+	const list = make(doc, C, "extLst");
+	list.appendChild(ext.cloneNode(true));
+	return list;
+}
+
 /** Series from a block of cells, as Excel makes them from a selection: one per column when there are at least as many
  *  rows as columns, else one per row; a first row or column of text names the series and labels the categories. */
-export function seriesFrom(g: Grid): { name?: { ref: string; text: string }; cats?: { ref: string; texts: string[]; numbers: boolean; values: (number | null)[]; format: string }; vals: { ref: string; values: (number | null)[]; format: string } }[] {
+export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } = {}): { name?: { ref: string; text: string }; cats?: { ref: string; texts: string[]; numbers: boolean; values: (number | null)[]; format: string }; vals: { ref: string; values: (number | null)[]; format: string } }[] {
 	const rows = g.r1 - g.r0 + 1, cols = g.c1 - g.c0 + 1;
-	const byCol = rows >= cols;
+	// A chart whose cells change keeps its series running the way they did, and its labels, as Excel's Select Data does.
+	const byCol = hint.byCol ?? rows >= cols;
 	const isText = (r: number, c: number) => typeof g.value(r, c) === "string";
 	const blank = (r: number, c: number) => g.value(r, c) === null;
 	// The corner blank, or text across the first row (down the first column), means it holds headings.
@@ -416,6 +516,15 @@ export function seriesFrom(g: Grid): { name?: { ref: string; text: string }; cat
 	let headCol = cols > 1 && (corner || Array.from({ length: rows - 1 }, (_, i) => g.r0 + 1 + i).some((r) => isText(r, g.c0)));
 	if (cols === 1 && rows > 1 && isText(g.r0, g.c0)) headRow = true;
 	if (rows === 1 && cols > 1 && isText(g.r0, g.c0)) headCol = true;
+	// Dates down the side (across the top) label the categories, as in Excel.
+	const dates = (cells: [number, number][]) => cells.length > 0 && cells.every(([r, c]) => typeof g.value(r, c) === "number" && isDateFormat(g.format(r, c)));
+	const from = (a: number, b: number) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i);
+	if (byCol && cols > 1 && !headCol && dates(from(g.r0 + (headRow ? 1 : 0), g.r1).map((r) => [r, g.c0]))) headCol = true;
+	if (!byCol && rows > 1 && !headRow && dates(from(g.c0 + (headCol ? 1 : 0), g.c1).map((c) => [g.r0, c]))) headRow = true;
+	if (hint.labels !== undefined) {
+		if (byCol) headCol = hint.labels && cols > 1;
+		else headRow = hint.labels && rows > 1;
+	}
 	const ref = (ra: number, ca: number, rb: number, cb: number) => `${quoteSheet(g.sheet)}!$${indexToCol(ca)}$${ra}${ra === rb && ca === cb ? "" : `:$${indexToCol(cb)}$${rb}`}`;
 	const dr0 = g.r0 + (headRow ? 1 : 0), dc0 = g.c0 + (headCol ? 1 : 0);
 	if (dr0 > g.r1 || dc0 > g.c1) throw new ChartEditError("Those cells have headings but no values to chart.");
@@ -456,45 +565,133 @@ function cache(doc: Document, tag: "strCache" | "numCache", items: (string | num
 	return el;
 }
 
-function setData(doc: Document, range: string, wb: Workbook): void {
-	const { groups } = plotGroups(doc)!;
-	const group = groups[0]!;
-	const kind = kindOf(group)!;
-	const made = seriesFrom(grid(range, wb));
-	const old = kids(group, C, "ser");
-	// Series numbers are the chart's own, unique across it.
+/** Each plot element's series parts, in the schema's order. */
+const SER_ORDER: Record<string, string[]> = {
+	barChart: SHAPES.column.ser, bar3DChart: SHAPES.column.ser,
+	lineChart: SHAPES.line.ser, line3DChart: SHAPES.line.ser, stockChart: SHAPES.line.ser,
+	areaChart: SHAPES.area.ser, area3DChart: SHAPES.area.ser,
+	pieChart: SHAPES.pie.ser, pie3DChart: SHAPES.pie.ser, ofPieChart: SHAPES.pie.ser, doughnutChart: SHAPES.pie.ser,
+	radarChart: ["idx", "order", "tx", "spPr", "marker", "dPt", "dLbls", "cat", "val", "extLst"],
+	scatterChart: ["idx", "order", "tx", "spPr", "marker", "dPt", "dLbls", "trendline", "errBars", "xVal", "yVal", "smooth", "extLst"],
+	bubbleChart: ["idx", "order", "tx", "spPr", "invertIfNegative", "dPt", "dLbls", "trendline", "errBars", "xVal", "yVal", "bubbleSize", "bubble3D", "extLst"],
+	surfaceChart: ["idx", "order", "tx", "spPr", "cat", "val", "extLst"], surface3DChart: ["idx", "order", "tx", "spPr", "cat", "val", "extLst"],
+};
+/** What comes before a plot element's series. */
+const GROUP_HEAD = ["barDir", "grouping", "varyColors", "radarStyle", "scatterStyle", "ofPieType", "wireframe", "ser"];
+type Made = ReturnType<typeof seriesFrom>[number];
+
+/** The chart's series made again from `range`, as Excel's Select Data does: each kind of a combined chart keeps as
+ *  many series as it had, and any more join the last. A scatter's first column holds the X values (a bubble's then
+ *  Y and size by turns), and a stock chart's series are its prices, so their number can't change. */
+function setData(doc: Document, range: string, wb: Workbook, like: Document = doc): void {
+	const { area, groups } = plotGroups(doc)!;
+	if (groups.some((g) => !SER_ORDER[g.localName])) throw new ChartEditError("This kind of chart's data can't be changed in Ingot.");
+	// Which way the series ran, and whether they had labels (a scatter's X values).
+	// (`like`: the chart this one is made again from, as another kind.)
+	const likeGroups = plotGroups(like)?.groups ?? [];
+	const first = likeGroups.map((g) => kids(g, C, "ser")[0]).find(Boolean);
+	const ref = (part: string) => first && kid(first, C, part)?.getElementsByTagNameNS(C, "f")[0]?.textContent;
+	const span = parseTarget((ref("val") ?? ref("yVal") ?? "").replace(/\$/g, ""));
+	const g = grid(range, wb);
+	// The same cells keep running the same way (along rows, say, for a square block); other cells are looked at afresh.
+	const same = likeGroups.length > 0 && dataOf(...likeGroups).toLowerCase() === blockOf([range.trim()]).toLowerCase();
+	const byCol = !same ? undefined : span && span.start.row !== span.end.row ? true : span && span.start.col !== span.end.col ? false : undefined;
+	// Labels the chart had from the new cells' first column (row) stay labels, numbers or not.
+	const cats = parseTarget((ref("cat") ?? ref("xVal") ?? "").replace(/\$/g, ""));
+	const labels = cats && (byCol ?? true) ? (cats.start.col === g.c0 && cats.end.col === g.c0 ? true : undefined)
+		: cats && cats.start.row === g.r0 && cats.end.row === g.r0 ? true : undefined;
+	let made: Made[] = seriesFrom(g, { byCol, labels });
+	const xy = groups.find((g) => g.localName === "scatterChart" || g.localName === "bubbleChart");
+	const bubble = xy?.localName === "bubbleChart";
+	// The X values of a scatter: the labels down the side, else the first column of numbers.
+	let xs: Made["cats"] | undefined;
+	if (xy) {
+		xs = made[0]?.cats;
+		if (!xs && made.length > 1) {
+			const first = made.shift()!;
+			xs = { ref: first.vals.ref, texts: first.vals.values.map((v) => (v === null ? "" : String(v))), numbers: true, values: first.vals.values, format: first.vals.format };
+		}
+	}
+	let sizes: Made[] = [];
+	if (bubble) {
+		if (made.length % 2) throw new ChartEditError("A bubble chart's cells are X values, then a column of Y values and one of sizes for each series.");
+		sizes = made.filter((_, i) => i % 2 === 1);
+		made = made.filter((_, i) => i % 2 === 0);
+	}
+	const olds = groups.map((g) => kids(g, C, "ser"));
+	const stock = groups.find((g) => g.localName === "stockChart");
+	if (stock && made.length !== olds.flat().length) {
+		throw new ChartEditError(`A stock chart's cells are its dates, then ${kids(stock, C, "ser").length} columns of prices${groups.length > 1 ? " and its volumes" : ""}.`);
+	}
+	// Which kind each new series joins: the one whose series had its place in the cells (its column, or row), else the
+	// last kind's.
+	const place = (ser: Element) => {
+		const t = parseTarget((kid(ser, C, "val") ?? kid(ser, C, "yVal"))?.getElementsByTagNameNS(C, "f")[0]?.textContent?.replace(/\$/g, "") ?? "");
+		return t ? (byCol === false ? t.start.row - g.r0 : t.start.col - g.c0) : null;
+	};
+	const at = new Map<number, number>();
+	groups.forEach((gr, gi) => olds[gi]!.forEach((ser) => { const p = place(ser); if (p !== null && !at.has(p)) at.set(p, gi); }));
+	const lastGroup = groups.length - 1;
+	const groupOf = made.map((s, i) => {
+		const t = parseTarget(s.vals.ref.replace(/\$/g, ""));
+		const p = t ? (byCol === false ? t.start.row - g.r0 : t.start.col - g.c0) : null;
+		return (p !== null ? at.get(p) : undefined) ?? (at.size ? lastGroup : Math.min(i, lastGroup));
+	});
+	const counts = groups.map(() => 0);
 	for (const [i, s] of made.entries()) {
-		const template = old[i] ?? old[old.length - 1];
+		const gi = groupOf[i]!, group = groups[gi]!, order = SER_ORDER[group.localName]!;
+		const j = counts[gi]!;
+		counts[gi] = j + 1;
+		const old = olds[gi]!;
+		const template = old[j] ?? old[old.length - 1];
 		const ser = template ? template.cloneNode(true) as Element : make(doc, C, "ser");
 		// A new series takes Excel's next colour, not a copy of the last one's.
-		if (!old[i]) for (const k of kids(ser, C).filter((x) => ["spPr", "dPt", "dLbls", "trendline", "errBars"].includes(x.localName))) drop(k);
-		// Newer Excel's extras name the series (a unique id a copy would share) and its old cells (label ranges), so they go.
-		for (const k of kids(ser, C).filter((x) => ["idx", "order", "tx", "cat", "val", "extLst"].includes(x.localName))) drop(k);
+		if (!old[j]) for (const k of kids(ser, C).filter((x) => ["spPr", "dPt", "dLbls", "trendline", "errBars"].includes(x.localName))) drop(k);
+		// Labels taken from cells (Excel 2013's "Value From Cells") follow the series to its new rows or columns.
+		const fromCells = old[j] ? labelRange(ser, s.vals.ref, wb) : null;
+		// Newer Excel's other extras name the series (a unique id a copy would share), so they go.
+		for (const k of kids(ser, C).filter((x) => ["idx", "order", "tx", "cat", "val", "xVal", "yVal", "bubbleSize", "extLst"].includes(x.localName))) drop(k);
+		if (fromCells) ser.appendChild(fromCells);
+		// Labels left without their cells would show "[CELLRANGE]".
+		else for (const e of Array.from(ser.getElementsByTagNameNS(C15, "showDataLabelsRange"))) e.parentNode?.parentNode?.removeChild(e.parentNode);
 		// Points past the new data's end would point at nothing.
 		for (const p of kids(ser, C, "dPt")) if (Number(val(kid(p, C, "idx"))) >= s.vals.values.length) drop(p);
 		for (const l of kids(ser, C, "dLbls").flatMap((d) => kids(d, C, "dLbl"))) if (Number(val(kid(l, C, "idx"))) >= s.vals.values.length) drop(l);
+		const after = (name: string) => order.slice(order.indexOf(name) + 1);
 		ser.insertBefore(make(doc, C, "order", { val: String(i) }), ser.firstChild);
 		ser.insertBefore(make(doc, C, "idx", { val: String(i) }), ser.firstChild);
-		if (s.name) {
-			const tx = make(doc, C, "tx", {}, make(doc, C, "strRef", {}, make(doc, C, "f", {}, s.name.ref), cache(doc, "strCache", [s.name.text])));
-			ser.insertBefore(tx, ser.childNodes[2] ?? null);
+		if (s.name) insertBefore(ser, make(doc, C, "tx", {}, make(doc, C, "strRef", {}, make(doc, C, "f", {}, s.name.ref), cache(doc, "strCache", [s.name.text]))), after("tx"));
+		const labels = (cats: NonNullable<Made["cats"]>) => cats.numbers
+			// Numbers (dates too) as numbers, with their format, as Excel caches them; not as they're shown.
+			? make(doc, C, "numRef", {}, make(doc, C, "f", {}, cats.ref), cache(doc, "numCache", cats.values, cats.format))
+			: make(doc, C, "strRef", {}, make(doc, C, "f", {}, cats.ref), cache(doc, "strCache", cats.texts));
+		const numbers = (v: Made["vals"]) => make(doc, C, "numRef", {}, make(doc, C, "f", {}, v.ref), cache(doc, "numCache", v.values, v.format));
+		if (order.includes("xVal")) {
+			if (xs) insertBefore(ser, make(doc, C, "xVal", {}, labels(xs)), after("xVal"));
+			insertBefore(ser, make(doc, C, "yVal", {}, numbers(s.vals)), after("yVal"));
+			if (order.includes("bubbleSize")) insertBefore(ser, make(doc, C, "bubbleSize", {}, numbers(sizes[i]!.vals)), after("bubbleSize"));
+		} else {
+			if (s.cats) insertBefore(ser, make(doc, C, "cat", {}, labels(s.cats)), after("cat"));
+			insertBefore(ser, make(doc, C, "val", {}, numbers(s.vals)), after("val"));
 		}
-		const after = SHAPES[kind].ser.slice(SHAPES[kind].ser.indexOf("cat") + 1);
-		if (s.cats) {
-			const ref = s.cats.numbers
-				// Numbers (dates too) as numbers, with their format, as Excel caches them; not as they're shown.
-				? make(doc, C, "numRef", {}, make(doc, C, "f", {}, s.cats.ref), cache(doc, "numCache", s.cats.values, s.cats.format))
-				: make(doc, C, "strRef", {}, make(doc, C, "f", {}, s.cats.ref), cache(doc, "strCache", s.cats.texts));
-			insertBefore(ser, make(doc, C, "cat", {}, ref), after);
+		if (old[j]) group.replaceChild(ser, old[j]);
+		else {
+			const last = kids(group, C, "ser").pop();
+			if (last) group.insertBefore(ser, last.nextSibling);
+			else group.insertBefore(ser, kids(group).find((k) => !GROUP_HEAD.includes(k.localName)) ?? null);
 		}
-		const valEl = make(doc, C, "val", {}, make(doc, C, "numRef", {}, make(doc, C, "f", {}, s.vals.ref), cache(doc, "numCache", s.vals.values, s.vals.format)));
-		insertBefore(ser, valEl, SHAPES[kind].ser.slice(SHAPES[kind].ser.indexOf("val") + 1));
-		if (i < old.length) group.replaceChild(ser, old[i]!);
-		else insertBefore(group, ser, SHAPES[kind].group.slice(SHAPES[kind].group.indexOf("ser") + 1));
 	}
-	for (const s of old.slice(made.length)) drop(s);
+	groups.forEach((g, gi) => { for (const s of olds[gi]!.slice(counts[gi])) drop(s); });
+	// A kind left with no series goes, and the axes only it used.
+	const empty = groups.filter((g) => !kids(g, C, "ser").length);
+	if (empty.length && empty.length < groups.length) {
+		for (const g of empty) drop(g);
+		const used = new Set(plotGroups(doc)!.groups.flatMap((g) => kids(g, C, "axId").map(val)));
+		for (const ax of kids(area, C).filter((k) => AXES.includes(k.localName))) if (!used.has(val(kid(ax, C, "axId")))) drop(ax);
+	}
 	// The legend's own settings name series by number (slices, on a pie); past the new ones they'd point at nothing.
-	const entries = kind === "pie" || kind === "doughnut" ? made[0]?.vals.values.length ?? 0 : made.length;
+	const round = groups.length === 1 && ROUND_GROUPS.includes(groups[0]!.localName);
+	const entries = round ? made[0]?.vals.values.length ?? 0 : made.length;
 	const legend = kid(kid(doc.documentElement, C, "chart"), C, "legend");
 	if (legend) for (const e of kids(legend, C, "legendEntry")) if (Number(val(kid(e, C, "idx"))) >= entries) drop(e);
 	// The file's own copy of the cells (an embedded workbook) no longer matches; Excel reads the cells themselves.
@@ -502,15 +699,18 @@ function setData(doc: Document, range: string, wb: Workbook): void {
 }
 
 /** The chart's part, changed. */
-export function editChartXml(xml: string, change: ChartChange, wb: Workbook, parseXml: ParseXml, serialize: SerializeXml): string {
+export function editChartXml(xml: string, change: ChartChange, wb: Workbook, parseXml: ParseXml, serialize: SerializeXml, like?: string): string {
 	const doc = parseXml(xml);
 	const facts = chartFacts(xml, parseXml);
 	if ((change.kind && change.kind !== facts.kind) || change.data) {
-		if (!facts.kind) throw new ChartEditError(facts.why ?? "This chart's kind and data can't be changed in Ingot.");
+		if (!facts.kind && !(facts.current && facts.data && !change.kind)) throw new ChartEditError(facts.why ?? "This chart's kind and data can't be changed in Ingot.");
 	}
 	// Data first, so the series are shaped for the new kind after.
-	if (change.data && change.data !== facts.data) setData(doc, change.data, wb);
-	if (change.kind && change.kind !== facts.kind) setKind(doc, change.kind);
+	if (change.data && change.data !== facts.data) setData(doc, change.data, wb, like ? parseXml(like) : doc);
+	if (change.kind && change.kind !== facts.kind) {
+		if (isNewerKind(change.kind)) throw new ChartEditError("That kind is made by changing the chart in its file, not its part.");
+		setKind(doc, change.kind);
+	}
 	if (change.title !== undefined && change.title !== facts.title) setTitle(doc, change.title);
 	if (change.colors || change.labels !== undefined || change.legend || change.axes) {
 		if (!facts.look) throw new ChartEditError("Only the title of this kind of chart can be changed in Ingot.");
@@ -524,10 +724,41 @@ export function editChartXml(xml: string, change: ChartChange, wb: Workbook, par
 
 /** The file with one chart changed. */
 export async function editChart(bytes: Uint8Array, part: string, change: ChartChange, wb: Workbook, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	// In a Strict Open XML workbook, changed in the usual form and written back in the Strict one.
+	if (await isStrict(bytes)) return transitionally(bytes, (plain) => editChart(plain, part, change, wb, parseXml, serialize));
 	const zip = await JSZip.loadAsync(bytes);
 	const name = Object.keys(zip.files).find((n) => n.replace(/^\//, "").toLowerCase() === part.toLowerCase());
 	if (!name) throw new ChartEditError("The chart isn't in the file anymore.");
 	const xml = (await zip.file(name)!.async("string")).replace(/^\uFEFF/, "");
+	// To or from one of the newer kinds: the chart is made again of that kind, in the same place.
+	const newer = parseXml(xml).documentElement.namespaceURI === CX;
+	const now = newer ? newerKindOf(parseXml(xml)) : chartFacts(xml, parseXml).kind;
+	// To or from a kind Ingot doesn't list (scatter, 3-D…), likewise: its cells charted again as the new kind.
+	if (change.kind && change.kind !== now && (newer || isNewerKind(change.kind) || !now)) {
+		if (change.colors || change.labels !== undefined || change.legend || change.axes) throw new ChartEditError("Save the new kind first, then change its look.");
+		return (await remakeChart(bytes, part, change.kind, wb, parseXml, serialize, { data: change.data, title: change.title })).bytes;
+	}
+	if (newer) {
+		const doc = parseXml(xml);
+		const names = await chartNames(zip, parseXml);
+		const current = blockOf(chartExRefs(doc).map((f) => names.get(f.toLowerCase())?.textContent?.trim() ?? f));
+		if (change.data && change.data !== current) {
+			if (change.colors?.some((c) => c !== null)) throw new ChartEditError("Save the new kind or data first, then change the colours.");
+			// Names the file's other newer charts use.
+			const shared = new Set<string>();
+			for (const other of Object.keys(zip.files).filter((n) => n !== name && /chartex\d*\.xml$/i.test(n))) {
+				for (const f of chartExRefs(parseXml(await zip.file(other)!.async("string")))) shared.add(f.toLowerCase());
+			}
+			const set = setChartExData(doc, change.data, wb, names, shared);
+			const wbXml = await zip.file(WORKBOOK_PART)?.async("string");
+			if (!wbXml) throw new ChartEditError("The workbook's part is missing.");
+			zip.file(WORKBOOK_PART, setNames(wbXml, set, parseXml, serialize));
+		}
+		if (change.title !== undefined && change.title !== chartFacts(xml, parseXml).title) setTitle(doc, change.title);
+		if (change.colors || change.labels !== undefined || change.legend || change.axes) setChartExLook(doc, change);
+		zip.file(name, serialize(doc), { createFolders: false });
+		return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+	}
 	zip.file(name, editChartXml(xml, change, wb, parseXml, serialize), { createFolders: false });
 	// A chart with a relationship to its own embedded copy of the data keeps the relationship: Excel ignores it once the
 	// chart no longer points at it (externalData), and the embedded part stays harmless.
@@ -539,7 +770,185 @@ export async function chartFactsIn(bytes: Uint8Array, part: string, parseXml: Pa
 	const zip = await JSZip.loadAsync(bytes);
 	const name = Object.keys(zip.files).find((n) => n.replace(/^\//, "").toLowerCase() === part.toLowerCase());
 	if (!name) throw new ChartEditError("The chart isn't in the file anymore.");
-	return chartFacts((await zip.file(name)!.async("string")).replace(/^\uFEFF/, ""), parseXml);
+	const xml = (await zip.file(name)!.async("string")).replace(/^\uFEFF/, "");
+	const facts = chartFacts(xml, parseXml);
+	const doc = parseXml(xml);
+	if (doc.documentElement.namespaceURI !== CX) return facts;
+	// A map keeps Bing's finding of its places, which other cells would leave out of date.
+	if (Array.from(doc.getElementsByTagNameNS(CX, "series")).some((x) => x.getAttribute("layoutId") === "regionMap")) return facts;
+	const names = await chartNames(zip, parseXml);
+	const data = blockOf(chartExRefs(doc).map((f) => names.get(f.toLowerCase())?.textContent?.trim() ?? f));
+	const kind = newerKindOf(doc);
+	if (data && kind) return { ...facts, kind, data, why: undefined };
+	return data ? { ...facts, data, dataOnly: true, why: undefined } : { ...facts, why: "This chart's cells aren't one block, so they can't be changed in Ingot." };
+}
+
+// ---------- the newer kinds' data ----------
+
+export const WORKBOOK_PART = "xl/workbook.xml";
+
+/** The workbook's names, by lowercase name: a newer chart's parts name their cells by hidden names (_xlchart.v1.0). */
+export async function chartNames(zip: JSZip, parseXml: ParseXml): Promise<Map<string, Element>> {
+	const xml = await zip.file(WORKBOOK_PART)?.async("string");
+	const out = new Map<string, Element>();
+	if (!xml) return out;
+	const doc = parseXml(xml.replace(/^\uFEFF/, ""));
+	for (const d of Array.from(doc.getElementsByTagNameNS("*", "definedName"))) if (!d.getAttribute("localSheetId")) out.set((d.getAttribute("name") ?? "").toLowerCase(), d);
+	return out;
+}
+
+/** The references (or names) a newer chart's data and series names use. */
+export function chartExRefs(doc: Document): string[] {
+	return Array.from(doc.getElementsByTagNameNS(CX, "f")).map((f) => f.textContent?.trim() ?? "").filter(Boolean);
+}
+
+/** Kinds that draw one column of numbers. */
+const ONE_SERIES = ["waterfall", "funnel", "treemap", "sunburst", "regionMap", "paretoLine"];
+/** Kinds that need labels to draw. */
+const LABELLED = ["treemap", "sunburst", "regionMap", "funnel", "waterfall"];
+
+/**
+ * A newer chart pointed at other cells: leading columns of text label it (several for a treemap's or sunburst's levels),
+ * each column of numbers after them is a series, and a first row of text names the series. The cells go in the
+ * workbook's hidden names, as Excel keeps them, and in the chart's own copy. Returns the names to set.
+ */
+export function setChartExData(doc: Document, range: string, wb: Workbook, names: Map<string, Element>, shared: Set<string>): Map<string, string> {
+	const g = grid(range, wb);
+	const isNum = (r: number, c: number) => typeof g.value(r, c) === "number";
+	const cols = Array.from({ length: g.c1 - g.c0 + 1 }, (_, i) => g.c0 + i);
+	const corner = g.value(g.r0, g.c0) === null;
+	const headRow = g.r1 > g.r0 && (corner || cols.some((c) => typeof g.value(g.r0, c) === "string" && Array.from({ length: g.r1 - g.r0 }, (_, i) => g.r0 + 1 + i).some((r) => isNum(r, c))));
+	const dr0 = g.r0 + (headRow ? 1 : 0);
+	if (dr0 > g.r1) throw new ChartEditError("Those cells have headings but nothing to chart.");
+	const rows = Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => dr0 + i);
+	const numeric = cols.map((c) => rows.some((r) => isNum(r, c)));
+	const firstNum = numeric.indexOf(true);
+	if (firstNum < 0) throw new ChartEditError("Those cells have no numbers to chart.");
+	if (numeric.slice(firstNum).includes(false)) throw new ChartEditError("Put the labels in the columns before the numbers.");
+	const labelCols = cols.slice(0, firstNum), valueCols = cols.slice(firstNum);
+
+	const region = kid(kid(kid(doc.documentElement, CX, "chart"), CX, "plotArea"), CX, "plotAreaRegion");
+	const series = region ? kids(region, CX, "series") : [];
+	if (!series.length) throw new ChartEditError("This chart has no series to change.");
+	const layouts = series.map((x) => x.getAttribute("layoutId") ?? "");
+	if (layouts.some((l) => ONE_SERIES.includes(l)) && valueCols.length !== 1) throw new ChartEditError("This kind of chart draws one column of numbers: pick its labels and one column of numbers.");
+	if (layouts.some((l) => LABELLED.includes(l)) && !labelCols.length) throw new ChartEditError("This kind of chart needs a column of labels before the numbers.");
+	if (layouts.includes("regionMap")) throw new ChartEditError("A map's cells can't be changed in Ingot.");
+	if (layouts.some((l) => l === "paretoLine") && series.length !== 2) throw new ChartEditError("This chart's series can't be changed in Ingot.");
+
+	const chartData = kid(doc.documentElement, CX, "chartData")!;
+	const datas = () => kids(chartData, CX, "data");
+	const dataFor = (ser: Element) => datas().find((d) => d.getAttribute("id") === val(kid(ser, CX, "dataId")));
+	const set = new Map<string, string>();
+	let next = Math.max(-1, ...[...names.keys(), ...chartExRefs(doc).map((f) => f.toLowerCase())].map((n) => Number(/^_xlchart\.v1\.(\d+)$/.exec(n)?.[1] ?? -1))) + 1;
+	// A part's cells, in the name it already has or a new one.
+	const point = (f: Element | undefined, parent: Element, ref: string) => {
+		let el = f;
+		if (!el) {
+			el = make(doc, CX, "f");
+			parent.insertBefore(el, parent.firstChild);
+		}
+		el.removeAttribute("dir");
+		let name = el.textContent?.trim() ?? "";
+		// Its own name: one another chart also uses would move that chart too.
+		if (!/^_xlchart\./i.test(name) || shared.has(name.toLowerCase()) || set.has(name)) name = `_xlchart.v1.${next++}`;
+		while (el.firstChild) el.removeChild(el.firstChild);
+		el.appendChild(doc.createTextNode(name));
+		set.set(name, ref);
+	};
+	const ref = (r0: number, c0: number, r1: number, c1: number) => `${quoteSheet(g.sheet)}!$${indexToCol(c0)}$${r0}${r0 === r1 && c0 === c1 ? "" : `:$${indexToCol(c1)}$${r1}`}`;
+	const level = (pts: (string | number | null)[], format?: string) => {
+		const lvl = make(doc, CX, "lvl", { ptCount: String(pts.length), ...format ? { formatCode: format } : {} });
+		pts.forEach((v, i) => { if (v !== null && v !== "") lvl.appendChild(make(doc, CX, "pt", { idx: String(i) }, String(v))); });
+		return lvl;
+	};
+
+	// The series: each column of numbers has one (the pareto line goes with its columns).
+	const main = series.filter((x) => x.getAttribute("layoutId") !== "paretoLine");
+	for (const [k, c] of valueCols.entries()) {
+		let ser = main[k];
+		if (!ser) {
+			// Another series like the last, with its own data and Excel's next colour.
+			const last = main[main.length - 1]!;
+			ser = last.cloneNode(true) as Element;
+			for (const x of kids(ser, CX).filter((e) => ["spPr", "dataPt", "dataLabels"].includes(e.localName))) drop(x);
+			const data = dataFor(last)!.cloneNode(true) as Element;
+			const id = String(Math.max(...datas().map((d) => Number(d.getAttribute("id") ?? 0))) + 1);
+			data.setAttribute("id", id);
+			for (const f of Array.from(data.getElementsByTagNameNS(CX, "f"))) { while (f.firstChild) f.removeChild(f.firstChild); }
+			chartData.appendChild(data);
+			kid(ser, CX, "dataId")?.setAttribute("val", id);
+			ser.setAttribute("formatIdx", String(k));
+			// Its own id: Excel tells series apart by it.
+			if (ser.hasAttribute("uniqueId")) ser.setAttribute("uniqueId", `{${crypto.randomUUID().toUpperCase()}}`);
+			last.parentNode!.insertBefore(ser, last.nextSibling);
+			main.push(ser);
+		}
+		const data = dataFor(ser);
+		if (!data) throw new ChartEditError("This chart's data can't be changed in Ingot.");
+		// Its labels: the leaf column first, as Excel keeps a treemap's levels.
+		let cat = kids(data, CX, "strDim").find((d) => d.getAttribute("type") === "cat");
+		if (labelCols.length) {
+			if (!cat) {
+				cat = make(doc, CX, "strDim", { type: "cat" });
+				data.insertBefore(cat, data.firstChild);
+			}
+			for (const l of kids(cat, CX, "lvl")) drop(l);
+			point(kid(cat, CX, "f"), cat, ref(dr0, labelCols[0]!, g.r1, labelCols[labelCols.length - 1]!));
+			for (const lc of [...labelCols].reverse()) cat.appendChild(level(rows.map((r) => g.text(r, lc))));
+		} else drop(cat);
+		const num = kids(data, CX, "numDim")[0];
+		if (!num) throw new ChartEditError("This chart's data can't be changed in Ingot.");
+		for (const l of kids(num, CX, "lvl")) drop(l);
+		point(kid(num, CX, "f"), num, ref(dr0, c, g.r1, c));
+		num.appendChild(level(rows.map((r) => { const v = g.value(r, c); return typeof v === "number" ? v : null; }), g.format(dr0, c)));
+		// Its name, from the first row.
+		const owners = [ser, ...series.filter((x) => x.getAttribute("layoutId") === "paretoLine" && x.getAttribute("ownerIdx") === String(series.indexOf(ser)))];
+		for (const o of owners) {
+			// The name it had, kept for the new cells.
+			const old = kid(kid(kid(o, CX, "tx"), CX, "txData"), CX, "f")?.textContent?.trim() ?? "";
+			drop(kid(o, CX, "tx"));
+			if (headRow) {
+				const f = make(doc, CX, "f", {}, old);
+				const tx = make(doc, CX, "tx", {}, make(doc, CX, "txData", {}, f, make(doc, CX, "v", {}, g.text(g.r0, c))));
+				o.insertBefore(tx, o.firstChild);
+				point(f, f.parentNode as Element, ref(g.r0, c, g.r0, c));
+			}
+		}
+	}
+	// Series past the columns go, with their data.
+	for (const ser of main.slice(valueCols.length)) {
+		const data = dataFor(ser);
+		drop(ser);
+		if (data && !kids(region!, CX, "series").some((x) => dataFor(x) === data)) drop(data);
+	}
+	return set;
+}
+
+/** The workbook's part with hidden names pointed at new cells (made when new). */
+export function setNames(xml: string, set: Map<string, string>, parseXml: ParseXml, serialize: SerializeXml): string {
+	const doc = parseXml(xml.replace(/^\uFEFF/, ""));
+	const root = doc.documentElement, ns = root.namespaceURI;
+	let list = Array.from(root.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).localName === "definedNames");
+	if (!list) {
+		list = doc.createElementNS(ns, "definedNames");
+		// After the sheets, where the schema puts it.
+		const after = Array.from(root.childNodes).find((n) => n.nodeType === 1 && ["calcPr", "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"].includes((n as Element).localName));
+		root.insertBefore(list, after ?? null);
+	}
+	const have = new Map(Array.from(list.childNodes).filter((n): n is Element => n.nodeType === 1 && !(n as Element).getAttribute("localSheetId")).map((d) => [(d.getAttribute("name") ?? "").toLowerCase(), d]));
+	for (const [name, ref] of set) {
+		let d = have.get(name.toLowerCase());
+		if (!d) {
+			d = doc.createElementNS(ns, "definedName");
+			d.setAttribute("name", name);
+			d.setAttribute("hidden", "1");
+			list.appendChild(d);
+		}
+		while (d.firstChild) d.removeChild(d.firstChild);
+		d.appendChild(doc.createTextNode(ref));
+	}
+	return serialize(doc);
 }
 
 // ---------- the look ----------
@@ -794,5 +1203,131 @@ function setAxes(doc: Document, change: AxisChange, look: ChartLook): void {
 		}
 		if (was) axis.replaceChild(title, was);
 		else insertBefore(axis, title, ["numFmt", "majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx", "crosses", "crossesAt", "crossBetween", "auto", "lblAlgn", "lblOffset", "baseTimeUnit", "majorUnit", "majorTimeUnit", "minorUnit", "minorTimeUnit", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "dispUnits", "extLst"]);
+	}
+}
+
+// ---------- the newer kinds' look ----------
+
+const cxKids = (el: Element | undefined, name: string): Element[] => (el ? kids(el, CX, name) : []);
+const cxKid = (el: Element | undefined, name: string): Element | undefined => cxKids(el, name)[0];
+
+/** Puts `el` in `parent` where the schema's order wants it: before the first child named in `before`. */
+function placeCx(parent: Element, el: Element, before: string[]): void {
+	parent.insertBefore(el, kids(parent).find((k) => before.includes(k.localName)) ?? null);
+}
+
+// The orders of a series' children, a data label's and an axis's.
+const CX_AFTER_SPPR = ["valueColors", "valueColorPositions", "dataPt", "dataLabels", "dataId", "layoutPr", "axisId", "extLst"];
+const CX_AFTER_LABELS = ["dataId", "layoutPr", "axisId", "extLst"];
+const CX_AFTER_VISIBILITY = ["separator", "dataLabel", "dataLabelHidden", "extLst"];
+const CX_AFTER_TITLE = ["units", "majorGridlines", "minorGridlines", "majorTickMarks", "minorTickMarks", "tickLabels", "numFmt", "spPr", "txPr", "extLst"];
+/** Kinds drawn in a colour per series; a treemap and sunburst colour by branch, and a map by value. */
+const CX_COLOURED = new Set(["boxWhisker", "clusteredColumn", "funnel", "waterfall"]);
+/** Kinds with a value axis. */
+const CX_AXES = new Set(["boxWhisker", "clusteredColumn", "funnel", "waterfall"]);
+/** Kinds whose labels sit inside their shapes and name their categories. */
+const CX_INSIDE = new Set(["treemap", "sunburst"]);
+
+/** A newer chart's series, but the line a pareto chart adds to its columns. */
+function cxSeries(doc: Document): Element[] {
+	return Array.from(doc.getElementsByTagNameNS(CX, "series")).filter((s) => s.getAttribute("layoutId") !== "paretoLine");
+}
+const cxLayout = (doc: Document): string => cxSeries(doc)[0]?.getAttribute("layoutId") ?? "";
+
+function cxAxes(doc: Document): { cat?: Element; val?: Element } {
+	const all = Array.from(doc.getElementsByTagNameNS(CX, "axis"));
+	return { cat: all.find((a) => cxKid(a, "catScaling")), val: all.find((a) => cxKid(a, "valScaling")) };
+}
+
+function cxAxisTitle(ax: Element | undefined): string {
+	const t = cxKid(ax, "title");
+	const v = cxKid(cxKid(cxKid(t, "tx"), "txData"), "v");
+	return v ? v.textContent ?? "" : Array.from(t?.getElementsByTagNameNS(A, "t") ?? []).map((x) => x.textContent).join("");
+}
+
+function chartExLook(doc: Document): ChartLook | null {
+	const kind = cxLayout(doc);
+	if (!kind || kind === "regionMap") return null;
+	const series = cxSeries(doc);
+	const dl = cxKid(series[0], "dataLabels");
+	const pos = cxKid(cxKid(doc.documentElement, "chart"), "legend")?.getAttribute("pos");
+	const legend: LegendPlace = pos === undefined || pos === null ? "none" : pos === "b" ? "bottom" : pos === "t" ? "top" : pos === "l" ? "left" : "right";
+	const { cat, val } = cxAxes(doc);
+	const scaling = cxKid(val, "valScaling");
+	const bound = (k: string) => {
+		const v = scaling?.getAttribute(k);
+		return v && v !== "auto" ? v : "";
+	};
+	const colour = (s: Element) => {
+		const rgb = cxKid(s, "spPr") && kids(cxKid(s, "spPr")!, A, "solidFill")[0];
+		const c = rgb ? kids(rgb, A, "srgbClr")[0] : undefined;
+		return c ? `#${(c.getAttribute("val") ?? "").toLowerCase()}` : "";
+	};
+	return {
+		colors: CX_COLOURED.has(kind) ? series.map((s, i) => ({ name: cxKid(cxKid(cxKid(s, "tx"), "txData"), "v")?.textContent || `Series ${i + 1}`, color: colour(s) })) : [],
+		slices: false,
+		labels: !!dl && cxKid(dl, "visibility")?.getAttribute("value") !== "0",
+		legend,
+		axes: CX_AXES.has(kind) && val ? { min: bound("min"), max: bound("max"), catTitle: cxAxisTitle(cat), valTitle: cxAxisTitle(val) } : null,
+	};
+}
+
+function setChartExLook(doc: Document, change: ChartChange): void {
+	const kind = cxLayout(doc);
+	if (!kind || kind === "regionMap") throw new ChartEditError("Only the title of a map can be changed in Ingot.");
+	const series = cxSeries(doc);
+	change.colors?.forEach((c, i) => {
+		const s = series[i];
+		if (!c || !s || !CX_COLOURED.has(kind)) return;
+		if (!/^#[0-9a-f]{6}$/i.test(c)) throw new ChartEditError(`"${c}" isn't a colour.`);
+		let sp = cxKid(s, "spPr");
+		if (!sp) {
+			sp = make(doc, CX, "spPr");
+			placeCx(s, sp, CX_AFTER_SPPR);
+		}
+		for (const f of kids(sp, A).filter((k) => FILLS.includes(k.localName))) sp.removeChild(f);
+		sp.insertBefore(make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: c.slice(1).toUpperCase() })), sp.firstChild);
+	});
+	if (change.labels !== undefined) {
+		for (const s of series) {
+			let dl = cxKid(s, "dataLabels");
+			if (!dl) {
+				if (!change.labels) continue;
+				dl = make(doc, CX, "dataLabels", { pos: CX_INSIDE.has(kind) ? "inEnd" : "outEnd" });
+				placeCx(s, dl, CX_AFTER_LABELS);
+			}
+			let v = cxKid(dl, "visibility");
+			if (!v) {
+				v = make(doc, CX, "visibility", { seriesName: "0", categoryName: CX_INSIDE.has(kind) ? "1" : "0", value: "0" });
+				placeCx(dl, v, CX_AFTER_VISIBILITY);
+			}
+			v.setAttribute("value", change.labels ? "1" : "0");
+		}
+	}
+	if (change.legend) {
+		const chart = cxKid(doc.documentElement, "chart")!;
+		const lg = cxKid(chart, "legend");
+		if (change.legend === "none") {
+			if (lg) chart.removeChild(lg);
+		} else if (lg) lg.setAttribute("pos", LEGEND_POS[change.legend]);
+		else placeCx(chart, make(doc, CX, "legend", { pos: LEGEND_POS[change.legend], align: "ctr", overlay: "0" }), ["extLst"]);
+	}
+	if (change.axes && Object.keys(change.axes).length) {
+		const { cat, val } = cxAxes(doc);
+		if (!val || !CX_AXES.has(kind)) throw new ChartEditError("This kind of chart has no value axis.");
+		const scaling = cxKid(val, "valScaling")!;
+		for (const k of ["min", "max"] as const) {
+			const v = change.axes[k]?.trim();
+			if (v === undefined) continue;
+			if (v === "") scaling.removeAttribute(k);
+			else if (!Number.isFinite(Number(v))) throw new ChartEditError(`The value axis ${k}imum must be a number.`);
+			else scaling.setAttribute(k, String(Number(v)));
+		}
+		for (const [ax, t] of [[cat, change.axes.catTitle], [val, change.axes.valTitle]] as const) {
+			if (!ax || t === undefined) continue;
+			const old = cxKid(ax, "title");
+			if (old) ax.removeChild(old);
+			if (t !== "") placeCx(ax, make(doc, CX, "title", {}, make(doc, CX, "tx", {}, make(doc, CX, "txData", {}, make(doc, CX, "v", {}, t)))), CX_AFTER_TITLE);
+		}
 	}
 }

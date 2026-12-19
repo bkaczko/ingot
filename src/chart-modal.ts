@@ -1,33 +1,41 @@
 import { App, Modal, Setting } from "obsidian";
-import { AxisChange, CHART_KINDS, ChartChange, ChartFacts, ChartKind, LEGEND_PLACES, LegendPlace } from "./chart-edit";
+import { AnyKind, AxisChange, CHART_KINDS, ChartChange, ChartFacts, LEGEND_PLACES, LegendPlace, NEWER_KINDS_LIST } from "./chart-edit";
 
 /** Changes a chart's title, kind, the cells it charts and its look. `save` gets only what was changed, and answers with
  *  why it couldn't be saved, or null once it was; the window stays open on a reason, so it can be fixed. */
 export class ChartModal extends Modal {
 	private busy = false;
 
-	constructor(app: App, private facts: ChartFacts, private save: (change: ChartChange) => Promise<string | null>) {
+	/** `inserting`: a new chart of the cells in `facts.data`, made with what's picked here (Insert chart). */
+	constructor(app: App, private facts: ChartFacts, private save: (change: ChartChange) => Promise<string | null>, private inserting = false) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.setTitle("Edit chart");
+		this.setTitle(this.inserting ? "Insert chart" : "Edit chart");
 		const { facts } = this;
-		let title = facts.title, kind: ChartKind | null = facts.kind, data = facts.data;
+		let title = facts.title, kind: AnyKind | null = facts.kind, data = facts.data;
 		const form = this.contentEl.createEl("form", { cls: "ingot-chart-form" });
 		new Setting(form).setName("Title").setDesc("Leave it empty for no title.").addText((t) => {
 			t.setValue(title).onChange((v) => (title = v));
 			t.inputEl.addClass("ingot-chart-title-input");
 			window.setTimeout(() => t.inputEl.focus(), 0);
 		});
-		if (facts.kind) {
+		if (facts.kind || (facts.current && facts.data)) {
 			new Setting(form).setName("Kind").addDropdown((d) => {
-				for (const k of CHART_KINDS) d.addOption(k.kind, k.label);
-				d.setValue(facts.kind!).onChange((v) => (kind = v as ChartKind));
+				// A kind Ingot doesn't list stays as it is until another is picked.
+				if (!facts.kind) d.addOption("", facts.current!);
+				for (const k of [...CHART_KINDS, ...NEWER_KINDS_LIST]) d.addOption(k.kind, k.label);
+				d.setValue(facts.kind ?? "").onChange((v) => (kind = (v || null) as AnyKind | null));
 				d.selectEl.addClass("ingot-chart-kind");
 			});
 			new Setting(form).setName("Data").setDesc("The cells to chart, like Budget!A1:C4. A first row or column of text names the series and labels the categories.").addText((t) => {
 				t.setPlaceholder("Budget!A1:C4").setValue(data).onChange((v) => (data = v));
+				t.inputEl.addClass("ingot-chart-data");
+			});
+		} else if (facts.dataOnly) {
+			new Setting(form).setName("Data").setDesc("The cells to chart, like Budget!A1:B9: columns of labels, then the numbers. A first row of text names the series.").addText((t) => {
+				t.setPlaceholder("Budget!A1:B9").setValue(data).onChange((v) => (data = v));
 				t.inputEl.addClass("ingot-chart-data");
 			});
 		} else if (facts.why) {
@@ -40,7 +48,7 @@ export class ChartModal extends Modal {
 		let labels = look?.labels ?? false, legend: LegendPlace = look?.legend ?? "right";
 		const axes: AxisChange = {};
 		if (look) {
-			new Setting(form).setName(look.slices ? "Slice colours" : "Series colours").setHeading();
+			if (look.colors.length) new Setting(form).setName(look.slices ? "Slice colours" : "Series colours").setHeading();
 			look.colors.forEach((c, i) => {
 				new Setting(form).setName(c.name).addColorPicker((p) => {
 					p.setValue(c.color || OFFICE[i % OFFICE.length]!).onChange((v) => (colors[i] = v));
@@ -76,9 +84,19 @@ export class ChartModal extends Modal {
 		const submit = async () => {
 			if (this.busy) return;
 			const change: ChartChange = {};
+			if (this.inserting) {
+				this.busy = true;
+				saveButton?.setAttr("disabled", "true");
+				const why = await this.save({ title, kind: kind ?? "column", data: data.trim() }).catch((e: Error) => e.message);
+				this.busy = false;
+				saveButton?.removeAttribute("disabled");
+				if (why) error.setText(why);
+				else this.close();
+				return;
+			}
 			if (title !== facts.title) change.title = title;
 			if (kind && kind !== facts.kind) change.kind = kind;
-			if (facts.kind && data.trim() && data.trim() !== facts.data) change.data = data.trim();
+			if ((facts.kind || facts.dataOnly || facts.current) && data.trim() && data.trim() !== facts.data) change.data = data.trim();
 			if (look) {
 				if (colors.some((c, i) => c !== null && c !== look.colors[i]!.color)) change.colors = colors.map((c, i) => (c !== null && c !== look.colors[i]!.color ? c : null));
 				if (labels !== look.labels) change.labels = labels;
@@ -110,7 +128,7 @@ export class ChartModal extends Modal {
 				b.buttonEl.type = "button";
 			})
 			.addButton((b) => {
-				b.setButtonText("Save").setCta().onClick(() => void submit());
+				b.setButtonText(this.inserting ? "Insert" : "Save").setCta().onClick(() => void submit());
 				b.buttonEl.type = "button";
 				saveButton = b.buttonEl;
 			});

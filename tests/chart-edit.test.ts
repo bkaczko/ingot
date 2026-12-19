@@ -206,31 +206,111 @@ test("data: wrong ranges are refused with a reason, and the file isn't touched",
 	}
 });
 
-test("other kinds of chart: only the title changes", async () => {
+test("other kinds of chart: cells change in place, kind by making the chart again", async () => {
 	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
 	const wb = await readWorkbook(book, parseXml);
 	// A newer kind (treemap and the like).
 	const cx = "xl/charts/chartEx1.xml";
-	assert.equal((await chartFactsIn(book, cx, parseXml)).kind, null);
+	assert.equal((await chartFactsIn(book, cx, parseXml)).kind, "treemap");
 	const titled = await editChart(book, cx, { title: "Spending map" }, wb, parseXml, serialize);
 	assert.equal((await chartFactsIn(titled, cx, parseXml)).title, "Spending map");
 	assert.equal((await readCharts(titled)).find((c) => c.part === cx)!.title, "Spending map");
 	const cleared = await editChart(titled, cx, { title: "" }, wb, parseXml, serialize);
 	assert.equal((await chartFactsIn(cleared, cx, parseXml)).title, "");
-	await assert.rejects(editChart(book, cx, { kind: "pie" }, wb, parseXml, serialize), ChartEditError);
-	// A surface chart.
+	const pie = await editChart(book, cx, { kind: "pie" }, wb, parseXml, serialize);
+	assert.ok((await readCharts(pie)).some((c) => (c.option?.series as { type: string }[] | undefined)?.[0]?.type === "pie" && c.part !== cx));
+	// A surface chart: its cells change in place, and its kind by making it again.
 	const surface = "xl/charts/chart3.xml";
-	assert.equal((await chartFactsIn(book, surface, parseXml)).kind, null);
-	await assert.rejects(editChart(book, surface, { data: "Budget!A1:C4" }, wb, parseXml, serialize), ChartEditError);
+	const sf = await chartFactsIn(book, surface, parseXml);
+	assert.equal(sf.kind, null);
+	assert.equal(sf.current, "Contour");
+	const sd = await editChart(book, surface, { data: "Budget!A1:B4" }, wb, parseXml, serialize);
+	assert.equal((await chartFactsIn(sd, surface, parseXml)).data, "Budget!A1:B4");
+	validOther(await chartXml(sd, surface));
 	const st = await editChart(book, surface, { title: "Bands" }, wb, parseXml, serialize);
 	assert.equal((await chartFactsIn(st, surface, parseXml)).title, "Bands");
-	// A chart combining two kinds.
-	const xml = (await chartXml(book)).replace("</barChart>", '</barChart><lineChart><grouping val="standard"/><ser><idx val="5"/><order val="5"/><val><numRef><f>Budget!$C$2:$C$4</f></numRef></val></ser><axId val="10"/><axId val="100"/></lineChart>');
+	const sl = await editChart(book, surface, { kind: "line" }, wb, parseXml, serialize);
+	assert.ok((await readCharts(sl)).some((c) => c.part !== surface && (c.option?.series as { type: string }[] | undefined)?.[0]?.type === "line"));
+	// A chart combining two kinds: each keeps its series, and more join the last.
+	const xml = (await chartXml(book)).replace("</barChart>", '</barChart><lineChart><grouping val="standard"/><varyColors val="0"/><ser><idx val="5"/><order val="5"/><tx><strRef><f>Budget!$C$1</f></strRef></tx><cat><strRef><f>Budget!$A$2:$A$4</f></strRef></cat><val><numRef><f>Budget!$C$2:$C$4</f></numRef></val></ser><axId val="10"/><axId val="100"/></lineChart>');
 	const facts = chartFacts(xml, parseXml);
 	assert.equal(facts.kind, null);
-	assert.match(facts.why!, /combines/);
+	assert.equal(facts.current, "Combined");
+	assert.equal(facts.why, undefined);
 	assert.throws(() => editChartXml(xml, { kind: "pie" }, wb, parseXml, serialize), ChartEditError);
-	valid((editChartXml(xml, { title: "Both" }, wb, parseXml, serialize)).replace(/<lineChart>.*<\/lineChart>/, ""));
+	const both = parseXml(editChartXml(xml, { data: "Budget!A1:D4" }, wb, parseXml, serialize));
+	const groupSeries = (d: Document, tag: string) => Array.from(d.getElementsByTagNameNS("*", tag)).flatMap((g) => Array.from(g.getElementsByTagNameNS("*", "ser")).map((s) => s.getElementsByTagNameNS("*", "f")[0]?.textContent));
+	assert.deepEqual(groupSeries(both, "barChart"), ["Budget!$B$1"]);
+	assert.deepEqual(groupSeries(both, "lineChart"), ["Budget!$C$1", "Budget!$D$1"]);
+	validOther(serialize(both));
+	// Fewer series than kinds: the kind left with none goes.
+	const one = parseXml(editChartXml(xml, { data: "Budget!A1:B4" }, wb, parseXml, serialize));
+	assert.equal(one.getElementsByTagNameNS("*", "lineChart").length, 0);
+	validOther(serialize(one));
+});
+
+/** A part of a kind Ingot doesn't list is shaped as the schema says: series parts in order, unique series numbers, and
+ *  axes the plot uses. */
+const SER_SCHEMA: Record<string, string[]> = {
+	...SER, bar3DChart: SER.barChart!, line3DChart: SER.lineChart!, stockChart: SER.lineChart!, area3DChart: SER.areaChart!, pie3DChart: SER.pieChart!, ofPieChart: SER.pieChart!,
+	radarChart: ["idx", "order", "tx", "spPr", "marker", "dPt", "dLbls", "cat", "val", "extLst"],
+	scatterChart: ["idx", "order", "tx", "spPr", "marker", "dPt", "dLbls", "trendline", "errBars", "xVal", "yVal", "smooth", "extLst"],
+	bubbleChart: ["idx", "order", "tx", "spPr", "invertIfNegative", "dPt", "dLbls", "trendline", "errBars", "xVal", "yVal", "bubbleSize", "bubble3D", "extLst"],
+	surfaceChart: ["idx", "order", "tx", "spPr", "cat", "val", "extLst"], surface3DChart: ["idx", "order", "tx", "spPr", "cat", "val", "extLst"],
+};
+function validOther(xml: string): void {
+	const doc = parseXml(xml);
+	const kidsOf = (el: Element) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1);
+	const area = doc.getElementsByTagNameNS(C, "plotArea")[0]!;
+	const groups = kidsOf(area).filter((k) => k.localName in SER_SCHEMA);
+	assert.ok(groups.length > 0);
+	const idx = new Set<string>();
+	for (const g of groups) {
+		const sers = kidsOf(g).filter((k) => k.localName === "ser");
+		assert.ok(sers.length > 0, `${g.localName} has no series`);
+		sers.forEach((s, i) => { inOrder(s, SER_SCHEMA[g.localName]!, `${g.localName} series ${i}`); idx.add(kidsOf(s)[0]!.getAttribute("val")!); });
+		// Series come together, after the group's own settings.
+		const names = kidsOf(g).map((k) => k.localName);
+		assert.equal(names.lastIndexOf("ser") - names.indexOf("ser") + 1, sers.length, `${g.localName}: series apart`);
+		for (const id of kidsOf(g).filter((k) => k.localName === "axId")) assert.ok(kidsOf(area).some((a) => /Ax$/.test(a.localName) && kidsOf(a)[0]!.getAttribute("val") === id.getAttribute("val")), "axis missing");
+	}
+	assert.equal(idx.size, groups.reduce((n, g) => n + kidsOf(g).filter((k) => k.localName === "ser").length, 0), "series numbers repeat");
+}
+
+test("scatter, bubble and stock charts: X values first, sizes by turns, and prices kept to their number", async () => {
+	const { bytes, wb } = await budget();
+	const zip = await JSZip.loadAsync(bytes);
+	const base = await zip.file(PART)!.async("string");
+	const plot = (inner: string) => base.replace(/<barChart>[\s\S]*<\/barChart>/, inner);
+	const scatter = plot('<scatterChart><scatterStyle val="lineMarker"/><varyColors val="0"/><ser><idx val="0"/><order val="0"/><xVal><numRef><f>Budget!$B$2:$B$4</f></numRef></xVal><yVal><numRef><f>Budget!$C$2:$C$4</f></numRef></yVal><smooth val="0"/></ser><axId val="10"/><axId val="100"/></scatterChart>');
+	assert.equal(chartFacts(scatter, parseXml).current, "Scatter");
+	assert.equal(chartFacts(scatter, parseXml).data, "Budget!B2:C4");
+	const sx = editChartXml(scatter, { data: "Budget!B1:D4" }, wb, parseXml, serialize);
+	validOther(sx);
+	const sd = parseXml(sx);
+	const fs = (tag: string) => Array.from(sd.getElementsByTagNameNS("*", tag)).map((e) => e.getElementsByTagNameNS("*", "f")[0]?.textContent);
+	assert.deepEqual(fs("xVal"), ["Budget!$B$2:$B$4", "Budget!$B$2:$B$4"]);
+	assert.deepEqual(fs("yVal"), ["Budget!$C$2:$C$4", "Budget!$D$2:$D$4"]);
+	// Made again as a line chart from the same cells.
+	zip.file(PART, scatter);
+	const sbytes = await zip.generateAsync({ type: "uint8array" });
+	const line = await editChart(sbytes, PART, { kind: "line" }, wb, parseXml, serialize);
+	assert.ok((await readCharts(line)).some((c) => (c.option?.series as { type: string }[] | undefined)?.[0]?.type === "line"));
+	// A bubble chart: X, then Y and size for each series.
+	const bubble = plot('<bubbleChart><varyColors val="0"/><ser><idx val="0"/><order val="0"/><xVal><numRef><f>Budget!$B$2:$B$4</f></numRef></xVal><yVal><numRef><f>Budget!$C$2:$C$4</f></numRef></yVal><bubbleSize><numRef><f>Budget!$D$2:$D$4</f></numRef></bubbleSize><bubble3D val="0"/></ser><axId val="10"/><axId val="100"/></bubbleChart>');
+	const bx = editChartXml(bubble, { data: "Budget!B1:D4" }, wb, parseXml, serialize);
+	validOther(bx);
+	assert.match(bx, /<bubbleSize><numRef><f>Budget!\$D\$2:\$D\$4<\/f>/);
+	assert.throws(() => editChartXml(bubble, { data: "Budget!B2:C4" }, wb, parseXml, serialize), /sizes/);
+	// A stock chart's prices stay three.
+	const stock = plot(`<stockChart>${["B", "C", "D"].map((c, i) => `<ser><idx val="${i}"/><order val="${i}"/><cat><strRef><f>Budget!$A$2:$A$4</f></strRef></cat><val><numRef><f>Budget!$${c}$2:$${c}$4</f></numRef></val></ser>`).join("")}<hiLowLines/><axId val="10"/><axId val="100"/></stockChart>`);
+	assert.equal(chartFacts(stock, parseXml).current, "Stock");
+	validOther(editChartXml(stock, { data: "Budget!A1:D4" }, wb, parseXml, serialize));
+	assert.throws(() => editChartXml(stock, { data: "Budget!A1:C4" }, wb, parseXml, serialize), /3 columns of prices/);
+	// Series with labels of their own (two scatters, each with its X values) aren't one block, as in Excel.
+	const two = plot('<scatterChart><scatterStyle val="lineMarker"/><varyColors val="0"/><ser><idx val="0"/><order val="0"/><xVal><numRef><f>Budget!$A$2:$A$4</f></numRef></xVal><yVal><numRef><f>Budget!$B$2:$B$4</f></numRef></yVal></ser><ser><idx val="1"/><order val="1"/><xVal><numRef><f>Budget!$C$2:$C$4</f></numRef></xVal><yVal><numRef><f>Budget!$D$2:$D$4</f></numRef></yVal></ser><axId val="10"/><axId val="100"/></scatterChart>');
+	assert.equal(chartFacts(two, parseXml).data, "");
+	assert.match(chartFacts(two, parseXml).why!, /one block/);
 });
 
 test("the rest of the file is kept as it was", async () => {
@@ -341,7 +421,7 @@ test("the look: a pie's slices, a line's colour and markers", async () => {
 	assert.equal(((await drawn(red)).option!.series as { lineStyle: { color: string } }[])[0]!.lineStyle.color.toLowerCase(), "#ff0000");
 });
 
-test("the look of other classic charts changes too; the newer kinds' doesn't", async () => {
+test("the look of other classic charts changes too", async () => {
 	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
 	const wb = await readWorkbook(book, parseXml);
 	const surface = "xl/charts/chart3.xml";
@@ -351,6 +431,78 @@ test("the look of other classic charts changes too; the newer kinds' doesn't", a
 	const titled = await editChart(book, surface, { axes: { valTitle: "Amount" }, legend: "top" }, wb, parseXml, serialize);
 	assert.deepEqual([(await chartFactsIn(titled, surface, parseXml)).look!.axes!.valTitle, (await chartFactsIn(titled, surface, parseXml)).look!.legend], ["Amount", "top"]);
 	const cx = "xl/charts/chartEx1.xml";
-	assert.equal((await chartFactsIn(book, cx, parseXml)).look, null);
-	await assert.rejects(editChart(book, cx, { legend: "none" }, wb, parseXml, serialize), /Only the title/);
+	assert.ok((await chartFactsIn(book, cx, parseXml)).look);
+});
+
+test("newer kinds: the cells they chart change, in the workbook's hidden names and the chart's own copy", async () => {
+	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	const wb = await readWorkbook(book, parseXml);
+	const cx = "xl/charts/chartEx1.xml";
+	const facts = await chartFactsIn(book, cx, parseXml);
+	assert.equal(facts.data, "Budget!A1:B4");
+	assert.equal(facts.kind, "treemap");
+	const moved = await editChart(book, cx, { data: "Budget!A1:C4" }, wb, parseXml, serialize).catch((e: Error) => e);
+	// Two columns of numbers: a treemap draws one.
+	assert.ok(moved instanceof ChartEditError && /one column/.test(moved.message));
+	const feb = await editChart(book, cx, { data: "Budget!A2:A4" }, wb, parseXml, serialize).catch((e: Error) => e);
+	assert.ok(feb instanceof ChartEditError && /no numbers/.test(feb.message));
+	const out = await editChart(book, cx, { data: "Budget!$A$1:$B$3" }, wb, parseXml, serialize);
+	const zip = await JSZip.loadAsync(out);
+	const names = await zip.file("xl/workbook.xml")!.async("string");
+	const xml = await zip.file(cx)!.async("string");
+	// The other charts keep their names and cells; this one has its own.
+	assert.match(names, /_xlchart\.v1\.2" hidden="1">Budget!\$B\$2:\$B\$4</);
+	assert.match(names, /_xlchart\.v1\.3" hidden="1">Budget!\$A\$2:\$A\$3</);
+	assert.match(names, /_xlchart\.v1\.4" hidden="1">Budget!\$B\$2:\$B\$3</);
+	assert.doesNotMatch(xml, /_xlchart\.v1\.[012]</);
+	assert.equal((await chartFactsIn(out, cx, parseXml)).data, "Budget!A1:B3");
+	assert.equal((await chartFactsIn(out, "xl/charts/chartEx2.xml", parseXml)).data, "Budget!A1:B4");
+	// Drawn from the new copy: two boxes.
+	const drawnCx = (await readCharts(out)).find((c) => c.part === cx)!;
+	assert.equal(JSON.stringify(drawnCx.option).match(/"value":/g)?.length, 2);
+	// A box and whisker chart takes several columns, one series each, named by the first row.
+	const box = "xl/charts/chartEx3.xml";
+	const two = await editChart(book, box, { data: "Budget!B1:C4" }, await readWorkbook(book, parseXml), parseXml, serialize);
+	const boxXml = await (await JSZip.loadAsync(two)).file(box)!.async("string");
+	assert.equal(boxXml.match(/<cx:series /g)?.length, 2);
+	assert.equal(boxXml.match(/<cx:data /g)?.length, 2);
+	assert.match(boxXml, /<cx:v>Feb<\/cx:v>/);
+	// Each series its own id, and no hidden name left pointing at old cells.
+	const ids = boxXml.match(/uniqueId="[^"]*"/g) ?? [];
+	assert.equal(new Set(ids).size, ids.length);
+	assert.equal((await chartFactsIn(two, box, parseXml)).data, "Budget!B1:C4");
+	assert.equal((await readCharts(two)).find((c) => c.part === box)!.warnings.length, 0);
+});
+
+test("newer kinds: their colours, labels, legend and value axis change, as Excel keeps them", async () => {
+	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	const wb = await readWorkbook(book, parseXml);
+	const box = "xl/charts/chartEx3.xml", tree = "xl/charts/chartEx1.xml";
+	const before = await chartFactsIn(book, box, parseXml);
+	assert.deepEqual(before.look, { colors: [{ name: "Jan", color: "" }], slices: false, labels: false, legend: "none", axes: { min: "", max: "", catTitle: "", valTitle: "" } });
+	const out = await editChart(book, box, { colors: ["#C00000"], labels: true, legend: "bottom", axes: { min: "0", max: "2000", catTitle: "Item", valTitle: "Spend" } }, wb, parseXml, serialize);
+	const after = await chartFactsIn(out, box, parseXml);
+	assert.deepEqual(after.look, { colors: [{ name: "Jan", color: "#c00000" }], slices: false, labels: true, legend: "bottom", axes: { min: "0", max: "2000", catTitle: "Item", valTitle: "Spend" } });
+	// In the order Excel's schema sets: a series' fill before its labels, its labels before its data.
+	const xml = await (await JSZip.loadAsync(out)).file(box)!.async("string");
+	assert.match(xml, /<cx:tx>.*<\/cx:tx><cx:spPr><a:solidFill><a:srgbClr val="C00000"\/><\/a:solidFill><\/cx:spPr><cx:dataLabels pos="outEnd"><cx:visibility seriesName="0" categoryName="0" value="1"\/><\/cx:dataLabels><cx:dataId/);
+	assert.match(xml, /<cx:valScaling min="0" max="2000"\/><cx:title><cx:tx><cx:txData><cx:v>Spend<\/cx:v>/);
+	assert.match(xml, /<\/cx:plotArea><cx:legend pos="b" align="ctr" overlay="0"\/><\/cx:chart>/);
+	// Drawn as changed.
+	const drawn = JSON.stringify((await readCharts(out)).find((c) => c.part === box)!.option);
+	assert.match(drawn, /"min":0,"max":2000/);
+	assert.match(drawn, /#C00000/i);
+	// Back to automatic, and no legend or labels.
+	const undone = await editChart(out, box, { labels: false, legend: "none", axes: { min: "", max: "", valTitle: "" } }, wb, parseXml, serialize);
+	assert.deepEqual((await chartFactsIn(undone, box, parseXml)).look?.axes, { min: "", max: "", catTitle: "Item", valTitle: "" });
+	assert.equal((await chartFactsIn(undone, box, parseXml)).look?.legend, "none");
+	const bad = await editChart(book, box, { axes: { max: "lots" } }, wb, parseXml, serialize).catch((e: Error) => e);
+	assert.ok(bad instanceof ChartEditError && /must be a number/.test(bad.message));
+	// A treemap colours by branch and has no axes: labels and legend only.
+	const t = await chartFactsIn(book, tree, parseXml);
+	assert.deepEqual([t.look?.colors, t.look?.axes], [[], null]);
+	const labelled = await editChart(book, tree, { labels: true }, wb, parseXml, serialize);
+	assert.match(await (await JSZip.loadAsync(labelled)).file(tree)!.async("string"), /<cx:dataLabels pos="inEnd"><cx:visibility seriesName="0" categoryName="1" value="1"\/>/);
+	const noAxis = await editChart(book, tree, { axes: { min: "1" } }, wb, parseXml, serialize).catch((e: Error) => e);
+	assert.ok(noAxis instanceof ChartEditError);
 });

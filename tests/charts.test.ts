@@ -371,3 +371,16 @@ test("3-D charts keep their flat drawing and draw in 3-D as Excel views them", a
 	const wire = await solid("surface", '<c:wireframe val="1"/>');
 	assert.deepEqual(types(wire.gl), ["line3D", "line3D", "line3D", "line3D", "line3D"], "a wireframe is its two rows and three columns of lines");
 });
+
+test("a trendline shows its equation and R² by its end when Excel's chart says to", async () => {
+	const chart = await withChart((x) => x.replace("<val>", '<trendline><trendlineType val="linear"/><dispRSqr val="1"/><dispEq val="1"/><trendlineLbl><numFmt formatCode="General" sourceLinked="0"/></trendlineLbl></trendline><val>'));
+	const series = chart.option?.series as { name?: string; markPoint?: { data: { coord: unknown[]; label: { formatter: string } }[] } }[];
+	const line = series.find((s) => s.markPoint)!;
+	// 1500, 420.5 and 200 at 1, 2 and 3: y = -650x + 2006.8, R² = 0.87295.
+	assert.equal(line.markPoint!.data[0]!.label.formatter, "y = -650x + 2006.8\nR² = 0.87295");
+	assert.deepEqual(line.markPoint!.data[0]!.coord, [2, 56.83333333]);
+	const poly = await withChart((x) => x.replace("<val>", '<trendline><trendlineType val="poly"/><order val="2"/><dispEq val="1"/></trendline><val>'));
+	const label = (poly.option?.series as { markPoint?: { data: { label: { formatter: string } }[] } }[]).find((s) => s.markPoint)!.markPoint!.data[0]!.label.formatter;
+	assert.match(label, /^y = \d+(\.\d+)?x² - \d+(\.\d+)?x \+ \d+(\.\d+)?$/);
+	assert.ok(!chart.warnings?.some((w) => /trendline equation/.test(w)));
+});

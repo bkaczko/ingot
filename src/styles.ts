@@ -493,6 +493,41 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 	return save(zip);
 }
 
+/** One cell's new format, and the edges of its border to draw (each a line, or null for none). */
+export interface CellFormat {
+	change: FormatChange;
+	sides?: Partial<Record<Side, BorderLine | null>>;
+	/** Replaces the cell's format rather than changing it, as pasting formatted cells does. */
+	fresh?: boolean;
+}
+
+/** Formats many cells, each its own way (pasting formatted cells from another app), in one pass over the file. */
+export async function applyCellFormats(data: ArrayBuffer | Uint8Array, sheetName: string, formats: Map<string, CellFormat>, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	if (!formats.size) return data instanceof Uint8Array ? data : new Uint8Array(data);
+	const pkg = await openPackage(data, parseXml);
+	const stylesPath = await ensureStyles(pkg, parseXml, serialize);
+	const styles = parseXml((await pkg.read(stylesPath))!);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
+	const book = new StyleBook(styles);
+	const memo = new Map<string, number>();
+	for (const [ref, f] of formats) {
+		const p = parseA1(ref);
+		if (!p) continue;
+		const key = JSON.stringify(f);
+		// A fresh format doesn't depend on the old one.
+		styleCells(doc, { r1: p.row, c1: p.col, r2: p.row, c2: p.col }, (st) => {
+			const k = `${st} ${key}`;
+			let t = memo.get(k);
+			if (t === undefined) memo.set(k, (t = book.derive(f.fresh ? 0 : st, f.change, f.sides)));
+			return t;
+		});
+	}
+	pkg.zip.file(sheetZip, serialize(doc));
+	if (book.changed) pkg.zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
+	return save(pkg.zip);
+}
+
 /** Gives cells number formats (by reference), as typing a date does: only cells that don't have one yet. */
 export async function applyNumberFormats(data: ArrayBuffer | Uint8Array, sheetName: string, formats: Map<string, string>, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const pkg = await openPackage(data, parseXml);

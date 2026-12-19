@@ -1,5 +1,5 @@
 import { Notice, TFile } from "obsidian";
-import { withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, toFileFormula } from "./calc";
+import { withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, sameValue, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { CellEdit, applyEdits } from "./xlsx-write";
 import { CellValue, Workbook, parseA1, readWorkbook } from "./xlsx";
@@ -12,8 +12,11 @@ import { formatNumber } from "./format";
 import { applyNumberFormats, textCells } from "./styles";
 import { Typed, typedValue } from "./typed";
 
-/** Saves kept per workbook for undo. Each is a full copy of the file, so the list is short. */
-const UNDO_DEPTH = 20;
+/** Saves kept per workbook for undo, as many as Excel keeps. */
+const UNDO_DEPTH = 100;
+/** Each is a full copy of the file, so a big workbook keeps fewer: at most this many bytes, and always the last 20. */
+const UNDO_BYTES = 256 * 1024 * 1024;
+const UNDO_KEPT = 20;
 
 /** A file as it was, and the size a CSV file had (see csvSizes). */
 interface Step {
@@ -74,8 +77,8 @@ export class WorkbookEditor {
 	}
 
 	/** Sets several cells of one sheet as if typed (a paste, a cleared range, a fill), as one save and one undo step. */
-	editMany(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void): Promise<void> {
-		return this.enqueue(() => this.apply(file, sheet, inputs, check));
+	editMany(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>): Promise<void> {
+		return this.enqueue(() => this.apply(file, sheet, inputs, check, also));
 	}
 
 	undo(file: TFile): Promise<boolean> {
@@ -139,6 +142,41 @@ export class WorkbookEditor {
 		stack.pop();
 		push(to, file.path, current);
 		return true;
+	}
+
+	/**
+	 * A workbook after a change to its cells made outside the usual editing (merging empties cells), with the results of
+	 * the formulas the change affects worked out again: those whose result before and after differ. A formula IronCalc
+	 * can't work out keeps its value. As it was when there are too many formulas to do quickly.
+	 */
+	async recalculated(before: Uint8Array, after: Uint8Array): Promise<Uint8Array> {
+		const [was, now] = await Promise.all([readWorkbook(before, parseXml), readWorkbook(after, parseXml)]);
+		const cells = now.sheets.flatMap((s) => [...s.cells].filter(([, c]) => c.formula).map(([ref]) => ({ sheet: s.name, ref })));
+		if (!cells.length || cells.length > 20000) return after;
+		const refs = cells.map((c) => `'${c.sheet.replace(/'/g, "''")}'!${c.ref}`);
+		const run = async (wb: Workbook) => {
+			const client = new CalcClient();
+			try {
+				await client.load(wb);
+				return (await client.evaluate(refs)).results ?? null;
+			} finally {
+				client.terminate();
+			}
+		};
+		try {
+			const [a, b] = await Promise.all([run(was), run(now)]);
+			if (!a || !b) return after;
+			const edits: CellEdit[] = [];
+			cells.forEach((c, i) => {
+				const x = a[i] ?? null, y = b[i] ?? null;
+				const saved = now.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref)?.value ?? null;
+				if (y === null || sameValue(x, y) || isEngineGap(y, saved)) return;
+				edits.push({ sheet: c.sheet, ref: c.ref, value: y, resultOnly: true });
+			});
+			return edits.length ? await applyEdits(after, edits, parseXml, serialize) : after;
+		} catch {
+			return after;
+		}
 	}
 
 	/**
@@ -302,7 +340,8 @@ export class WorkbookEditor {
 	}
 
 	/** `check` sees the workbook once every earlier save is done, and throws to stop this one. */
-	private async apply(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void): Promise<void> {
+	/** `also` changes the file further in the same save, e.g. moving notes along with sorted cells. */
+	private async apply(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>): Promise<void> {
 		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
 		await this.changedOutside(file);
@@ -399,6 +438,7 @@ export class WorkbookEditor {
 			// A date, time or percentage typed into a cell with no format shows as one, rather than as the number underneath.
 			const formats = new Map(todo.filter((t) => t.numFmt && t.style === undefined).map((t) => [t.ref, t.numFmt!]));
 			if (!csv && formats.size) after = await applyNumberFormats(after, target.name, formats, parseXml, serialize);
+			if (also) after = await also(after);
 		} catch (e) {
 			this.forget(file.path); // the calculator already took the edit
 			throw e;
@@ -460,6 +500,8 @@ function push(stacks: Map<string, Step[]>, path: string, step: Step): void {
 	const stack = stacks.get(path) ?? [];
 	stack.push(step);
 	if (stack.length > UNDO_DEPTH) stack.shift();
+	let bytes = stack.reduce((n, s) => n + s.bytes.length, 0);
+	while (stack.length > UNDO_KEPT && bytes > UNDO_BYTES) bytes -= stack.shift()!.bytes.length;
 	stacks.set(path, stack);
 }
 

@@ -3,13 +3,14 @@
 // and formulas, cell formats, column widths and row heights. Everything else in the file stays exactly as it was.
 
 import JSZip from "jszip";
-import { Cell, ParseXml, Sheet, Workbook, parseA1, readWorkbook } from "./xlsx";
+import { Cell, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook } from "./xlsx";
 import { BorderLine, CellStyle } from "./styles";
 import { odsToXlsx, sheetNames } from "./ods";
 import { MAX_COL, MAX_ROW, mapRefs, shiftSpan } from "./refs";
 import type { Shift } from "./refs";
 import { anchorSheet, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
 import { isDateFormat } from "./format";
+import { OdsSheetChange, OdsSheetError, changeOdsSheets } from "./ods-sheets";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -23,7 +24,8 @@ const DC = "http://purl.org/dc/elements/1.1/";
 const CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const OOO = "http://openoffice.org/2004/office";
 const XMLNS = "http://www.w3.org/2000/xmlns/";
-const PREFIXES: [string, string][] = [["table", TABLE], ["office", OFFICE], ["text", TEXT], ["style", STYLE], ["fo", FO], ["number", NUMBER], ["of", OF], ["dc", DC]];
+const LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
+const PREFIXES: [string, string][] = [["table", TABLE], ["office", OFFICE], ["text", TEXT], ["style", STYLE], ["fo", FO], ["number", NUMBER], ["of", OF], ["dc", DC], ["loext", LOEXT]];
 
 /** A change Ingot can't save in an .ods file. */
 export class OdsSaveError extends Error {}
@@ -61,6 +63,36 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		was = await readWorkbook(await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml), parseXml);
 	} else was = await readWorkbook(await odsToXlsx(original, parseXml), parseXml);
 
+	// Sheets added, renamed, deleted, moved, hidden or shown: the file's own change first, as for rows above.
+	const steps = sheetSteps(was, now);
+	if (steps?.length) {
+		const odsNames0 = sheetTables(doc).map((t, i) => attr(t, TABLE, "name") ?? `Sheet${i + 1}`);
+		const excel = sheetNames(odsNames0);
+		const own = (n: string) => odsNames0[excel.findIndex((x) => x.toLowerCase() === n.toLowerCase())] ?? n;
+		const charts = await chartDocs(zip, doc, parseXml);
+		const settingsXml = await zip.file("settings.xml")?.async("string");
+		let settings: Document | null = null;
+		try {
+			settings = settingsXml ? parseXml(settingsXml.replace(/^\uFEFF/, "")) : null;
+		} catch {
+			settings = null;
+		}
+		try {
+			for (const step of steps) {
+				changeOdsSheets(doc, stylesDoc, [...charts.values()], settings, step.kind === "rename" ? { ...step, from: own(step.from) }
+					: step.kind === "move" ? { kind: "move", order: step.order.map(own) } : step.kind === "add" ? step : { ...step, name: own(step.name) });
+			}
+		} catch (e) {
+			if (e instanceof OdsSheetError) throw new OdsSaveError(e.message);
+			throw e;
+		}
+		zip.file("content.xml", serialize(doc));
+		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
+		if (settings) zip.file("settings.xml", serialize(settings));
+		for (const [path, d] of charts) zip.file(path, serialize(d));
+		was = await readWorkbook(await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml), parseXml);
+	}
+
 	if (was.sheets.length !== now.sheets.length || was.sheets.some((s, i) => s.name !== now.sheets[i]!.name)) refuse("added, removed or renamed sheets");
 	// A name whose cells were all deleted reads as #REF! on its own, or after its sheet's name: the same.
 	const names = (wb: Workbook) => JSON.stringify(wb.names).replace(/(?:'(?:[^']|'')*'|[^"!'(),;:]+)!#REF!/g, "#REF!");
@@ -73,16 +105,42 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const sheetName = new Map(sheetNames(odsNames).map((n, i) => [n.toLowerCase(), odsNames[i]!] as const));
 
 	const out = new OdsDoc(doc, stylesDoc, now.date1904, sheetName);
-	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, was.sheets[i]!, sheet, was, now);
+	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, i, was.sheets[i]!, sheet, was, now);
 	const frozen = now.sheets.map((s, i) => [odsNames[i]!, s.frozen, was.sheets[i]!.frozen] as const)
 		.filter(([, a, b]) => (a?.rows ?? 0) !== (b?.rows ?? 0) || (a?.cols ?? 0) !== (b?.cols ?? 0));
-	if (!out.changed && !frozen.length && !shift) return original;
-	if (out.changed || shift) zip.file("content.xml", serialize(doc));
+	if (!out.changed && !frozen.length && !shift && !steps?.length) return original;
+	if (out.changed || shift || steps?.length) zip.file("content.xml", serialize(doc));
 	if (frozen.length) await freeze(zip, frozen.map(([name, f]) => [name, f ?? { rows: 0, cols: 0 }]), parseXml, serialize);
 	// The first entry, stored as it is: how an app tells an OpenDocument file's kind.
 	const mimetype = (await zip.file("mimetype")?.async("string")) ?? "application/vnd.oasis.opendocument.spreadsheet";
 	zip.file("mimetype", mimetype, { compression: "STORE" });
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+/**
+ * The one change to the workbook's sheets (Ingot makes one at a time) that turns `was` into `now`, by their names
+ * and whether each is hidden: [] when there's none, null when it isn't one Ingot makes.
+ */
+function sheetSteps(was: Workbook, now: Workbook): OdsSheetChange[] | null {
+	const a = was.sheets.map((s) => s.name), b = now.sheets.map((s) => s.name);
+	const lower = (x: string[]) => x.map((n) => n.toLowerCase());
+	const eq = (x: string[], y: string[]) => x.length === y.length && x.every((n, i) => n === y[i]);
+	if (eq(a, b)) {
+		return now.sheets.flatMap((s, i): OdsSheetChange[] => (!!s.hidden === !!was.sheets[i]!.hidden ? [] : [{ kind: s.hidden ? "hide" : "unhide", name: s.name }]));
+	}
+	if (b.length === a.length + 1) {
+		const k = b.findIndex((n) => !lower(a).includes(n.toLowerCase()));
+		return k >= 0 && eq(a, b.filter((_, i) => i !== k)) ? [{ kind: "add", name: b[k]!, at: k }] : null;
+	}
+	if (b.length === a.length - 1) {
+		const k = a.findIndex((n) => !lower(b).includes(n.toLowerCase()));
+		return k >= 0 && eq(a.filter((_, i) => i !== k), b) ? [{ kind: "delete", name: a[k]! }] : null;
+	}
+	if (a.length !== b.length) return null;
+	const diff = a.map((_, i) => i).filter((i) => a[i] !== b[i]);
+	if (diff.length === 1) return [{ kind: "rename", from: a[diff[0]!]!, to: b[diff[0]!]! }];
+	if (eq([...lower(a)].sort(), [...lower(b)].sort())) return [{ kind: "move", order: b.map((n) => a.find((x) => x.toLowerCase() === n.toLowerCase())!) }];
+	return null;
 }
 
 /**
@@ -256,6 +314,188 @@ function runsOf(els: Element[], name: string): Run[] {
 	return runs;
 }
 
+// ---------- LibreOffice's record of changes (Edit › Track Changes › Record Changes) ----------
+
+function make(doc: Document, ns: string, local: string): Element {
+	const prefix = doc.documentElement.lookupPrefix(ns);
+	return doc.createElementNS(ns, prefix ? `${prefix}:${local}` : local);
+}
+
+function setAttr(el: Element, ns: string, local: string, value: string): void {
+	el.setAttributeNS(ns, attrName(el, ns, local), value);
+}
+
+/** The record of changes, when the file has one; `recording` when LibreOffice is still adding to it. */
+function trackedChanges(doc: Document): { el: Element; recording: boolean } | null {
+	const body = doc.getElementsByTagNameNS(OFFICE, "spreadsheet")[0];
+	const el = body && children(body).find((c) => c.namespaceURI === TABLE && c.localName === "tracked-changes");
+	return el ? { el, recording: attr(el, TABLE, "track-changes") !== "false" } : null;
+}
+
+/** The number for the next change recorded: ct1, ct2… */
+function nextChangeId(tracked: Element): number {
+	let next = 1;
+	for (const el of Array.from(tracked.getElementsByTagNameNS(TABLE, "*"))) {
+		const m = /^ct(\d+)$/.exec(attr(el, TABLE, "id") ?? "");
+		if (m) next = Math.max(next, Number(m[1]) + 1);
+	}
+	return next;
+}
+
+function cellAddress(doc: Document, table: number, row: number, col: number): Element {
+	const address = make(doc, TABLE, "cell-address");
+	setAttr(address, TABLE, "column", String(col));
+	setAttr(address, TABLE, "row", String(row));
+	setAttr(address, TABLE, "table", String(table));
+	return address;
+}
+
+/** The last change recorded to a cell (0-based row and column), if any. */
+function lastChangeAt(tracked: Element, table: number, row: number, col: number): Element | undefined {
+	const at = [table, row, col].join();
+	return children(tracked).filter((c) => c.namespaceURI === TABLE && c.localName === "cell-content-change"
+		&& children(c).some((a) => a.namespaceURI === TABLE && a.localName === "cell-address" && [attr(a, TABLE, "table"), attr(a, TABLE, "row"), attr(a, TABLE, "column")].join() === at)).at(-1);
+}
+
+/** Who made a change and when: LibreOffice's own name for someone it doesn't know, and the time in UTC as it writes it. */
+function changeInfo(doc: Document): Element {
+	const info = make(doc, OFFICE, "change-info"), creator = make(doc, DC, "creator"), date = make(doc, DC, "date");
+	creator.appendChild(doc.createTextNode("Unknown Author"));
+	date.appendChild(doc.createTextNode(new Date().toISOString().replace(/Z$/, "")));
+	info.appendChild(creator);
+	info.appendChild(date);
+	return info;
+}
+
+/** What a cell holds, as a change records it: its value, its formula and where that sat, and text's words. */
+function trackedCell(doc: Document, cell: Element, sheet: string, row: number, col: number): Element {
+	const old = make(doc, TABLE, "change-track-table-cell");
+	const formula = attr(cell, TABLE, "formula");
+	if (formula) {
+		const name = /^[\p{L}\p{N}_]+$/u.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`;
+		setAttr(old, TABLE, "cell-address", `${name}.${indexToCol(col + 1)}${row + 1}`);
+		setAttr(old, TABLE, "formula", formula);
+	}
+	for (const a of ["value-type", "value", "date-value", "time-value", "boolean-value", "string-value", "currency"]) {
+		const v = attr(cell, OFFICE, a);
+		if (v !== null) setAttr(old, OFFICE, a, v);
+	}
+	// The words only of text (a number's is its value, shown as its format says).
+	const type = attr(cell, OFFICE, "value-type");
+	if (!formula && (type === null || type === "string")) for (const p of children(cell)) if (p.namespaceURI === TEXT && p.localName === "p") old.appendChild(p.cloneNode(true));
+	return old;
+}
+
+const holds = (cell: Element): boolean => attr(cell, OFFICE, "value-type") !== null || attr(cell, TABLE, "formula") !== null
+	|| children(cell).some((p) => p.namespaceURI === TEXT && p.localName === "p");
+
+/**
+ * Rows or columns inserted or deleted while LibreOffice records changes, recorded as it does, taken before they move:
+ * an insertion, or a deletion of each line in turn holding what its cells held. `finish`, once they've moved, shifts
+ * the changes recorded before and adds these. A record of changes no longer recording only has its changes shifted.
+ */
+function trackShift(doc: Document, table: Element, s: Shift): { finish: () => void } | null {
+	const tracked = trackedChanges(doc);
+	if (!tracked) return null;
+	const index = sheetTables(doc).indexOf(table);
+	const names = sheetTables(doc).map((t, i) => attr(t, TABLE, "name") ?? `Sheet${i + 1}`);
+	const row = s.axis === "row", p0 = s.at - 1, n = Math.abs(s.count);
+	const type = row ? "row" : "column";
+	const records: Element[] = [];
+	let id = nextChangeId(tracked.el);
+	const record = (local: "insertion" | "deletion") => {
+		const r = make(doc, TABLE, local);
+		setAttr(r, TABLE, "id", `ct${id++}`);
+		setAttr(r, TABLE, "type", type);
+		setAttr(r, TABLE, "position", String(p0));
+		return r;
+	};
+	if (tracked.recording && s.count > 0) {
+		const r = record("insertion");
+		if (n > 1) setAttr(r, TABLE, "count", String(n));
+		setAttr(r, TABLE, "table", String(index));
+		r.appendChild(changeInfo(doc));
+		records.push(r);
+	} else if (tracked.recording) {
+		// The cells of each line deleted, by 0-based row and column.
+		const lines: [number, number, Element][][] = Array.from({ length: n }, () => []);
+		let r = 0, kept = 0;
+		for (const el of walk(table, "table-row", ROW_GROUPS)) {
+			const rep = count(attr(el, TABLE, "number-rows-repeated"));
+			if (row && r > p0 + n - 1) break;
+			let c = 0;
+			for (const cell of cellEls(el)) {
+				const cn = count(attr(cell, TABLE, "number-columns-repeated"));
+				if (holds(cell)) {
+					for (let y = r; y < r + rep; y++) for (let x = c; x < c + cn; x++) {
+						const k = row ? y - p0 : x - p0;
+						if (k < 0 || k >= n) continue;
+						lines[k]!.push([y, x, cell]);
+						if (++kept > 100_000) refuse("deleted that many cells while LibreOffice records changes");
+					}
+				}
+				c += cn;
+				if (!row && c > p0 + n - 1) break;
+			}
+			r += rep;
+		}
+		lines.forEach((cells, k) => {
+			const del = record("deletion");
+			setAttr(del, TABLE, "table", String(index));
+			if (k === 0 && n > 1) setAttr(del, TABLE, "multi-deletion-spanned", String(n));
+			del.appendChild(changeInfo(doc));
+			const deletions = make(doc, TABLE, "deletions");
+			// Each line after the first follows the one deleted before it.
+			if (k > 0) {
+				const link = make(doc, TABLE, "change-deletion");
+				setAttr(link, TABLE, "id", attr(records[k - 1]!, TABLE, "id")!);
+				deletions.appendChild(link);
+			}
+			for (const [y, x, cell] of cells) {
+				const gone = make(doc, TABLE, "cell-content-deletion");
+				// A cell with a change recorded points to it; any other says where it was, on the line deleted.
+				const changed = lastChangeAt(tracked.el, index, y, x);
+				const changedId = changed ? attr(changed, TABLE, "id") : null;
+				if (changedId) setAttr(gone, TABLE, "id", changedId);
+				else gone.appendChild(cellAddress(doc, index, row ? p0 : y, row ? x : p0));
+				gone.appendChild(trackedCell(doc, cell, names[index]!, y, x));
+				deletions.appendChild(gone);
+			}
+			del.appendChild(deletions);
+			records.push(del);
+		});
+	}
+	return {
+		finish: () => {
+			// A place on the sheet: moved past an insert, or back past a delete; one in what was deleted stays.
+			const move = (v: number) => (s.count > 0 ? (v >= p0 ? v + n : v) : v > p0 + n - 1 ? v - n : v);
+			const sheetOf = (el: Element): string | null => {
+				for (let e: Element | null = el; e && e !== tracked.el; e = e.parentNode as Element | null) {
+					const t = attr(e, TABLE, "table") ?? children(e).find((a) => a.localName === "cell-address" && a.namespaceURI === TABLE)?.getAttributeNS(TABLE, "table") ?? null;
+					if (t !== null && t !== "") return names[Number(t)] ?? null;
+				}
+				return null;
+			};
+			for (const el of Array.from(tracked.el.getElementsByTagNameNS(TABLE, "*"))) {
+				const t = attr(el, TABLE, "table");
+				if (el.localName === "cell-address" && t === String(index)) {
+					const key = row ? "row" : "column";
+					setAttr(el, TABLE, key, String(move(Number(attr(el, TABLE, key) ?? 0))));
+				} else if ((el.localName === "insertion" || el.localName === "deletion") && t === String(index) && attr(el, TABLE, "type") === type) {
+					setAttr(el, TABLE, "position", String(move(Number(attr(el, TABLE, "position") ?? 0))));
+				} else if (el.localName === "change-track-table-cell") {
+					const own = sheetOf(el);
+					const f = attr(el, TABLE, "formula");
+					if (f) setAttr(el, TABLE, "formula", shiftOdfFormula(f, own, s));
+					const at = attr(el, TABLE, "cell-address");
+					if (at) setAttr(el, TABLE, "cell-address", shiftRange(at, own, s) ?? at);
+				}
+			}
+			for (const r of records) tracked.el.appendChild(r);
+		},
+	};
+}
+
 class OdsDoc {
 	changed = false;
 	private auto: Element;
@@ -264,10 +504,16 @@ class OdsDoc {
 	private made = new Map<string, string>();
 	private names = new Set<string>();
 	private calcext: string | null;
+	/** LibreOffice's record of changes, when it's recording them (Edit › Track Changes › Record Changes). */
+	private tracked: Element | null = null;
+	private nextChange = 1;
 
 	constructor(private doc: Document, stylesDoc: Document | null, private date1904: boolean, private sheetName: Map<string, string>) {
 		const root = doc.documentElement;
 		for (const [prefix, ns] of PREFIXES) if (!root.lookupPrefix(ns)) root.setAttributeNS(XMLNS, `xmlns:${prefix}`, ns);
+		const tracked = trackedChanges(doc);
+		this.tracked = tracked?.recording ? tracked.el : null;
+		if (this.tracked) this.nextChange = nextChangeId(this.tracked);
 		this.calcext = root.lookupPrefix(CALCEXT);
 		let auto = children(root).find((c) => c.namespaceURI === OFFICE && c.localName === "automatic-styles");
 		if (!auto) {
@@ -294,6 +540,24 @@ class OdsDoc {
 		}
 	}
 
+	/** Records a change to a cell as LibreOffice does while recording changes: where, by whom, when, and what it held. */
+	private track(cell: Element, table: number, sheet: string, row: number, col: number): void {
+		if (!this.tracked) return;
+		const address = cellAddress(this.doc, table, row, col);
+		// The cell's last recorded change, which this one follows.
+		const prior = lastChangeAt(this.tracked, table, row, col);
+		const change = make(this.doc, TABLE, "cell-content-change");
+		setAttr(change, TABLE, "id", `ct${this.nextChange++}`);
+		change.appendChild(address);
+		change.appendChild(changeInfo(this.doc));
+		const previous = make(this.doc, TABLE, "previous");
+		const priorId = prior ? attr(prior, TABLE, "id") : null;
+		if (priorId) setAttr(previous, TABLE, "id", priorId);
+		previous.appendChild(trackedCell(this.doc, cell, sheet, row, col));
+		change.appendChild(previous);
+		this.tracked.appendChild(change);
+	}
+
 	private el(ns: string, local: string): Element {
 		const prefix = this.doc.documentElement.lookupPrefix(ns);
 		return this.doc.createElementNS(ns, prefix ? `${prefix}:${local}` : local);
@@ -312,7 +576,7 @@ class OdsDoc {
 		return `${base}${n}`;
 	}
 
-	sheet(table: Element, was: Sheet, now: Sheet, wbWas: Workbook, wbNow: Workbook): void {
+	sheet(table: Element, index: number, was: Sheet, now: Sheet, wbWas: Workbook, wbNow: Workbook): void {
 		// Unprotect Sheet: the protection and its password go, as LibreOffice's Tools › Protect Sheet unticked.
 		if (was.protection && !now.protection) {
 			for (const a of ["protected", "protection-key", "protection-key-digest-algorithm", "protection-key-digest-algorithm-2"]) table.removeAttributeNS(TABLE, a);
@@ -377,6 +641,8 @@ class OdsDoc {
 				// A formula that only has a new result keeps the file's own text for it, which Ingot may have read loosely.
 				const same = !!before?.formula && before.formula === after?.formula && (before.spill ?? "") === (after?.spill ?? "");
 				const kept = same ? (["formula", "number-matrix-columns-spanned", "number-matrix-rows-spanned"] as const).map((n) => [n, attr(cell, TABLE, n)] as const) : [];
+				// A new result of the same formula isn't a change anyone made.
+				if (!same) this.track(cell, index, attr(table, TABLE, "name") ?? `Sheet${index + 1}`, at.row - 1, at.col - 1);
 				this.fill(cell, after, lookNow?.fmt ?? "General");
 				for (const [n, v] of kept) if (v !== null) this.set(cell, TABLE, n, v);
 			}
@@ -559,7 +825,6 @@ class OdsDoc {
 	// ---------- formats ----------
 
 	private restyle(cell: Element, was: string | null, parts: (keyof CellStyle)[], look: CellStyle | undefined): void {
-		if (parts.includes("unlocked")) refuse("cells' locking");
 		const change: Partial<Record<keyof CellStyle, unknown>> = {};
 		for (const k of parts) change[k] = look?.[k];
 		const key = `${was ?? ""}|${JSON.stringify(change)}|${parts.join()}`;
@@ -638,6 +903,8 @@ class OdsDoc {
 					}
 					break;
 				case "wrap": this.set(cellProps(), FO, "wrap-option", look?.wrap ? "wrap" : "no-wrap"); break;
+				// Locked (LibreOffice's "protected") unless unlocked, as in Excel: it matters once the sheet is protected.
+				case "unlocked": this.set(cellProps(), STYLE, "cell-protect", look?.unlocked ? "none" : "protected"); break;
 				case "size": three(text(), FO, "font-size", look?.size ? `${look.size}pt` : null); break;
 				case "font":
 					for (const n of ["font-name", "font-name-asian", "font-name-complex"]) text().removeAttributeNS(STYLE, n);
@@ -666,27 +933,53 @@ class OdsDoc {
 		}
 	}
 
-	/** The name of a number style for an Excel format code, added to the file. */
+	/**
+	 * The name of a number style for an Excel format code, added to the file. Its sections are LibreOffice's: the style's
+	 * own part is the last section (zero, or text), and the others are its conditions (> 0, < 0, = 0, or [<100] and so on).
+	 */
 	private numberStyle(fmt: string): string {
 		const key = `number|${fmt}`;
 		const known = this.made.get(key);
 		if (known) return known;
+		const no = (): never => refuse(`the number format ${fmt}`);
 		const sections = splitSections(fmt);
-		if (sections.length > 2 || !sections[0]) refuse(`the number format ${fmt}`);
+		if (sections.length > 4 || !sections[0]) no();
+		// A condition of the section's own ([<100]0), with its colour or currency left in.
+		const conds: (string | null)[] = [];
+		const bodies = sections.map((sec) => {
+			let cond: string | null = null;
+			const body = sec.replace(/\[(<=|>=|<>|<|>|=)\s*(-?\d+(?:\.\d+)?)\]/, (_, op: string, n: string) => {
+				cond = `value()${op === "<>" ? "!=" : op}${n}`;
+				return "";
+			});
+			conds.push(cond);
+			return body;
+		});
+		const parts = bodies.map((b) => numberParts(b, fmt));
+		const n = parts.length;
+		const conditional = conds.some((c) => c !== null);
+		if (conditional && (n > 3 || conds[n - 1] !== null)) no();
+		// Which section is the style's own, and the conditions for the rest.
+		let maps: string[];
+		if (conditional) maps = n === 2 ? [conds[0] ?? "value()>=0"] : [conds[0] ?? "value()>0", conds[1] ?? "value()<0"];
+		else maps = n === 1 ? [] : n === 2 ? ["value()>=0"] : n === 3 ? ["value()>0", "value()<0"] : ["value()>0", "value()<0", "value()=0"];
+		// Only the last of four sections, or the only one, is for text.
+		for (const [i, p] of parts.entries()) {
+			if (p.kind === "text-style" && !(i === n - 1 && (n === 1 || n === 4))) no();
+			if (p.kind !== "text-style" && n === 4 && i === 3) no();
+		}
 		const name = this.fresh("ingot-N");
-		const parts = sections.map((s) => numberParts(s, fmt));
-		if (parts.length === 2) {
-			// The first section is for numbers 0 and up, the style's own for the rest.
-			const first = this.dataStyle(parts[0]!, `${name}P0`);
-			this.names.add(`${name}P0`);
-			const main = this.dataStyle(parts[1]!, name);
+		const main = this.dataStyle(parts[n - 1]!, name);
+		for (const [i, cond] of maps.entries()) {
+			const sub = `${name}P${i}`;
+			this.names.add(sub);
+			this.auto.appendChild(this.dataStyle(parts[i]!, sub));
 			const map = this.el(STYLE, "map");
-			this.set(map, STYLE, "condition", "value()>=0");
-			this.set(map, STYLE, "apply-style-name", `${name}P0`);
+			this.set(map, STYLE, "condition", cond);
+			this.set(map, STYLE, "apply-style-name", sub);
 			main.appendChild(map);
-			this.auto.appendChild(first);
-			this.auto.appendChild(main);
-		} else this.auto.appendChild(this.dataStyle(parts[0]!, name));
+		}
+		this.auto.appendChild(main);
 		this.made.set(key, name);
 		return name;
 	}
@@ -702,7 +995,10 @@ class OdsDoc {
 		}
 		for (const part of p.parts) {
 			const el = this.el(NUMBER, part.el);
-			for (const [k, v] of Object.entries(part.attrs ?? {})) this.set(el, NUMBER, k, v);
+			for (const [k, v] of Object.entries(part.attrs ?? {})) {
+				if (k.startsWith("loext:")) this.set(el, LOEXT, k.slice(6), v);
+				else this.set(el, NUMBER, k, v);
+			}
 			if (part.text !== undefined) el.appendChild(this.doc.createTextNode(part.text));
 			style.appendChild(el);
 		}
@@ -793,7 +1089,12 @@ function numberParts(section: string, whole: string): NumberParts {
 		}
 		return "";
 	};
+	let skip = 0;
 	for (const [i, t] of tokens.entries()) {
+		if (skip) {
+			skip--;
+			continue;
+		}
 		const lower = t.toLowerCase();
 		const quoted = t.startsWith('"') ? t.replace(/^"|"$/g, "") : null;
 		if ((quoted === "$" || t === "$") && !dated) {
@@ -832,14 +1133,49 @@ function numberParts(section: string, whole: string): NumberParts {
 		} else if (/^[0#?,.]+(?:E[+-][0#]+)?$/i.test(t) && /[0#?]/.test(t)) {
 			if (hasNumber) no();
 			hasNumber = true;
-			const [mant, exp] = t.toUpperCase().split(/E[+-]/) as [string, string?];
+			// A fraction: "# ?/?", "?/16", "0 ??/??".
+			/** The denominator after a slash at token `k` ("?", "??", "16"), and how many tokens it took with the slash. */
+			const frac = (k: number): [string, number] | null => {
+				if (tokens[k] !== "/") return null;
+				let den = "", j = k + 1;
+				while (j < tokens.length && /^[0#?]+$|^\d$/.test(tokens[j]!)) den += tokens[j++];
+				return den && (/^[0#?]+$/.test(den) || /^\d+$/.test(den)) ? [den, j - k] : null;
+			};
+			const whole = tokens[i + 1] === " " && /^[0#?]+$/.test(tokens[i + 2] ?? "") && frac(i + 3) !== null;
+			const after = whole ? frac(i + 3) : frac(i + 1);
+			if (/^[0#?]+$/.test(t) && after) {
+				const num = whole ? tokens[i + 2]! : t, den = after[0];
+				const attrs: Record<string, string> = {};
+				if (whole) attrs["min-integer-digits"] = String((t.match(/0/g) ?? []).length);
+				attrs["min-numerator-digits"] = String((num.match(/[0?]/g) ?? []).length || 1);
+				attrs["loext:max-numerator-digits"] = String(num.length);
+				if (/^\d+$/.test(den) && !/^0+$/.test(den)) attrs["denominator-value"] = String(Number(den));
+				else {
+					attrs["min-denominator-digits"] = String((den.match(/[0?]/g) ?? []).length || 1);
+					attrs["max-denominator-value"] = String(10 ** den.length - 1);
+				}
+				p.parts.push({ el: "fraction", attrs });
+				skip = (whole ? 2 : 0) + after[1];
+				continue;
+			}
+			const [whole2, exp] = t.toUpperCase().split(/E[+-]/) as [string, string?];
+			// Commas after the last digit divide by a thousand each ("0.0," shows thousands).
+			const scale = /,+$/.exec(whole2)?.[0].length ?? 0;
+			const mant = whole2.replace(/,+$/, "");
 			const [ints, decs = ""] = mant.split(".") as [string, string?];
-			if (/,$/.test(ints) || /\?/.test(ints + decs)) no();
-			const attrs: Record<string, string> = { "decimal-places": String(decs.replace(/,/g, "").length), "min-integer-digits": String((ints.match(/0/g) ?? []).length) };
-			if (/[0#],[0#]/.test(ints)) attrs.grouping = "true";
-			if (exp !== undefined) p.parts.push({ el: "scientific-number", attrs: { ...attrs, "min-exponent-digits": String(exp.length) } });
-			else {
-				attrs["min-decimal-places"] = attrs["decimal-places"]!;
+			const digits = decs.replace(/,/g, "");
+			const attrs: Record<string, string> = { "decimal-places": String(digits.length), "min-integer-digits": String((ints.match(/[0?]/g) ?? []).length) };
+			if (/[0#?],[0#?]/.test(ints)) attrs.grouping = "true";
+			if (exp !== undefined) {
+				if (/\?/.test(ints + digits)) no();
+				p.parts.push({ el: "scientific-number", attrs: { ...attrs, "min-exponent-digits": String(exp.length) } });
+			} else {
+				// 0s always show, # only when needed, ? as a space when not.
+				attrs["min-decimal-places"] = String(/[#?]/.test(digits) ? digits.replace(/[#?].*$/, "").length : digits.length);
+				if (digits.includes("?")) attrs["decimal-replacement"] = " ";
+				const blank = (ints.match(/\?/g) ?? []).length;
+				if (blank) attrs["loext:max-blank-integer-digits"] = String(blank);
+				if (scale) attrs["display-factor"] = String(1000 ** scale);
 				p.parts.push({ el: "number", attrs });
 			}
 		} else if (t === "@") {
@@ -891,11 +1227,19 @@ export function odfFormula(formula: string, sheetName: ReadonlyMap<string, strin
 	formula = formula.split(/("(?:[^"]|"")*")/).map((part, i) => i % 2 ? part : part.replace(/(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!#REF!/giu, "#REF!")).join("");
 	const refs: string[] = [];
 	const marked = mapRefs(formula, (t) => {
-		if (t.sheet?.includes(":") || t.sheet?.startsWith("[")) refuse("a formula that refers to several sheets or to another file");
-		const own = t.sheet === undefined ? null : sheetName.get(t.sheet.toLowerCase()) ?? t.sheet;
-		const sheet = own === null ? "" : /^[\p{L}_][\p{L}\p{N}_]*$/u.test(own) ? `$${own}` : `$'${own.replace(/'/g, "''")}'`;
+		if (t.sheet?.startsWith("[")) refuse("a formula that refers to another file");
+		const odf = (n: string) => {
+			const own = sheetName.get(n.toLowerCase()) ?? n;
+			return /^[\p{L}_][\p{L}\p{N}_]*$/u.test(own) ? `$${own}` : `$'${own.replace(/'/g, "''")}'`;
+		};
 		const [a, b] = t.body.toUpperCase().split(":") as [string, string?];
-		refs.push(`[${sheet}.${a}${b === undefined ? "" : `:.${b}`}]`);
+		// Several sheets' cells (Sheet1:Sheet3!B1): OpenDocument names the first and last sheet at each end.
+		const run = t.sheet?.split(":");
+		if (run && run.length === 2) refs.push(`[${odf(run[0]!)}.${a}:${odf(run[1]!)}.${b ?? a}]`);
+		else {
+			const sheet = t.sheet === undefined ? "" : odf(t.sheet);
+			refs.push(`[${sheet}.${a}${b === undefined ? "" : `:.${b}`}]`);
+		}
 		return `\uE000${refs.length - 1}\uE001`;
 	});
 	let out = "";
@@ -982,8 +1326,8 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 	const docs = [doc, ...stylesDoc ? [stylesDoc] : [], ...charts];
 
 	// What can't be moved.
-	for (const local of ["tracked-changes", "scenario", "consolidation", "label-ranges", "cell-range-source", "detective", "dde-links"]) {
-		if (all(doc, TABLE, local).length) refuse(`inserted or deleted rows or columns in a file with ${local === "tracked-changes" ? "tracked changes" : local.replace(/-/g, " ")}`);
+	for (const local of ["scenario", "consolidation", "label-ranges", "cell-range-source", "detective", "dde-links"]) {
+		if (all(doc, TABLE, local).length) refuse(`inserted or deleted rows or columns in a file with ${local.replace(/-/g, " ")}`);
 	}
 	if (Array.from(doc.getElementsByTagNameNS("*", "sparkline-groups")).length) refuse("inserted or deleted rows or columns in a file with sparklines");
 	// A pivot table moves with its sheet, but can't be cut through or lose what it reads, as in Excel.
@@ -1025,6 +1369,9 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 			rr += rep;
 		}
 	}
+
+	// What LibreOffice is recording, taken before anything moves.
+	const tracking = trackShift(doc, table, s);
 
 	// Merged cells on the sheet, which grow and shrink with it as in Excel; one gone, or down to one cell, is no more.
 	const merges: { r1: number; c1: number; r2: number; c2: number }[] = [];
@@ -1203,9 +1550,11 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 		}
 		return null;
 	};
+	// The record of changes moves its own way (trackShift).
+	const recorded = new Set(Array.from(trackedChanges(doc)?.el.getElementsByTagNameNS("*", "*") ?? []));
 	for (const d of docs) {
 		for (const el of Array.from(d.getElementsByTagNameNS("*", "*"))) {
-			if (!el.attributes.length) continue;
+			if (!el.attributes.length || recorded.has(el)) continue;
 			const own = d === doc ? ownTable(el) : null;
 			const base = attr(el, TABLE, "base-cell-address") ?? attr(el, CALCEXT, "base-cell-address") ?? attr(el, STYLE, "base-cell-address");
 			const near = base ? anchorSheet(base) ?? own : own;
@@ -1239,6 +1588,7 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 			}
 		}
 	}
+	tracking?.finish();
 }
 
 /** The first and last row (or column) of a range address, or null. */

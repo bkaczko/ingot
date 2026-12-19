@@ -2,7 +2,7 @@
 import { sha1, sha256, sha384, sha512 } from "./crypt/sha";
 
 /** Changes a protected sheet can allow. */
-export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects";
+export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects" | "sort" | "autoFilter" | "pivotTables";
 
 export interface Protection {
 	/** The changes this sheet allows. */
@@ -17,7 +17,7 @@ export interface Protection {
 
 // In <sheetProtection>, an attribute that's true protects that thing. Most are protected unless the file says otherwise;
 // objects (comments, pictures) is the exception, though Excel always writes it.
-const PROTECTED_BY_DEFAULT: Allowance[] = ["formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "deleteColumns", "deleteRows"];
+const PROTECTED_BY_DEFAULT: Allowance[] = ["formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "deleteColumns", "deleteRows", "sort", "autoFilter", "pivotTables"];
 
 const attr = (src: string, n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(src)?.[1];
 const truthy = (v: string | undefined) => v === "1" || v === "true";

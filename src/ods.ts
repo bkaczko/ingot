@@ -1,6 +1,6 @@
 // Reads an OpenDocument spreadsheet (.ods, as LibreOffice and Google Sheets save) into an .xlsx workbook, which is what
-// everything else in Ingot works on. Ingot shows .ods files but doesn't save them: what it would write back couldn't
-// keep everything the file holds. "Convert to .xlsx" saves the workbook it reads as an .xlsx file beside it, to edit.
+// everything else in Ingot works on. Edits are saved into the .ods file itself by ods-write.ts; "Convert to .xlsx" saves
+// the workbook read here as an .xlsx file beside it.
 //
 // What's kept: every sheet's values, formulas (turned from OpenDocument's way of writing them into Excel's), the values
 // they were saved with, number formats, bold, italic, underline, strikethrough, font colours and sizes, fills,
@@ -18,6 +18,7 @@ const STYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
 const FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
 const SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const NUMBER = "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0";
+const LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
 /** A made-up name for the defaults every cell style starts from (style:default-style). */
 const DEFAULTS = "\u0000defaults";
 const CALCEXT = "urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0";
@@ -202,22 +203,30 @@ function formatCode(style: Element): string {
 				code += "General";
 				continue;
 			}
-			const dec = Number(attr(part, NUMBER, "decimal-places") ?? "0");
+			const dec = Math.min(Number(attr(part, NUMBER, "decimal-places") ?? "0") || 0, 30);
 			const minInt = Math.min(Number(attr(part, NUMBER, "min-integer-digits") ?? "1") || 0, 30);
 			const grouping = attr(part, NUMBER, "grouping") === "true";
-			let ints = minInt > 0 ? "0".repeat(minInt) : "#";
+			// Leading digits shown as spaces when they're 0 (?), and decimals shown only when needed (# or ?).
+			const blank = Math.min(Number(attr(part, LOEXT, "max-blank-integer-digits") ?? "0") || 0, minInt);
+			const minDecAttr = attr(part, NUMBER, "min-decimal-places");
+			const minDec = minDecAttr === null ? dec : Math.min(Number(minDecAttr) || 0, dec);
+			const pad = attr(part, NUMBER, "decimal-replacement") !== null ? "?" : "#";
+			let ints = minInt > 0 ? "?".repeat(blank) + "0".repeat(minInt - blank) : "#";
 			if (grouping) {
 				// "#,##0": a thousands separator, and as many digits always shown as the style asks.
-				const digits = "#".repeat(Math.max(4, minInt + 1) - minInt) + "0".repeat(minInt);
+				const digits = "#".repeat(Math.max(4, minInt + 1) - minInt) + ints;
 				ints = `${digits[0]},${digits.slice(1)}`;
 			}
-			code += ints + (dec > 0 ? "." + "0".repeat(Math.min(dec, 30)) : "");
+			const scale = Math.round(Math.log10(Number(attr(part, NUMBER, "display-factor") ?? "1") || 1) / 3);
+			code += ints + (dec > 0 ? "." + "0".repeat(minDec) + pad.repeat(dec - minDec) : "") + ",".repeat(Math.max(0, Math.min(scale, 4)));
 		} else if (name === "scientific-number") {
 			const dec = Number(attr(part, NUMBER, "decimal-places") ?? "2");
 			code += `0${dec ? "." + "0".repeat(Math.min(dec, 30)) : ""}E+${"0".repeat(Math.min(Number(attr(part, NUMBER, "min-exponent-digits") ?? "2") || 0, 30))}`;
 		} else if (name === "fraction") {
 			const d = attr(part, NUMBER, "denominator-value");
-			code += `# ${"?".repeat(Math.min(Number(attr(part, NUMBER, "min-numerator-digits") ?? "1") || 0, 30))}/${d ?? "?".repeat(Math.min(Number(attr(part, NUMBER, "min-denominator-digits") ?? "1") || 0, 30))}`;
+			const whole = attr(part, NUMBER, "min-integer-digits");
+			const int = whole === null ? "" : `${Number(whole) > 0 ? "0".repeat(Math.min(Number(whole), 30)) : "#"} `;
+			code += `${int}${"?".repeat(Math.min(Number(attr(part, NUMBER, "min-numerator-digits") ?? "1") || 0, 30))}/${d ?? "?".repeat(Math.min(Number(attr(part, NUMBER, "min-denominator-digits") ?? "1") || 0, 30))}`;
 		} else if (name === "currency-symbol") code += `"${(part.textContent ?? "").replace(/"/g, "")}"`;
 		else if (name === "year") code += attr(part, NUMBER, "style") === "long" ? "yyyy" : "yy";
 		else if (name === "month") code += attr(part, NUMBER, "textual") === "true" ? (attr(part, NUMBER, "style") === "long" ? "mmmm" : "mmm") : attr(part, NUMBER, "style") === "long" ? "mm" : "m";
@@ -239,7 +248,7 @@ function formatCode(style: Element): string {
 	const named = FORMAT_COLORS[(tp ? attr(tp, FO, "color") : null)?.toLowerCase() ?? ""];
 	if (named && code.trim() && kind !== "boolean-style" && kind !== "text-style") code = `[${named}]${code}`;
 	if (kind === "boolean-style") return "General";
-	if (kind === "text-style") return code.includes("@") ? "@" : "General";
+	if (kind === "text-style") return code.includes("@") ? code : "General";
 	if (code.trim()) return code;
 	// A style of only empty text shows nothing (a "hide zeros" or "hide all" style); one with no parts at all is General.
 	return children(style).some((c) => c.namespaceURI === NUMBER) ? '""' : "General";
@@ -287,9 +296,14 @@ function fullFormat(name: string, styles: Map<string, Element>, depth = 0): stri
 		else if (n === 0 && op === "=") sections[2] = code;
 		else if (conditional.length < 2) conditional.push(`[${op === "!=" ? "<>" : op}${n}]${code}`);
 	}
-	if (conditional.length) return [...conditional, own].join(";");
+	if (conditional.length) return [...conditional, ...conditional.length === 1 && sections[1] !== undefined ? [sections[1]] : [], own].join(";");
 	// The style's own code is the case its maps don't cover: negatives, usually. A text format's own code is for text only.
 	const ownForNumbers = style.localName === "text-style" ? undefined : own;
+	// Positive, negative and zero (LibreOffice's own part), and text after them.
+	if (sections[0] !== undefined && sections[1] !== undefined) {
+		if (style.localName === "text-style") return `${sections[0]};${sections[1]};${sections[2] ?? "General"};${own}`;
+		if (sections[2] === undefined) return `${sections[0]};${sections[1]};${own}`;
+	}
 	if (sections[0] !== undefined && sections[1] === undefined) return ownForNumbers === undefined ? sections[0] : `${sections[0]};${ownForNumbers}`;
 	if (sections[0] === undefined && sections[1] !== undefined) return `${ownForNumbers ?? "General"};${sections[1]}`;
 	return sections.filter((x) => x !== undefined).join(";") || own;
@@ -376,7 +390,7 @@ export function excelFormula(f: string): string | null {
 function reference(r: string): string | null {
 	const parts = r.split(":");
 	if (parts.length > 2) return null;
-	let sheet: string | null = null;
+	let sheet: string | null = null, last: string | null = null;
 	const cells: string[] = [];
 	for (const [k, p] of parts.entries()) {
 		const m = /^(\$?)(?:('(?:[^']|'')+'|[^.'[\]]*))?\.(\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+)$/.exec(p.trim());
@@ -387,13 +401,19 @@ function reference(r: string): string | null {
 		const name = m[2] ? m[2].replace(/^'(.*)'$/, "$1").replace(/''/g, "'") : null;
 		if (name) {
 			if (k === 0) sheet = name;
-			else if (sheet !== name) return null; // across sheets: Excel's 3-D references aren't written this way
+			// Across sheets: Excel's 3-D reference, Sheet1:Sheet3!B1.
+			else if (sheet !== name) {
+				if (sheet === null) return null;
+				last = name;
+			}
 		}
 		cells.push(m[3]!.toUpperCase());
 	}
 	const body = cells.join(":");
 	if (!sheet) return body;
-	const quoted = /^[A-Za-z_][A-Za-z0-9_.]*$/.test(sheet) && !/^[A-Za-z]{1,3}\d+$/.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`;
+	const plain = (n: string) => /^[A-Za-z_][A-Za-z0-9_.]*$/.test(n) && !/^[A-Za-z]{1,3}\d+$/.test(n);
+	if (last !== null) return plain(sheet) && plain(last) ? `${sheet}:${last}!${body}` : `'${`${sheet}:${last}`.replace(/'/g, "''")}'!${body}`;
+	const quoted = plain(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`;
 	return `${quoted}!${body}`;
 }
 

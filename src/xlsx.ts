@@ -1,10 +1,14 @@
 // Read-only xlsx reader. Shows the values Excel last saved (it doesn't calculate formulas) and never rewrites the file.
 import JSZip from "jszip";
+import { pivotData } from "./pivot-data";
+import type { PivotData } from "./pivot-data";
 import { formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
 import { moveFormula } from "./refs";
 import { CellStyle, ptToPx, readDxfs, readStyleSheet, sheetColumns, themeColors } from "./styles";
 import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
+import { AutoFilter, readAutoFilter } from "./filter";
+import { SparklineGroup, readSparklines } from "./sparklines";
 
 export type CellValue = string | number | boolean | null;
 
@@ -45,6 +49,12 @@ export interface Sheet {
 	/** Rows and columns hidden in the file (Hide), which aren't drawn. */
 	hiddenRows?: Set<number>;
 	hiddenCols?: Set<number>;
+	/** The rows a filter covers (Data › Filter, or a table's), first and last: rows hidden in them were filtered out. */
+	filters?: [number, number][];
+	/** Sparklines drawn in cells (Insert › Sparklines). */
+	sparklines?: SparklineGroup[];
+	/** Filter buttons: the sheet's own (Data › Filter) and its tables', with what each column shows. */
+	autoFilters?: AutoFilter[];
 	/** A sheet hidden in the file (Hide, or "very hidden" by a macro): no tab. */
 	hidden?: boolean;
 	/** Conditional formatting rules. */
@@ -107,6 +117,19 @@ export interface Workbook {
 	csv?: boolean;
 	/** Sheets that hold just a chart, each with how many worksheets come before it in the file's tab order. */
 	chartSheets?: { name: string; at: number }[];
+	/** The workbooks formulas link to, [1] first; null for one the file keeps nothing of. */
+	links?: (LinkedBook | null)[];
+	/** The pivot tables GETPIVOTDATA can read. */
+	pivots?: PivotData[];
+}
+
+/** A workbook formulas link to ([1]Sheet1!A1): the values of its cells Excel last saved, which Excel itself calculates
+ *  with until it can open that workbook. */
+export interface LinkedBook {
+	/** Its sheets, in its own order, and the cells Excel kept of each. */
+	sheets: { name: string; cells: [string, CellValue][] }[];
+	/** Its names formulas use ([1]!Rate): what each refers to, and the sheet it belongs to (an index into `sheets`). */
+	names: { name: string; refersTo: string; sheet?: number }[];
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -353,6 +376,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	const sheets: Sheet[] = [];
 	const tables: TableDef[] = [];
 	const chartSheets: { name: string; at: number }[] = [];
+	const pivots: PivotData[] = [];
 	// A name's localSheetId counts every sheet in the tab order, chart sheets too; this is each one's worksheet index.
 	const worksheetAt: (number | undefined)[] = [];
 	for (const s of all(wb, "sheet")) {
@@ -377,6 +401,17 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (cols.hidden.size) sheet.hiddenCols = cols.hidden;
 			const merges = sheetMerges(xml);
 			if (merges.length) sheet.merges = merges;
+			// Only a filter that's filtering: rows hidden under one that isn't were hidden by hand.
+			const tail = xml.slice(Math.max(0, xml.search(/<\/(?:\w+:)?sheetData>/)));
+			const open = /<(?:\w+:)?autoFilter\b[^>]*\bref\s*=\s*["']([^"']+)["'][^>]*>/.exec(tail);
+			const body = open && !open[0].endsWith("/>") ? tail.slice(open.index, tail.search(/<\/(?:\w+:)?autoFilter>/)) : "";
+			const filter = open && /<(?:\w+:)?filterColumn\b/.test(body) ? open : null;
+			const rows = filter ? filterRows(filter[1]!) : null;
+			if (rows) (sheet.filters ??= []).push(rows);
+			const own = open ? readAutoFilter(tail.slice(open.index)) : null;
+			if (own) (sheet.autoFilters ??= []).push(own);
+			const sparklines = readSparklines(xml, parseXml, theme);
+			if (sparklines.length) sheet.sparklines = sparklines;
 			const conditions = sheetConditions(xml, parseXml, theme);
 			if (conditions.length) sheet.conditions = conditions;
 			const validations = sheetValidations(xml, parseXml);
@@ -393,12 +428,31 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const comments = await readComments(zip, parseXml, sheetRels, people);
 		if (comments.size) sheet.comments = comments;
 		for (const r of sheetRels) {
+			if (r.type.endsWith("/pivotTable")) {
+				const def = await readText(zip, r.target);
+				const cacheRel = [...(await readRels(zip, parseXml, r.target)).values()].find((x) => x.type.endsWith("/pivotCacheDefinition"));
+				const cache = cacheRel ? await readText(zip, cacheRel.target) : null;
+				const data = def && cache ? pivotData(name, parseXml(def), parseXml(cache)) : null;
+				if (data) pivots.push(data);
+				continue;
+			}
 			if (!r.type.endsWith("/table")) continue;
 			const t = await readText(zip, r.target);
 			const table = t ? all(parseXml(t), "table")[0] : undefined;
 			const tableName = table?.getAttribute("displayName") ?? table?.getAttribute("name");
 			const ref = table?.getAttribute("ref");
 			if (!table || !tableName || !ref) continue;
+			const tableFilter = all(table, "autoFilter").find((f) => all(f, "filterColumn").length);
+			const tableAf = /<(?:\w+:)?autoFilter\b/.test(t!) ? readAutoFilter(t!.slice(t!.search(/<(?:\w+:)?autoFilter\b/)), tableName, ref) : null;
+			if (tableAf) {
+				const own = sheets.find((x) => x.name === name);
+				if (own) (own.autoFilters ??= []).push(tableAf);
+			}
+			const tableRows = tableFilter ? filterRows(tableFilter.getAttribute("ref") ?? ref) : null;
+			if (tableRows) {
+				const own = sheets.find((x) => x.name === name);
+				if (own) (own.filters ??= []).push(tableRows);
+			}
 			tables.push({
 				name: tableName, sheet: name, ref,
 				columns: all(table, "tableColumn").map((c) => unescapeText(c.getAttribute("name") ?? "")),
@@ -418,7 +472,38 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		if (local !== null && scope === undefined) continue;
 		names.push({ name, scope, formula: d.textContent });
 	}
-	return { sheets, names, date1904, tables, styles, ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}) };
+	const links: (LinkedBook | null)[] = [];
+	for (const e of all(wb, "externalReference")) {
+		const rid = e.getAttributeNS(NS_REL, "id") ?? e.getAttribute("r:id");
+		const xml = rid && rels.get(rid) ? await readText(zip, rels.get(rid)!.target) : null;
+		links.push(xml ? readLink(parseXml(xml)) : null);
+	}
+	return { sheets, names, date1904, tables, styles, ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}), ...(links.some((l) => l) ? { links } : {}), ...(pivots.length ? { pivots } : {}) };
+}
+
+/** What a workbook keeps of one it links to: its sheet names, names and the cell values Excel last saw. */
+function readLink(doc: Document): LinkedBook | null {
+	const book = all(doc, "externalBook")[0];
+	if (!book) return null; // DDE and OLE links
+	const sheets = all(book, "sheetName").map((n) => ({ name: n.getAttribute("val") ?? "", cells: [] as [string, CellValue][] }));
+	for (const data of all(book, "sheetData")) {
+		const sheet = sheets[Number(data.getAttribute("sheetId"))];
+		// Excel couldn't read that sheet when it last tried; its formulas show #REF!, as Excel's would.
+		if (!sheet || data.getAttribute("refreshError") === "1") continue;
+		for (const c of all(data, "cell")) {
+			const ref = c.getAttribute("r")?.toUpperCase(), v = children(c, "v")[0]?.textContent;
+			if (!ref || v === undefined || v === null) continue;
+			const t = c.getAttribute("t") ?? "n";
+			sheet.cells.push([ref, t === "n" ? Number(v) : t === "b" ? v === "1" || v === "true" : v]);
+		}
+	}
+	const names = all(book, "definedName").flatMap((d) => {
+		const name = d.getAttribute("name"), refersTo = d.getAttribute("refersTo");
+		if (!name || !refersTo) return [];
+		const at = d.getAttribute("sheetId");
+		return [{ name, refersTo: refersTo.replace(/^=/, ""), ...(at !== null ? { sheet: Number(at) } : {}) }];
+	});
+	return { sheets, names };
 }
 
 /** A sheet's notes and threaded comments. Excel also writes a note for each threaded comment, for older versions; the thread wins. */
@@ -584,6 +669,13 @@ class SheetBuilder {
 
 /** Frozen rows and columns, from the first sheet view's pane (which comes before the cells). */
 /** A sheet's merged cells, from its <mergeCells>; single cells and ranges past Excel's grid are left out. */
+/** The rows of a filter's range, first and last. */
+function filterRows(ref: string): [number, number] | null {
+	const [a, b] = ref.replace(/\$/g, "").split(":");
+	const p = parseA1(a ?? ""), q = parseA1(b ?? a ?? "");
+	return p && q ? [Math.min(p.row, q.row), Math.max(p.row, q.row)] : null;
+}
+
 export function sheetMerges(xml: string): { r1: number; c1: number; r2: number; c2: number }[] {
 	const out: { r1: number; c1: number; r2: number; c2: number }[] = [];
 	const at = xml.search(/<(?:\w+:)?mergeCells[\s>]/);

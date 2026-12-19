@@ -10,7 +10,10 @@ function revive(wb: CalcRequest & { type: "load" }): Workbook {
 	return {
 		names: wb.names,
 		date1904: wb.date1904,
-		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
+		...wb.links ? { links: wb.links } : {},
+		...wb.pivots ? { pivots: wb.pivots } : {},
+		...wb.tables ? { tables: wb.tables } : {},
+		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.filters?.length ? { filters: s.filters } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
 	};
 }
 

@@ -82,7 +82,7 @@ export function sqrefRects(sqref: string): Rect[] {
 }
 
 /** The colour of a <color> element as CSS, for colour scales and bars. */
-function argbCss(el: Element | undefined, theme: string[]): string {
+export function argbCss(el: Element | undefined, theme: string[]): string {
 	if (!el) return "#638ec6";
 	const rgb = el.getAttribute("rgb");
 	let hex = rgb ? (rgb.length === 8 ? rgb.slice(2) : rgb) : undefined;
@@ -98,7 +98,7 @@ function argbCss(el: Element | undefined, theme: string[]): string {
 }
 
 /** Pulls each <tag>…</tag> (or <tag/>) out of a long sheet XML without parsing all of it. */
-function sections(xml: string, tag: string): string[] {
+export function sections(xml: string, tag: string): string[] {
 	const out: string[] = [];
 	const open = new RegExp(`<((?:\\w+:)?${tag})\\b`, "g");
 	for (let m; (m = open.exec(xml));) {
@@ -117,7 +117,7 @@ function sections(xml: string, tag: string): string[] {
 }
 
 /** Wraps a piece of sheet XML so it parses on its own, whatever prefixes it uses. */
-function fragment(parseXml: ParseXml, xml: string, root: string): Element | undefined {
+export function fragment(parseXml: ParseXml, xml: string, root: string): Element | undefined {
 	// Excel adds attributes like xr:uid whose prefix the sheet's root declares; each gets a stand-in here.
 	const known: Record<string, string> = { xm: "http://schemas.microsoft.com/office/excel/2006/main", x14: "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" };
 	for (const m of xml.matchAll(/[<\s/](\w+):[\w-]+/g)) if (m[1] !== "xmlns" && m[1] !== "xml" && !known[m[1]!]) known[m[1]!] = `urn:ingot-${m[1]}`;

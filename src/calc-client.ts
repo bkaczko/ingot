@@ -1,9 +1,10 @@
 import code from "worker:./calc-worker";
 import type { Recalculated } from "./calc";
-import type { CellValue, DataTable, DefinedName, Workbook } from "./xlsx";
+import type { PivotData } from "./pivot-data";
+import type { CellValue, DataTable, DefinedName, LinkedBook, TableDef, Workbook } from "./xlsx";
 
 type Request =
-	| { type: "load"; sheets: { name: string; hiddenRows?: number[]; dataTables?: DataTable[]; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean }
+	| { type: "load"; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
 	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
 	| { type: "evaluate"; formulas: string[] };
 
@@ -58,7 +59,10 @@ export class CalcClient {
 			type: "load",
 			names: wb.names,
 			date1904: wb.date1904,
-			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
+			links: wb.links,
+			pivots: wb.pivots,
+			tables: wb.tables,
+			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], filters: s.filters, dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
 		});
 	}
 

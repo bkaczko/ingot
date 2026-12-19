@@ -77,7 +77,8 @@ test("formulas in OpenDocument's form, which read back as they were", () => {
 	// Sheets the .xlsx copy renamed are named as the file names them.
 	assert.equal(odfFormula("Bad__Name_!A1", new Map([["bad__name_", "Bad:/Name?"]])), "[$'Bad:/Name?'.A1]");
 	assert.throws(() => odfFormula("Sales[Amount]"), OdsSaveError);
-	assert.throws(() => odfFormula("SUM(Sheet1:Sheet3!A1)"), OdsSaveError);
+	assert.equal(odfFormula("SUM(Sheet1:Sheet3!A1)"), "SUM([$Sheet1.A1:$Sheet3.A1])");
+	assert.equal(odfFormula("SUM('Jan 1:Dec'!A1:B2)"), "SUM([$'Jan 1'.A1:$Dec.B2])");
 	assert.throws(() => odfFormula("[1]Prices!A1"), OdsSaveError);
 });
 
@@ -167,7 +168,9 @@ test("splits repeated rows and cells to change one, and keeps what Ingot doesn't
 
 test("number formats Ingot offers are saved as OpenDocument number styles that read back the same", async () => {
 	const formats = ["General", "#,##0.00", "#,##0", '"$"#,##0.00', "0%", "0.00%", "yyyy-mm-dd", "yyyy-mm-dd h:mm", "h:mm", "0.00E+00", "@",
-		"0.0", "0", "#,##0.000", "0.000%", "d-mmm-yy", "mmm-yy", "h:mm:ss", "h:mm AM/PM", "[h]:mm", "dddd, mmmm d, yyyy", "#,##0;[Red]-#,##0", "0.00;(0.00)"];
+		"0.0", "0", "#,##0.000", "0.000%", "d-mmm-yy", "mmm-yy", "h:mm:ss", "h:mm AM/PM", "[h]:mm", "dddd, mmmm d, yyyy", "#,##0;[Red]-#,##0", "0.00;(0.00)",
+		// Three and four sections, conditions, thousands and millions, digits shown as spaces, fractions.
+		'#,##0.00;[Red]-#,##0.00;"zero"', "0;-0;0;@", "[<100]0;0.00", "[>=1000]#,##0;[Red]0;0.0", "0.0,", '#,##0,,"M"', "0.0??", "???.??", "0.0#", "# ?/?", "# ??/16", "?/10"];
 	const original = await ods('<table:table table:name="S"><table:table-row><table:table-cell office:value-type="float" office:value="1.5"><text:p>1.5</text:p></table:table-cell></table:table-row></table:table>');
 	let x = await odsToXlsx(original, parseXml);
 	for (const [i, numFmt] of formats.entries()) {
@@ -178,7 +181,7 @@ test("number formats Ingot offers are saved as OpenDocument number styles that r
 	assert.deepEqual(formats.map((_, i) => look(wb, 0, `A${i + 2}`)?.fmt ?? "General"), formats);
 	assert.deepEqual(formats.map((_, i) => wb.sheets[0]!.cells.get(`A${i + 2}`)?.value), formats.map(() => 45000.25));
 	await assert.rejects(async () => {
-		const y = await applyFormat(x, "S", { r1: 2, c1: 1, r2: 2, c2: 1 }, { numFmt: "0.0;-0.0;\"zero\";@" }, parseXml, serialize);
+		const y = await applyFormat(x, "S", { r1: 2, c1: 1, r2: 2, c2: 1 }, { numFmt: "[DBNum1]0" }, parseXml, serialize);
 		await saveOds(original, y, parseXml, serialize);
 	}, OdsSaveError);
 });
@@ -187,7 +190,7 @@ test("changes an .ods file can't hold are refused, not lost", async () => {
 	const original = await ods('<table:table table:name="S"><table:table-row><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row></table:table>');
 	const x = await odsToXlsx(original, parseXml);
 	for (const change of [
-		applyEdits(x, [{ sheet: "S", ref: "A2", value: 3, formula: "SUM(Sheet1:Sheet3!A1)" }], parseXml, serialize),
+		applyEdits(x, [{ sheet: "S", ref: "A2", value: 3, formula: "SUM(Sales[Amount])" }], parseXml, serialize),
 	]) await assert.rejects(saveOds(original, await change, parseXml, serialize), OdsSaveError);
 });
 
@@ -377,4 +380,112 @@ test("deleting all of an .ods named range makes it #REF!, and a filter keeps to 
 	const bc = await save({ sheet: "S", axis: "col", at: 2, count: -2 });
 	assert.doesNotMatch(bc, /table:filter/);
 	assert.match(bc, /<table:database-range [^>]*target-range-address="S\.A1:S\.B3"\/>/);
+});
+
+test("records edits the way LibreOffice does while it's recording changes", async () => {
+	const original = await ods(`<table:tracked-changes/><table:table table:name="Sheet1"><table:table-row><table:table-cell office:value-type="float" office:value="10"><text:p>10</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>old</text:p></table:table-cell><table:table-cell table:formula="of:=[.A1]*2" office:value-type="float" office:value="20"><text:p>20</text:p></table:table-cell></table:table-row></table:table>`);
+	const edit = async (bytes: Uint8Array, edits: Parameters<typeof applyEdits>[1]) => saveOds(bytes, await applyEdits(await odsToXlsx(bytes, parseXml), edits, parseXml, serialize), parseXml, serialize);
+	// A1 and B1 typed over, D1 new, and C1 recalculated: only what was typed is a change.
+	const once = await edit(original, [{ sheet: "Sheet1", ref: "A1", value: 5 }, { sheet: "Sheet1", ref: "B1", value: "new" }, { sheet: "Sheet1", ref: "D1", value: 1 }, { sheet: "Sheet1", ref: "C1", value: 10, resultOnly: true }]);
+	const changes = async (bytes: Uint8Array) => {
+		const doc = parseXml((await (await JSZip.loadAsync(bytes)).file("content.xml")!.async("string")));
+		return Array.from(doc.getElementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:table:1.0", "cell-content-change")).map((c) => {
+			const a = c.getElementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:table:1.0", "cell-address")[0]!;
+			const prev = c.getElementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:table:1.0", "previous")[0]!;
+			const old = prev.firstChild as Element;
+			return [c.getAttribute("table:id"), `${a.getAttribute("table:column")},${a.getAttribute("table:row")}`, prev.getAttribute("table:id") ?? "", old.getAttribute("office:value") ?? old.textContent, c.getElementsByTagName("dc:creator")[0]?.textContent];
+		});
+	};
+	assert.deepEqual(await changes(once), [
+		["ct1", "0,0", "", "10", "Unknown Author"],
+		["ct2", "1,0", "", "old", "Unknown Author"],
+		["ct3", "3,0", "", "", "Unknown Author"],
+	]);
+	// A second change to A1 follows its first.
+	const twice = await edit(once, [{ sheet: "Sheet1", ref: "A1", value: 6 }]);
+	assert.deepEqual((await changes(twice)).at(-1), ["ct4", "0,0", "ct1", "5", "Unknown Author"]);
+	// Without recording, edits aren't recorded.
+	const plain = await ods(`<table:table table:name="Sheet1"><table:table-row><table:table-cell office:value-type="float" office:value="10"><text:p>10</text:p></table:table-cell></table:table-row></table:table>`);
+	assert.deepEqual(await changes(await edit(plain, [{ sheet: "Sheet1", ref: "A1", value: 5 }])), []);
+});
+
+test("records inserted and deleted rows and columns the way LibreOffice does while it's recording changes", async () => {
+	const T = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+	const cell = (v: number) => `<table:table-cell office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>`;
+	const rows = [1, 2, 3, 4].map((r) => `<table:table-row>${cell(r * 10)}${cell(r * 10 + 1)}</table:table-row>`).join("");
+	// A change already recorded to B4.
+	const original = await ods(`<table:tracked-changes><table:cell-content-change table:id="ct1"><table:cell-address table:column="1" table:row="3" table:table="0"/><office:change-info><dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Ana</dc:creator><dc:date xmlns:dc="http://purl.org/dc/elements/1.1/">2026-01-01T00:00:00</dc:date></office:change-info><table:previous><table:change-track-table-cell office:value-type="float" office:value="5"/></table:previous></table:cell-content-change></table:tracked-changes><table:table table:name="Sheet1">${rows}</table:table>`);
+	const shifted = async (bytes: Uint8Array, shift: { sheet: string; axis: "row" | "col"; at: number; count: number }) =>
+		saveOds(bytes, await shiftStructure(await odsToXlsx(bytes, parseXml), shift, parseXml, serialize), parseXml, serialize, shift);
+	const records = async (bytes: Uint8Array) => {
+		const doc = parseXml(await (await JSZip.loadAsync(bytes)).file("content.xml")!.async("string"));
+		const tc = doc.getElementsByTagNameNS(T, "tracked-changes")[0]!;
+		return Array.from(tc.childNodes).filter((n): n is Element => n.nodeType === 1).map((r) => {
+			const a = r.getElementsByTagNameNS(T, "cell-address")[0];
+			const link = r.getElementsByTagNameNS(T, "change-deletion")[0]?.getAttribute("table:id");
+			const gone = Array.from(r.getElementsByTagNameNS(T, "change-track-table-cell")).map((c) => c.getAttribute("office:value")).join(" ");
+			return [r.localName, r.getAttribute("table:id"), r.getAttribute("table:type") ?? `${a?.getAttribute("table:column")},${a?.getAttribute("table:row")}`, r.getAttribute("table:position") ?? "", r.getAttribute("table:multi-deletion-spanned") ?? r.getAttribute("table:count") ?? "", link ?? "", gone].join("|");
+		});
+	};
+	// Rows 2 and 3 deleted: one deletion each, the second following the first, and B4's change moves up to B2.
+	assert.deepEqual(await records(await shifted(original, { sheet: "Sheet1", axis: "row", at: 2, count: -2 })), [
+		"cell-content-change|ct1|1,1||||5",
+		"deletion|ct2|row|1|2||20 21",
+		"deletion|ct3|row|1||ct2|30 31",
+	]);
+	// Two columns inserted before A: one insertion, and B4's change moves to D4.
+	assert.deepEqual(await records(await shifted(original, { sheet: "Sheet1", axis: "col", at: 1, count: 2 })), [
+		"cell-content-change|ct1|3,3||||5",
+		"insertion|ct2|column|0|2||",
+	]);
+	// Row 4 deleted: B4's own change is what that cell's deletion points to.
+	const doc = parseXml(await (await JSZip.loadAsync(await shifted(original, { sheet: "Sheet1", axis: "row", at: 4, count: -1 }))).file("content.xml")!.async("string"));
+	const gone = Array.from(doc.getElementsByTagNameNS(T, "cell-content-deletion"));
+	assert.deepEqual(gone.map((g) => g.getAttribute("table:id") ?? "address"), ["address", "ct1"]);
+});
+
+test("sheets added, renamed, deleted, moved, hidden and shown in an .ods file, with what refers to them, as LibreOffice does", async () => {
+	const { changeSheets } = await import("../src/sheets");
+	const n = (v: number) => `<table:table-cell office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>`;
+	const f = (formula: string, v: number) => `<table:table-cell table:formula="${formula}" office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>`;
+	const original = await ods(`<table:table table:name="Sheet1">`
+		+ `<table:table-row>${f("of:=[Sheet2.A1]+1", 2)}</table:table-row><table:table-row>${f("of:=SUM([Sheet2.A1:.A2])", 3)}</table:table-row>`
+		+ `<table:table-row>${f("of:=SUM([Sheet1.B1:Sheet3.B1])", 0)}</table:table-row></table:table>`
+		+ `<table:table table:name="Sheet2"><table:table-row>${n(1)}</table:table-row><table:table-row>${n(2)}</table:table-row></table:table>`
+		+ `<table:table table:name="Sheet3"><table:table-row>${n(5)}</table:table-row></table:table>`
+		+ `<table:named-expressions><table:named-range table:name="Data" table:base-cell-address="$Sheet1.$A$1" table:cell-range-address="$Sheet2.$A$1:.$A$2"/></table:named-expressions>`);
+	const step = async (file: Uint8Array, change: Parameters<typeof changeSheets>[1]) => saveOds(file, await changeSheets(await odsToXlsx(file, parseXml), change, parseXml, serialize), parseXml, serialize);
+	const content = async (file: Uint8Array) => (await JSZip.loadAsync(file)).file("content.xml")!.async("string");
+
+	// Renamed: what refers to it follows, written as LibreOffice writes it.
+	const renamed = await step(original, { kind: "rename", sheet: "Sheet2", name: "My Data" });
+	let xml = await content(renamed);
+	for (const want of ["of:=['My Data'.A1]+1", "of:=SUM(['My Data'.A1:.A2])", "of:=SUM([Sheet1.B1:Sheet3.B1])", `table:cell-range-address="$'My Data'.$A$1:.$A$2"`]) assert.ok(xml.includes(want.replace(/'/g, "&apos;")) || xml.includes(want), want);
+	let wb = await read(renamed);
+	assert.deepEqual(wb.sheets.map((s) => s.name), ["Sheet1", "My Data", "Sheet3"]);
+	assert.deepEqual(wb.names.map((x) => [x.name, x.formula]), [["Data", "'My Data'!$A$1:$A$2"]]);
+
+	// Deleted: references to it are #REF!, and a run of sheets that ended on it ends on the one next to it.
+	const deleted = await step(renamed, { kind: "delete", sheet: "My Data" });
+	xml = await content(deleted);
+	for (const want of ["of:=[#REF!]+1", "of:=SUM([#REF!])", 'table:cell-range-address="#REF!"']) assert.ok(xml.includes(want), want);
+	wb = await read(deleted);
+	assert.deepEqual(wb.sheets.map((s) => s.name), ["Sheet1", "Sheet3"]);
+	assert.equal(wb.sheets[0]!.cells.get("A1")?.value, "#REF!");
+	const ends = await step(original, { kind: "delete", sheet: "Sheet3" });
+	assert.ok((await content(ends)).includes("of:=SUM([Sheet1.B1:Sheet2.B1])"));
+
+	// Added after the first, moved to the front, hidden then shown.
+	let file = await step(original, { kind: "add", name: "New", after: "Sheet1" });
+	file = await step(file, { kind: "move", sheet: "Sheet3", to: 0 });
+	file = await step(file, { kind: "hide", sheet: "Sheet2" });
+	wb = await read(file);
+	assert.deepEqual(wb.sheets.map((s) => [s.name, !!s.hidden]), [["Sheet3", false], ["Sheet1", false], ["New", false], ["Sheet2", true]]);
+	assert.equal(wb.sheets[1]!.cells.get("A2")?.formula, "SUM(Sheet2!A1:A2)");
+	wb = await read(await step(file, { kind: "unhide", sheet: "Sheet2" }));
+	assert.deepEqual(wb.sheets.map((s) => !!s.hidden), [false, false, false, false]);
+	// A pivot table reading a sheet keeps it, as in Excel.
+	const pivot = await ods(`<table:table table:name="A"><table:table-row>${n(1)}</table:table-row></table:table><table:table table:name="B"><table:table-row>${n(1)}</table:table-row></table:table>`
+		+ `<table:data-pilot-tables><table:data-pilot-table table:name="P" table:target-range-address="B.A3:B.B5"><table:source-cell-range table:cell-range-address="A.A1:A.A1"/></table:data-pilot-table></table:data-pilot-tables>`);
+	await assert.rejects(step(pivot, { kind: "delete", sheet: "A" }), /pivot table reads A/);
 });

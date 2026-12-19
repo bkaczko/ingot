@@ -12,13 +12,17 @@ const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
 const NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types";
-const REL_COMMENTS = `${NS_REL}/comments`;
+// A workbook saved as "Strict Open XML" names its parts and their relationships in these namespaces instead.
+const STRICT_MAIN = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+const STRICT_REL = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+/** Whether a relationship is of a kind ("comments", "vmlDrawing"), in either form. */
 const REL_VML = `${NS_REL}/vmlDrawing`;
+const relIs = (r: Element, kind: string) => [NS_REL, STRICT_REL].some((ns) => r.getAttribute("Type") === `${ns}/${kind}`);
 const CT_COMMENTS = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
 const CT_VML = "application/vnd.openxmlformats-officedocument.vmlDrawing";
 
 /** The order of a worksheet's parts, to put <legacyDrawing> where Excel expects it. */
-const SHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection",
+export const SHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection",
 	"protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
 	"conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks",
 	"colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF",
@@ -30,7 +34,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	if (!at) throw new Error(`Not a cell: ${ref}`);
 	ref = ref.toUpperCase();
 	const pkg = await openPackage(data, parseXml);
-	if (pkg.strict) throw new Error("Ingot can't change comments in a Strict Open XML workbook. Save it as a regular .xlsx in Excel first.");
+	const [main, relNs] = pkg.strict ? [STRICT_MAIN, STRICT_REL] : [NS_MAIN, NS_REL];
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
 	const relsName = relsPath(sheetPart);
@@ -49,33 +53,34 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	}
 
 	// The text.
-	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
+	const commentsRel = relList.find((r) => relIs(r, "comments"));
 	const commentsPath = commentsRel ? target(commentsRel) : freePath(pkg, "xl/comments", ".xml");
 	let commentsXml = commentsRel ? await pkg.read(commentsPath) : null;
 	if (!commentsXml) {
 		if (text === null) return data instanceof Uint8Array ? data : new Uint8Array(data);
-		commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="${NS_MAIN}"><authors/><commentList/></comments>`;
+		commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="${main}"><authors/><commentList/></comments>`;
 		if (!commentsRel) {
-			addRel(rels, REL_COMMENTS, relativeTarget(sheetPart, commentsPath));
+			addRel(rels, `${relNs}/comments`, relativeTarget(sheetPart, commentsPath));
 			relsChanged = true;
 		}
 		await addContentType(pkg, parseXml, serialize, commentsPath, CT_COMMENTS);
 	}
 	const doc = parseXml(commentsXml);
 	const root = doc.documentElement;
-	const list = child(root, "commentList") ?? root.appendChild(doc.createElementNS(NS_MAIN, "commentList"));
+	const ns = root.namespaceURI ?? main;
+	const list = child(root, "commentList") ?? root.appendChild(doc.createElementNS(ns, "commentList"));
 	const existing = children(list, "comment").find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
 	if (text === null) {
 		if (existing) list.removeChild(existing);
 	} else {
-		const comment = existing ?? list.appendChild(doc.createElementNS(NS_MAIN, "comment"));
+		const comment = existing ?? list.appendChild(doc.createElementNS(ns, "comment"));
 		if (!existing) {
 			comment.setAttribute("ref", ref);
 			comment.setAttribute("authorId", String(authorId(doc, root)));
 		}
 		for (const c of children(comment, "text")) comment.removeChild(c);
-		const body = doc.createElementNS(NS_MAIN, "text");
-		const t = doc.createElementNS(NS_MAIN, "t");
+		const body = doc.createElementNS(ns, "text");
+		const t = doc.createElementNS(ns, "t");
 		t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
 		t.textContent = escapeText(lines(text));
 		body.appendChild(t);
@@ -87,8 +92,8 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	const sheetDoc = parseXml((await pkg.read(sheetZip))!);
 	const sheetRoot = sheetDoc.documentElement;
 	const legacy = child(sheetRoot, "legacyDrawing");
-	const legacyId = legacy?.getAttributeNS(NS_REL, "id") ?? legacy?.getAttribute("r:id");
-	const vmlRel = relList.find((r) => r.getAttribute("Id") === legacyId && r.getAttribute("Type") === REL_VML);
+	const legacyId = legacy?.getAttributeNS(relNs, "id") || legacy?.getAttribute("r:id");
+	const vmlRel = relList.find((r) => r.getAttribute("Id") === legacyId && relIs(r, "vmlDrawing"));
 	const vmlPath = vmlRel ? target(vmlRel) : freePath(pkg, "xl/drawings/vmlDrawing", ".vml");
 	let vml = standardVmlPrefixes((vmlRel ? await pkg.read(vmlPath) : null) ?? VML_EMPTY);
 	vml = vml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => isNoteAt(shape, at.row - 1, at.col - 1) ? "" : shape);
@@ -98,12 +103,13 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	}
 	if (vmlRel || text !== null) pkg.zip.file(pkg.find(vmlPath) ?? vmlPath, vml);
 	if (!vmlRel && text !== null) {
+		// VML isn't part of Strict Open XML: its relationship keeps the usual name even there, as Excel writes it.
 		const id = addRel(rels, REL_VML, relativeTarget(sheetPart, vmlPath));
 		relsChanged = true;
 		await addContentType(pkg, parseXml, serialize, vmlPath, CT_VML, "vml");
 		for (const old of children(sheetRoot, "legacyDrawing")) sheetRoot.removeChild(old);
-		const ld = sheetDoc.createElementNS(NS_MAIN, "legacyDrawing");
-		ld.setAttributeNS(NS_REL, "r:id", id);
+		const ld = sheetDoc.createElementNS(sheetRoot.namespaceURI ?? main, "legacyDrawing");
+		ld.setAttributeNS(relNs, `${sheetRoot.lookupPrefix(relNs) ?? "r"}:id`, id);
 		insertInOrder(sheetRoot, ld, SHEET_ORDER);
 		pkg.zip.file(sheetZip, serialize(sheetDoc));
 	}
@@ -115,13 +121,13 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 function authorId(doc: Document, root: Element): number {
 	let authors = child(root, "authors");
 	if (!authors) {
-		authors = doc.createElementNS(NS_MAIN, "authors");
+		authors = doc.createElementNS(root.namespaceURI ?? NS_MAIN, "authors");
 		root.insertBefore(authors, root.firstChild);
 	}
 	const list = children(authors, "author");
 	const i = list.findIndex((a) => !a.textContent);
 	if (i >= 0) return i;
-	authors.appendChild(doc.createElementNS(NS_MAIN, "author"));
+	authors.appendChild(doc.createElementNS(root.namespaceURI ?? NS_MAIN, "author"));
 	return list.length;
 }
 
@@ -157,12 +163,12 @@ export function notesVml(cells: { row: number; col: number }[]): string {
 const lines = (s: string) => s.replace(/\r\n?/g, "\n");
 
 /** "xl/comments1.xml", or the next number not taken. */
-function freePath(pkg: Pkg, stem: string, ext: string): string {
+export function freePath(pkg: Pkg, stem: string, ext: string): string {
 	for (let n = 1; ; n++) if (!pkg.find(`${stem}${n}${ext}`)) return `${stem}${n}${ext}`;
 }
 
 /** A target relative to the part that names it: "../comments1.xml" from "xl/worksheets/sheet1.xml". */
-function relativeTarget(from: string, to: string): string {
+export function relativeTarget(from: string, to: string): string {
 	const a = from.split("/").slice(0, -1), b = to.split("/");
 	let i = 0;
 	while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
@@ -170,7 +176,7 @@ function relativeTarget(from: string, to: string): string {
 }
 
 /** Adds a relationship and returns its id. */
-function addRel(rels: Document, type: string, target: string): string {
+export function addRel(rels: Document, type: string, target: string): string {
 	const ids = new Set(Array.from(rels.getElementsByTagNameNS("*", "Relationship")).map((r) => r.getAttribute("Id")));
 	let n = 1;
 	while (ids.has(`rId${n}`)) n++;
@@ -183,7 +189,7 @@ function addRel(rels: Document, type: string, target: string): string {
 }
 
 /** Lists a new part's type in [Content_Types].xml: by its extension when given (VML), else by its name. */
-async function addContentType(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml, path: string, type: string, extension?: string): Promise<void> {
+export async function addContentType(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml, path: string, type: string, extension?: string): Promise<void> {
 	const name = pkg.find("[Content_Types].xml");
 	const xml = await pkg.read("[Content_Types].xml");
 	if (!name || !xml) return;
@@ -236,13 +242,12 @@ interface Thread {
 
 async function openThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, parseXml: ParseXml): Promise<Thread> {
 	const pkg = await openPackage(data, parseXml);
-	if (pkg.strict) throw new Error("Ingot can't change comments in a Strict Open XML workbook. Save it as a regular .xlsx in Excel first.");
 	const sheetZip = await pkg.sheetPath(sheetName);
 	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
 	const relsXml = await pkg.read(relsPath(sheetPart));
 	const relList = relsXml ? Array.from(parseXml(relsXml).getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External") : [];
 	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
-	const commentsRel = relList.find((r) => r.getAttribute("Type") === REL_COMMENTS);
+	const commentsRel = relList.find((r) => relIs(r, "comments"));
 	// The first comment has no parent, and its replies name that comment.
 	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
 		const xml = await pkg.read(target(r));
@@ -268,8 +273,8 @@ async function rewriteNote(t: Thread, ref: string, parseXml: ParseXml, serialize
 	if (!note) return;
 	const texts = t.entries.map((c) => children(c, "text")[0]?.textContent ?? "");
 	for (const c of children(note, "text")) note.removeChild(c);
-	const tb = cdoc.createElementNS(NS_MAIN, "text");
-	const el = cdoc.createElementNS(NS_MAIN, "t");
+	const tb = cdoc.createElementNS(cdoc.documentElement.namespaceURI ?? NS_MAIN, "text");
+	const el = cdoc.createElementNS(cdoc.documentElement.namespaceURI ?? NS_MAIN, "t");
 	el.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
 	el.textContent = LEGACY_INTRO + texts.map((s, i) => `${i ? "Reply:" : "Comment:"}\n    ${s}`).join("\n");
 	tb.appendChild(el);

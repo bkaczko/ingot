@@ -54,7 +54,7 @@ const quoteSheet = (name: string) => (/^[A-Za-z_][\w.]*$/.test(name) && !/^[A-Za
 
 class Unknown extends Error {}
 
-interface Globals {
+export interface Globals {
 	sheetNames: string[];
 	/** EXTERNSHEET entries: the sheet each refers to in this workbook, or null for another workbook. */
 	xti: (number | null)[];
@@ -284,17 +284,16 @@ function unicodeString(v: DataView, at: number, end: number): { text: string; ne
 }
 
 /**
- * Reads the conditional formats and data validation of an .xls workbook stream (BIFF8, decrypted), with its sheets
- * named as in the .xlsx (`sheetNames`, in the workbook's order). Null for an older file or none.
+ * The workbook-wide parts of a BIFF8 workbook stream a sheet's records need: the palette, where each sheet's records
+ * start (-1 for a chart sheet) and what formulas name (sheets, names). Null when the stream can't be read.
  */
-export function readXlsRules(stream: Uint8Array, sheetNames: string[]): XlsRules | null {
+export function xlsGlobals(stream: Uint8Array, sheetNames: string[]): { palette: string[]; sheetStarts: number[]; g: Globals; kinds: number[]; starts: number[] } | null {
 	const v = new DataView(stream.buffer, stream.byteOffset, stream.byteLength);
 	const record = (at: number) => (at + 4 <= stream.length ? { type: v.getUint16(at, true), length: v.getUint16(at + 2, true) } : null);
-	const first = record(0);
-	if (!first || first.type !== 0x0809 || first.length < 2 || v.getUint16(4, true) !== 0x0600) return null;
-
+	const kinds: number[] = [];
 	const palette = [...DEFAULT_PALETTE];
 	const sheetStarts: number[] = [];
+	const starts: number[] = [];
 	const supbooks: boolean[] = [];
 	const xtiRaw: [number, number][] = [];
 	const names: string[] = [];
@@ -311,6 +310,8 @@ export function readXlsRules(stream: Uint8Array, sheetNames: string[]): XlsRules
 			}
 		} else if (r.type === 0x0085 && r.length >= 6) {
 			sheetStarts.push((stream[d + 5] ?? 0) === 2 ? -1 : v.getUint32(d, true));
+			kinds.push(stream[d + 5] ?? 0);
+			starts.push(v.getUint32(d, true));
 		} else if (r.type === 0x01ae && r.length >= 4) {
 			supbooks.push(v.getUint16(d + 2, true) === 0x0401);
 		} else if (r.type === 0x0017 && r.length >= 2) {
@@ -326,6 +327,22 @@ export function readXlsRules(stream: Uint8Array, sheetNames: string[]): XlsRules
 		at = d + r.length;
 	}
 	const g: Globals = { sheetNames, xti: xtiRaw.map(([book, sheet]) => (supbooks[book] ? sheet : null)), names };
+	return { palette, sheetStarts, g, kinds, starts };
+}
+
+/**
+ * Reads the conditional formats and data validation of an .xls workbook stream (BIFF8, decrypted), with its sheets
+ * named as in the .xlsx (`sheetNames`, in the workbook's order). Null for an older file or none.
+ */
+export function readXlsRules(stream: Uint8Array, sheetNames: string[]): XlsRules | null {
+	const v = new DataView(stream.buffer, stream.byteOffset, stream.byteLength);
+	const record = (at: number) => (at + 4 <= stream.length ? { type: v.getUint16(at, true), length: v.getUint16(at + 2, true) } : null);
+	const first = record(0);
+	if (!first || first.type !== 0x0809 || first.length < 2 || v.getUint16(4, true) !== 0x0600) return null;
+
+	const globals = xlsGlobals(stream, sheetNames);
+	if (!globals) return null;
+	const { palette, sheetStarts, g } = globals;
 
 	const dxfs: string[] = [];
 	let priority = 1, found = false;

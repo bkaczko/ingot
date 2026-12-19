@@ -1,0 +1,741 @@
+// Refresh for pivot tables, as Excel's Refresh: each value a pivot table shows worked out again from the cells it
+// summarises. The layout stays as Excel last saved it (its rows and columns of items); a value whose items no longer
+// appear is emptied, and items new to the cells are counted so Ingot can say Excel will add their rows.
+import JSZip from "jszip";
+import type { CellValue, ParseXml, Workbook } from "./xlsx";
+import { colToIndex, indexToCol, readWorkbook, relsPath, resolveTarget } from "./xlsx";
+import type { CellEdit, SerializeXml } from "./xlsx-write";
+import { applyEdits } from "./xlsx-write";
+
+type El = Element;
+const kids = (el: El | null | undefined, name: string): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1 && (n as El).localName === name) : []);
+const kid = (el: El | null | undefined, name: string): El | undefined => kids(el, name)[0];
+const num = (v: string | null | undefined, d = 0) => (v === null || v === undefined || v === "" ? d : Number(v));
+
+/** How a value is summarised: Excel's names, as a data field's `subtotal` and a subtotal line's `t` give them. */
+type Fn = "sum" | "count" | "average" | "max" | "min" | "product" | "countNums" | "stdDev" | "stdDevp" | "var" | "varp";
+const LINE_FN: Record<string, Fn> = { sum: "sum", countA: "count", avg: "average", max: "max", min: "min", product: "product", count: "countNums", stdDev: "stdDev", stdDevP: "stdDevp", var: "var", varP: "varp" };
+
+/** One value a pivot table shows: its cell, the items it's for (cache field, item to match), and how it's worked out. */
+interface ValueCell { ref: string; match: [number, El][]; fld: number; fn: Fn; row: [number, El][]; col: [number, El][]; show?: ShowAs }
+
+/** "Show values as": Excel's name for the calculation, the field it's based on, and the item (or the one before or
+ *  after each), as a data field saves them. */
+interface ShowAs {
+	as: string; base: number; item: El | "previous" | "next" | null; items: El[]; axis: "row" | "col" | null; order: number[];
+	/** Whether the pivot table has a row (column) for these items: a base item with none shows #N/A, one with an empty
+	 *  value shows nothing. */
+	shown?: (match: [number, El][]) => boolean;
+}
+const SHOW_AS = new Set(["percentOfTotal", "percentOfRow", "percentOfCol", "index", "percent", "difference", "percentDiff", "runTotal", "percentOfRunningTotal", "percentOfParentRow", "percentOfParentCol", "percentOfParent", "rankAscending", "rankDescending"]);
+
+/** A pivot table's plan for Refresh, or why it can't be refreshed in Ingot. */
+export interface PivotPlan {
+	sheet: string;
+	name: string;
+	/** The cells it summarises: a sheet and range, or a table's or name's name. */
+	source: { sheet?: string; ref?: string; name?: string };
+	fields: string[];
+	/** Values each record must have, by cache field: the page filters' picks and the items not hidden. */
+	keep: Map<number, El[]>;
+	cells: ValueCell[];
+	/** The cache fields shown as rows or columns, with the items Excel knows: a record with another is new. */
+	axes: Map<number, El[]>;
+	/** Whether a record has an item of a field: by value, or by the group its value falls in. */
+	is: (f: number, rec: CellValue[], item: El) => boolean;
+	/** The field each field's values are read from: a grouped field's are its base's. */
+	from: number[];
+	/** The label and date filters each record must pass. */
+	tests: ((rec: CellValue[]) => boolean)[];
+}
+
+/** The plan for one pivot table, or a reason it can't be refreshed here. */
+export function pivotPlan(sheet: string, def: Document, cache: Document, date1904 = false): PivotPlan | string {
+	const root = def.documentElement, croot = cache.documentElement;
+	const name = root.getAttribute("name") ?? "PivotTable";
+	const loc = kid(root, "location");
+	const m = /^\$?([A-Z]{1,3})\$?(\d+)/i.exec(loc?.getAttribute("ref") ?? "");
+	if (!loc || !m) return "its place on the sheet can't be read";
+	const dataRow = Number(m[2]) + num(loc.getAttribute("firstDataRow")), dataCol = colToIndex(m[1]!) + num(loc.getAttribute("firstDataCol"));
+
+	const src = kid(kid(croot, "cacheSource"), "worksheetSource");
+	if (kid(croot, "cacheSource")?.getAttribute("type") !== "worksheet" || !src) return "it summarises data from outside the workbook";
+	if (src.getAttribute("r:id") || src.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")) return "it summarises another workbook";
+	const source = { sheet: src.getAttribute("sheet") ?? undefined, ref: src.getAttribute("ref") ?? undefined, name: src.getAttribute("name") ?? undefined };
+	if (!source.name && !source.ref) return "its cells can't be found";
+
+	const cacheFields = kids(kid(croot, "cacheFields"), "cacheField");
+	const fields = cacheFields.map((f) => f.getAttribute("name") ?? "");
+	const elements = (el: El | undefined) => Array.from(el?.childNodes ?? []).filter((n): n is El => n.nodeType === 1);
+	const own = cacheFields.map((f) => elements(kid(f, "sharedItems")));
+	// Grouped fields (dates by year, quarter or month, numbers by range, items into groups of one's own) name their groups.
+	const groups = cacheFields.map((cf, f) => {
+		const g = kid(cf, "fieldGroup");
+		const items = elements(kid(g, "groupItems"));
+		if (!g || !items.length) return null;
+		const discrete = kid(g, "discretePr");
+		return { base: num(g.getAttribute("base"), f), range: kid(g, "rangePr"), discrete: discrete ? kids(discrete, "x").map((x) => num(x.getAttribute("v"))) : null, items };
+	});
+	const shared = cacheFields.map((_, f) => groups[f]?.items ?? own[f]!);
+	// Fields Ingot can't match records to: worked out (calculated fields), or grouped in a way it doesn't follow.
+	const odd = cacheFields.map((f, i) => f.getAttribute("formula") !== null || (f.getAttribute("databaseField") === "0" && !groups[i]) || (!!kid(f, "fieldGroup") && !!kid(kid(f, "fieldGroup"), "groupItems") && !groups[i]?.range && !groups[i]?.discrete));
+	const groupIndex = (f: number, v: CellValue): number | null => {
+		const g = groups[f]!;
+		if (g.discrete) {
+			const b = own[g.base]!.findIndex((it) => isItem(v, it, date1904));
+			return b < 0 ? null : g.discrete[b] ?? null;
+		}
+		const r = g.range!;
+		const last = g.items.length - 1;
+		const by = r.getAttribute("groupBy") ?? "range";
+		if (by === "range") {
+			if (typeof v !== "number") return null;
+			const start = num(r.getAttribute("startNum")), end = num(r.getAttribute("endNum")), step = num(r.getAttribute("groupInterval"), 1);
+			if (v < start) return 0;
+			if (v > end) return last;
+			return Math.min(last - 1, Math.floor((v - start) / step + 1e-9) + 1);
+		}
+		if (typeof v !== "number") return null;
+		const serial = v + (date1904 ? 1462 : 0);
+		const d = new Date(Math.round(((serial < 61 ? serial + 1 : serial) - 25569) * 86400000));
+		const iso = (a: string | null) => (a ? Date.parse(`${a.replace(/Z$/, "")}Z`) : NaN);
+		const start = iso(r.getAttribute("startDate")), end = iso(r.getAttribute("endDate"));
+		const day = Math.floor(d.getTime() / 86400000);
+		if (!Number.isNaN(start) && r.getAttribute("autoStart") === "0" && day < Math.floor(start / 86400000)) return 0;
+		if (!Number.isNaN(end) && r.getAttribute("autoEnd") === "0" && day > Math.floor(end / 86400000)) return last;
+		switch (by) {
+			case "years": return Number.isNaN(start) ? null : d.getUTCFullYear() - new Date(start).getUTCFullYear() + 1;
+			case "quarters": return Math.floor(d.getUTCMonth() / 3) + 1;
+			case "months": return d.getUTCMonth() + 1;
+			// Days of a leap year, as Excel lists them (29-Feb always there).
+			case "days": return Math.round((Date.UTC(2000, d.getUTCMonth(), d.getUTCDate()) - Date.UTC(2000, 0, 1)) / 86400000) + 1;
+			case "hours": return d.getUTCHours() + 1;
+			case "minutes": return d.getUTCMinutes() + 1;
+			case "seconds": return d.getUTCSeconds() + 1;
+			default: return null;
+		}
+	};
+	const is = (f: number, rec: CellValue[], item: El): boolean => {
+		const g = groups[f];
+		if (!g) return isItem(rec[f] ?? null, item, date1904);
+		return groupIndex(f, rec[g.base] ?? null) === g.items.indexOf(item);
+	};
+
+	const pivotFields = kids(kid(root, "pivotFields"), "pivotField");
+	const pfItems = pivotFields.map((pf) => kids(kid(pf, "items"), "item"));
+
+	const used = new Set<number>();
+	const keep = new Map<number, El[]>();
+	// Items hidden by a filter on the field (rows, columns or page) leave their records out.
+	pivotFields.forEach((pf, f) => {
+		const items = pfItems[f]!;
+		// A field off the table filters too: that's how a slicer on it filters.
+		if (!items.some((it) => it.getAttribute("h") === "1" || it.getAttribute("h") === "true")) return;
+		used.add(f);
+		keep.set(f, items.filter((it) => it.getAttribute("x") !== null && !(it.getAttribute("h") === "1" || it.getAttribute("h") === "true")).map((it) => shared[f]![num(it.getAttribute("x"))]!).filter(Boolean));
+	});
+	for (const p of kids(kid(root, "pageFields"), "pageField")) {
+		const f = num(p.getAttribute("fld"));
+		used.add(f);
+		const item = p.getAttribute("item");
+		if (item === null) continue;
+		const x = pfItems[f]?.[Number(item)]?.getAttribute("x");
+		if (x === null || x === undefined) return "a page filter's pick can't be read";
+		keep.set(f, [shared[f]![Number(x)]!]);
+	}
+
+	const rowOrder = kids(kid(root, "rowFields"), "field").map((f) => num(f.getAttribute("x"))).filter((f) => f >= 0);
+	const colOrder = kids(kid(root, "colFields"), "field").map((f) => num(f.getAttribute("x"))).filter((f) => f >= 0);
+	const dataFields = kids(kid(root, "dataFields"), "dataField").map((d) => {
+		// Excel 2010's kinds (% of parent, rank…) are saved in an extension, with an older kind beside them for older apps.
+		const ext = Array.from(d.getElementsByTagNameNS("*", "dataField")).find((e) => e !== d)?.getAttribute("pivotShowAs");
+		const as = ext ?? d.getAttribute("showDataAs") ?? "normal";
+		const base = num(d.getAttribute("baseField"));
+		const bi = num(d.getAttribute("baseItem"));
+		// The base field's items as the pivot table lists them, without those hidden.
+		const items = (pfItems[base] ?? []).filter((it) => it.getAttribute("x") !== null && !(it.getAttribute("h") === "1" || it.getAttribute("h") === "true")).map((it) => shared[base]?.[num(it.getAttribute("x"))]).filter((e): e is El => !!e);
+		const pick = pfItems[base]?.[bi]?.getAttribute("x");
+		const item = bi === 1048828 ? "previous" as const : bi === 1048829 ? "next" as const : pick === null || pick === undefined ? null : shared[base]?.[num(pick)] ?? null;
+		const show: ShowAs | undefined = as === "normal" ? undefined : { as, base, item, items, axis: rowOrder.includes(base) ? "row" : colOrder.includes(base) ? "col" : null, order: rowOrder.includes(base) ? rowOrder : colOrder };
+		return { fld: num(d.getAttribute("fld")), fn: (d.getAttribute("subtotal") ?? "sum") as Fn, show };
+	});
+	if (!dataFields.length) return "it has no values";
+	for (const d of dataFields) {
+		if (!d.show) continue;
+		if (!SHOW_AS.has(d.show.as)) return `it shows values as "${d.show.as}"`;
+		if (["percent", "difference", "percentDiff"].includes(d.show.as) && !d.show.item) return "a value's base item can't be read";
+	}
+	for (const d of dataFields) used.add(d.fld);
+
+	const axes = new Map<number, El[]>();
+	const axis = (fieldsName: string, itemsName: string) => {
+		const order = kids(kid(root, fieldsName), "field").map((f) => num(f.getAttribute("x")));
+		for (const f of order) if (f >= 0) { used.add(f); axes.set(f, shared[f]!); }
+		const lines: { match: [number, El][]; data: number; fn?: Fn; skip?: boolean }[] = [];
+		// Fields on the axis but no lines saved: Excel lays them out on Refresh, so their places aren't known.
+		if (order.length && !kids(kid(root, itemsName), "i").length) return null;
+		const prev: number[] = [];
+		for (const i of kids(kid(root, itemsName), "i")) {
+			const t = i.getAttribute("t") ?? "data";
+			const r = num(i.getAttribute("r"));
+			const now = [...prev.slice(0, r), ...kids(i, "x").map((x) => num(x.getAttribute("v")))];
+			prev.splice(0, prev.length, ...now);
+			if (t === "blank") { lines.push({ match: [], data: -1, skip: true }); continue; }
+			const upto = t === "grand" ? 0 : now.length;
+			// An outer item's own line in compact or outline form: its subtotal only when shown at the top.
+			const inner = order.filter((f) => f !== -2).length;
+			const named = now.slice(0, upto).filter((_, k) => order[k] !== -2).length;
+			if (t === "data" && named < inner) {
+				const pf = pivotFields[order.filter((f) => f !== -2)[named - 1] ?? -1];
+				const on = pf && pf.getAttribute("defaultSubtotal") !== "0" && pf.getAttribute("defaultSubtotal") !== "false" && pf.getAttribute("subtotalTop") !== "0" && pf.getAttribute("subtotalTop") !== "false";
+				if (!on && named > 0) { lines.push({ match: [], data: -1, skip: true }); continue; }
+			}
+			let data = num(i.getAttribute("i"));
+			const match: [number, El][] = [];
+			for (let k = 0; k < upto; k++) {
+				const f = order[k];
+				if (f === undefined) break;
+				if (f === -2) { data = now[k]!; continue; }
+				const x = pfItems[f]?.[now[k]!]?.getAttribute("x");
+				const el = x === null || x === undefined ? undefined : shared[f]?.[Number(x)];
+				if (!el) return null;
+				match.push([f, el]);
+			}
+			// A grand total line when the values are a row or column still names which value.
+			if (t === "grand" && order.includes(-2)) data = now[order.indexOf(-2)] ?? data;
+			// The values as a column, with lines that don't say which (as LibreOffice saves them): one each, in order.
+			if (order.length === 1 && order[0] === -2 && !now.length) data = lines.length;
+			lines.push({ match, data, fn: t !== "data" && t !== "grand" && t !== "default" ? LINE_FN[t] : undefined });
+		}
+		return lines.length ? lines : [{ match: [] as [number, El][], data: 0 }];
+	};
+	const rows = axis("rowFields", "rowItems"), cols = axis("colFields", "colItems");
+	if (!rows || !cols) return "its rows or columns can't be read";
+	const lineIds = new Map<El, number>();
+	const lineKey = (m: [number, El][]) => m.map(([f, it]) => { let n = lineIds.get(it); if (n === undefined) lineIds.set(it, n = lineIds.size); return `${f}:${n}`; }).sort().join(",");
+	const rowKeys = new Set(rows.map((l) => lineKey(l.match))), colKeys = new Set(cols.map((l) => lineKey(l.match)));
+	for (const d of dataFields) if (d.show?.axis) { const keys = d.show.axis === "row" ? rowKeys : colKeys; d.show.shown = (m) => keys.has(lineKey(m)); }
+	for (const f of used) if (odd[f]) return `its field "${fields[f]}" is calculated`;
+	// A grouped field's records come from the field it groups.
+	for (const f of used) if (groups[f] && odd[groups[f].base]) return `its field "${fields[f]}" is calculated`;
+
+	const cells: ValueCell[] = [];
+	rows.forEach((r, ri) => cols.forEach((c, ci) => {
+		if (r.skip || c.skip) return;
+		const d = dataFields[Math.max(r.data, c.data)] ?? dataFields[0]!;
+		cells.push({ ref: `${indexToCol(dataCol + ci)}${dataRow + ri}`, match: [...r.match, ...c.match], fld: d.fld, fn: r.fn ?? c.fn ?? d.fn, row: r.match, col: c.match, show: d.show });
+	}));
+	const from = fields.map((_, f) => groups[f]?.base ?? f);
+	// Label and date filters (a timeline's too), by the conditions Excel saves with each; value and top-10 filters
+	// depend on the totals, which Ingot leaves to Excel.
+	const tests: ((rec: CellValue[]) => boolean)[] = [];
+	for (const fl of kids(kid(root, "filters"), "filter")) {
+		const type = fl.getAttribute("type") ?? "";
+		if (/^(value|count|percent|sum)/.test(type)) return "it has a value or top-10 filter";
+		const f = num(fl.getAttribute("fld"));
+		if (odd[f]) return `its field "${fields[f]}" is calculated`;
+		const ext = Array.from(fl.getElementsByTagNameNS("*", "pivotFilter"))[0];
+		const whole = /^(1|true)$/.test(ext?.getAttribute("useWholeDay") ?? "") || type.startsWith("date");
+		const cf = Array.from(fl.getElementsByTagNameNS("*", "customFilters"))[0];
+		const conds = cf ? Array.from(cf.getElementsByTagNameNS("*", "customFilter")).map((c) => ({ op: c.getAttribute("operator") ?? "equal", val: c.getAttribute("val") ?? "" })) : [];
+		if (!conds.length) return "it has a filter Ingot can't read";
+		const and = /^(1|true)$/.test(cf!.getAttribute("and") ?? "");
+		tests.push((rec) => {
+			const v = rec[from[f]!] ?? null;
+			const ok = conds.map((c) => meets(v, c.op, c.val, whole, date1904));
+			return and ? ok.every(Boolean) : ok.some(Boolean);
+		});
+	}
+	return { sheet, name, source, fields, keep, cells, axes, is, from, tests };
+}
+
+/** Whether a cell's value is the cache's item: text ignoring case, as Excel groups it. */
+function isItem(v: CellValue, item: El, date1904: boolean): boolean {
+	const x = item.getAttribute("v");
+	switch (item.localName) {
+		case "m": return v === null || v === "";
+		case "s": return typeof v === "string" && v.toLowerCase() === (x ?? "").toLowerCase();
+		case "e": return typeof v === "string" && v.toUpperCase() === (x ?? "").toUpperCase();
+		case "b": return typeof v === "boolean" && v === (x === "1" || x === "true");
+		case "n": return typeof v === "number" && Math.abs(v - Number(x)) <= 1e-9 * Math.max(1, Math.abs(v));
+		case "d": {
+			if (typeof v !== "number" || !x) return false;
+			const t = Date.parse(`${x.replace(/Z$/, "")}Z`);
+			const serial = t / 86400000 + 25569 - (date1904 ? 1462 : 0);
+			return Math.abs(v - (serial < 61 && !date1904 ? serial - 1 : serial)) < 1e-6;
+		}
+		default: return false;
+	}
+}
+
+/** A value against one of a filter's conditions: numbers (dates by whole days when `whole`), or text with * and ?. */
+function meets(v: CellValue, op: string, val: string, whole: boolean, date1904: boolean): boolean {
+	let target: number | null = val !== "" && Number.isFinite(Number(val)) ? Number(val) : null;
+	if (target === null && /^\d{4}-\d{2}-\d{2}/.test(val)) {
+		const serial = Date.parse(`${val.replace(/Z$/, "")}Z`) / 86400000 + 25569 - (date1904 ? 1462 : 0);
+		target = serial < 61 && !date1904 ? serial - 1 : serial;
+	}
+	if (target !== null) {
+		if (typeof v !== "number") return op === "notEqual";
+		const a = whole ? Math.floor(v + 1e-9) : v, b = whole ? Math.floor(target + 1e-9) : target;
+		switch (op) {
+			case "lessThan": return a < b;
+			case "lessThanOrEqual": return a <= b;
+			case "greaterThan": return a > b;
+			case "greaterThanOrEqual": return a >= b;
+			case "notEqual": return a !== b;
+			default: return a === b;
+		}
+	}
+	const text = v === null ? "" : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : String(v);
+	const pattern = new RegExp(`^${val.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/~?\*/g, (m) => (m === "*" ? ".*" : "\\*")).replace(/~?\?/g, (m) => (m === "?" ? "." : "\\?"))}$`, "is");
+	const cmp = text.localeCompare(val, undefined, { sensitivity: "accent" });
+	switch (op) {
+		case "notEqual": return !pattern.test(text);
+		case "lessThan": return cmp < 0;
+		case "lessThanOrEqual": return cmp <= 0;
+		case "greaterThan": return cmp > 0;
+		case "greaterThanOrEqual": return cmp >= 0;
+		default: return pattern.test(text);
+	}
+}
+
+function summarise(fn: Fn, values: CellValue[]): number | string | null {
+	// Nothing to summarise, or only empty cells: Excel leaves the value empty.
+	if (!values.some((v) => v !== null && v !== "")) return null;
+	const nums = values.filter((v): v is number => typeof v === "number");
+	const n = nums.length;
+	const mean = n ? nums.reduce((a, b) => a + b, 0) / n : 0;
+	const sq = nums.reduce((a, b) => a + (b - mean) ** 2, 0);
+	switch (fn) {
+		case "count": return values.filter((v) => v !== null && v !== "").length;
+		case "countNums": return n;
+		case "sum": return nums.reduce((a, b) => a + b, 0);
+		case "average": return n ? mean : "#DIV/0!";
+		case "max": return n ? Math.max(...nums) : 0;
+		case "min": return n ? Math.min(...nums) : 0;
+		case "product": return n ? nums.reduce((a, b) => a * b, 1) : 0;
+		case "stdDev": return n > 1 ? Math.sqrt(sq / (n - 1)) : "#DIV/0!";
+		case "stdDevp": return n ? Math.sqrt(sq / n) : "#DIV/0!";
+		case "var": return n > 1 ? sq / (n - 1) : "#DIV/0!";
+		case "varp": return n ? sq / n : "#DIV/0!";
+	}
+}
+
+/** A value shown as Excel's "Show values as" works it out from the values of other items (`value` of a set of items to
+ *  match). Empty where Excel leaves it empty, and an error where Excel shows one. */
+function shownAs(c: ValueCell, s: ShowAs, value: (match: [number, El][]) => number | string | null): number | string | null {
+	const v = value(c.match);
+	const err = (x: unknown): x is string => typeof x === "string" && x.startsWith("#");
+	// An item with nothing to summarise counts as 0 against its total, as in Excel (0.00%, not empty).
+	const ratio = (a: number | string | null, b: number | string | null): number | string | null => {
+		if (a === null) return typeof b === "number" && b !== 0 ? 0 : null;
+		if (err(a)) return a;
+		if (err(b)) return b;
+		if (typeof a !== "number") return null;
+		if (typeof b !== "number" || b === 0) return "#DIV/0!";
+		return a / b;
+	};
+	const at = c.match.findIndex(([f]) => f === s.base);
+	const without = (fields: number[]) => c.match.filter(([f]) => !fields.includes(f));
+	const swap = (it: El): [number, El][] => c.match.map(([f, x]) => [f, f === s.base ? it : x]);
+	/** The base field's item on this line, and its place among the field's items. */
+	const mine = at >= 0 ? c.match[at]![1] : null;
+	const pos = mine ? s.items.indexOf(mine) : -1;
+	switch (s.as) {
+		case "percentOfTotal": return ratio(v, value([]));
+		case "percentOfRow": return ratio(v, value(c.row));
+		case "percentOfCol": return ratio(v, value(c.col));
+		case "index": {
+			const g = value([]), r = value(c.row), k = value(c.col);
+			for (const x of [v, g, r, k]) if (err(x)) return x;
+			if (v === null) return typeof g === "number" && typeof r === "number" && typeof k === "number" && r * k !== 0 ? 0 : null;
+			if (typeof v !== "number" || typeof g !== "number" || typeof r !== "number" || typeof k !== "number") return null;
+			return r * k === 0 ? "#DIV/0!" : (v * g) / (r * k);
+		}
+		case "percentOfParentRow": return ratio(v, value([...c.row.slice(0, -1), ...c.col]));
+		case "percentOfParentCol": return ratio(v, value([...c.row, ...c.col.slice(0, -1)]));
+		case "percentOfParent": {
+			// The base field's own item is the parent: lines above it (its total, the grand total) show nothing.
+			if (at < 0) return null;
+			const deeper = s.order.slice(s.order.indexOf(s.base) + 1);
+			return ratio(v, value(without(deeper)));
+		}
+		case "percent": case "difference": case "percentDiff": {
+			if (!mine) return null;
+			const baseItem = s.item === "previous" ? s.items[pos - 1] : s.item === "next" ? s.items[pos + 1] : s.item;
+			// The first item has none before it (the last none after): it's its own base.
+			const own = !baseItem || baseItem === mine;
+			if (own && s.as !== "percent") return null;
+			const line = s.axis === "row" ? c.row : c.col;
+			if (!own && s.shown && !s.shown(line.map(([f, x]): [number, El] => [f, f === s.base ? baseItem : x]))) return "#N/A";
+			const b = own ? v : value(swap(baseItem));
+			if (err(v)) return v;
+			if (err(b)) return b;
+			if (s.as === "difference") return v === null && b === null ? null : (typeof v === "number" ? v : 0) - (typeof b === "number" ? b : 0);
+			if (b === null || typeof b !== "number") return null;
+			if (v === null) return "#NULL!";
+			if (typeof v !== "number") return null;
+			if (b === 0) return "#DIV/0!";
+			return s.as === "percent" ? v / b : (v - b) / b;
+		}
+		case "runTotal": case "percentOfRunningTotal": {
+			if (!mine) return null;
+			let sum = 0;
+			for (const it of s.items.slice(0, pos + 1)) { const x = value(swap(it)); if (err(x)) return x; if (typeof x === "number") sum += x; }
+			if (s.as === "runTotal") return sum;
+			let all = 0;
+			for (const it of s.items) { const x = value(swap(it)); if (typeof x === "number") all += x; }
+			return all === 0 ? "#DIV/0!" : sum / all;
+		}
+		case "rankAscending": case "rankDescending": {
+			if (!mine || typeof v !== "number") return null;
+			const others = s.items.map((it) => value(swap(it))).filter((x): x is number => typeof x === "number");
+			return 1 + others.filter((x) => (s.as === "rankAscending" ? x < v : x > v)).length;
+		}
+	}
+	return v;
+}
+
+/** The records a pivot table summarises, by cache field, from the workbook's cells as they are now. */
+function records(plan: PivotPlan, wb: Workbook): CellValue[][] | string {
+	let sheet = plan.source.sheet, ref = plan.source.ref;
+	if (plan.source.name) {
+		const t = (wb.tables ?? []).find((x) => x.name.toLowerCase() === plan.source.name!.toLowerCase());
+		const n = wb.names.find((x) => x.name.toLowerCase() === plan.source.name!.toLowerCase() && x.scope === undefined);
+		if (t) {
+			sheet = t.sheet;
+			// A table's data and its headers, without its totals.
+			const [a, b] = t.ref.split(":");
+			const end = /^([A-Z]+)(\d+)$/i.exec(b ?? a!)!;
+			ref = `${a}:${end[1]}${Number(end[2]) - t.totalsRows}`;
+		} else if (n) {
+			const mm = /^'?(.+?)'?!\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/i.exec(n.formula.replace(/^=/, ""));
+			if (!mm) return "its named range isn't one block of cells";
+			sheet = mm[1]!.replace(/''/g, "'");
+			ref = `${mm[2]}${mm[3]}:${mm[4]}${mm[5]}`;
+		} else return `its source "${plan.source.name}" isn't in the workbook`;
+	}
+	const s = wb.sheets.find((x) => x.name.toLowerCase() === (sheet ?? "").toLowerCase());
+	const mm = /^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/i.exec(ref ?? "");
+	if (!s || !mm) return "its cells can't be found";
+	const c0 = colToIndex(mm[1]!), r0 = Number(mm[2]), c1 = mm[3] ? colToIndex(mm[3]) : c0, r1 = mm[4] ? Number(mm[4]) : r0;
+	const at = (r: number, c: number) => s.cells.get(`${indexToCol(c)}${r}`)?.value ?? null;
+	// Its columns by heading, as the cache names them.
+	const heads = Array.from({ length: c1 - c0 + 1 }, (_, i) => String(at(r0, c0 + i) ?? "").trim().toLowerCase());
+	const cols = plan.fields.map((f) => heads.indexOf(f.trim().toLowerCase()));
+	if (cols.some((c, i) => c < 0 && (plan.keep.has(i) || plan.axes.has(i) || plan.cells.some((x) => x.fld === i)))) return "a column it summarises was renamed or removed";
+	const out: CellValue[][] = [];
+	for (let r = r0 + 1; r <= r1; r++) out.push(cols.map((c) => (c < 0 ? null : at(r, c0 + c))));
+	return out;
+}
+
+/** The records Excel last read, from the cache's own copy (to check Refresh against what Excel showed). */
+async function cacheRecords(part: string, cache: Document, text: (p: string) => Promise<string | null>, relsOf: (p: string) => Promise<{ type: string; target: string }[]>, parseXml: ParseXml): Promise<CellValue[][] | string> {
+	const rel = (await relsOf(part)).find((r) => r.type.endsWith("/pivotCacheRecords"));
+	const xml = rel ? await text(rel.target) : null;
+	if (!xml) return "its cache has no records";
+	const shared = kids(kid(cache.documentElement, "cacheFields"), "cacheField").map((f) => Array.from(kid(f, "sharedItems")?.childNodes ?? []).filter((n): n is El => n.nodeType === 1));
+	const value = (el: El, f: number): CellValue => {
+		if (el.localName === "x") { const it = shared[f]?.[num(el.getAttribute("v"))]; return it ? value(it, f) : null; }
+		const v = el.getAttribute("v");
+		switch (el.localName) {
+			case "n": return Number(v);
+			case "s": case "e": return v;
+			case "b": return v === "1" || v === "true";
+			case "d": { const t = Date.parse(`${(v ?? "").replace(/Z$/, "")}Z`) / 86400000 + 25569; return t < 61 ? t - 1 : t; }
+			default: return null;
+		}
+	};
+	// Each record has a value for each field read from the cells; fields made by grouping have none.
+	const db = kids(kid(cache.documentElement, "cacheFields"), "cacheField").map((f, i) => (f.getAttribute("databaseField") === "0" ? -1 : i)).filter((i) => i >= 0);
+	return kids(parseXml(xml).documentElement, "r").map((r) => {
+		const out: CellValue[] = [];
+		Array.from(r.childNodes).filter((n): n is El => n.nodeType === 1).forEach((el, k) => { const f = db[k]; if (f !== undefined) out[f] = value(el, f); });
+		return out;
+	});
+}
+
+export interface RefreshReport {
+	tables: number;
+	changed: number;
+	/** Items new since Excel last refreshed, which need rows or columns of their own. */
+	newItems: string[];
+	/** Pivot tables left as they were, with why. */
+	skipped: string[];
+}
+
+/** The workbook with every pivot table's values worked out again from its cells (Excel's Refresh All). */
+export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { fromCache?: boolean } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+	const zip = await JSZip.loadAsync(bytes);
+	const wb = await readWorkbook(bytes, parseXml);
+	const report: RefreshReport = { tables: 0, changed: 0, newItems: [], skipped: [] };
+	const text = async (path: string) => {
+		const f = Object.keys(zip.files).find((n) => n.toLowerCase() === path.toLowerCase());
+		return f ? (await zip.file(f)!.async("string")).replace(/^\uFEFF/, "") : null;
+	};
+	const relsOf = async (part: string) => {
+		const x = await text(relsPath(part));
+		return x ? Array.from(parseXml(x).getElementsByTagNameNS("*", "Relationship")).map((r) => ({ id: r.getAttribute("Id") ?? "", type: r.getAttribute("Type") ?? "", target: resolveTarget(part, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")) })) : [];
+	};
+	const wbXml = await text("xl/workbook.xml");
+	if (!wbXml) return { bytes, report };
+	const wbRels = await relsOf("xl/workbook.xml");
+	const edits: CellEdit[] = [];
+	const caches = new Set<string>();
+	for (const s of Array.from(parseXml(wbXml).getElementsByTagNameNS("*", "sheet"))) {
+		const rid = s.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id") ?? s.getAttribute("r:id");
+		const part = wbRels.find((r) => r.id === rid)?.target;
+		const sheetName = s.getAttribute("name") ?? "";
+		const here = wb.sheets.find((x) => x.name === sheetName);
+		if (!part || !here) continue;
+		for (const r of (await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable"))) {
+			const defXml = await text(r.target);
+			const cacheRel = (await relsOf(r.target)).find((x) => x.type.endsWith("/pivotCacheDefinition"));
+			const cacheXml = cacheRel ? await text(cacheRel.target) : null;
+			if (!defXml || !cacheXml) continue;
+			report.tables++;
+			const plan = pivotPlan(sheetName, parseXml(defXml), parseXml(cacheXml), wb.date1904);
+			if (typeof plan === "string") { report.skipped.push(`${sheetName}: ${plan}`); continue; }
+			const rows = opts.fromCache ? await cacheRecords(cacheRel!.target, parseXml(cacheXml), text, relsOf, parseXml) : records(plan, wb);
+			if (typeof rows === "string") { report.skipped.push(`${plan.name}: ${rows}`); continue; }
+			const kept = rows.filter((rec) => [...plan.keep].every(([f, items]) => items.some((it) => plan.is(f, rec, it))) && plan.tests.every((t) => t(rec)));
+			// Items Excel doesn't know yet: Refresh in Excel gives them rows or columns.
+			for (const [f, items] of plan.axes) {
+				for (const rec of kept) {
+					if (!items.some((it) => plan.is(f, rec, it))) {
+						const v = rec[f] ?? null;
+						const t = `${plan.fields[f]}: ${String(v ?? "(blank)")}`;
+						if (!report.newItems.includes(t)) report.newItems.push(t);
+					}
+				}
+			}
+			const memo = new Map<string, number | string | null>();
+			const ids = new Map<El, number>();
+			const id = (el: El) => { let n = ids.get(el); if (n === undefined) ids.set(el, n = ids.size); return n; };
+			const valueOf = (c: ValueCell, match: [number, El][]) => {
+				const key = `${c.fld}|${c.fn}|${match.map(([f, it]) => `${f}:${id(it)}`).sort().join(",")}`;
+				if (!memo.has(key)) memo.set(key, summarise(c.fn, kept.filter((rec) => match.every(([f, it]) => plan.is(f, rec, it))).map((rec) => rec[plan.from[c.fld]!] ?? null)));
+				return memo.get(key)!;
+			};
+			for (const c of plan.cells) {
+				const v = c.show ? shownAs(c, c.show, (m) => valueOf(c, m)) : valueOf(c, c.match);
+				const was = here.cells.get(c.ref)?.value ?? null;
+				const same = was === v || (typeof was === "number" && typeof v === "number" && Math.abs(was - v) <= 1e-9 * Math.max(1, Math.abs(v)));
+				if (same) continue;
+				edits.push({ sheet: sheetName, ref: c.ref, value: v });
+			}
+			if (cacheRel) caches.add(cacheRel.target);
+		}
+	}
+	report.changed = edits.length;
+	if (!edits.length) return { bytes, report };
+	let out = await applyEdits(bytes, edits, parseXml, serialize);
+	// The cache's own copy of the records is Excel's last; it reads the cells again on open.
+	const z2 = await JSZip.loadAsync(out);
+	for (const c of caches) {
+		const name = Object.keys(z2.files).find((n) => n.toLowerCase() === c.toLowerCase());
+		if (!name) continue;
+		const doc = parseXml((await z2.file(name)!.async("string")).replace(/^\uFEFF/, ""));
+		doc.documentElement.setAttribute("refreshOnLoad", "1");
+		z2.file(name, serialize(doc));
+	}
+	out = await z2.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+	return { bytes: out, report };
+}
+
+/**
+ * The workbook with a pivot slicer's pick changed, as a click in Excel: the slicer cache shows `picked` (items of its
+ * pivot cache field) and each pivot table it's connected to keeps only their records, then they're refreshed. Throws
+ * when a connected pivot table shows the field as rows or columns, which Excel lays out again.
+ */
+export async function pickPivotSlicer(bytes: Uint8Array, cacheName: string, picked: number[], parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+	const zip = await JSZip.loadAsync(bytes);
+	const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const read = async (path: string) => {
+		const f = Object.keys(zip.files).find((n) => n.toLowerCase() === path.toLowerCase());
+		return f ? { name: f, doc: parseXml((await zip.file(f)!.async("string")).replace(/^\uFEFF/, "")) } : null;
+	};
+	const relsOf = async (part: string) => {
+		const r = await read(relsPath(part));
+		return r ? Array.from(r.doc.getElementsByTagNameNS("*", "Relationship")).map((x) => ({ id: x.getAttribute("Id") ?? "", type: x.getAttribute("Type") ?? "", target: resolveTarget(part, (x.getAttribute("Target") ?? "").replace(/\\/g, "/")) })) : [];
+	};
+	let cache: { name: string; doc: Document } | null = null;
+	for (const n of Object.keys(zip.files).filter((x) => /^xl\/slicerCaches\/[^/]+\.xml$/i.test(x))) {
+		const c = await read(n);
+		if (c?.doc.documentElement.getAttribute("name") === cacheName) { cache = c; break; }
+	}
+	if (!cache) throw new Error("The slicer's settings aren't in the file.");
+	const root = cache.doc.documentElement;
+	const source = root.getAttribute("sourceName") ?? "";
+	const want = new Set(picked);
+	const tabular = root.getElementsByTagNameNS("*", "tabular")[0];
+	if (!tabular) throw new Error("This slicer doesn't filter a pivot table.");
+	for (const i of Array.from(tabular.getElementsByTagNameNS("*", "i"))) {
+		if (want.has(num(i.getAttribute("x")))) i.setAttribute("s", "1");
+		else i.removeAttribute("s");
+	}
+	zip.file(cache.name, serialize(cache.doc));
+
+	// The pivot tables it's connected to, by sheet (tabId is the sheet's sheetId) and name.
+	const links = Array.from(root.getElementsByTagNameNS("*", "pivotTable")).map((p) => ({ tab: p.getAttribute("tabId") ?? "", name: p.getAttribute("name") ?? "" }));
+	const wb = await read("xl/workbook.xml");
+	if (!wb) throw new Error("The workbook's part is missing.");
+	const wbRels = await relsOf("xl/workbook.xml");
+	let changed = 0;
+	for (const s of Array.from(wb.doc.getElementsByTagNameNS("*", "sheet"))) {
+		const mine = links.filter((l) => l.tab === s.getAttribute("sheetId"));
+		if (!mine.length) continue;
+		const part = wbRels.find((r) => r.id === (s.getAttributeNS(NS_R, "id") ?? s.getAttribute("r:id")))?.target;
+		if (!part) continue;
+		for (const r of (await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable"))) {
+			const def = await read(r.target);
+			if (!def || !mine.some((l) => l.name === def.doc.documentElement.getAttribute("name"))) continue;
+			const cacheRel = (await relsOf(r.target)).find((x) => x.type.endsWith("/pivotCacheDefinition"));
+			const cdef = cacheRel ? await read(cacheRel.target) : null;
+			const fields = cdef ? kids(kid(cdef.doc.documentElement, "cacheFields"), "cacheField") : [];
+			const f = fields.findIndex((x) => x.getAttribute("name") === source);
+			const pf = kids(kid(def.doc.documentElement, "pivotFields"), "pivotField")[f];
+			if (f < 0 || !pf) throw new Error("The slicer's field isn't in its pivot table.");
+			const axis = pf.getAttribute("axis");
+			if (axis === "axisRow" || axis === "axisCol") throw new Error("This slicer's field is a row or column of its pivot table, which Excel lays out again when it filters. Use the slicer in Excel.");
+			let items = kid(pf, "items");
+			if (!items) {
+				// A field never filtered lists its items when it first is.
+				const n = Array.from(kid(fields[f], "sharedItems")?.childNodes ?? []).filter((x) => x.nodeType === 1).length;
+				items = def.doc.createElementNS(def.doc.documentElement.namespaceURI, "items");
+				for (let x = 0; x < n; x++) {
+					const it = def.doc.createElementNS(def.doc.documentElement.namespaceURI, "item");
+					it.setAttribute("x", String(x));
+					items.appendChild(it);
+				}
+				const d = def.doc.createElementNS(def.doc.documentElement.namespaceURI, "item");
+				d.setAttribute("t", "default");
+				items.appendChild(d);
+				items.setAttribute("count", String(n + 1));
+				pf.insertBefore(items, pf.firstChild);
+			}
+			for (const it of kids(items, "item")) {
+				const x = it.getAttribute("x");
+				if (x === null) continue;
+				if (want.has(Number(x))) it.removeAttribute("h");
+				else it.setAttribute("h", "1");
+			}
+			if (want.size > 1) pf.setAttribute("multipleItemSelectionAllowed", "1");
+			zip.file(def.name, serialize(def.doc));
+			changed++;
+		}
+	}
+	if (!changed) throw new Error("The slicer's pivot tables aren't in the file.");
+	const out = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+	return refreshPivots(out, parseXml, serialize);
+}
+
+const NS_X15 = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
+/** Days from 1900 (or 1904) as Excel counts them, for a "2024-03-01" date. */
+const serialOf = (day: string, date1904: boolean) => {
+	const s = Date.parse(`${day}T00:00:00Z`) / 86400000 + 25569 - (date1904 ? 1462 : 0);
+	return Math.round(s < 61 && !date1904 ? s - 1 : s);
+};
+
+/**
+ * The workbook with a timeline's pick changed to the days `start` to `end` ("2024-03-01", both included), or every
+ * period when `start` is null, as a click on it in Excel: each pivot table it's connected to keeps only those dates'
+ * records, and is refreshed.
+ */
+export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: string | null, end: string | null, parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+	const zip = await JSZip.loadAsync(bytes);
+	const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const read = async (path: string) => {
+		const f = Object.keys(zip.files).find((n) => n.toLowerCase() === path.toLowerCase());
+		return f ? { name: f, doc: parseXml((await zip.file(f)!.async("string")).replace(/^\uFEFF/, "")) } : null;
+	};
+	const relsOf = async (part: string) => {
+		const r = await read(relsPath(part));
+		return r ? Array.from(r.doc.getElementsByTagNameNS("*", "Relationship")).map((x) => ({ id: x.getAttribute("Id") ?? "", type: x.getAttribute("Type") ?? "", target: resolveTarget(part, (x.getAttribute("Target") ?? "").replace(/\\/g, "/")) })) : [];
+	};
+	let cache: { name: string; doc: Document } | null = null;
+	for (const n of Object.keys(zip.files).filter((x) => /^xl\/timelineCaches\/[^/]+\.xml$/i.test(x))) {
+		const c = await read(n);
+		if (c?.doc.documentElement.getAttribute("name") === cacheName) { cache = c; break; }
+	}
+	if (!cache) throw new Error("The timeline's settings aren't in the file.");
+	const root = cache.doc.documentElement;
+	const source = root.getAttribute("sourceName") ?? "";
+	const state = root.getElementsByTagNameNS("*", "state")[0];
+	if (!state) throw new Error("The timeline's settings can't be read.");
+	const wbPart = await read("xl/workbook.xml");
+	if (!wbPart) throw new Error("The workbook's part is missing.");
+	const date1904 = Array.from(wbPart.doc.getElementsByTagNameNS("*", "workbookPr")).some((p) => /^(1|true)$/.test(p.getAttribute("date1904") ?? ""));
+	// Excel keeps the day after the last one.
+	const after = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+	let selection = Array.from(state.getElementsByTagNameNS("*", "selection"))[0];
+	if (start && end) {
+		if (!selection) {
+			selection = cache.doc.createElementNS(state.namespaceURI, "selection");
+			state.insertBefore(selection, state.firstChild);
+		}
+		selection.setAttribute("startDate", `${start}T00:00:00`);
+		selection.setAttribute("endDate", `${after(end)}T00:00:00`);
+		state.setAttribute("filterType", "dateBetween");
+	} else state.setAttribute("filterType", "unknown");
+
+	const links = Array.from(root.getElementsByTagNameNS("*", "pivotTable")).map((p) => ({ tab: p.getAttribute("tabId") ?? "", name: p.getAttribute("name") ?? "" }));
+	const wbRels = await relsOf("xl/workbook.xml");
+	let changed = 0;
+	for (const s of Array.from(wbPart.doc.getElementsByTagNameNS("*", "sheet"))) {
+		const mine = links.filter((l) => l.tab === s.getAttribute("sheetId"));
+		if (!mine.length) continue;
+		const part = wbRels.find((r) => r.id === (s.getAttributeNS(NS_R, "id") ?? s.getAttribute("r:id")))?.target;
+		if (!part) continue;
+		for (const r of (await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable"))) {
+			const def = await read(r.target);
+			const pivotName = def?.doc.documentElement.getAttribute("name");
+			if (!def || !mine.some((l) => l.name === pivotName)) continue;
+			const droot = def.doc.documentElement, ns = droot.namespaceURI;
+			const cacheRel = (await relsOf(r.target)).find((x) => x.type.endsWith("/pivotCacheDefinition"));
+			const cdef = cacheRel ? await read(cacheRel.target) : null;
+			const f = (cdef ? kids(kid(cdef.doc.documentElement, "cacheFields"), "cacheField") : []).findIndex((x) => x.getAttribute("name") === source);
+			if (f < 0) throw new Error("The timeline's field isn't in its pivot table.");
+			let filters = kid(droot, "filters");
+			// Its filter: the one on its field by date, or a new one.
+			let filter = kids(filters, "filter").find((x) => x.getAttribute("fld") === String(f) && (x.getAttribute("type") ?? "").startsWith("date"));
+			if (!start || !end) {
+				if (filter) filters!.removeChild(filter);
+				if (filters && !kids(filters, "filter").length) droot.removeChild(filters);
+				else if (filters) filters.setAttribute("count", String(kids(filters, "filter").length));
+			} else {
+				if (!filters) {
+					filters = def.doc.createElementNS(ns, "filters");
+					const next = Array.from(droot.childNodes).find((n) => n.nodeType === 1 && ["rowHierarchiesUsage", "colHierarchiesUsage", "extLst"].includes((n as El).localName));
+					droot.insertBefore(filters, next ?? null);
+				}
+				if (!filter) {
+					const id = Math.max(0, ...kids(filters, "filter").map((x) => num(x.getAttribute("id")))) + 1;
+					filter = parseXml(`<filter xmlns="${ns}" fld="${f}" type="dateBetween" evalOrder="-1" id="${id}" name="${cacheName.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"><autoFilter ref="A1"><filterColumn colId="0"><customFilters and="1"><customFilter operator="greaterThanOrEqual" val="0"/><customFilter operator="lessThanOrEqual" val="0"/></customFilters></filterColumn></autoFilter><extLst><ext xmlns:x15="${NS_X15}" uri="{0605FD5F-26C8-4aeb-8148-2DB25E43C511}"><x15:pivotFilter useWholeDay="1"/></ext></extLst></filter>`).documentElement;
+					filter = def.doc.importNode<El>(filter, true);
+					filters.appendChild(filter);
+					state.setAttribute("filterId", String(id));
+					state.setAttribute("filterPivotName", pivotName ?? "");
+					state.setAttribute("filterTabId", s.getAttribute("sheetId") ?? "");
+				}
+				filter.setAttribute("type", "dateBetween");
+				filters.setAttribute("count", String(kids(filters, "filter").length));
+				const conds = Array.from(filter.getElementsByTagNameNS("*", "customFilter"));
+				const cf = Array.from(filter.getElementsByTagNameNS("*", "customFilters"))[0];
+				if (!cf || conds.length !== 2) throw new Error("The timeline's filter can't be changed in Ingot.");
+				cf.setAttribute("and", "1");
+				conds[0]!.setAttribute("operator", "greaterThanOrEqual");
+				conds[0]!.setAttribute("val", String(serialOf(start, date1904)));
+				conds[1]!.setAttribute("operator", "lessThanOrEqual");
+				conds[1]!.setAttribute("val", String(serialOf(end, date1904)));
+			}
+			zip.file(def.name, serialize(def.doc));
+			changed++;
+		}
+	}
+	if (!changed) throw new Error("The timeline's pivot tables aren't in the file.");
+	zip.file(cache.name, serialize(cache.doc));
+	const out = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+	return refreshPivots(out, parseXml, serialize);
+}

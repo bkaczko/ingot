@@ -19,7 +19,7 @@ function chartEx(layout: string): string {
 		: `<cx:strDim type="cat"><cx:f>_xlchart.v1.0</cx:f></cx:strDim><cx:numDim type="size"><cx:f>_xlchart.v1.2</cx:f></cx:numDim>`;
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cx:chartSpace xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL}" xmlns:cx="${CX}">`
 		+ `<cx:chartData><cx:data id="0">${dims}</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion>`
-		+ `<cx:series layoutId="${layout}"><cx:tx><cx:txData><cx:f>_xlchart.v1.1</cx:f><cx:v>Jan</cx:v></cx:txData></cx:tx><cx:dataId val="0"/></cx:series>`
+		+ `<cx:series layoutId="${layout}" uniqueId="{3C7D3A44-1B5E-4F0A-9D2C-0000000000AA}"><cx:tx><cx:txData><cx:f>_xlchart.v1.1</cx:f><cx:v>Jan</cx:v></cx:txData></cx:tx><cx:dataId val="0"/></cx:series>`
 		+ `</cx:plotAreaRegion>${layout === "boxWhisker" ? `<cx:axis id="0"><cx:catScaling/></cx:axis><cx:axis id="1"><cx:valScaling/></cx:axis>` : ""}</cx:plotArea></cx:chart></cx:chartSpace>`;
 }
 

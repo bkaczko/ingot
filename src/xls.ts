@@ -10,6 +10,8 @@ import { renameSheetRefs } from "./ods";
 import { XlsLooks, addLooks, readXlsLooks } from "./xls-styles";
 import { xlsbLooks, xlsbSheets } from "./xlsb-styles";
 import { addRules, readXlsRules } from "./xls-rules";
+import { XLS_MEDIA_TYPES, readXlsDrawings } from "./xls-drawing";
+import type { CellSizes } from "./xls-drawing";
 
 export class XlsError extends Error {}
 
@@ -55,7 +57,7 @@ const CFB = SheetCFB as {
 	read(data: Uint8Array, options: { type: "array" }): Container;
 	find(container: Container, path: string): { content?: ArrayLike<number>; size?: number } | null;
 	write(container: Container, options: { fileType: "zip"; type: "array"; compression: boolean }): ArrayLike<number>;
-	utils: { use_zlib(zlib: unknown): void };
+	utils: { use_zlib(zlib: unknown): void; cfb_add(container: Container, path: string, content: Uint8Array): unknown };
 };
 
 /**
@@ -296,7 +298,7 @@ function quietly<T>(run: () => T): T {
 
 /**
  * An Excel binary workbook (.xlsb) as .xlsx bytes: values, formulas, number formats, merges, column widths, comments,
- * hidden sheets and names, as for an .xls file. Its fonts, fills and borders aren't read.
+ * hidden sheets and names, as for an .xls file, with its fonts, fills and borders (xlsb-styles.ts).
  */
 export function xlsbToXlsx(bytes: Uint8Array): Uint8Array {
 	if (isCompoundFile(bytes)) throw new XlsError("This .xlsb workbook is password-protected, which Ingot can't open. Open it in Excel and save it as .xlsx.");
@@ -322,7 +324,174 @@ export function xlsbToXlsx(bytes: Uint8Array): Uint8Array {
 	} catch {
 		throw damaged();
 	}
-	return withXlsbLooks(xlsx, bytes, wb.SheetNames.length);
+	return withXlsbDrawings(withXlsbLooks(xlsx, bytes, wb.SheetNames.length), bytes, wb.SheetNames);
+}
+
+/** A worksheet's column widths and row heights in EMU, from its XML (widths in characters of 7 pixels, heights in points). */
+function cellSizes(xml: string): CellSizes {
+	const fmt = /<sheetFormatPr\b[^>]*>/.exec(xml)?.[0] ?? "";
+	const num = (tag: string, name: string) => { const m = new RegExp(`\\b${name}="([\\d.]+)"`).exec(tag); return m ? Number(m[1]) : undefined; };
+	const px = (w: number) => Math.trunc(w * 7 + 0.5);
+	const baseCol = num(fmt, "defaultColWidth") ?? ((num(fmt, "baseColWidth") ?? 8) + 5 / 7);
+	const defRow = num(fmt, "defaultRowHeight") ?? 15;
+	const cols: [number, number, number][] = [];
+	for (const m of xml.matchAll(/<col\b[^>]*>/g)) {
+		const min = num(m[0], "min"), max = num(m[0], "max"), width = num(m[0], "width"), hidden = /\bhidden="(1|true)"/.test(m[0]);
+		if (min !== undefined && max !== undefined) cols.push([min - 1, max - 1, hidden ? 0 : width ?? baseCol]);
+	}
+	const rows = new Map<number, number>();
+	for (const m of xml.matchAll(/<row\b[^>]*>/g)) {
+		const r = num(m[0], "r"), ht = num(m[0], "ht"), hidden = /\bhidden="(1|true)"/.test(m[0]);
+		if (r !== undefined && (ht !== undefined || hidden)) rows.set(r - 1, hidden ? 0 : ht!);
+	}
+	return {
+		col: (c) => px(cols.find(([a, b]) => c >= a && c <= b)?.[2] ?? baseCol) * 9525,
+		row: (r) => Math.round((rows.get(r) ?? defRow) * 12700),
+	};
+}
+
+/** The .xlsx, with the .xls file's pictures and charts added as drawings on their sheets. */
+function withXlsDrawings(xlsx: Uint8Array, stream: Uint8Array | null, sheetNames: string[]): Uint8Array {
+	try {
+		if (!stream) return xlsx;
+		const out = CFB.read(xlsx, { type: "array" });
+		const outText = (path: string) => { const e = CFB.find(out, `/${path}`); return e?.content ? new TextDecoder().decode(Uint8Array.from(e.content)) : null; };
+		const drawings = readXlsDrawings(stream, sheetNames, (i) => cellSizes(outText(`xl/worksheets/sheet${i + 1}.xml`) ?? ""));
+		if (!drawings.size) return xlsx;
+		const put = (path: string, data: Uint8Array) => {
+			const e = CFB.find(out, `/${path}`);
+			if (e) { e.content = data; e.size = data.length; } else CFB.utils.cfb_add(out, `/${path}`, data);
+		};
+		let types = outText("[Content_Types].xml");
+		if (!types) return xlsx;
+		// The parts are numbered from 1: none may be there already.
+		for (const d of drawings.values()) if ([d.path, ...d.parts.map((p) => p.path)].some((p) => CFB.find(out, `/${p}`))) return xlsx;
+		for (const [i, d] of drawings) {
+			const sheetPath = `xl/worksheets/sheet${i + 1}.xml`;
+			const sheetXml = outText(sheetPath);
+			if (!sheetXml || /<drawing\b/.test(sheetXml)) continue;
+			put(d.path, new TextEncoder().encode(d.drawing));
+			put(d.path.replace(/([^/]+)$/, "_rels/$1.rels"), new TextEncoder().encode(d.rels));
+			types = types.replace("</Types>", `<Override PartName="/${d.path}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>`);
+			for (const p of d.parts) {
+				put(p.path, p.data);
+				const ext = p.path.split(".").pop()!;
+				if (p.type) types = types.replace("</Types>", `<Override PartName="/${p.path}" ContentType="${p.type}"/></Types>`);
+				else if (!new RegExp(`Extension="${ext}"`, "i").test(types)) types = types.replace("<Override", `<Default Extension="${ext}" ContentType="${XLS_MEDIA_TYPES[ext] ?? "application/octet-stream"}"/><Override`);
+			}
+			const relsPath = `xl/worksheets/_rels/sheet${i + 1}.xml.rels`;
+			let rels = outText(relsPath) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+			rels = rels.replace("</Relationships>", `<Relationship Id="rIdIngotDrawing1" Type="${REL_DRAWING}" Target="../drawings/${d.path.split("/").pop()}"/></Relationships>`);
+			put(relsPath, new TextEncoder().encode(rels));
+			const el = `<drawing r:id="rIdIngotDrawing1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>`;
+			const after = /<(legacyDrawing|legacyDrawingHF|drawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b/.exec(sheetXml);
+			put(sheetPath, new TextEncoder().encode(after ? sheetXml.slice(0, after.index) + el + sheetXml.slice(after.index) : sheetXml.replace(/<\/worksheet>\s*$/, `${el}</worksheet>`)));
+		}
+		put("[Content_Types].xml", new TextEncoder().encode(types));
+		return Uint8Array.from(CFB.write(out, { fileType: "zip", type: "array", compression: true }));
+	} catch {
+		// The drawings are a nicety: without them the workbook still shows.
+		return xlsx;
+	}
+}
+
+const REL_DRAWING = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing";
+/** Content types of the parts a drawing brings, by folder and extension. */
+const PART_TYPES: [RegExp, string][] = [
+	[/^xl\/drawings\/[^/]+\.xml$/i, "application/vnd.openxmlformats-officedocument.drawing+xml"],
+	[/^xl\/charts\/chart\d*\.xml$/i, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"],
+	[/^xl\/charts\/chartEx\d*\.xml$/i, "application/vnd.ms-office.chartex+xml"],
+	[/^xl\/charts\/style\d*\.xml$/i, "application/vnd.ms-office.chartstyle+xml"],
+	[/^xl\/charts\/colors\d*\.xml$/i, "application/vnd.ms-office.chartcolorstyle+xml"],
+	[/^xl\/drawings\/[^/]+\.vml$/i, "application/vnd.openxmlformats-officedocument.vmlDrawing"],
+];
+const MEDIA_TYPES: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", emf: "image/x-emf", wmf: "image/x-wmf", tif: "image/tiff", tiff: "image/tiff", svg: "image/svg+xml", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bin: "application/vnd.openxmlformats-officedocument.oleObject" };
+
+/**
+ * The .xlsx SheetJS wrote from an .xlsb file, with each sheet's drawing (charts, pictures, shapes) added: in an .xlsb
+ * file they're the same XML parts an .xlsx keeps, so they're copied, with every part they bring.
+ */
+function withXlsbDrawings(xlsx: Uint8Array, xlsb: Uint8Array, sheetNames: string[]): Uint8Array {
+	try {
+		const book = CFB.read(xlsb, { type: "array" });
+		const part = (path: string) => {
+			const e = CFB.find(book, `/${path.replace(/^\//, "")}`);
+			return e?.content ? Uint8Array.from(e.content) : null;
+		};
+		const text = (path: string) => { const b = part(path); return b ? new TextDecoder().decode(b) : null; };
+		const workbookBin = part("xl/workbook.bin"), wbRels = text("xl/_rels/workbook.bin.rels");
+		if (!workbookBin || !wbRels) return xlsx;
+		const relsOf = (from: string) => {
+			const xml = text(from.replace(/([^/]+)$/, "_rels/$1.rels"));
+			if (!xml) return [];
+			const dir = from.split("/").slice(0, -1);
+			return [...xml.matchAll(/<Relationship\b[^>]*>/g)].map((m) => {
+				const at = (n: string) => new RegExp(`\\b${n}="([^"]*)"`).exec(m[0])?.[1] ?? "";
+				const t = at("Target");
+				const parts = t.startsWith("/") ? t.slice(1).split("/") : [...dir, ...t.split("/")];
+				const path: string[] = [];
+				for (const p of parts) { if (p === "..") path.pop(); else if (p !== "." && p) path.push(p); }
+				return { id: at("Id"), type: at("Type"), target: path.join("/"), external: at("TargetMode") === "External" };
+			});
+		};
+		const out = CFB.read(xlsx, { type: "array" });
+		const outText = (path: string) => { const e = CFB.find(out, `/${path}`); return e?.content ? new TextDecoder().decode(Uint8Array.from(e.content)) : null; };
+		const put = (path: string, data: Uint8Array) => {
+			const e = CFB.find(out, `/${path}`);
+			if (e) { e.content = data; e.size = data.length; } else CFB.utils.cfb_add(out, `/${path}`, data);
+		};
+		const copied = new Set<string>();
+		// A part and, through its relationships, every part it brings.
+		const copy = (path: string) => {
+			if (copied.has(path)) return;
+			const data = part(path);
+			if (!data) return;
+			copied.add(path);
+			put(path, data);
+			const rels = part(path.replace(/([^/]+)$/, "_rels/$1.rels"));
+			if (rels) put(path.replace(/([^/]+)$/, "_rels/$1.rels"), rels);
+			for (const r of relsOf(path)) if (!r.external) copy(r.target);
+		};
+		let added = 0;
+		for (const s of xlsbSheets(workbookBin, wbRels)) {
+			const i = sheetNames.indexOf(s.name);
+			if (i < 0 || !/^xl\/(worksheets|chartsheets)\//i.test(s.part)) continue;
+			const drawing = relsOf(s.part).find((r) => r.type === REL_DRAWING);
+			if (!drawing) continue;
+			const sheetPath = `xl/worksheets/sheet${i + 1}.xml`;
+			const sheetXml = outText(sheetPath);
+			if (!sheetXml || /<drawing\b/.test(sheetXml)) continue;
+			copy(drawing.target);
+			// The sheet points at its drawing, in the place the schema gives it.
+			const relsPath = `xl/worksheets/_rels/sheet${i + 1}.xml.rels`;
+			let rels = outText(relsPath) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+			let n = 1;
+			while (rels.includes(`Id="rIdIngotDrawing${n}"`)) n++;
+			const rid = `rIdIngotDrawing${n}`;
+			const target = drawing.target.replace(/^xl\//, "../");
+			rels = rels.replace("</Relationships>", `<Relationship Id="${rid}" Type="${REL_DRAWING}" Target="${target}"/></Relationships>`);
+			put(relsPath, new TextEncoder().encode(rels));
+			const el = `<drawing r:id="${rid}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>`;
+			const after = /<(legacyDrawing|legacyDrawingHF|drawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b/.exec(sheetXml);
+			put(sheetPath, new TextEncoder().encode(after ? sheetXml.slice(0, after.index) + el + sheetXml.slice(after.index) : sheetXml.replace(/<\/worksheet>\s*$/, `${el}</worksheet>`)));
+			added++;
+		}
+		if (!added) return xlsx;
+		let types = outText("[Content_Types].xml");
+		if (types) {
+			for (const p of copied) {
+				const ct = PART_TYPES.find(([re]) => re.test(p))?.[1];
+				if (ct && !types.includes(`PartName="/${p}"`)) types = types.replace("</Types>", `<Override PartName="/${p}" ContentType="${ct}"/></Types>`);
+				const ext = /\.([a-z0-9]+)$/i.exec(p)?.[1]?.toLowerCase();
+				if (!ct && ext && MEDIA_TYPES[ext] && !new RegExp(`Extension="${ext}"`, "i").test(types)) types = types.replace("<Override", `<Default Extension="${ext}" ContentType="${MEDIA_TYPES[ext]}"/><Override`);
+			}
+			put("[Content_Types].xml", new TextEncoder().encode(types));
+		}
+		return Uint8Array.from(CFB.write(out, { fileType: "zip", type: "array", compression: true }));
+	} catch {
+		// Like the look, the drawings are a nicety: without them the workbook still shows.
+		return xlsx;
+	}
 }
 
 /** The .xlsx SheetJS wrote from an .xlsb file, with the fonts, fills, borders and alignment of its cells added. */
@@ -385,7 +554,7 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 		const out = new Uint8Array(quietly(() => write(wb, { type: "array", bookType: "xlsx", compression: true, cellStyles: true }) as ArrayBuffer));
 		if (!compound) return out;
 		const book = stream ?? workbookOf(bytes);
-		return withRules(withLooks(out, book, wb.SheetNames.length), book, wb.SheetNames);
+		return withXlsDrawings(withRules(withLooks(out, book, wb.SheetNames.length), book, wb.SheetNames), book, wb.SheetNames);
 	} catch {
 		throw damaged();
 	}

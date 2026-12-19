@@ -185,3 +185,158 @@ test("what-if data tables are worked out again when what they depend on changes,
 	assert.deepEqual(["B4", "C4", "B5"].map((r) => calc2.value(s, r)), [1 - 10, 2 - 10, 1 - 20]);
 	calc2.free();
 });
+
+test("works out links to other workbooks from the values Excel kept of them", async () => {
+	const wb = await load("poi-links.xlsx");
+	assert.equal(wb.links?.length, 2);
+	const calc = new Calculator(wb);
+	const s = wb.sheets[0]!;
+	let linked = 0;
+	for (const [ref, c] of s.cells) {
+		if (!c.formula?.includes("]")) continue;
+		linked++;
+		assert.equal(calc.value(s.name, ref), c.value, `${ref}: ${c.formula}`);
+	}
+	assert.equal(linked, 6);
+	// A cell, a sheet's name and the workbook's name, in new formulas too.
+	calc.set(s.name, "H1", `=[1]Uses!$A$1&" "&[2]Defines!NR_To_A1&" "&([1]!NR_Global_B2+1)`);
+	assert.equal(calc.value(s.name, "H1"), "Hello! Test A1 143");
+	calc.free();
+});
+
+test("points links to other workbooks elsewhere, leaving text and table columns alone", async () => {
+	const { relink } = await import("../src/file-formula");
+	const sheet = (b: number, n: string) => (b === 1 ? `'L${b}.${n}'` : null);
+	const name = (b: number, n: string, s?: string) => (b === 1 ? `(${s ?? "book"}:${n})` : null);
+	assert.equal(relink(`[1]Data!A1+'[1]My ''Sheet'''!$B$2:C3`, sheet, name), `'L1.Data'!A1+'L1.My 'Sheet''!$B$2:C3`);
+	assert.equal(relink(`[1]!Rate*[1]Data!Rate+[1]Data!R1C1`, sheet, name), `(book:Rate)*(Data:Rate)+'L1.Data'!R1C1`);
+	assert.equal(relink(`"[1]Data!A1"&[2]Data!A1&Sales[1]`, sheet, name), `"[1]Data!A1"&[2]Data!A1&Sales[1]`);
+	assert.equal(relink(`SUM([1]Data!A:A)`, sheet, name), `SUM('L1.Data'!A:A)`);
+});
+
+test("answers GETPIVOTDATA from the values a pivot table shows", async () => {
+	const wb = await load("poi-getpivotdata.xlsx");
+	const calc = new Calculator(wb);
+	const s = wb.sheets[0]!.name;
+	assert.equal(calc.value(s, "A14"), 3); // GETPIVOTDATA("Sum of Score",A8, "Category", "Category 1"), as Excel saved it
+	const ask = (f: string) => { calc.set(s, "H1", `=${f}`); return calc.value(s, "H1"); };
+	assert.equal(ask(`GETPIVOTDATA("Sum of Score",A8,"Category","Category 2")`), 12);
+	// The value field by its source field's name, any cell of the pivot table, any case, and items from cells.
+	assert.equal(ask(`GETPIVOTDATA("score",$B$10,"CATEGORY","category 1")`), 3);
+	assert.equal(ask(`GETPIVOTDATA("Sum of Score",A8,"Category",A10)`), 12);
+	assert.equal(ask(`GETPIVOTDATA("Sum of Score",A8)`), 15);
+	assert.equal(ask(`GETPIVOTDATA("Sum of Score",A8,"Category","Category 9")`), "#REF!");
+	calc.free();
+});
+
+test("an old formula's range, outside a function, is the cell in its own row or column, as Excel reads it", async () => {
+	const { legacyIntersect } = await import("../src/file-formula");
+	assert.equal(legacyIntersect("B:B"), "@B:B");
+	assert.equal(legacyIntersect("Data!$B$2:$B$9*2"), "@Data!$B$2:$B$9*2");
+	assert.equal(legacyIntersect("'My sheet'!1:1"), "@'My sheet'!1:1");
+	assert.equal(legacyIntersect("SUM(A:A)+(B:B)"), "SUM(A:A)+(@B:B)");
+	for (const kept of ["SUM(A1:A9)", "IF(A1:A3>0,1,0)", "A1", "A1:A3 A2:B2", "A1:A2,B1:B2", "Table1[Col]", "A1:B", '"A1:A3"', "@B:B", "A1:A3#"]) assert.equal(legacyIntersect(kept), kept);
+	const cell = (value: number | string | null, formula?: string, spill?: string) => ({ value, text: String(value), ...formula ? { formula } : {}, ...spill ? { spill } : {} });
+	const wb = {
+		sheets: [{ name: "S", rows: 4, cols: 4, cells: new Map<string, ReturnType<typeof cell>>([
+			["A1", cell(1)], ["A2", cell(2)], ["A3", cell(3)],
+			["B2", cell(2, "A:A")], ["C3", cell(30, "A1:A3*10")], ["D1", cell(6, "SUM(A1:A3)")], ["B4", cell("#VALUE!", "A1:A3")],
+			["D2", cell(1, "A1:A3", "D2:D4")],
+		]) }],
+		names: [], date1904: false,
+	};
+	const calc = new Calculator(wb as never);
+	assert.equal(calc.value("S", "B2"), 2);
+	assert.equal(calc.value("S", "C3"), 30);
+	assert.equal(calc.value("S", "D1"), 6);
+	assert.equal(calc.value("S", "B4"), "#VALUE!"); // no cell of A1:A3 in row 4
+	assert.equal(calc.value("S", "D3"), 2, "an array formula takes the range whole");
+	calc.set("S", "A2", "5");
+	assert.deepEqual(calc.changedFormulaCells().find((c) => c.ref === "B2"), { sheet: "S", ref: "B2", value: 5, trusted: true });
+	calc.free();
+});
+
+test("table references become the cells they stand for", async () => {
+	const { tableRefs } = await import("../src/file-formula");
+	// Table1 is A1:C6 on "My data": a header row, rows 2-5, a totals row.
+	const t = [{ name: "Table1", sheet: "My data", r1: 1, c1: 1, r2: 6, c2: 4, columns: ["Item", "Unit price", "Qty", "# Athletes"], headerRows: 1, totalsRows: 1 }];
+	const at = "'My data'!";
+	const cases: [string, string][] = [
+		["SUM(Table1[Qty])", `SUM(${at}$C$2:$C$5)`],
+		["SUM(table1[QTY])", `SUM(${at}$C$2:$C$5)`],
+		["Table1[[#This Row],[Unit price]]*Table1[@Qty]", `${at}$B$3*${at}$C$3`],
+		["Table1[@[Unit price]]", `${at}$B$3`],
+		["COUNTA(Table1[#All])", `COUNTA(${at}$A$1:$D$6)`],
+		["Table1[[#Headers],[Item]:[Qty]]", `${at}$A$1:$C$1`],
+		["SUM(Table1[[#Data],[#Totals],[Qty]])", `SUM(${at}$C$2:$C$6)`],
+		["ROWS(Table1)", `ROWS(${at}$A$2:$D$5)`],
+		["Table1(1)", "Table1(1)"],
+		["SUM(Table1[])", `SUM(${at}$A$2:$D$5)`],
+		["Table1[Nope]", "#REF!"],
+		["Table1[[#This Row],['# Athletes]]", `${at}$C$3`.replace("$C", "$D")],
+		["Other[Qty]", "Other[Qty]"],
+		['"Table1[Qty]"', '"Table1[Qty]"'],
+	];
+	for (const [f, want] of cases) assert.equal(tableRefs(f, t, 3), want, f);
+	assert.equal(tableRefs("Table1[@Qty]", t, 9), "#REF!", "a row outside the table");
+});
+
+test("SUBTOTAL(9) skips rows a filter hid, and counts rows hidden by hand", async () => {
+	const { filteredSubtotals } = await import("../src/file-formula");
+	const all = () => true;
+	assert.equal(filteredSubtotals("SUBTOTAL(9,B2:B8)+SUBTOTAL( 1 ,A1)", all), "SUBTOTAL(109,B2:B8)+SUBTOTAL( 101 ,A1)");
+	assert.equal(filteredSubtotals("SUBTOTAL(109,B2:B8)+SUBTOTAL(A1,B2)", all), "SUBTOTAL(109,B2:B8)+SUBTOTAL(A1,B2)");
+	// Only where every sheet it reads was hidden by a filter alone.
+	const onlyData = (x: string) => x === "my data";
+	assert.equal(filteredSubtotals("SUBTOTAL(9,'My data'!B2:B8)+SUBTOTAL(9,B1:B3)", onlyData), "SUBTOTAL(109,'My data'!B2:B8)+SUBTOTAL(9,B1:B3)");
+	const cell = (value: number | null, formula?: string) => ({ value, text: String(value), ...formula ? { formula } : {} });
+	const book = (filters?: [number, number][]) => ({
+		sheets: [{ name: "S", rows: 9, cols: 2, hiddenRows: new Set([3, 5]), ...filters ? { filters } : {}, cells: new Map([
+			["B2", cell(1)], ["B3", cell(4)], ["B4", cell(2)], ["B5", cell(5)], ["B6", cell(3)], ["B9", cell(6, "SUBTOTAL(9,B2:B8)")],
+		]) }],
+		names: [], date1904: false,
+	});
+	const filtered = new Calculator(book([[1, 7]]) as never);
+	assert.equal(filtered.value("S", "B9"), 6);
+	filtered.free();
+	const byHand = new Calculator(book() as never);
+	assert.equal(byHand.value("S", "B9"), 15);
+	byHand.free();
+});
+
+test("AGGREGATE leaves out the cells its options say: nested totals, hidden rows, errors", async () => {
+	const cell = (value: number | string | null, formula?: string) => ({ value, text: String(value), ...formula ? { formula } : {} });
+	const book = {
+		sheets: [{ name: "S", rows: 20, cols: 3, hiddenRows: new Set([4]), cells: new Map<string, ReturnType<typeof cell>>([
+			["A1", cell(10)], ["A2", cell(20)], ["A3", cell(30, "SUBTOTAL(9,A1:A2)")], ["A4", cell(5)], ["A5", cell("#DIV/0!", "1/0")], ["A6", cell(2)],
+			["B1", cell(0)], ["B2", cell(3)],
+			["C1", cell(null, "_xlfn.AGGREGATE(9,6,A1:A6)")], // errors only: 10+20+30+5+2
+			["C2", cell(null, "_xlfn.AGGREGATE(9,2,A1:A6)")], // nested and errors: 10+20+5+2
+			["C3", cell(null, "_xlfn.AGGREGATE(9,3,A1:A6)")], // and hidden row 4: 10+20+2
+			["C4", cell(null, "_xlfn.AGGREGATE(2,3,A1:A6)")], // COUNT: 3
+			["C5", cell(null, "_xlfn.AGGREGATE(3,3,A1:A6)")], // COUNTA without the error: 3
+			["C6", cell(null, "_xlfn.AGGREGATE(6,6,A1:A6)")], // PRODUCT skipping the error: 10*20*30*5*2
+			["C7", cell(null, "_xlfn.AGGREGATE(B2*3,B1,A1:A4)")], // from cells: SUM, option 0: 10+20+5
+			["C8", cell(null, "_xlfn.AGGREGATE(14,3,A1:A6,1)")], // LARGE: 20
+		]) }],
+		names: [], date1904: false,
+	};
+	const calc = new Calculator(book as never);
+	assert.deepEqual(["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8"].map((r) => calc.value("S", r)), [67, 37, 32, 3, 3, 60000, 35, 20]);
+	calc.free();
+});
+
+test("3-D references (SUM(Jan:Mar!B2)) add up the same cells on each sheet between", async () => {
+	const { expandSheetRuns } = await import("../src/file-formula");
+	const sheets = ["Jan", "Feb", "My sheet", "Mar", "A1"];
+	assert.equal(expandSheetRuns("SUM(Jan:Mar!B2)", sheets), "SUM(Jan!B2,Feb!B2,'My sheet'!B2,Mar!B2)");
+	assert.equal(expandSheetRuns("AVERAGE('Feb:My sheet'!$A$1:B3)+1", sheets), "AVERAGE(Feb!$A$1:B3,'My sheet'!$A$1:B3)+1");
+	assert.equal(expandSheetRuns("MAX(Mar:A1!C1)", sheets), "MAX(Mar!C1,'A1'!C1)");
+	assert.equal(expandSheetRuns("SUM(Jan:Nope!B2)", sheets), "SUM(Jan:Nope!B2)");
+	assert.equal(expandSheetRuns('"Jan:Mar!B2"&A1:B2', sheets), '"Jan:Mar!B2"&A1:B2');
+	const cell = (value: number | null, formula?: string) => ({ value, text: String(value), ...formula ? { formula } : {} });
+	const book = { sheets: ["Jan", "Feb", "Mar", "Sum"].map((name, i) => ({ name, rows: 2, cols: 2, cells: new Map(i < 3 ? [["B2", cell(i + 1)]] : [["A1", cell(null, "SUM(Jan:Mar!B2)")], ["A2", cell(null, "COUNT(Jan:Mar!B2)")]]) })), names: [], date1904: false };
+	const calc = new Calculator(book as never);
+	assert.deepEqual([calc.value("Sum", "A1"), calc.value("Sum", "A2")], [6, 3]);
+	calc.free();
+});

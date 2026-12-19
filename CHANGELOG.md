@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+- Insert chart in the cell menu: a column, bar, line, area, pie or doughnut chart of the cells picked (or of the block around the one picked), placed beside them, which Excel opens and changes like its own.
+- Shapes, text boxes, lines and arrows, and groups of them, are drawn where Excel places them, with their fill, outline and text.
+- Sparklines (line, column and win/loss) are drawn in their cells, with Excel's markers and colours, and redraw as their cells change.
+- Slicers are drawn with their buttons, the picked ones shaded, for pivot tables and tables, and timelines with their periods. Clicking a slicer filters its table or pivot table, and clicking a timeline's period filters its pivot tables to those dates, as in Excel.
+- Refresh pivot tables in the file's menu works each pivot table out again from the cells it reads (sums, counts, averages and the rest, with its filters, hidden items and grouped dates or numbers), as Excel's Refresh does, keeping its layout.
+- The chart pencil changes the kind of any chart, Excel's newer kinds (waterfall, funnel, histogram, Pareto, box and whisker, treemap, sunburst) included, to and from each other and the classic kinds. Insert chart offers them too.
+- Convert to .xlsx keeps the charts and pictures of an `.xlsb` as they are, and those of an `.xls` too: its charts' kinds, series, titles, legends and series colours, and its pictures where the file puts them.
+- Trendlines show their equation and R² when Excel's chart says to.
+- Pasting cells from Excel, Google Sheets, LibreOffice or a web page keeps their bold, italics, underline, fonts, sizes, colours, fills, alignment, borders, number formats and merged cells.
+- The fill handle: drag the square on a selection's corner to fill down, up, left or right, with Excel's series, dates, numbered text, day and month names, and formulas.
+- Undo goes back up to 100 steps, as in Excel (fewer for very large workbooks).
+- main.js is 3.7 MB instead of 5.5 MB (the formula engine is stored compressed), so Obsidian Sync's Standard plan syncs it.
+- Filter buttons: Add filters and Remove filters in the cell menu, and the buttons on a filter's or table's headings sort by that column or pick the values to show, saved so Excel shows the same filter.
+- Fixed: rows hidden or shown by a change elsewhere (a filter, Hide) now redraw at once.
+- Merge cells, Merge and center, and Unmerge cells in the cell menu. As in Excel, merging keeps the top-left cell's contents (it asks first when others have some) and refuses tables and array formulas.
+- Sort A to Z and Sort Z to A in the cell menu, by the active cell's column, with Excel's order and its guess at headings. Formulas, formats, notes and links move with their rows.
+- Sheets can be added (the **+** after the tabs), renamed, moved, hidden, unhidden and deleted from a tab's menu, or renamed by double-clicking the tab. References to a renamed sheet follow it everywhere in the file, and links to it in your notes are updated; references to a deleted sheet show #REF!, as in Excel. Undo brings a change back.
+- Fixed: after a sheet was hidden, or another sheet shown, the tabs could stay as they were.
+- In an `.ods` file where LibreOffice is recording changes, your edits are recorded too, as LibreOffice records them, so they show in its Manage Changes and can be accepted or rejected there. Inserting and deleting rows and columns now works in such a file and is recorded the same way.
+- Formulas that link to other workbooks ([1]Sheet1!A1, and their names) recalculate from the values Excel kept of those workbooks, as Excel does until you update the links.
+- GETPIVOTDATA recalculates, from the values its pivot table shows.
+- Formulas that use Excel tables (Table1[Sales], [@Qty], Table1[#Totals]) recalculate; before, they kept the value Excel saved.
+- Formulas whose results fill several cells (FILTER, UNIQUE, SORT, old Ctrl+Shift+Enter arrays) recalculate all of those cells.
+- SUBTOTAL(9) and the like skip rows a filter hid, as in Excel, and still count rows hidden by hand.
+- AGGREGATE leaves out what its options say, as in Excel: other SUBTOTAL and AGGREGATE cells in its range, hidden rows, and errors (PRODUCT included).
+- 3-D references like =SUM(Jan:Dec!B5) recalculate, adding the same cells on every sheet from Jan to Dec.
+- A circular reference keeps the value Excel saved, as Excel shows it, instead of an error.
+- In a `.csv`, freezing panes and resizing rows and columns work while it's open, as in Excel; a `.csv` can't save them.
+- Old formulas that use a range where one value goes (=B:B, =A1:A9*2) take the cell in their own row or column, as Excel does, instead of an error.
+- The pencil on Excel's newer charts (treemap, sunburst, waterfall, funnel, histogram, box and whisker) changes the cells they draw from and their look (colours, data labels, legend, value axis and axis titles), as well as the title.
+- The pencil on scatter, bubble, radar, stock, 3-D and combined charts changes the cells they draw from, and their kind, as well as their title and colours.
+- Refresh pivot tables works out "Show values as" cells too (% of total, of a row, column or parent, difference from, % difference, running total, rank and index), as Excel shows them.
+- In an `.ods` file, sheets can be added, renamed, moved, hidden and deleted, with what refers to them following as in LibreOffice, and formulas over several sheets (=SUM(Jan:Dec!B5)), number formats with three or four sections, conditions, thousands, fractions or digits shown as spaces, and cells' locking are saved.
+- Notes, and adding or changing charts, work in workbooks saved as Strict Open XML, which Excel opens without repair.
+
 ## 0.2.0
 
 - Draws Excel charts over the grid where the file places them, and redraws them as you edit the cells they read. Bar, column, line, area, pie, doughnut, scatter, bubble, radar, stock, surface, waterfall, funnel, histogram, Pareto, treemap, sunburst and box and whisker charts are drawn, and a chart sheet shows in its own tab. 3-D charts are drawn in 3-D, turned as Excel shows them (flat on a device without WebGL), and map charts are drawn from the region outlines Excel saves with them. Ingot keeps charts in the file, and inserting or deleting rows or columns moves the cells they read, as in Excel.

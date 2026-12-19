@@ -1,0 +1,116 @@
+// What GETPIVOTDATA reads: the values a pivot table shows, each with the field items and value field it shows them for.
+// Ingot doesn't refresh pivot tables, so they show what Excel last saved, and GETPIVOTDATA answers from those cells.
+
+/** One pivot table's answers to GETPIVOTDATA, each the cell holding it. */
+export interface PivotData {
+	sheet: string;
+	/** Where it sits, as "A3:C20": GETPIVOTDATA names it by any of its cells. */
+	ref: string;
+	/** Its value fields by name ("Sum of Score") and by the field they summarise ("Score"), lowercase, as each's name. */
+	values: [string, string][];
+	/** Its fields that can be asked about, lowercase. */
+	fields: string[];
+	/** pivotKey() of each value shown, and the cell showing it ("B9"). */
+	cells: [string, string][];
+}
+
+/** How an answer is looked up: the value field, then each field and item, by field name. */
+export function pivotKey(value: string, pairs: [string, string][]): string {
+	return [value, ...pairs.map(([f, i]) => `${f}=${i}`).sort()].join("|").toLowerCase();
+}
+
+type El = Element;
+const indexToCol = (n: number): string => (n > 26 ? indexToCol(Math.floor((n - 1) / 26)) : "") + String.fromCharCode(65 + ((n - 1) % 26));
+const kids = (el: El | undefined, name: string): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1 && (n as El).localName === name) : []);
+const kid = (el: El | undefined, name: string): El | undefined => kids(el, name)[0];
+const num = (v: string | null, d = 0) => (v === null || v === "" ? d : Number(v));
+
+/** An item of a cache field as GETPIVOTDATA's text would match it, or null for a blank or one Ingot can't match (a date). */
+function itemText(el: El | undefined): string | null {
+	if (!el) return null;
+	const v = el.getAttribute("v");
+	switch (el.localName) {
+		case "s": case "e": return v;
+		// As IronCalc joins a number to text, so an item typed as a number finds it.
+		case "n": return v === null ? null : String(Number(v));
+		case "b": return v === "1" || v === "true" ? "TRUE" : "FALSE";
+		default: return null; // m (blank), d (date)
+	}
+}
+
+/**
+ * A pivot table's answers, from its definition, its cache's definition and the cells of the sheet it's on. null when
+ * its layout can't be followed (a date field, a field from another cache, an item list that doesn't match).
+ */
+export function pivotData(sheet: string, def: Document, cache: Document): PivotData | null {
+	const root = def.documentElement;
+	const loc = kid(root, "location");
+	const ref = loc?.getAttribute("ref");
+	const m = ref ? /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/i.exec(ref) : null;
+	if (!loc || !m) return null;
+	const colIndex = (c: string) => [...c.toUpperCase()].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
+	const top = Number(m[2]), left = colIndex(m[1]!);
+	const dataRow = top + num(loc.getAttribute("firstDataRow")), dataCol = left + num(loc.getAttribute("firstDataCol"));
+
+	const cacheFields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
+	const names = cacheFields.map((f) => f.getAttribute("name") ?? "");
+	// Each cache field's items, by index: grouped fields name their groups instead.
+	const shared = cacheFields.map((f) => {
+		const group = kid(kid(f, "fieldGroup"), "groupItems");
+		const list = group ?? kid(f, "sharedItems");
+		return list ? Array.from(list.childNodes).filter((n): n is El => n.nodeType === 1) : [];
+	});
+	const pivotFields = kids(kid(root, "pivotFields"), "pivotField");
+	// A pivot field's items (its `x`) as text.
+	const items = pivotFields.map((pf, f) => kids(kid(pf, "items"), "item").map((it) => {
+		const caption = it.getAttribute("n");
+		if (caption) return caption;
+		const x = it.getAttribute("x");
+		return x === null ? null : itemText(shared[f]?.[Number(x)]);
+	}));
+	const dataFields = kids(kid(root, "dataFields"), "dataField").map((d) => ({ name: d.getAttribute("name") ?? "", fld: num(d.getAttribute("fld")) }));
+	if (!dataFields.length) return null;
+
+	const axis = (fieldsName: string, itemsName: string) => {
+		const fields = kids(kid(root, fieldsName), "field").map((f) => num(f.getAttribute("x")));
+		const lines: { pairs: [string, string][]; data: number }[] = [];
+		const prev: number[] = [];
+		for (const i of kids(kid(root, itemsName), "i")) {
+			const t = i.getAttribute("t") ?? "data";
+			const r = num(i.getAttribute("r"));
+			const xs = kids(i, "x").map((x) => num(x.getAttribute("v")));
+			const now = [...prev.slice(0, r), ...xs];
+			prev.splice(0, prev.length, ...now);
+			// A subtotal line covers the fields it names; a grand total none; a blank line nothing.
+			const upto = t === "grand" ? 0 : t === "blank" ? -1 : now.length;
+			if (upto < 0) { lines.push({ pairs: [], data: -1 }); continue; }
+			let data = num(i.getAttribute("i"));
+			const pairs: [string, string][] = [];
+			for (let k = 0; k < upto; k++) {
+				const f = fields[k];
+				if (f === undefined) break;
+				if (f === -2) { data = now[k]!; continue; } // the values themselves, when they're a row or column
+				const text = items[f]?.[now[k]!];
+				if (text === null || text === undefined) return null;
+				pairs.push([names[f]!, text]);
+			}
+			lines.push({ pairs, data });
+		}
+		return lines.length ? lines : [{ pairs: [] as [string, string][], data: 0 }];
+	};
+	const rows = axis("rowFields", "rowItems"), cols = axis("colFields", "colItems");
+	if (!rows || !cols) return null;
+
+	const cells: [string, string][] = [];
+	rows.forEach((r, ri) => cols.forEach((c, ci) => {
+		if (r.data < 0 || c.data < 0) return;
+		const data = dataFields[Math.max(r.data, c.data)] ?? dataFields[0]!;
+		const ref = `${indexToCol(dataCol + ci)}${dataRow + ri}`;
+		for (const v of [data.name, names[data.fld] ?? ""]) if (v) cells.push([pivotKey(v, [...r.pairs, ...c.pairs]), ref]);
+	}));
+	const values = dataFields.flatMap((d) => [[d.name.toLowerCase(), d.name], [(names[d.fld] ?? "").toLowerCase(), d.name]] as [string, string][]).filter(([k]) => k);
+	const fields = [...new Set([...kids(kid(root, "rowFields"), "field"), ...kids(kid(root, "colFields"), "field")].map((f) => num(f.getAttribute("x"))).filter((x) => x >= 0).map((x) => names[x]!.toLowerCase()))];
+	// The same value under two names (a value field named as its source field) keeps the first.
+	const seen = new Set<string>();
+	return { sheet, ref: ref!, values, fields, cells: cells.filter(([k]) => !seen.has(k) && !!seen.add(k)) };
+}
