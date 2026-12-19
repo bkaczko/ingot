@@ -13,7 +13,7 @@ function revive(wb: CalcRequest & { type: "load" }): Workbook {
 		...wb.links ? { links: wb.links } : {},
 		...wb.pivots ? { pivots: wb.pivots } : {},
 		...wb.tables ? { tables: wb.tables } : {},
-		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.filters?.length ? { filters: s.filters } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined }])) })),
+		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.filters?.length ? { filters: s.filters } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula, spill]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined, ...(spill ? { spill } : {}) }])) })),
 	};
 }
 
@@ -23,11 +23,14 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 	try {
 		if (req.type === "load") {
 			calc?.free();
-			calc = new Calculator(revive(req));
+			calc = new Calculator(revive(req), req.frozen, req.timeZone);
 			reply({ ok: true });
 		} else if (req.type === "evaluate") {
 			if (!calc) throw new Error("No workbook loaded.");
 			reply({ ok: true, results: calc.evaluate(req.formulas) });
+		} else if (req.type === "thaw") {
+			if (!calc) throw new Error("No workbook loaded.");
+			reply({ ok: true, changed: calc.thaw() });
 		} else if (req.type === "set") {
 			if (!calc) throw new Error("No workbook loaded.");
 			calc.setMany(req.sheet, req.inputs);

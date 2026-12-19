@@ -1,5 +1,5 @@
 // Reads old Excel workbooks (.xls, Excel 97-2003 and earlier) with SheetJS and turns them into .xlsx bytes, which the
-// rest of Ingot works on. Like .ods files, they're shown but not saved: "Convert to .xlsx" makes a copy to edit.
+// rest of Ingot works on. They're shown but not saved: "Convert to .xlsx" makes a copy to edit.
 import { CFB as SheetCFB, read, utils, write, type CellObject, type WorkBook, type WorkSheet } from "xlsx";
 import { Inflate } from "pako/lib/inflate";
 import { deflateRaw } from "pako/lib/deflate";

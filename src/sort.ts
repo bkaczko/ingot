@@ -14,21 +14,36 @@ export class SortError extends Error {}
  * whichever way the sort goes. Equal values keep their order.
  */
 export function sortOrder(keys: (Cell | undefined)[], descending: boolean): number[] {
+	return sortOrderBy(keys.map((k) => [k]), [descending]);
+}
+
+/**
+ * Excel's Sort with levels: rows ordered by their first key, rows equal there by the second, and so on, each level its
+ * own way. `keys[i]` holds row i's cell for each level.
+ */
+export function sortOrderBy(keys: (Cell | undefined)[][], descending: boolean[]): number[] {
 	const rank = (c: Cell | undefined) => {
 		if (!c || (c.value === null && !c.formula) || c.value === "") return 4;
 		if (c.error) return 3;
 		return typeof c.value === "number" ? 0 : typeof c.value === "string" ? 1 : typeof c.value === "boolean" ? 2 : 4;
 	};
-	const cmp = (a: Cell | undefined, b: Cell | undefined) => {
+	const cmp = (a: Cell | undefined, b: Cell | undefined, down: boolean) => {
 		const ra = rank(a), rb = rank(b);
 		if (ra === 4 || rb === 4) return ra === rb ? 0 : ra === 4 ? 1 : -1; // empty last either way
-		const sign = descending ? -1 : 1;
+		const sign = down ? -1 : 1;
 		if (ra !== rb) return sign * (ra - rb);
 		if (ra === 1) return sign * String(a!.value).localeCompare(String(b!.value), undefined, { sensitivity: "base", numeric: false });
 		if (ra === 3) return 0;
 		return sign * (Number(a!.value) - Number(b!.value));
 	};
-	return keys.map((k, i) => ({ k, i })).sort((a, b) => cmp(a.k, b.k) || a.i - b.i).map((x) => x.i);
+	const all = (a: (Cell | undefined)[], b: (Cell | undefined)[]) => {
+		for (let l = 0; l < descending.length; l++) {
+			const d = cmp(a[l], b[l], descending[l]!);
+			if (d) return d;
+		}
+		return 0;
+	};
+	return keys.map((k, i) => ({ k, i })).sort((a, b) => all(a.k, b.k) || a.i - b.i).map((x) => x.i);
 }
 
 /**

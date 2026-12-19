@@ -181,3 +181,56 @@ test("finds cells formatted as Text, by cell, row and column", async () => {
 	const got = await textCells(bytes, "Budget", ["A1", "B1", "C1", "D1", "E9", "F9", "A2", "B2"], styles, parseXml);
 	assert.deepEqual([...got].sort(), ["A1", "B2", "D1", "E9"]);
 });
+
+test("rich text moved or copied keeps each run's look, and is saved plain if the text no longer matches", async () => {
+	const rich = [{ text: "Due ", bold: true, color: "#ff0000", size: 12, font: "Arial", own: true as const }, { text: "today" }, { text: "2", italic: true, underline: true, vert: "superscript" as const, own: true as const }];
+	const after = await applyEdits(fixture("ironcalc-budget.xlsx"), [
+		{ sheet: "Budget", ref: "H1", value: "Due today2", rich },
+		{ sheet: "Budget", ref: "H2", value: "changed", rich },
+	], parseXml, serialize);
+	const b = findSheet(await readWorkbook(after, parseXml), "Budget")!;
+	assert.deepEqual(b.cells.get("H1")?.rich, rich);
+	assert.equal(b.cells.get("H2")?.value, "changed");
+	assert.equal(b.cells.get("H2")?.rich, undefined);
+	// Excel's order inside <rPr>.
+	assert.match((await parts(after)).get("xl/worksheets/sheet1.xml") ?? "", /<rPr><rFont val="Arial"\/><b\/><color rgb="FFFF0000"\/><sz val="12"\/><\/rPr>/);
+});
+
+test("a formula that spills is saved as Excel saves a dynamic array, adding the metadata part if need be", async () => {
+	for (const name of ["ironcalc-budget.xlsx", "openpyxl-budget.xlsx"]) {
+		const after = await applyEdits(fixture(name), [
+			{ sheet: "Budget", ref: "H1", formula: "_xlfn.UNIQUE(A1:A3)", value: "Category" },
+			{ sheet: "Budget", ref: "H9", formula: "SUM(A1:A3)", value: 0 },
+		], parseXml, serialize);
+		const p = await parts(after);
+		const sheet = p.get("xl/worksheets/sheet1.xml") ?? "";
+		assert.match(sheet, /<c r="H1"[^>]*cm="1"[^>]*><f t="array" ref="H1">_xlfn\.UNIQUE\(A1:A3\)<\/f>|<c r="H1"[^>]*><f t="array" ref="H1">/, name);
+		assert.match(sheet, /<c r="H1"[^>]*cm="1"/, name);
+		assert.doesNotMatch(sheet, /<c r="H9"[^>]*cm=/, name);
+		assert.match(p.get("xl/metadata.xml") ?? "", /fDynamic="1"/, name);
+		assert.match(p.get("xl/_rels/workbook.xml.rels") ?? "", /sheetMetadata/, name);
+		assert.match(p.get("[Content_Types].xml") ?? "", /sheetMetadata\+xml/, name);
+		assert.equal(findSheet(await readWorkbook(after, parseXml), "Budget")!.cells.get("H1")?.spill, undefined);
+	}
+});
+
+test("a spilling formula in a workbook whose metadata part has no dynamic-array type gets one added", async () => {
+	const first = await applyEdits(fixture("openpyxl-budget.xlsx"), [{ sheet: "Budget", ref: "H1", formula: "_xlfn.UNIQUE(A1:A3)", value: "Category" }], parseXml, serialize);
+	// As if the part held only other metadata (rich values, say).
+	const zip = await JSZip.loadAsync(first);
+	zip.file("xl/metadata.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><metadataTypes count="1"><metadataType name="XLRICHVALUE" minSupportedVersion="120000"/></metadataTypes><valueMetadata count="1"><bk><rc t="1" v="0"/></bk></valueMetadata></metadata>');
+	const plain = await zip.generateAsync({ type: "uint8array" });
+	const after = await applyEdits(plain, [{ sheet: "Budget", ref: "H5", formula: "_xlfn.SORT(A1:A3)", value: "Category" }], parseXml, serialize);
+	const p = await parts(after);
+	const meta = p.get("xl/metadata.xml") ?? "";
+	assert.match(meta, /<metadataTypes count="2"><metadataType name="XLRICHVALUE"[^>]*\/><metadataType name="XLDAPR"/);
+	assert.match(meta, /<\/metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="\{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3\}"><xda:dynamicArrayProperties [^>]*fDynamic="1"/);
+	assert.match(meta, /<cellMetadata count="1"><bk><rc t="2" v="0"\/><\/bk><\/cellMetadata><valueMetadata/);
+	assert.match(p.get("xl/worksheets/sheet1.xml") ?? "", /<c r="H5"[^>]*cm="1"/);
+});
+
+test("which formulas are saved as dynamic arrays", async () => {
+	const { SPILLS } = await import("../src/xlsx-write");
+	for (const f of ["_xlfn.UNIQUE(A1:A3)", "A1:A5", "A1:A5*2", "Data!B2:C9", "'My Sheet'!A:A", "TRANSPOSE(A1:C1)", "MMULT(A1:B2,C1:D2)"]) assert.equal(SPILLS.test(f), true, f);
+	for (const f of ["SUM(A1:A5)", "\"UNIQUE(\"&A1", "A1*2", "VLOOKUP(A1,B1:C9,2,0)", "COUNTIF(A:A,\"x:y\")", "LOG10(A1)"]) assert.equal(SPILLS.test(f), false, f);
+});

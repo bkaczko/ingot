@@ -106,6 +106,79 @@ describe("Formatting, column widths and CSV files", function () {
 		expect(r.cleared).toEqual({ bold: null, fill: null });
 	});
 
+	it("sets a custom number format and colour, vertical alignment, text direction and indent", async function () {
+		const r = await browser.executeObsidian(async ({ app }) => {
+			const p = (app as any).plugins.plugins.ingot;
+			const f = app.vault.getAbstractFileByPath("Finance/Budget.xlsx");
+			await app.workspace.openLinkText("Finance/Budget.xlsx#Budget!B4", "", false);
+			await (window as any).__ingotSettle(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const style = async (ref: string) => {
+				const wb = await p.workbooks.get(f);
+				const s = wb.sheets[0];
+				return wb.styles[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
+			};
+			const choose = async (title: string) => {
+				await (window as any).__ingotSettle(300);
+				const item = [...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === title);
+				if (!item) throw new Error(`No menu item "${title}" in ${[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].map((i) => i.innerText.trim()).join(", ")}`);
+				item.click();
+			};
+			const formatButton = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-format")!;
+			// Types into the open window's text box and presses Save.
+			const fill = async (text: string) => {
+				await (window as any).__ingotSettle(300);
+				const modal = document.querySelector<HTMLElement>(".modal")!;
+				const input = modal.querySelector<HTMLInputElement>("input[type=text]")!;
+				input.value = text;
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+				const preview = modal.querySelector<HTMLElement>(".ingot-format-preview")?.innerText ?? null;
+				[...modal.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText === "Save")!.click();
+				await (window as any).__ingotSettle(1500);
+				return preview;
+			};
+			if (!td("B4").hasClass("is-highlighted")) td("B4").click();
+
+			formatButton().click();
+			await choose("Number format…");
+			await choose("Custom…");
+			const preview = await fill('#,##0.0" kg"');
+			const custom = { file: (await style("B4")).fmt, shown: td("B4").innerText };
+
+			formatButton().click();
+			await choose("Fill color…");
+			await choose("Custom…");
+			await fill("#1f77b4");
+			const color = { file: (await style("B4")).fill, shown: getComputedStyle(td("B4")).backgroundColor };
+
+			formatButton().click();
+			await choose("Vertical alignment…");
+			await choose("Top");
+			await (window as any).__ingotSettle(1500);
+			formatButton().click();
+			await choose("Text direction…");
+			await choose("Up (90°)");
+			await (window as any).__ingotSettle(1500);
+			formatButton().click();
+			await choose("Increase indent");
+			await (window as any).__ingotSettle(1500);
+			const s = await style("B4");
+			const turned = td("B4").querySelector<HTMLElement>(".ingot-turned");
+			return {
+				preview, custom, color,
+				file: { valign: s.valign, rotate: s.rotate, indent: s.indent },
+				shown: { valign: getComputedStyle(td("B4")).verticalAlign, writing: turned ? getComputedStyle(turned).writingMode : null, indented: parseFloat(getComputedStyle(td("B4")).paddingLeft) > 8 },
+			};
+		});
+		expect({ preview: r.preview, shown: r.custom.shown }).toEqual({ preview: expect.stringMatching(/shows as -?[\d,]+\.\d kg$/), shown: expect.stringMatching(/ kg$/) });
+		expect(r.custom.file).toBe('#,##0.0" kg"');
+		expect(r.color).toEqual({ file: "#1f77b4", shown: "rgb(31, 119, 180)" });
+		expect(r.file).toEqual({ valign: "top", rotate: 90, indent: 1 });
+		expect(r.shown).toEqual({ valign: "top", writing: "vertical-rl", indented: true });
+	});
+
 	it("changes the font, draws a diagonal border, and adds, edits and deletes a comment", async function () {
 		const r = await browser.executeObsidian(async ({ app }) => {
 			const p = (app as any).plugins.plugins.ingot;

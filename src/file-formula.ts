@@ -25,6 +25,12 @@ const FUTURE = new Set([
 	"TRIMRANGE", "UNICHAR", "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK", "WEBSERVICE", "WEIBULL.DIST",
 	"WRAPCOLS", "WRAPROWS", "XLOOKUP", "XMATCH", "XOR", "Z.TEST",
 ]);
+/** Functions GROUPBY and PIVOTBY take by name. */
+const ETA = new Set(["SUM", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT", "MEDIAN", "STDEV.S", "STDEV.P", "VAR.S", "VAR.P", "ARRAYTOTEXT", "CONCAT", "PERCENTOF", "MODE.SNGL"]);
+/** Functions of one value that BYROW, MAP and the rest take by name too (=MAP(A1:A5,ABS)). */
+const ETA_ONE = new Set(["ABS", "SQRT", "LEN", "UPPER", "LOWER", "TRIM", "PROPER", "INT", "EXP", "LN", "LOG10", "SIGN", "ISNUMBER", "ISTEXT", "ISBLANK", "ISERROR", "NOT", "VALUE", "N", "T", "EVEN", "ODD", "FACT"]);
+/** Which argument of each LAMBDA helper is a function, from the end when negative. */
+const HELPER_FN: Record<string, number> = { BYROW: 1, BYCOL: 1, MAP: -1, SCAN: 2, REDUCE: 2, MAKEARRAY: 2 };
 /** Stored with "_xlfn._xlws.". */
 const WORKSHEET = new Set(["FILTER", "SORT"]);
 
@@ -178,9 +184,23 @@ export function toFileFormula(formula: string): string {
 		const end = closing(t, i + 1);
 		for (let j = i + 2; j < end; j++) if (at(t, j).k === "name" && isName(j) && names.has(at(t, j).v.replace(/^_xlpm\./i, "").toUpperCase())) param.add(j);
 	}
+	// A function given by name to GROUPBY or PIVOTBY (SUM, not SUM()) is stored as "_xleta.SUM".
+	const eta = new Set<number>();
+	for (let i = 0; i < t.length; i++) {
+		const fn = at(t, i).k === "name" && isCall(i) ? at(t, i).v.toUpperCase().replace(/^_XLFN\./, "") : "";
+		const all = fn ? args(t, i + 1) : [];
+		const helper = HELPER_FN[fn];
+		const n = fn === "GROUPBY" ? 2 : fn === "PIVOTBY" ? 3 : helper !== undefined ? (helper < 0 ? all.length + helper : helper) : -1;
+		const arg = n >= 0 ? all[n] : undefined;
+		const j = arg ? loneName(t, arg) : -1;
+		const name = j >= 0 ? at(t, j).v.toUpperCase() : "";
+		if (j >= 0 && !param.has(j) && (ETA.has(name) || (helper !== undefined && ETA_ONE.has(name)))) eta.add(j);
+	}
 	for (let i = 0; i < t.length; i++) {
 		if (at(t, i).k !== "name") continue;
-		if (param.has(i)) {
+		if (eta.has(i)) {
+			at(t, i).v = `_xleta.${at(t, i).v.toUpperCase()}`;
+		} else if (param.has(i)) {
 			if (!/^_xlpm\./i.test(at(t, i).v)) at(t, i).v = `_xlpm.${at(t, i).v}`;
 		} else if (isCall(i) && !at(t, i).v.startsWith("_")) {
 			const up = at(t, i).v.toUpperCase();
@@ -211,11 +231,58 @@ export function toFileFormula(formula: string): string {
 		}
 		return out;
 	};
-	return write(0, t.length);
+	return dotsToTrim(write(0, t.length));
+}
+
+/** Runs `fn` on the parts of a formula outside its "text" literals. */
+function outsideText(formula: string, fn: (part: string) => string): string {
+	return formula.split(/("(?:[^"]|"")*")/).map((p, i) => (i % 2 ? p : fn(p))).join("");
+}
+
+const TRIM_KIND = { ALL: [".", "."], LEADING: [".", ""], TRAILING: ["", "."] } as const;
+const SHEET_PREFIX = String.raw`(?:'(?:[^']|'')+'!|[\p{L}_][\p{L}\p{N}_.]*!)`;
+const CELL = String.raw`${SHEET_PREFIX}?\$?[A-Za-z]{1,3}\$?\d+|${SHEET_PREFIX}?\$?[A-Za-z]{1,3}|${SHEET_PREFIX}?\$?\d+`;
+const TRIM_END = String.raw`\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+`;
+
+/**
+ * Excel's trim references (A1:.A50 trims empty rows after, A1.:A50 before, A1.:.A50 both) as it stores them:
+ * _xlfn._TRO_TRAILING(A1:A50) and the like.
+ */
+function dotsToTrim(formula: string): string {
+	if (!/\.:|:\./.test(formula)) return formula;
+	const re = new RegExp(String.raw`(^|[^\p{L}\p{N}_.$'!])(${CELL})(\.?):(\.?)(${TRIM_END})(?![\p{L}\p{N}_(!])`, "gu");
+	return outsideText(formula, (p) => p.replace(re, (all, lead: string, a: string, before: string, after: string, b: string) => {
+		if (!before && !after) return all;
+		const kind = before && after ? "ALL" : before ? "LEADING" : "TRAILING";
+		return `${lead}_xlfn._TRO_${kind}(${a}:${b})`;
+	}));
+}
+
+/** Stored trim references as people type them: _xlfn._TRO_TRAILING(A1:A50) as A1:.A50. */
+function trimToDots(formula: string): string {
+	if (!/_TRO_/i.test(formula)) return formula;
+	return outsideText(formula, (p) => p.replace(new RegExp(String.raw`(?:_xlfn\.)?_TRO_(ALL|LEADING|TRAILING)\((${CELL}):(${TRIM_END})\)`, "giu"), (_, kind: string, a: string, b: string) => {
+		const [x, y] = TRIM_KIND[kind.toUpperCase() as keyof typeof TRIM_KIND];
+		return `${a}${x}:${y}${b}`;
+	}));
+}
+
+/** Trim references, stored or typed, as TRIMRANGE calls, which IronCalc works out. */
+export function trimRefsForEngine(formula: string): string {
+	if (!/_TRO_|\.:|:\./i.test(formula)) return formula;
+	const stored = dotsToTrim(formula);
+	return outsideText(stored, (p) => p.replace(new RegExp(String.raw`(?:_xlfn\.)?_TRO_(ALL|LEADING|TRAILING)\(((?:'(?:[^']|'')*'|[^()'])*)\)`, "gi"), (_, kind: string, inner: string) => {
+		const n = { ALL: 3, LEADING: 1, TRAILING: 2 }[kind.toUpperCase() as "ALL"];
+		return `_xlfn.TRIMRANGE(${inner},${n},${n})`;
+	}));
 }
 
 /** A formula as people type it (and IronCalc reads it), from one stored in a file. */
 export function fromFileFormula(formula: string): string {
+	return trimToDots(fromFileFormula1(formula));
+}
+
+function fromFileFormula1(formula: string): string {
 	const t = lex(formula);
 	const write = (a: number, b: number): string => {
 		let out = "";
@@ -237,7 +304,7 @@ export function fromFileFormula(formula: string): string {
 				}
 			}
 			// A function this list doesn't know keeps its prefix, so it's still saved with it after an edit.
-			const bare = tok.v.replace(/^(?:_xlfn\.)?(?:_xlws\.)?(?:_xlpm\.)?/i, "");
+			const bare = tok.v.replace(/^(?:_xleta\.)?(?:_xlfn\.)?(?:_xlws\.)?(?:_xlpm\.)?/i, "");
 			const known = !/^_xlfn\./i.test(tok.v) || at(t, i + 1).k !== "(" || FUTURE.has(bare.toUpperCase()) || WORKSHEET.has(bare.toUpperCase());
 			out += tok.k === "name" && known ? bare : tok.v;
 		}
@@ -750,4 +817,25 @@ export function expandSheetRuns(formula: string, sheets: string[]): string {
 			const run = sheets.slice(Math.min(a, b), Math.max(a, b) + 1);
 			return before + run.map((s) => `${quote(s)}!${cells}`).join(",");
 		})).join("");
+}
+
+/**
+ * Renames defined names or tables in a formula: `rename` gets each name and the sheet it's qualified with (Sheet1!Name),
+ * or null when it's on its own, and gives the new name or null to leave it.
+ */
+export function renameNames(formula: string, rename: (name: string, sheet: string | null) => string | null): string {
+	const t = lex(formula);
+	let changed = false;
+	t.forEach((tok, i) => {
+		if (tok.k !== "name" || at(t, i + 1).k === "!" || /^_xl(?:pm|fn|ws|eta)\./i.test(tok.v)) return;
+		const qualified = at(t, i - 1).k === "!";
+		const q = qualified ? at(t, i - 2) : null;
+		const sheet = !q ? null : q.k === "sheet" ? q.v.slice(1, -1).replace(/''/g, "'") : q.v;
+		const to = rename(tok.v, sheet);
+		if (to !== null && to !== tok.v) {
+			tok.v = to;
+			changed = true;
+		}
+	});
+	return changed ? t.map((x) => x.v).join("") : formula;
 }

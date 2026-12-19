@@ -139,6 +139,8 @@ const SCANNER_CASES: Record<string, string> = {
 	"prefixed elements": `<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="2"><x:c r="B2"><x:f>A1*2</x:f><x:v>4</x:v></x:c></x:row></x:sheetData></x:worksheet>`,
 	"entities, CDATA and comments": `<worksheet ${NS}><sheetData><!-- a <c> in a comment --><row r="1"><c r="A1" t="str"><f>"a&amp;b"&amp;"&lt;&#65;&#x42;"</f><v><![CDATA[a&b<AB]]></v></c></row></sheetData></worksheet>`,
 	"inline rich text with phonetic runs": `<worksheet ${NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><r><t>漢</t></r><rPh sb="0" eb="1"><t>かん</t></rPh><r><t xml:space="preserve"> 字 </t></r></is></c></row></sheetData></worksheet>`,
+	"inline rich text with formatted runs": `<worksheet ${NS}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><r><rPr><b/><color rgb="FFC00000"/></rPr><t xml:space="preserve">Due </t></r><r><t>today</t></r></is></c><c r="B1" t="inlineStr"><is><t>plain</t></is></c></row></sheetData></worksheet>`,
+	"prefixed inline rich text": `<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:r><x:rPr><x:i/></x:rPr><x:t>a</x:t></x:r><x:r><x:t>b</x:t></x:r></x:is></x:c></x:row></x:sheetData></x:worksheet>`,
 	"shared and array formulas": `<worksheet ${NS}><sheetData><row r="1"><c r="B1"><f t="shared" ref="B1:B3" si="0">A1+$A$1</f><v>2</v></c><c r="C1"><f t="array" ref="C1:C2">A1:A2*2</f><v>2</v></c></row><row r="2"><c r="B2"><f t="shared" si="0"/><v>3</v></c><c r="C2"><v>4</v></c></row><row r="3"><c r="B3"><f t="shared" si="0"></f><v>4</v></c></row></sheetData></worksheet>`,
 	"self-closing and empty elements": `<worksheet ${NS}><sheetData><row r="1"/><row r="2"><c r="A2" s="0"/><c r="B2"><v/></c><c r="C2" t="inlineStr"><is/></c><c r="D2" t="s"><v>0</v></c></row></sheetData></worksheet>`,
 	"line breaks and attribute whitespace": `<worksheet ${NS}>\r\n<sheetData>\r\n<row r = '1'>\r\n<c r="A1" t="str"><v>line one\r\nline two</v></c></row></sheetData></worksheet>`,
@@ -156,3 +158,33 @@ for (const [name, xml] of Object.entries(SCANNER_CASES)) {
 		if (name !== "a sheet with no data") assert.ok(slow.sheets[0]!.cells.size > 0, "the case should have cells");
 	});
 }
+
+test("rich text: each run's font is read, colours from the theme too; plain strings and formulas stay plain", async () => {
+	const { default: JSZip } = await import("jszip");
+	const zip = await JSZip.loadAsync(await bookWith(`<worksheet ${NS}><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="str"><f>A1</f><v>Total: 5 kg</v></c></row></sheetData></worksheet>`));
+	zip.file("xl/sharedStrings.xml", `<?xml version="1.0"?><sst ${NS}>`
+		+ `<si><r><rPr><b/><sz val="14"/><color rgb="FFC00000"/><rFont val="Arial"/></rPr><t xml:space="preserve">Total: </t></r><r><rPr><i/><u/><vertAlign val="superscript"/><color theme="4"/></rPr><t>5</t></r><r><t xml:space="preserve"> kg_x0021_</t></r></si>`
+		+ `<si><r><t>plain</t></r></si></sst>`);
+	const wb = await readWorkbook(await zip.generateAsync({ type: "uint8array" }), parseXml);
+	const s = wb.sheets[0]!;
+	assert.equal(s.cells.get("A1")?.value, "Total: 5 kg!");
+	assert.deepEqual(s.cells.get("A1")?.rich, [
+		{ text: "Total: ", bold: true, size: 14, color: "#c00000", font: "Arial", own: true },
+		{ text: "5", italic: true, underline: true, vert: "superscript", color: "#4472c4", own: true },
+		{ text: " kg!" },
+	]);
+	assert.equal(s.cells.get("B1")?.rich, undefined);
+	assert.equal(s.cells.get("C1")?.rich, undefined);
+});
+
+test("rich text in an inline string is read too, by the fast scanner and the document reader alike", async () => {
+	for (const fast of [true, false]) {
+		const wb = await readWorkbook(await bookWith(SCANNER_CASES["inline rich text with formatted runs"]!), parseXml, { fast });
+		const s = wb.sheets[0]!;
+		assert.equal(s.cells.get("A1")?.value, "Due today");
+		assert.deepEqual(s.cells.get("A1")?.rich, [{ text: "Due ", bold: true, color: "#c00000", own: true }, { text: "today" }]);
+		assert.equal(s.cells.get("B1")?.rich, undefined);
+		const prefixed = await readWorkbook(await bookWith(SCANNER_CASES["prefixed inline rich text"]!), parseXml, { fast });
+		assert.deepEqual(prefixed.sheets[0]!.cells.get("A1")?.rich, [{ text: "a", italic: true, own: true }, { text: "b" }]);
+	}
+});

@@ -312,8 +312,8 @@ function summarise(fn: Fn, values: CellValue[]): number | string | null {
 		case "countNums": return n;
 		case "sum": return nums.reduce((a, b) => a + b, 0);
 		case "average": return n ? mean : "#DIV/0!";
-		case "max": return n ? Math.max(...nums) : 0;
-		case "min": return n ? Math.min(...nums) : 0;
+		case "max": return n ? nums.reduce((a, b) => Math.max(a, b)) : 0;
+		case "min": return n ? nums.reduce((a, b) => Math.min(a, b)) : 0;
 		case "product": return n ? nums.reduce((a, b) => a * b, 1) : 0;
 		case "stdDev": return n > 1 ? Math.sqrt(sq / (n - 1)) : "#DIV/0!";
 		case "stdDevp": return n ? Math.sqrt(sq / n) : "#DIV/0!";

@@ -1,6 +1,7 @@
 // Edits cells in an .xlsx file in place. Only the worksheets with edited cells (and, when formulas change, the workbook's
 // calculation settings) are rewritten; every other part of the file is copied as it was, so charts, comments, styles,
 // pivot tables and anything Ingot doesn't understand survive the save.
+import type { RichRun } from "./styles";
 import JSZip from "jszip";
 import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
@@ -20,6 +21,10 @@ export interface CellEdit {
 	resultOnly?: boolean;
 	/** Give the cell this format from the file's style list (0 for none); left as it is when not given. */
 	style?: number;
+	/** The looks of a text value's parts (a cell's rich text moved or copied); saved only if they spell out `value`. */
+	rich?: RichRun[];
+	/** A formula moved from a cell that didn't spill: saved as the old kind, as it was, even if it could spill. */
+	legacy?: boolean;
 }
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -60,6 +65,10 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 	const bySheet = new Map<string, CellEdit[]>();
 	for (const e of edits) bySheet.set(e.sheet.toLowerCase(), [...(bySheet.get(e.sheet.toLowerCase()) ?? []), e]);
 
+	// A formula typed with a function that spills (FILTER, UNIQUE, GROUPBY…) is saved as Excel saves one: an array
+	// formula marked with the dynamic array cell metadata. Without it Excel reads it as an old formula, showing one value.
+	const spillMeta = edits.some((e) => e.formula && !e.legacy && SPILLS.test(e.formula)) ? await dynamicArrayMetadata(zip, find, read, wbPath, wbRels, parseXml, serialize) : null;
+
 	// A table's column takes its name from its heading, so typing in the heading renames the column (as in Excel, which
 	// otherwise finds fault with the file).
 	const renamed: ColumnRename[] = [];
@@ -90,7 +99,7 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 		if (!target || !zipName) throw new Error(`Can't find the worksheet part for "${name}".`);
 		const doc = parseXml((await zip.file(zipName)!.async("string")).replace(/^\uFEFF/, ""));
 		const headers = await tableHeaders(target, sheetEdits);
-		if (editSheet(doc, headers.edits)) formulasChanged = true;
+		if (editSheet(doc, headers.edits, spillMeta)) formulasChanged = true;
 		renamed.push(...headers.renamed);
 		zip.file(zipName, serialize(doc));
 	}
@@ -149,8 +158,154 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
+/** Functions whose result spills over cells (dynamic arrays), the older array ones included. */
+const SPILL_FNS = /(?:^|[^\w.])(?:_xlfn\.)?(?:_xlws\.)?(?:FILTER|SORT|SORTBY|UNIQUE|SEQUENCE|RANDARRAY|GROUPBY|PIVOTBY|VSTACK|HSTACK|TOCOL|TOROW|WRAPROWS|WRAPCOLS|TAKE|DROP|CHOOSEROWS|CHOOSECOLS|EXPAND|TEXTSPLIT|MAKEARRAY|MAP|SCAN|BYROW|BYCOL|TRIMRANGE|_TRO_ALL|_TRO_LEADING|_TRO_TRAILING|TRANSPOSE|MMULT|MUNIT|MINVERSE|FREQUENCY|LINEST|LOGEST|TREND|GROWTH|ANCHORARRAY|OFFSET|INDIRECT)\s*\(/i;
+
+/** Functions that take a range and give one value: a range inside one of them doesn't make the formula spill. */
+const REDUCERS = new Set(("SUM SUMIF SUMIFS SUMPRODUCT SUMSQ SUMX2MY2 SUMX2PY2 SUMXMY2 PRODUCT COUNT COUNTA COUNTBLANK COUNTIF COUNTIFS " +
+	"AVERAGE AVERAGEA AVERAGEIF AVERAGEIFS MAX MAXA MAXIFS MIN MINA MINIFS MEDIAN MODE MODE.SNGL STDEV STDEV.S STDEV.P STDEVA STDEVP " +
+	"STDEVPA VAR VAR.S VAR.P VARA VARP VARPA LARGE SMALL RANK RANK.EQ RANK.AVG PERCENTILE PERCENTILE.INC PERCENTILE.EXC QUARTILE " +
+	"QUARTILE.INC QUARTILE.EXC PERCENTRANK PERCENTRANK.INC PERCENTRANK.EXC VLOOKUP HLOOKUP LOOKUP MATCH INDEX ROWS COLUMNS AREAS " +
+	"AND OR XOR CONCAT CONCATENATE TEXTJOIN NPV IRR XNPV XIRR MIRR CORREL COVAR COVARIANCE.P COVARIANCE.S PEARSON RSQ SLOPE " +
+	"INTERCEPT STEYX FORECAST FORECAST.LINEAR SUBTOTAL AGGREGATE GEOMEAN HARMEAN AVEDEV DEVSQ KURT SKEW TRIMMEAN DSUM DCOUNT " +
+	"DCOUNTA DAVERAGE DMAX DMIN DGET DPRODUCT DSTDEV DSTDEVP DVAR DVARP CELL ISREF ARRAYTOTEXT PERCENTOF").split(" "));
+
+/**
+ * Whether a formula can give more than one value, so it's saved as Excel saves a dynamic array (else Excel reads it
+ * the old way and shows it with @): a spilling function, or a range that isn't inside a function that sums or looks
+ * it up (=A1:A5, =A1:A5*2, =ROUND(A1:A5,0), =IF(A1>0,B1:B5,0)). Text in quotes doesn't count.
+ */
+export const SPILLS = {
+	test(formula: string): boolean {
+		const plain = formula.replace(/"(?:[^"]|"")*"/g, '""');
+		if (SPILL_FNS.test(plain)) return true;
+		const range = /(?:'(?:[^']|'')+'!|[\p{L}_][\p{L}\p{N}_.]*!)?\$?[A-Za-z]{1,3}\$?\d*:\$?[A-Za-z]{0,3}\$?\d*(?![\w(])/uy;
+		const stack: string[] = [];
+		for (let i = 0; i < plain.length; i++) {
+			const ch = plain[i]!;
+			if (ch === "(") {
+				const name = /([\p{L}_][\p{L}\p{N}_.]*)\s*$/u.exec(plain.slice(0, i))?.[1] ?? "";
+				stack.push(name.toUpperCase().replace(/^(?:_XLFN\.)?(?:_XLWS\.)?/, ""));
+			} else if (ch === ")") stack.pop();
+			else if (/[\w$'.]/.test(ch) && (i === 0 || !/[\w.$]/.test(plain[i - 1]!))) {
+				range.lastIndex = i;
+				const m = range.exec(plain);
+				if (!m || !/:\$?(?:[A-Za-z]{1,3}|\d)/.test(m[0])) continue;
+				// The function the range is given to, past any brackets that only group.
+				const fn = [...stack].reverse().find((f) => f !== "");
+				if (fn === undefined || !REDUCERS.has(fn)) return true;
+				i += m[0].length - 1;
+			}
+		}
+		return false;
+	},
+};
+
+const NS_DA = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
+
+/**
+ * The cell metadata index (cm) that marks a dynamic array formula, from the workbook's metadata part, added if it has
+ * none (or the XLDAPR type and its blocks, added to a part that holds other metadata).
+ */
+async function dynamicArrayMetadata(zip: JSZip, find: (p: string) => string | undefined, read: (p: string) => Promise<string | null>, wbPath: string, wbRels: Document | null, parseXml: ParseXml, serialize: SerializeXml): Promise<string | null> {
+	const rel = wbRels ? Array.from(wbRels.getElementsByTagNameNS("*", "Relationship")).find((r) => (r.getAttribute("Type") ?? "").endsWith("/sheetMetadata")) : undefined;
+	if (rel) {
+		const path = resolveTarget(wbPath, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+		const xml = await read(path);
+		if (!xml) return null;
+		const doc = parseXml(xml);
+		const root = doc.documentElement;
+		const ns = root.namespaceURI, prefix = root.prefix ? `${root.prefix}:` : "";
+		const make = (local: string) => doc.createElementNS(ns, prefix + local);
+		const kidsOf = (el: Element, local: string) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === local);
+		// In the order the part's schema keeps its children.
+		const ORDER = ["metadataTypes", "metadataStrings", "mdxMetadata", "futureMetadata", "cellMetadata", "valueMetadata", "extLst"];
+		const place = (el: Element) => {
+			const at = ORDER.indexOf(el.localName);
+			const before = Array.from(root.childNodes).find((n): n is Element => n.nodeType === 1 && ORDER.indexOf((n as Element).localName) > at);
+			root.insertBefore(el, before ?? null);
+		};
+		let changed = false;
+		// The XLDAPR metadata type (a part holding only, say, rich values has none yet).
+		let typesEl = kidsOf(root, "metadataTypes")[0];
+		if (!typesEl) { typesEl = make("metadataTypes"); place(typesEl); changed = true; }
+		let types = kidsOf(typesEl, "metadataType");
+		let t = types.findIndex((x) => x.getAttribute("name") === "XLDAPR") + 1;
+		if (!t) {
+			const type = make("metadataType");
+			for (const [k, v] of Object.entries({ name: "XLDAPR", minSupportedVersion: "120000", copy: "1", pasteAll: "1", pasteValues: "1", merge: "1", splitFirst: "1", rowColShift: "1", clearFormats: "1", clearComments: "1", assign: "1", coerce: "1", cellMeta: "1" })) type.setAttribute(k, v);
+			typesEl.appendChild(type);
+			types = kidsOf(typesEl, "metadataType");
+			typesEl.setAttribute("count", String(types.length));
+			t = types.length;
+			changed = true;
+		}
+		// The future metadata block that says "dynamic".
+		if (!root.getAttribute("xmlns:xda")) root.setAttribute("xmlns:xda", NS_DA);
+		let future = kidsOf(root, "futureMetadata").find((x) => x.getAttribute("name") === "XLDAPR");
+		if (!future) { future = make("futureMetadata"); future.setAttribute("name", "XLDAPR"); place(future); changed = true; }
+		let bks = kidsOf(future, "bk");
+		let v = bks.findIndex((bk) => Array.from(bk.getElementsByTagNameNS("*", "dynamicArrayProperties")).some((p) => p.getAttribute("fDynamic") === "1"));
+		if (v < 0) {
+			const bk = make("bk"), lst = make("extLst"), ext = make("ext"), props = doc.createElementNS(NS_DA, "xda:dynamicArrayProperties");
+			ext.setAttribute("uri", "{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}");
+			props.setAttribute("fDynamic", "1");
+			props.setAttribute("fCollapsed", "0");
+			ext.appendChild(props); lst.appendChild(ext); bk.appendChild(lst); future.appendChild(bk);
+			bks = kidsOf(future, "bk");
+			future.setAttribute("count", String(bks.length));
+			v = bks.length - 1;
+			changed = true;
+		}
+		// The cell metadata block pointing at it.
+		let cell = kidsOf(root, "cellMetadata")[0];
+		if (!cell) { cell = make("cellMetadata"); place(cell); changed = true; }
+		let cellBks = kidsOf(cell, "bk");
+		let k = cellBks.findIndex((bk) => Array.from(bk.getElementsByTagNameNS("*", "rc")).some((rc) => rc.getAttribute("t") === String(t) && rc.getAttribute("v") === String(v)));
+		if (k < 0) {
+			const bk = make("bk"), rc = make("rc");
+			rc.setAttribute("t", String(t));
+			rc.setAttribute("v", String(v));
+			bk.appendChild(rc); cell.appendChild(bk);
+			cellBks = kidsOf(cell, "bk");
+			cell.setAttribute("count", String(cellBks.length));
+			k = cellBks.length - 1;
+			changed = true;
+		}
+		if (changed) zip.file(find(path) ?? path, serialize(doc));
+		return String(k + 1);
+	}
+	if (!wbRels) return null;
+	// A new metadata part, as Excel writes it.
+	const dir = wbPath.includes("/") ? wbPath.slice(0, wbPath.lastIndexOf("/") + 1) : "";
+	const path = `${dir}metadata.xml`;
+	if (find(path)) return null;
+	zip.file(path, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="${NS_DA}"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>`);
+	const root = wbRels.documentElement;
+	const ids = new Set(Array.from(root.getElementsByTagNameNS("*", "Relationship")).map((r) => r.getAttribute("Id")));
+	let n = 1;
+	while (ids.has(`rId${n}`)) n++;
+	const r = wbRels.createElementNS("http://schemas.openxmlformats.org/package/2006/relationships", "Relationship");
+	r.setAttribute("Id", `rId${n}`);
+	r.setAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata");
+	r.setAttribute("Target", "metadata.xml");
+	root.appendChild(r);
+	zip.file(find(relsPath(wbPath)) ?? relsPath(wbPath), serialize(wbRels));
+	const ctName = find("[Content_Types].xml");
+	const ct = await read("[Content_Types].xml");
+	if (ctName && ct) {
+		const ctDoc = parseXml(ct);
+		const o = ctDoc.createElementNS("http://schemas.openxmlformats.org/package/2006/content-types", "Override");
+		o.setAttribute("PartName", `/${path}`);
+		o.setAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml");
+		ctDoc.documentElement.appendChild(o);
+		zip.file(ctName, serialize(ctDoc));
+	}
+	return "1";
+}
+
 /** Applies edits to one worksheet document. Returns true if any formula was added, changed or removed. */
-function editSheet(doc: Document, edits: CellEdit[]): boolean {
+function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = null): boolean {
 	const ws = doc.documentElement;
 	let sheetData = ws.getElementsByTagNameNS("*", "sheetData")[0];
 	if (!sheetData) {
@@ -190,8 +345,8 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 		if (!c) continue; // clearing a cell that doesn't exist
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
-			// A data table's results are in its cells, with the TABLE formula only on the first.
-			const inTable = !oldF && locked.some((r) => r.f.getAttribute("t") === "dataTable" && pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
+			// A data table's results are in its cells, with the TABLE formula only on the first; so are an array formula's.
+			const inTable = !oldF && locked.some((r) => (r.f.getAttribute("t") === "dataTable" || r.f.getAttribute("t") === "array") && pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
 			if (!oldF && !inTable) continue; // the formula is gone; nothing to update
 			for (const n of Array.from(c.childNodes)) if (n !== oldF) c.removeChild(n);
 			c.removeAttribute("t");
@@ -216,6 +371,7 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 			else c.removeAttribute("s");
 		}
 		if (e.formula) {
+			if (!spilling && spillMeta && !e.legacy && SPILLS.test(e.formula)) spilling = spillMeta;
 			const f = newElement(doc, "f");
 			// eslint-disable-next-line no-control-regex -- characters XML can't hold, which a formula has no use for
 			f.textContent = e.formula.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
@@ -227,7 +383,7 @@ function editSheet(doc: Document, edits: CellEdit[]): boolean {
 				c.setAttribute("cm", spilling);
 			}
 		}
-		writeValue(doc, c, e.value, !!e.formula);
+		writeValue(doc, c, e.value, !!e.formula, e.formula ? undefined : e.rich);
 		growDimension(ws, pos.row, pos.col);
 	}
 	return formulas;
@@ -268,7 +424,7 @@ function lockedRanges(sheetData: Element): Locked[] {
 }
 
 /** Writes a value (or a formula's result) into a cell whose old value and type were removed. */
-function writeValue(doc: Document, c: Element, v: CellEdit["value"], isResult: boolean): void {
+function writeValue(doc: Document, c: Element, v: CellEdit["value"], isResult: boolean, rich?: RichRun[]): void {
 	if (v === null) {
 		// nothing more: a formula without a cached value, or an empty (styled) cell
 	} else if (typeof v === "number") {
@@ -284,12 +440,46 @@ function writeValue(doc: Document, c: Element, v: CellEdit["value"], isResult: b
 		// Inline strings avoid rewriting the shared string table; Excel converts them on its next save.
 		c.setAttribute("t", "inlineStr");
 		const is = newElement(doc, "is");
-		const t = newElement(doc, "t");
-		if (/^\s|\s$|\n/.test(v)) t.setAttribute("xml:space", "preserve");
-		t.textContent = escapeText(v);
-		is.appendChild(t);
+		if (rich?.length && rich.map((r) => r.text).join("") === v) for (const run of rich) is.appendChild(runElement(doc, run));
+		else is.appendChild(textElement(doc, v));
 		c.appendChild(is);
 	}
+}
+
+function textElement(doc: Document, v: string): Element {
+	const t = newElement(doc, "t");
+	if (/^\s|\s$|\n/.test(v)) t.setAttribute("xml:space", "preserve");
+	t.textContent = escapeText(v);
+	return t;
+}
+
+/** One run of rich text, <r>: its font (when it has its own) in Excel's order, then its text. */
+function runElement(doc: Document, run: RichRun): Element {
+	const r = newElement(doc, "r");
+	if (run.own) {
+		const pr = newElement(doc, "rPr");
+		const add = (name: string, val?: string) => {
+			const el = newElement(doc, name);
+			if (val !== undefined) el.setAttribute("val", val);
+			pr.appendChild(el);
+		};
+		if (run.font) add("rFont", run.font);
+		if (run.bold) add("b");
+		if (run.italic) add("i");
+		if (run.strike) add("strike");
+		const hex = run.color && /^#([0-9a-f]{6})$/i.exec(run.color)?.[1];
+		if (hex) {
+			const color = newElement(doc, "color");
+			color.setAttribute("rgb", `FF${hex.toUpperCase()}`);
+			pr.appendChild(color);
+		}
+		if (run.size) add("sz", String(run.size));
+		if (run.underline) add("u");
+		if (run.vert) add("vertAlign", run.vert);
+		r.appendChild(pr);
+	}
+	r.appendChild(textElement(doc, run.text));
+	return r;
 }
 
 function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[]): Element | null {

@@ -10,6 +10,8 @@ import type { ParseXml } from "./xlsx";
 import { indexToCol, parseA1 } from "./xlsx";
 import { toFileFormula } from "./file-formula";
 import { notesVml } from "./comments";
+import { autoFilterXml, readOdsFilters } from "./ods-filter";
+import type { AutoFilter } from "./filter";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -59,6 +61,10 @@ interface Look {
 	align?: string;
 	valign?: string;
 	wrap?: boolean;
+	/** Excel's textRotation: 1-90 up, 91-180 down, 255 stacked. */
+	rotate?: number;
+	/** Excel's indent steps (LibreOffice's left margin, 7.5pt a step). */
+	indent?: number;
 	/** A cell a protected sheet lets people change (LibreOffice's "Protected" unticked). */
 	unlocked?: boolean;
 	/** Each edge's line, as Excel's style ("thin", "double"…) and colour ("FF000000"); a diagonal as `up` and `down`. */
@@ -81,6 +87,8 @@ interface OdsSheet {
 	rows: { row: number; cells: OdsCell[]; height?: number; hidden?: boolean }[];
 	widths: Map<number, number>;
 	merges: string[];
+	/** LibreOffice's AutoFilter on the sheet. */
+	filter?: AutoFilter;
 	hidden: boolean;
 	/** Protected (LibreOffice's Tools › Protect Sheet): only unlocked cells change. */
 	protected: boolean;
@@ -492,7 +500,7 @@ function odsChart(doc: Document | Element): OdsChart | undefined {
 	const flag = (name: string) => prop(plotStyle, "chart-properties", CHART, name) === "true";
 	// The first range given ("Data.B2:Data.B5"), as Excel writes it ("Data!B2:B5"); a single cell given as a range, as one.
 	const ref = (r: string | null) => {
-		const x = r ? reference(r.trim().split(/\s+/)[0]!) : null;
+		const x = r ? reference(rangeList(r)[0] ?? "") : null;
 		return x && x !== "#REF!" ? x.replace(/!([A-Z]+\d+):\1$/, "!$1") : undefined;
 	};
 	const xAxis = children(plot).find((x) => x.localName === "axis" && attr(x, CHART, "dimension") === "x");
@@ -681,9 +689,14 @@ function validations(body: Element | undefined): Map<string, string> {
 	return out;
 }
 
+/** A list of ranges split at its spaces, but not those in a quoted sheet name ('My Sheet'.A1). */
+function rangeList(s: string): string[] {
+	return s.trim().match(/(?:'(?:[^']|'')*'|[^\s'])+/g) ?? [];
+}
+
 /** "Sheet1.A1:Sheet1.B3 Sheet1.D1" as Excel's "A1:B3 D1". */
 function targetRanges(s: string): string {
-	return s.trim().split(/\s+/).map((r) => reference(r.replace(/^([^.[]*\.)/, ".").replace(/:([^.[]*\.)/, ":."))).filter((r): r is string => !!r && !r.includes("!")).join(" ");
+	return rangeList(s).map((r) => reference(r.replace(/^([^.[]*\.)/, ".").replace(/:([^.[]*\.)/, ":."))).filter((r): r is string => !!r && !r.includes("!")).join(" ");
 }
 
 /** LibreOffice's conditional formats (Format › Conditional) as Excel's <conditionalFormatting> elements. */
@@ -880,11 +893,17 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 						else delete look.border[edge];
 						if (!Object.keys(look.border).length) delete look.border;
 					}
+					if (attr(p, STYLE, "direction") === "ttb") look.rotate = 255;
+					const angle = ((Math.round(odfAngle(attr(p, STYLE, "rotation-angle") ?? "0")) % 360) + 360) % 360;
+					if (angle > 0 && angle <= 90) look.rotate = angle;
+					else if (angle >= 270) look.rotate = 90 + (360 - angle);
 					const va = attr(p, STYLE, "vertical-align");
 					if (va) look.valign = va === "middle" ? "center" : va === "top" ? "top" : va === "bottom" ? "bottom" : undefined;
 				} else if (p.localName === "paragraph-properties") {
 					const a = attr(p, FO, "text-align");
 					if (a) look.align = a === "center" ? "center" : a === "end" || a === "right" ? "right" : a === "start" || a === "left" ? "left" : a === "justify" ? "justify" : undefined;
+					const margin = px(attr(p, FO, look.align === "right" ? "margin-right" : "margin-left"));
+					if (margin !== undefined) look.indent = Math.round((margin * 0.75) / 7.5) || undefined;
 				}
 			}
 		}
@@ -930,9 +949,10 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	const body = doc.getElementsByTagNameNS(OFFICE, "spreadsheet")[0];
 	if (!body) throw new OdsError("The file isn't a spreadsheet: it has no sheets.");
 	names(body, undefined, definedNames);
+	const filters = readOdsFilters(body);
 	for (const table of children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table")) {
 		names(table, sheets.length, definedNames);
-		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [] };
+		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [] };
 		const frames: { col: number; row: number; frame: Element; absolute: boolean }[] = [];
 		const key = attr(table, TABLE, "protection-key");
 		if (sheet.protected && key) {
@@ -1171,7 +1191,9 @@ function stylesXml(looks: Look[], base: Look, dxfs: string[] = []): { xml: strin
 			border = borderIds.get(xml) ?? borders.push(xml) - 1;
 			borderIds.set(xml, border);
 		}
-		const align = look.align || look.valign || look.wrap ? `<alignment${look.align ? ` horizontal="${look.align}"` : ""}${look.valign ? ` vertical="${look.valign}"` : ""}${look.wrap ? ' wrapText="1"' : ""}/>` : "";
+		const indent = look.indent && look.indent > 0 ? Math.min(250, look.indent) : 0;
+		const horizontal = look.align ?? (indent ? "left" : undefined);
+		const align = horizontal || look.valign || look.wrap || look.rotate ? `<alignment${horizontal ? ` horizontal="${horizontal}"` : ""}${look.valign ? ` vertical="${look.valign}"` : ""}${look.rotate ? ` textRotation="${look.rotate}"` : ""}${look.wrap ? ' wrapText="1"' : ""}${indent ? ` indent="${indent}"` : ""}/>` : "";
 		const lock = look.unlocked ? '<protection locked="0"/>' : "";
 		xf.push(xfs.push(`<xf numFmtId="${id}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"${id ? ' applyNumberFormat="1"' : ""}${font ? ' applyFont="1"' : ""}${fill ? ' applyFill="1"' : ""}${border ? ' applyBorder="1"' : ""}${align ? ' applyAlignment="1"' : ""}${lock ? ' applyProtection="1"' : ""}${align || lock ? `>${align}${lock}</xf>` : "/>"}`) - 1);
 	}
@@ -1360,6 +1382,7 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			+ (cols.length ? `<cols>${cols.join("")}</cols>` : "")
 			+ `<sheetData>${parts.join("")}</sheetData>`
 			+ (sheet.protected ? `<sheetProtection${sheet.protectionKey ? ` algorithmName="ODF-${sheet.protectionKey.algorithm}" hashValue="${esc(sheet.protectionKey.hash)}" saltValue="" spinCount="0"` : ""} sheet="1" objects="1" scenarios="1"/>` : "")
+			+ (sheet.filter ? autoFilterXml(sheet.filter) : "")
 			+ (sheet.merges.length ? `<mergeCells count="${sheet.merges.length}">${sheet.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "")
 			+ sheet.conditions.join("")
 			+ (() => {
@@ -1374,4 +1397,13 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			+ "</worksheet>");
 	});
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+/** An ODF angle in degrees: a plain number, or with deg, rad or grad, as ODF 1.3 allows. */
+function odfAngle(v: string): number {
+	const m = /^\s*(-?[\d.]+)\s*(deg|rad|grad)?\s*$/i.exec(v);
+	if (!m) return 0;
+	const n = Number(m[1]);
+	const unit = (m[2] ?? "deg").toLowerCase();
+	return unit === "rad" ? (n * 180) / Math.PI : unit === "grad" ? n * 0.9 : n;
 }

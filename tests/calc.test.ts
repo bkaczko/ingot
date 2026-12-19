@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
 import { readWorkbook } from "../src/xlsx";
-import { Calculator, fromFileFormula, resultEdits, toFileFormula } from "../src/calc";
+import { Calculator, freezeTime, fromFileFormula, resultEdits, toFileFormula } from "../src/calc";
+import type { Cell, Workbook } from "../src/xlsx";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const load = (name: string) => readWorkbook(readFileSync(`tests/fixtures/${name}`), parseXml);
@@ -338,5 +339,26 @@ test("3-D references (SUM(Jan:Mar!B2)) add up the same cells on each sheet betwe
 	const book = { sheets: ["Jan", "Feb", "Mar", "Sum"].map((name, i) => ({ name, rows: 2, cols: 2, cells: new Map(i < 3 ? [["B2", cell(i + 1)]] : [["A1", cell(null, "SUM(Jan:Mar!B2)")], ["A2", cell(null, "COUNT(Jan:Mar!B2)")]]) })), names: [], date1904: false };
 	const calc = new Calculator(book as never);
 	assert.deepEqual([calc.value("Sum", "A1"), calc.value("Sum", "A2")], [6, 3]);
+	calc.free();
+});
+
+test("TODAY() and NOW() start held at when the file was calculated, then move on, as Excel works them out on opening", () => {
+	assert.equal(freezeTime('IF(TODAY()>A1,"TODAY()",NOW( ))', 46000.25), 'IF(46000>A1,"TODAY()",46000.25)');
+	assert.equal(freezeTime("SUM(A1:A3)", 1), "SUM(A1:A3)");
+	const cell = (formula: string, value: Cell["value"]): Cell => ({ value, text: "", formula });
+	const wb: Workbook = {
+		names: [], date1904: false,
+		sheets: [{ name: "S", rows: 1, cols: 4, cells: new Map([["A1", cell("TODAY()", 46000)], ["B1", cell("A1+1", 46001)], ["C1", cell('LEN("TODAY()")', 7)], ["D1", cell("A1*2", 5)]]) }],
+	};
+	const calc = new Calculator(wb, 46000.5);
+	// As saved, so the cells that agree can be trusted; D1 disagreed.
+	assert.deepEqual(calc.changedFormulaCells(), []);
+	const today = Math.floor(Date.now() / 86400000) + 25569;
+	const changed = new Map(calc.thaw().map((c) => [c.ref, c]));
+	assert.deepEqual(changed.get("A1"), { sheet: "S", ref: "A1", value: today, trusted: true });
+	assert.deepEqual(changed.get("B1"), { sheet: "S", ref: "B1", value: today + 1, trusted: true });
+	assert.equal(changed.get("D1")?.trusted, false);
+	assert.equal(changed.has("C1"), false);
+	assert.deepEqual(calc.thaw(), []);
 	calc.free();
 });

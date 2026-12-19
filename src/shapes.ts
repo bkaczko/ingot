@@ -143,7 +143,7 @@ type Measure = (text: string, font: string) => number;
 
 let canvas: CanvasRenderingContext2D | null | undefined;
 const defaultMeasure: Measure = (text, font) => {
-	if (canvas === undefined) canvas = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
+	if (canvas === undefined) canvas = typeof createEl !== "undefined" ? createEl("canvas").getContext("2d") : null;
 	if (canvas) {
 		canvas.font = font;
 		return canvas.measureText(text).width;

@@ -18,7 +18,13 @@ export interface CellStyle {
 	color?: string;
 	fill?: string;
 	align?: "left" | "center" | "right";
+	/** Up and down in the cell; bottom, Excel's usual, is left out. */
+	valign?: "top" | "center";
 	wrap?: true;
+	/** Text turned this many degrees, -90 to 90, counter-clockwise as Excel's Orientation; 255 for letters stacked downward. */
+	rotate?: number;
+	/** Steps of indent from the side the text is aligned to (Excel's Indent, about a character and a half each). */
+	indent?: number;
 	/** Font size in points, when it isn't the workbook's usual size. */
 	size?: number;
 	/** The workbook's usual font size in points, to show `size` relative to it. */
@@ -44,6 +50,8 @@ export type BorderPreset = "all" | "outside" | "thick-outside" | "top" | "bottom
 
 /** A change to the selected cells' format. Fields left out stay as they are. */
 export interface FormatChange {
+	/** Steps to add to each cell's own indent (negative to take away). */
+	indentBy?: number;
 	bold?: boolean;
 	italic?: boolean;
 	underline?: boolean;
@@ -53,7 +61,13 @@ export interface FormatChange {
 	/** "#rrggbb", or null for no fill. */
 	fill?: string | null;
 	align?: "left" | "center" | "right" | null;
+	/** Up and down; null (or "bottom") for Excel's usual bottom. */
+	valign?: "top" | "center" | "bottom" | null;
 	wrap?: boolean;
+	/** Degrees, -90 to 90, or 255 for stacked; null or 0 for level. */
+	rotate?: number | null;
+	/** Steps of indent, 0 to 250; null or 0 for none. */
+	indent?: number | null;
 	numFmt?: string;
 	/** Font size in points, or null for the workbook's usual size. */
 	size?: number | null;
@@ -127,6 +141,58 @@ function cssColor(el: Element | undefined, theme: string[], role: "text" | "fill
 	if (!hex || !/^[0-9A-Fa-f]{6}$/.test(hex)) return undefined;
 	const tint = Number(el.getAttribute("tint") ?? 0);
 	return `#${(tint ? applyTint(hex, tint) : hex).toLowerCase()}`;
+}
+
+/** One run of a cell's rich text: its words, and what of the font differs from the cell's own. */
+export interface RichRun {
+	text: string;
+	bold?: true;
+	italic?: true;
+	underline?: true;
+	strike?: true;
+	color?: string;
+	/** Points. */
+	size?: number;
+	font?: string;
+	vert?: "superscript" | "subscript";
+	/** The run has its own font (rPr), which Excel uses whole: what it leaves out is off, not the cell's. */
+	own?: true;
+}
+
+/**
+ * The runs of a shared or inline string (<si>/<is>) with their own fonts, or undefined when it's plain (no runs, or one
+ * run). Phonetic guides (furigana) are left out, as Excel shows them only when asked.
+ */
+export function richRuns(si: Element, theme: string[], text: (t: string) => string): RichRun[] | undefined {
+	const runs = children(si, "r");
+	if (runs.length < 2) return undefined;
+	const out: RichRun[] = [];
+	for (const r of runs) {
+		const run: RichRun = { text: text(children(r, "t").map((t) => t.textContent ?? "").join("")) };
+		const pr = children(r, "rPr")[0];
+		if (pr) {
+			run.own = true;
+			const on = (name: string) => {
+				const el = children(pr, name)[0];
+				return !!el && !["0", "false"].includes(el.getAttribute("val") ?? "1");
+			};
+			if (on("b")) run.bold = true;
+			if (on("i")) run.italic = true;
+			if (on("strike")) run.strike = true;
+			const u = children(pr, "u")[0];
+			if (u && u.getAttribute("val") !== "none") run.underline = true;
+			const color = cssColor(children(pr, "color")[0], theme, "text");
+			if (color) run.color = color;
+			const sz = Number(children(pr, "sz")[0]?.getAttribute("val"));
+			if (sz > 0) run.size = sz;
+			const font = children(pr, "rFont")[0]?.getAttribute("val");
+			if (font) run.font = font;
+			const vert = children(pr, "vertAlign")[0]?.getAttribute("val");
+			if (vert === "superscript" || vert === "subscript") run.vert = vert;
+		}
+		if (run.text) out.push(run);
+	}
+	return out.length > 1 || (out[0] && Object.keys(out[0]).length > 1) ? out : undefined;
 }
 
 /** Excel's tint: lightens (positive) or darkens (negative) a colour's lightness. */
@@ -277,6 +343,16 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 		if (h === "left" || h === "right" || h === "center") s.align = h;
 		else if (h === "centerContinuous" || h === "distributed" || h === "justify") s.align = h === "centerContinuous" ? "center" : "left";
 		if (al?.getAttribute("wrapText") === "1" || al?.getAttribute("wrapText") === "true") s.wrap = true;
+		const v = al?.getAttribute("vertical");
+		if (v === "top" || v === "center") s.valign = v;
+		else if (v === "justify" || v === "distributed") s.valign = "center";
+		const turn = Number(al?.getAttribute("textRotation") ?? 0);
+		if (turn === 255) s.rotate = 255;
+		else if (turn > 0 && turn <= 90) s.rotate = turn;
+		else if (turn > 90 && turn <= 180) s.rotate = 90 - turn;
+		// Excel indents only text aligned left, right or distributed.
+		const indent = Number(al?.getAttribute("indent") ?? 0);
+		if (indent > 0 && indent <= 250 && ["left", "right", "distributed"].includes(al?.getAttribute("horizontal") ?? "")) s.indent = Math.round(indent);
 		const locked = children(xf, "protection")[0]?.getAttribute("locked");
 		if (locked === "0" || locked === "false") s.unlocked = true;
 		return s;
@@ -342,14 +418,24 @@ function fontSize(el: Element | undefined): number | undefined {
 }
 
 /** Column widths in pixels set in a worksheet's <cols>, and its default width, read from the text before the cells. */
-export function sheetColumns(xml: string): { widths: Map<number, number>; defaultWidth?: number; hidden: Set<number> } {
+export function sheetColumns(xml: string): { widths: Map<number, number>; defaultWidth?: number; hidden: Set<number>; levels: Map<number, number>; collapsed: Set<number>; above?: boolean; left?: boolean } {
 	const widths = new Map<number, number>(), hidden = new Set<number>();
+	const levels = new Map<number, number>(), collapsed = new Set<number>();
 	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
 	const head = end < 0 ? xml : xml.slice(0, end);
 	const attr = (src: string, n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(src)?.[1];
 	for (const m of head.matchAll(/<(?:\w+:)?col\b([^>]*)>/g)) {
 		const src = m[1]!;
 		const min = Number(attr(src, "min")), max = Number(attr(src, "max")), w = attr(src, "width");
+		// Outline groups (Data › Group) of columns.
+		const level = Math.min(7, Math.floor(Number(attr(src, "outlineLevel") ?? 0)));
+		const shut = /\bcollapsed\s*=\s*["'](1|true)["']/.test(src);
+		if (min && max && (level > 0 || shut)) {
+			for (let c = min; c <= Math.min(max, 16384); c++) {
+				if (level > 0) levels.set(c, level);
+				if (shut) collapsed.add(c);
+			}
+		}
 		if (min && max && /\bhidden\s*=\s*["'](1|true)["']/.test(src)) {
 			for (let c = min; c <= Math.min(max, 16384); c++) hidden.add(c);
 			continue;
@@ -361,7 +447,11 @@ export function sheetColumns(xml: string): { widths: Map<number, number>; defaul
 	}
 	const pr = /<(?:\w+:)?sheetFormatPr\b([^>]*)>/.exec(head)?.[1];
 	const dw = pr ? attr(pr, "defaultColWidth") : undefined;
-	return dw ? { widths, defaultWidth: widthToPx(Number(dw)), hidden } : { widths, hidden };
+	// Where an outline group's summary sits: below and right unless the sheet says otherwise.
+	const opr = /<(?:\w+:)?outlinePr\b([^>]*)>/.exec(head)?.[1] ?? "";
+	const no = (n: string) => /^(0|false)$/.test(attr(opr, n) ?? "");
+	const out = { widths, hidden, levels, collapsed, ...(no("summaryBelow") ? { above: true } : {}), ...(no("summaryRight") ? { left: true } : {}) };
+	return dw ? { ...out, defaultWidth: widthToPx(Number(dw)) } : out;
 }
 
 /** Row heights are stored in points. */
@@ -688,6 +778,7 @@ export async function setHidden(data: ArrayBuffer | Uint8Array, sheetName: strin
 			if (hidden) el.setAttribute("hidden", "1");
 			else el.removeAttribute("hidden");
 		}
+		rows.sort();
 	} else {
 		let colsEl = children(ws, "cols")[0];
 		if (!colsEl && !hidden) return new Uint8Array(data instanceof Uint8Array ? data : new Uint8Array(data));
@@ -705,6 +796,87 @@ export async function setHidden(data: ArrayBuffer | Uint8Array, sheetName: strin
 			if (!el.getAttribute("width") || (!hidden && Number(el.getAttribute("width")) === 0)) el.setAttribute("width", defaultColWidth(ws));
 		}
 		if (!children(colsEl, "col").length) ws.removeChild(colsEl);
+	}
+	pkg.zip.file(sheetZip, serialize(doc));
+	return save(pkg.zip);
+}
+
+/**
+ * Changes a sheet's outline groups (Data › Group): `by` raises (1) or lowers (-1) the level of `lines`; `hide` and
+ * `show` collapse or expand a group, whose summary row or column gets `collapsed` set or cleared.
+ */
+export async function setOutline(data: ArrayBuffer | Uint8Array, sheetName: string, axis: "row" | "col", change: { lines?: number[]; by?: 1 | -1; hide?: number[]; show?: number[]; summary?: number; collapsed?: boolean }, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const sheetZip = await pkg.sheetPath(sheetName);
+	const doc = parseXml((await pkg.zip.file(sheetZip)!.async("string")).replace(/^\uFEFF/, ""));
+	const ws = doc.documentElement;
+	const level = (el: Element) => Math.max(0, Math.floor(Number(el.getAttribute("outlineLevel") ?? 0)));
+	const setLevel = (el: Element, n: number) => {
+		if (n > 0) el.setAttribute("outlineLevel", String(Math.min(7, n)));
+		else el.removeAttribute("outlineLevel");
+	};
+	const setFlag = (el: Element, name: string, on: boolean) => {
+		if (on) el.setAttribute(name, "1");
+		else el.removeAttribute(name);
+	};
+	let deepest = 0;
+	if (axis === "row") {
+		const rows = rowElements(doc);
+		const at = (r: number, make: boolean) => rows.get(r) ?? (make ? rows.add(r) : undefined);
+		for (const r of new Set(change.lines ?? [])) {
+			const el = at(r, (change.by ?? 0) > 0);
+			if (el) setLevel(el, level(el) + (change.by ?? 0));
+		}
+		for (const r of change.hide ?? []) setFlag(at(r, true)!, "hidden", true);
+		for (const r of change.show ?? []) { const el = at(r, false); if (el) setFlag(el, "hidden", false); }
+		if (change.summary !== undefined && change.collapsed !== undefined) {
+			const el = at(change.summary, change.collapsed);
+			if (el) setFlag(el, "collapsed", change.collapsed);
+		}
+		rows.sort();
+		for (const el of children(children(ws, "sheetData")[0]!, "row")) deepest = Math.max(deepest, level(el));
+	} else {
+		let colsEl = children(ws, "cols")[0];
+		if (!colsEl) {
+			colsEl = newElement(doc, "cols");
+			const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews", "sheetFormatPr"].includes(c.localName));
+			ws.insertBefore(colsEl, after ?? null);
+		}
+		const at = (c: number, make: boolean) => {
+			const el = columnElement(doc, colsEl, c, !make);
+			// Excel always gives a <col> a width.
+			if (el && !el.getAttribute("width")) el.setAttribute("width", defaultColWidth(ws));
+			return el;
+		};
+		for (const c of [...new Set(change.lines ?? [])].sort((a, b) => a - b)) {
+			const el = at(c, (change.by ?? 0) > 0);
+			if (el) setLevel(el, level(el) + (change.by ?? 0));
+		}
+		for (const c of change.hide ?? []) setFlag(at(c, true)!, "hidden", true);
+		for (const c of change.show ?? []) { const el = at(c, false); if (el) setFlag(el, "hidden", false); }
+		if (change.summary !== undefined && change.collapsed !== undefined) {
+			const el = at(change.summary, change.collapsed);
+			if (el) setFlag(el, "collapsed", change.collapsed);
+		}
+		// A <col> left with nothing to say goes.
+		for (const el of children(colsEl, "col")) {
+			if ([...Array.from(el.attributes)].every((a) => ["min", "max", "width"].includes(a.name)) && Number(el.getAttribute("width")) === Number(defaultColWidth(ws))) colsEl.removeChild(el);
+		}
+		for (const el of children(colsEl, "col")) deepest = Math.max(deepest, level(el));
+		if (!children(colsEl, "col").length) ws.removeChild(colsEl);
+	}
+	// The outline's depth, which Excel needs to draw the outline bar.
+	let pr = children(ws, "sheetFormatPr")[0];
+	const name = axis === "row" ? "outlineLevelRow" : "outlineLevelCol";
+	if (!pr && deepest) {
+		pr = newElement(doc, "sheetFormatPr");
+		pr.setAttribute("defaultRowHeight", "15");
+		const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews"].includes(c.localName));
+		ws.insertBefore(pr, after ?? null);
+	}
+	if (pr) {
+		if (deepest) pr.setAttribute(name, String(deepest));
+		else pr.removeAttribute(name);
 	}
 	pkg.zip.file(sheetZip, serialize(doc));
 	return save(pkg.zip);
@@ -1022,7 +1194,7 @@ class StyleBook {
 			xf.setAttribute("borderId", String(this.add(list, border)));
 			xf.setAttribute("applyBorder", "1");
 		}
-		if (change.align !== undefined || change.wrap !== undefined) {
+		if (change.align !== undefined || change.wrap !== undefined || change.valign !== undefined || change.rotate !== undefined || change.indent !== undefined || change.indentBy !== undefined) {
 			let al = children(xf, "alignment")[0];
 			if (!al) {
 				al = newElement(this.doc, "alignment");
@@ -1031,10 +1203,32 @@ class StyleBook {
 			if (change.align !== undefined) {
 				if (change.align) al.setAttribute("horizontal", change.align);
 				else al.removeAttribute("horizontal");
+				// As in Excel, centring (or going back to the usual alignment) takes the indent away.
+				if (change.indent === undefined && change.indentBy === undefined && change.align !== "left" && change.align !== "right") al.removeAttribute("indent");
 			}
 			if (change.wrap !== undefined) {
 				if (change.wrap) al.setAttribute("wrapText", "1");
 				else al.removeAttribute("wrapText");
+			}
+			if (change.valign !== undefined) {
+				if (change.valign && change.valign !== "bottom") al.setAttribute("vertical", change.valign);
+				else al.removeAttribute("vertical");
+			}
+			if (change.rotate !== undefined) {
+				const r = change.rotate ?? 0;
+				if (r === 255) al.setAttribute("textRotation", "255");
+				else if (r && Math.abs(r) <= 90) al.setAttribute("textRotation", String(r > 0 ? Math.round(r) : 90 - Math.round(r)));
+				else al.removeAttribute("textRotation");
+			}
+			if (change.indent !== undefined || change.indentBy !== undefined) {
+				// A step in or out goes from each cell's own indent, as Excel's buttons do.
+				const had = ["left", "right", "distributed"].includes(al.getAttribute("horizontal") ?? "") ? Number(al.getAttribute("indent") ?? 0) || 0 : 0;
+				const n = Math.max(0, Math.min(250, Math.round(change.indentBy !== undefined ? had + change.indentBy : change.indent ?? 0)));
+				if (n) {
+					al.setAttribute("indent", String(n));
+					// Excel indents only text aligned left or right (or distributed); left is its choice for an unaligned cell.
+					if (!["left", "right", "distributed"].includes(al.getAttribute("horizontal") ?? "")) al.setAttribute("horizontal", "left");
+				} else al.removeAttribute("indent");
 			}
 			if (!al.attributes.length) xf.removeChild(al);
 			xf.setAttribute("applyAlignment", "1");

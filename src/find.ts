@@ -1,58 +1,21 @@
-// Find and replace in a workbook: matches what cells show and the formulas behind them, on every sheet, in reading
-// order (sheet by sheet, row by row).
+// The find bar above the grid; the searching itself is in find-match.ts.
 import { setIcon } from "obsidian";
 import type { Workbook } from "./xlsx";
-import { parseA1 } from "./xlsx";
+import { FindOptions, Match, findAll } from "./find-match";
 
-export interface Match {
-	sheet: number;
-	ref: string;
-	row: number;
-	col: number;
-}
-
-/** Cells whose shown text or formula contains `query`, ignoring case. */
-export function findAll(wb: Workbook, query: string): Match[] {
-	const q = query.toLowerCase();
-	if (!q) return [];
-	const out: Match[] = [];
-	wb.sheets.forEach((s, i) => {
-		const here: Match[] = [];
-		for (const [ref, cell] of s.cells) {
-			const hit = cell.text.toLowerCase().includes(q) || (cell.formula ?? "").toLowerCase().includes(q) || (typeof cell.value === "string" && cell.value.toLowerCase().includes(q));
-			if (!hit) continue;
-			const p = parseA1(ref);
-			if (p) here.push({ sheet: i, ref, row: p.row, col: p.col });
-		}
-		here.sort((a, b) => a.row - b.row || a.col - b.col);
-		out.push(...here);
-	});
-	return out;
-}
-
-/** `text` with every `query` (any case) swapped for `replacement`. */
-export function replaceAll(text: string, query: string, replacement: string): string {
-	if (!query) return text;
-	const q = query.toLowerCase();
-	let out = "";
-	let i = 0;
-	const low = text.toLowerCase();
-	for (;;) {
-		const j = low.indexOf(q, i);
-		if (j < 0) return out + text.slice(i);
-		out += text.slice(i, j) + replacement;
-		i = j + query.length;
-	}
-}
+export type { FindOptions, Match } from "./find-match";
+export { findAll, findPattern, replaceAll } from "./find-match";
 
 export interface FindHost {
 	workbook(): Workbook | null;
+	/** The sheet on screen, for searching only it. */
+	sheet(): number;
 	/** Shows a match: switches sheet if needed, scrolls to it and selects it. */
 	show(m: Match): void;
 	/** Marks the matches on the sheet on screen. */
 	mark(matches: Match[]): void;
 	/** Replaces in the given cells of one sheet, as one step. */
-	replace(sheet: number, refs: string[], query: string, replacement: string): void;
+	replace(sheet: number, refs: string[], query: string, replacement: string, options: FindOptions): void;
 	close(): void;
 }
 
@@ -64,6 +27,7 @@ export class FindBar {
 	private count: HTMLElement;
 	private matches: Match[] = [];
 	private at = -1;
+	private options: { matchCase: boolean; wholeCell: boolean; thisSheet: boolean } = { matchCase: false, wholeCell: false, thisSheet: false };
 
 	constructor(parent: HTMLElement, before: HTMLElement | null, private host: FindHost) {
 		this.el = createDiv({ cls: "ingot-find" });
@@ -79,6 +43,19 @@ export class FindBar {
 		};
 		button(row, "arrow-up", "Previous match", () => this.step(-1));
 		button(row, "arrow-down", "Next match", () => this.step(1));
+		const toggle = (icon: string, label: string, key: keyof FindBar["options"]) => {
+			const b = button(row, icon, label, () => {
+				this.options[key] = !this.options[key];
+				b.toggleClass("is-active", this.options[key]);
+				b.setAttr("aria-pressed", String(this.options[key]));
+				this.search(false);
+			});
+			b.addClass("ingot-find-option");
+			b.setAttr("aria-pressed", "false");
+		};
+		toggle("case-sensitive", "Match case", "matchCase");
+		toggle("whole-word", "Match entire cell contents", "wholeCell");
+		toggle("file-spreadsheet", "This sheet only", "thisSheet");
 		button(row, "x", "Close", () => host.close());
 		const rep = this.el.createDiv({ cls: "ingot-find-row" });
 		this.replaceInput = rep.createEl("input", { cls: "ingot-find-input", attr: { type: "text", placeholder: "Replace with", spellcheck: "false", "aria-label": "Replace with" } });
@@ -121,7 +98,7 @@ export class FindBar {
 
 	private search(jump: boolean): void {
 		const wb = this.host.workbook();
-		this.matches = wb ? findAll(wb, this.input.value) : [];
+		this.matches = wb ? findAll(wb, this.input.value, this.findOptions()) : [];
 		this.at = this.matches.length ? 0 : -1;
 		this.update();
 		if (jump && this.matches[0]) this.host.show(this.matches[0]);
@@ -140,15 +117,19 @@ export class FindBar {
 		this.host.mark(this.matches);
 	}
 
+	private findOptions(): FindOptions {
+		return { matchCase: this.options.matchCase, wholeCell: this.options.wholeCell, ...(this.options.thisSheet ? { sheet: this.host.sheet() } : {}) };
+	}
+
 	private replaceCurrent(): void {
 		const m = this.matches[this.at];
 		if (!m) return;
-		this.host.replace(m.sheet, [m.ref], this.input.value, this.replaceInput.value);
+		this.host.replace(m.sheet, [m.ref], this.input.value, this.replaceInput.value, this.findOptions());
 	}
 
 	private replaceEvery(): void {
 		const bySheet = new Map<number, string[]>();
 		for (const m of this.matches) bySheet.set(m.sheet, [...(bySheet.get(m.sheet) ?? []), m.ref]);
-		for (const [sheet, refs] of bySheet) this.host.replace(sheet, refs, this.input.value, this.replaceInput.value);
+		for (const [sheet, refs] of bySheet) this.host.replace(sheet, refs, this.input.value, this.replaceInput.value, this.findOptions());
 	}
 }

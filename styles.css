@@ -154,6 +154,66 @@
 	display: none;
 }
 
+.ingot-grid td.ingot-indent-left {
+	padding-left: calc(8px + var(--ingot-indent, 0px));
+}
+
+.ingot-grid td.ingot-indent-right {
+	padding-right: calc(8px + var(--ingot-indent, 0px));
+}
+
+/* A merge's text sits at the bottom, as in Excel, unless it's set to the top or middle. */
+.ingot-grid td.ingot-merge-anchor > .ingot-merge-box {
+	justify-content: flex-end;
+}
+.ingot-grid td.ingot-valign-top > .ingot-merge-box {
+	justify-content: flex-start;
+}
+.ingot-grid td.ingot-valign-center > .ingot-merge-box {
+	justify-content: center;
+}
+.ingot-grid td.ingot-indent-left > .ingot-merge-box {
+	padding-left: calc(8px + var(--ingot-indent, 0px));
+}
+.ingot-grid td.ingot-indent-right > .ingot-merge-box {
+	padding-right: calc(8px + var(--ingot-indent, 0px));
+}
+
+.ingot-turned {
+	display: inline-block;
+	transform: rotate(var(--ingot-turn, 0deg));
+	transform-origin: center;
+}
+
+/* Up: read from the bottom. sideways-lr would say it, but Obsidian's older Chromium (before 132) lacks it. */
+.ingot-turned.ingot-up {
+	writing-mode: vertical-rl;
+	transform: rotate(180deg);
+}
+
+.ingot-turned.ingot-down {
+	transform: none;
+	writing-mode: vertical-rl;
+}
+
+.ingot-turned.ingot-stacked {
+	transform: none;
+	writing-mode: vertical-lr;
+	text-orientation: upright;
+	letter-spacing: -0.1em;
+}
+
+.ingot-format-preview {
+	color: var(--text-muted);
+	margin-top: var(--size-4-2);
+}
+
+.ingot-color-row {
+	display: flex;
+	gap: var(--size-4-2);
+	align-items: center;
+}
+
 .ingot-sheet-error {
 	color: var(--text-error);
 	margin-top: var(--size-4-2);
@@ -576,6 +636,11 @@
 	flex: 1;
 	min-width: 0;
 	max-width: 320px;
+}
+
+.ingot-find-option.is-active {
+	color: var(--text-on-accent);
+	background-color: var(--interactive-accent);
 }
 
 .ingot-find-count {
@@ -1146,3 +1211,53 @@
 	cursor: pointer;
 }
 .ingot-slicer-item:hover { background: rgba(0, 0, 0, 0.06); }
+
+/* Outline groups (Data › Group): a bar along the grouped headings, a step in for each level, and the summary heading's
+   button that collapses or expands its group. */
+.ingot-grid th.ingot-outlined {
+	background-image: linear-gradient(var(--text-faint), var(--text-faint));
+	background-repeat: no-repeat;
+}
+.ingot-grid tbody th.ingot-outlined {
+	background-size: 2px 100%;
+	background-position: calc(var(--ingot-outline, 1) * 4px - 3px) 0;
+}
+.ingot-grid thead th.ingot-outlined {
+	background-size: 100% 2px;
+	background-position: 0 calc(var(--ingot-outline, 1) * 4px - 3px);
+}
+.ingot-grid th .ingot-outline-btn {
+	position: absolute;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 14px;
+	height: 14px;
+	font-size: 12px;
+	line-height: 1;
+	border: 1px solid var(--text-faint);
+	border-radius: 2px;
+	background: var(--background-primary);
+	color: var(--text-muted);
+	cursor: pointer;
+}
+.ingot-grid tbody th .ingot-outline-btn {
+	left: 2px;
+	top: 50%;
+	transform: translateY(-50%);
+}
+.ingot-grid thead th .ingot-outline-btn {
+	right: 2px;
+	top: 50%;
+	transform: translateY(-50%);
+}
+.ingot-grid tbody th.has-outline-btn {
+	padding-left: 18px;
+}
+.ingot-grid thead th.has-outline-btn {
+	padding-right: 18px;
+}
+.ingot-grid th .ingot-outline-btn:hover {
+	color: var(--text-normal);
+	border-color: var(--text-muted);
+}

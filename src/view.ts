@@ -1,22 +1,24 @@
 import { Events, FileView, Menu, Notice, Platform, Scope, TFile, WorkspaceLeaf, normalizePath, setIcon } from "obsidian";
-import { SheetChange, SheetError, badSheetName, changeSheets, newSheetName } from "./sheets";
+import { SheetChange, SheetError, badSheetName, changeSheets, newSheetName, sheetPrefix } from "./sheets";
 import { ConfirmModal, SheetNameModal } from "./sheet-modal";
+import { ColorModal, NumberFormatModal } from "./format-modal";
 import { MergeError, setMerge } from "./merge";
-import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrder } from "./sort";
-import { AutoFilter, ColumnFilter, FilterError, columnValues, saveFilter } from "./filter";
+import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy } from "./sort";
+import { SortLevel, SortModal } from "./sort-modal";
+import { AutoFilter, ColumnFilter, FilterError, columnValues, hiddenBy, saveFilter } from "./filter";
 import { FilterModal } from "./filter-modal";
 import { fillValues } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
 import { SparklineGroup, groupScale, sparklineSvg, sparklineValues } from "./sparklines";
 import { Cell, CellComment, Hyperlink, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
 import { CondLook, conditionalLooks, formulaJobs, listItems, onSheet, validationAt } from "./cond";
-import { formatNumber } from "./format";
+import { formatNumber, isDateFormat } from "./format";
 import { Picture, readPictures } from "./pictures";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
 import type { CellInput } from "./editing";
-import { Shift, moveFormula } from "./refs";
+import { MAX_COL, MAX_ROW, Shift, moveFormula } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
-import { FindBar, Match, replaceAll } from "./find";
+import { FindBar, FindOptions, Match, replaceAll } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
@@ -27,9 +29,10 @@ import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, checkablePassword, emptyCellStyle, sheetPasswordMatches, wholeLineUnlocked } from "./protection";
 import { SheetPasswordModal } from "./password-modal";
-import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, adjustDecimals, applyCellFormats, applyFormat, setColumnWidths, setHidden, setRowHeights, unprotectSheet } from "./styles";
+import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun, adjustDecimals, applyCellFormats, applyFormat, setColumnWidths, setHidden, setOutline, setRowHeights, unprotectSheet } from "./styles";
+import { MAX_OUTLINE, OutlineGroup, groupBySummary, outlineGroups, summaryButton, toggleGroup } from "./outline";
 import { parseXml, serializeXml as serialize } from "./xml";
-import { TypedContext, editText } from "./typed";
+import { TypedContext, editText, typedValue } from "./typed";
 import { drawChart } from "./charts";
 import type { ChartResult } from "./chart-read";
 import { readChartsInWorker } from "./chart-client";
@@ -39,6 +42,14 @@ import { insertChart } from "./chart-insert";
 import { pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
+import { RuleError, addCondition, addTable, badName, changeName, clearConditions, convertTable, listSource, renameTable, setValidation, tableHeadings } from "./rules";
+import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
+import { ConditionModal, NameModal, NamesModal, PivotModal, TextModal, ValidationModal } from "./rules-modal";
+import type { NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
+import { PivotError, badPivot, createPivot } from "./pivot-create";
+import { fromFileFormula, toFileFormula } from "./file-formula";
+import { applyEdits } from "./xlsx-write";
+import { upperRefs } from "./refs";
 
 export const VIEW_TYPE_XLSX = "ingot-xlsx";
 
@@ -390,6 +401,12 @@ export class XlsxView extends FileView {
 			// The file changed while a cell is being typed in (a sync, or another app): redrawing now would throw the
 			// typing away. Finishing the edit redraws with the new contents.
 			if (!isCsv(file)) void this.loadCharts(file, now.reading);
+			// TODAY() and NOW() worked out again, as Excel does on opening; shown once ready, not saved.
+			void this.plugin.editor.freshen(file, wb).then((changed) => {
+				if (changed && this.workbook === wb && !this.editing && !this.patch()) this.render();
+			}).catch(() => {
+				// The values Excel saved stay; nothing was lost.
+			});
 			if (this.editing) return;
 			if (!this.patch()) this.render();
 		} catch (e) {
@@ -701,7 +718,7 @@ export class XlsxView extends FileView {
 
 	/** Sheets can be added, renamed, moved and so on: in a workbook Ingot saves, other than a .csv (one sheet). */
 	private canChangeSheets(): boolean {
-		return !!this.file && !isCsv(this.file) && !isReadOnly(this.file) && !isOdsFile(this.file);
+		return !!this.file && !isCsv(this.file) && !isReadOnly(this.file);
 	}
 
 	/** Every sheet's name in the file's order, chart sheets among them. */
@@ -836,13 +853,13 @@ export class XlsxView extends FileView {
 	/** Opens the Insert chart window for the cells picked (or the block around the one picked), and adds the chart. */
 	private newChart(sheet: Sheet, sel: { r1: number; c1: number; r2: number; c2: number }): void {
 		const file = this.file;
-		if (!file || !this.canFormat() || this.cantChange("charts")) return;
+		if (!file || !this.canFormat() || this.cantChange()) return;
 		if (this.refuseProtected(sheet, "objects", "insert charts")) return;
 		const one = sel.r1 === sel.r2 && sel.c1 === sel.c2;
 		const block = (one ? currentRegion(sheet, sel.r1, sel.c1) : null) ?? sel;
 		const quoted = /^[A-Za-z_][\w.]*$/.test(sheet.name) ? sheet.name : `'${sheet.name.replace(/'/g, "''")}'`;
 		const data = `${quoted}!${indexToCol(block.c1)}${block.r1}:${indexToCol(block.c2)}${block.r2}`;
-		new ChartModal(this.app, { title: "", kind: "column", data, look: null }, async (change) => {
+		new ChartModal(this.app, { title: "", kind: "column", data, look: null, classicOnly: isOdsFile(file) }, async (change) => {
 			if (this.file !== file) return "The workbook isn't open here anymore.";
 			try {
 				await this.plugin.editor.replace(file, async (before) => (await insertChart(before, sheet.name, change.data ?? data, change.kind ?? "column", change.title ?? "", await readWorkbook(before, parseXml), parseXml, serialize)).bytes);
@@ -1306,6 +1323,9 @@ export class XlsxView extends FileView {
 			td.setAttr("title", "Not calculated yet: open and save this file in Excel to see its value");
 		} else if (typeof cell.value === "string" && cell.value.includes("[[")) {
 			renderLinks(this.app, td, cell.value, this.file?.path ?? "", this, VIEW_TYPE_XLSX);
+		} else if (cell.rich) {
+			const own = this.styleOf(sheet, ref, cell);
+			paintRuns(td, cell.rich, own, own?.size ?? own?.baseSize ?? this.workbook?.styles?.[0]?.baseSize ?? 11);
 		} else {
 			td.setText(cell.text);
 		}
@@ -1314,6 +1334,7 @@ export class XlsxView extends FileView {
 		if (look?.fmt && typeof cell.value === "number" && !look.hideValue) td.setText(formatNumber(cell.value, look.fmt, this.workbook?.date1904));
 		if (look?.hideValue) td.empty();
 		if (look?.icon) td.prepend(createSpan({ cls: "ingot-cf-icon", text: look.icon.glyph, attr: { style: `color: ${look.icon.color}` } }));
+		turnText(td, this.styleOf(sheet, ref, cell)?.rotate);
 		if (merge) this.mergeBox(td, merge);
 		this.filterButton(td, sheet, ref);
 		this.sparkline(td, sheet, ref);
@@ -1381,17 +1402,30 @@ export class XlsxView extends FileView {
 		const col = parseA1(ref)!.col;
 		const now = f.columns.get(col);
 		if (now && "other" in now) {
-			new Notice("This column is filtered by a condition, colour or date group. Change that filter in Excel.");
+			new Notice("This column is filtered by colour, icon or a date period. Change that filter in Excel.");
 			return;
 		}
 		const { values, blank } = columnValues(sheet, f, col);
+		// Date groups ticked in Excel show here as the values they take in.
+		let shownAs = now;
+		if (now && "values" in now && now.dates?.length) {
+			const rows = hiddenBy(sheet, { ...f, columns: new Map([[col, now]]) }, !!this.workbook?.date1904, this.isDateCell).show;
+			shownAs = { values: rows.map((r) => sheet.cells.get(`${indexToCol(col)}${r}`)?.text.trim() ?? "").filter(Boolean), blank: now.blank };
+		}
 		const heading = sheet.cells.get(ref)?.text || ref;
 		new FilterModal(this.app, heading, {
 			values, blank,
-			shown: now ? { values: new Set(now.values.map((v) => v.toLowerCase())), blank: now.blank } : null,
+			basic: !!this.file && isOdsFile(this.file),
+			now: shownAs ?? null,
 			sort: (descending) => void this.sortCells(sheet, { r1: f.range.r1 + 1, c1: f.range.c1, r2: f.range.r2, c2: f.range.c2 }, descending, col),
 			apply: (keep) => {
 				const columns = new Map<number, ColumnFilter>(f.columns);
+				// A number, money, percent or date typed in a condition is the number Excel saves.
+				if (keep && "custom" in keep) keep = { ...keep, custom: keep.custom.map((c) => {
+					if (/(^|[^~])[*?]/.test(c.val)) return c;
+					const v = typedValue(c.val, { date1904: !!this.workbook?.date1904 }).value;
+					return typeof v === "number" ? { ...c, val: String(v) } : c;
+				}) };
 				if (keep) columns.set(col, keep);
 				else columns.delete(col);
 				void this.changeFilter(sheet, f, { columns });
@@ -1416,12 +1450,272 @@ export class XlsxView extends FileView {
 		void this.changeFilter(sheet, { range, columns: new Map() }, { add: true });
 	}
 
-	/** Saves a change to a filter, and the rows it hides, as one undo step. */
-	private async changeFilter(sheet: Sheet, f: AutoFilter, how: { columns?: Map<number, ColumnFilter>; add?: boolean; remove?: boolean }): Promise<void> {
-		if (!this.file || this.cantChange("filters") || this.refuseProtected(sheet, "autoFilter", "filter")) return;
+	/** Data validation, conditional formatting, tables and names: Excel's Data and Formulas tabs, in the cell menu. */
+	private ruleItems(menu: Menu, sheet: Sheet, sel: Rect): void {
+		const item = (title: string, icon: string, run: (s: Sheet) => void) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => this.whenFresh(sheet, run)));
+		item("Data validation…", "list-checks", (s) => this.editValidation(s, sel));
+		item("Conditional formatting…", "palette", (s) => this.newCondition(s, sel));
+		const rules = (sheet.conditions ?? []).some((b) => b.ranges.some((r) => r.r1 <= sel.r2 && sel.r1 <= r.r2 && r.c1 <= sel.c2 && sel.c1 <= r.c2));
+		if (rules) item("Clear formatting rules", "eraser", (s) => void this.saveRules(s, "clear the rules", (b) => clearConditions(b, s.name, [this.ruleRect(sel)], parseXml, serialize)));
+		const table = this.tableAt(sheet, sel);
+		if (table) {
+			item(`Rename table ${table.name}…`, "pencil", () => this.renameTableAsk(table.name));
+			item(`Convert ${table.name} to range`, "table-2", (s) => void this.saveRules(s, "convert the table", (b) => convertTable(b, table.name, parseXml, serialize), true));
+		} else item("Format as table", "table", (s) => this.formatAsTable(s, sel));
+		item("Insert pivot table…", "table-properties", (s) => this.newPivot(s, sel));
+		item("Define name…", "tag", (s) => this.editName(undefined, s, sel));
+		item("Names…", "tags", () => this.manageNames());
+	}
+
+	/** The cells a rule covers: a whole column or row selected is the whole of it, as in Excel, not just the rows drawn. */
+	private ruleRect(sel: Rect): Rect {
+		const r = this.clipped(sel);
+		if (sel.r1 === 1 && sel.r2 >= this.size.rows) r.r2 = MAX_ROW;
+		if (sel.c1 === 1 && sel.c2 >= this.size.cols) r.c2 = MAX_COL;
+		return r;
+	}
+
+	private clipped(sel: Rect): Rect {
+		return { r1: sel.r1, c1: sel.c1, r2: Math.min(sel.r2, Math.max(sel.r1, this.size.rows)), c2: Math.min(sel.c2, Math.max(sel.c1, this.size.cols)) };
+	}
+
+	private tableAt(sheet: Sheet, sel: Rect): { name: string } | undefined {
+		return (this.workbook?.tables ?? []).find((t) => {
+			const r = t.sheet === sheet.name ? parseTarget(t.ref) : null;
+			return !!r && r.start.row <= sel.r2 && sel.r1 <= r.end.row && r.start.col <= sel.c2 && sel.c1 <= r.end.col;
+		});
+	}
+
+	/** Saves a change to names, rules or tables as one undo step. `recalc` works the formulas out again after. */
+	private async saveRules(sheet: Sheet | null, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, recalc = false): Promise<void> {
+		if (!this.file || this.cantChange("names, rules and tables")) return;
+		if (sheet && this.refuseProtected(sheet, "formatCells", doing)) return;
 		this.refocus = true;
 		try {
-			await this.plugin.editor.replace(this.file, async (before) => this.plugin.editor.afterHiding(await saveFilter(before, sheet, f, how, parseXml, serialize)));
+			await this.plugin.editor.replace(this.file, async (before) => {
+				const after = await make(before);
+				return recalc ? this.plugin.editor.recalculated(before, after) : after;
+			});
+		} catch (e) {
+			new Notice(e instanceof RuleError ? e.message : `Couldn't ${doing}: ${(e as Error).message}`);
+		}
+	}
+
+	/** A formula as typed (with or without "="), as stored; null when it can't be. */
+	private storedFormula(typed: string): string | null {
+		const body = typed.trim().replace(/^=/, "").trim();
+		if (!body) return null;
+		let depth = 0, quoted = false;
+		for (const ch of body) {
+			if (ch === '"') quoted = !quoted;
+			else if (!quoted && ch === "(") depth++;
+			else if (!quoted && ch === ")" && --depth < 0) return null;
+		}
+		return depth || quoted ? null : toFileFormula(upperRefs(body));
+	}
+
+	private editValidation(sheet: Sheet, sel: Rect): void {
+		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "change data validation")) return;
+		const rect = this.ruleRect(sel);
+		const had = validationAt(sheet, `${indexToCol(rect.c1)}${rect.r1}`);
+		const shown = (f?: string) => (f === undefined ? "" : `=${fromFileFormula(f)}`);
+		const listText = (f?: string) => (f === undefined ? "" : /^".*"$/s.test(f) ? f.slice(1, -1).replace(/""/g, '"') : shown(f));
+		const type = (had?.type ?? "any") as ValidationDraft["type"];
+		const draft: ValidationDraft = {
+			type: ["list", "whole", "decimal", "date", "time", "textLength", "custom"].includes(type) ? type : "any",
+			operator: had?.operator ?? "between",
+			value1: type === "list" ? listText(had?.formula1) : this.typedValue(had?.formula1, type),
+			value2: this.typedValue(had?.formula2, type),
+			allowBlank: had?.allowBlank ?? true,
+			arrow: !(had?.noArrow ?? false),
+			errorStyle: (had?.errorStyle as ValidationDraft["errorStyle"]) ?? "stop",
+			errorTitle: had?.errorTitle ?? "",
+			error: had?.error ?? "",
+		};
+		new ValidationModal(this.app, draft, (d) => {
+			try {
+				this.validationSpec(d);
+				return null;
+			} catch (e) {
+				return (e as Error).message;
+			}
+		}, (d) => {
+			const spec = d ? this.validationSpec(d) : null;
+			void this.saveRules(sheet, "change the data validation", (b) => setValidation(b, sheet.name, [rect], spec, parseXml, serialize));
+		}).open();
+	}
+
+	/** A stored value of a check as it's typed back: a date as 2026-12-31, a time as 13:30, else a formula with "=". */
+	private typedValue(f: string | undefined, type: string): string {
+		if (f === undefined) return "";
+		const n = Number(f);
+		if (/^-?\d+(\.\d+)?$/.test(f) && Number.isFinite(n)) {
+			if (type === "date") return new Date(Math.round((n + (this.workbook?.date1904 ? 1462 : 0) - 25569) * 86400000)).toISOString().slice(0, 10);
+			if (type === "time") {
+				const m = Math.round(n * 1440);
+				return `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+			}
+			return f;
+		}
+		return `=${fromFileFormula(f)}`;
+	}
+
+	/** A check from the window's fields, as saved; throws with what's wrong. */
+	private validationSpec(d: ValidationDraft): ValidationSpec {
+		if (d.type === "any") throw new RuleError("Pick what to allow.");
+		const value = (typed: string, what: string): string => {
+			const t = typed.trim();
+			if (!t) throw new RuleError(`Fill in the ${what}.`);
+			if (t.startsWith("=")) {
+				const f = this.storedFormula(t);
+				if (!f) throw new RuleError(`The ${what} isn't a formula Ingot can read.`);
+				return f;
+			}
+			if (d.type === "date") {
+				const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t);
+				if (!m) throw new RuleError(`Type the ${what} as a date like 2026-12-31, or a formula.`);
+				return String(Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!) / 86400000 + 25569 - (this.workbook?.date1904 ? 1462 : 0));
+			}
+			if (d.type === "time") {
+				const m = /^(\d{1,2}):(\d{2})$/.exec(t);
+				if (!m || +m[1]! > 23 || +m[2]! > 59) throw new RuleError(`Type the ${what} as a time like 13:30, or a formula.`);
+				return String((+m[1]! * 60 + +m[2]!) / 1440);
+			}
+			if (!/^-?\d+(\.\d+)?$/.test(t)) throw new RuleError(`The ${what} must be a number or a formula.`);
+			if (d.type !== "decimal" && !Number.isInteger(Number(t))) throw new RuleError(`The ${what} must be a whole number.`);
+			return t;
+		};
+		const base = { allowBlank: d.allowBlank, arrow: d.arrow, errorStyle: d.errorStyle, ...(d.errorTitle ? { errorTitle: d.errorTitle } : {}), ...(d.error ? { error: d.error } : {}) };
+		if (d.type === "list") {
+			if (!d.value1.trim()) throw new RuleError("Fill in the list's items, or the cells holding them.");
+			const f = d.value1.trim().startsWith("=") ? this.storedFormula(d.value1) : listSource(d.value1);
+			if (!f) throw new RuleError("The source isn't a formula Ingot can read.");
+			return { type: "list", formula1: f, ...base };
+		}
+		if (d.type === "custom") return { type: "custom", formula1: value(d.value1.trim().startsWith("=") ? d.value1 : `=${d.value1}`, "formula"), ...base };
+		const two = d.operator === "between" || d.operator === "notBetween";
+		const formula1 = value(d.value1, two ? "minimum" : "value");
+		const formula2 = two ? value(d.value2, "maximum") : undefined;
+		if (two && formula2 !== undefined && /^-?[\d.]+$/.test(formula1) && /^-?[\d.]+$/.test(formula2) && Number(formula1) > Number(formula2)) throw new RuleError("The maximum must be at least the minimum.");
+		return { type: d.type, operator: d.operator, formula1, ...(formula2 !== undefined ? { formula2 } : {}), ...base };
+	}
+
+	private newCondition(sheet: Sheet, sel: Rect): void {
+		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "add a formatting rule")) return;
+		const rect = this.ruleRect(sel);
+		new ConditionModal(this.app, (typed) => this.storedFormula(typed), (spec: ConditionSpec, look: ConditionLook) => {
+			void this.saveRules(sheet, "add the rule", (b) => addCondition(b, sheet.name, [rect], spec, look, parseXml, serialize));
+		}, (typed) => { const v = typedValue(typed, { date1904: !!this.workbook?.date1904 }).value; return typeof v === "number" ? v : null; }).open();
+	}
+
+	/** Excel's Format as Table: the selection (or the block around the cell), its first row the headings. */
+	private formatAsTable(sheet: Sheet, sel: Rect): void {
+		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "format a table")) return;
+		const single = sel.r1 === sel.r2 && sel.c1 === sel.c2;
+		const rect = single ? currentRegion(sheet, sel.r1, sel.c1) : this.usedPart(sheet, sel);
+		if (!rect || rect.r2 <= rect.r1) {
+			new Notice("Select the cells for the table, a row of headings at the top.");
+			return;
+		}
+		const texts: string[] = [];
+		for (let c = rect.c1; c <= rect.c2; c++) {
+			const cell = sheet.cells.get(`${indexToCol(c)}${rect.r1}`);
+			texts.push(cell?.text || (cell?.value === null || cell?.value === undefined ? "" : String(cell.value)));
+		}
+		const headings = tableHeadings(texts);
+		// Headings are text, as in Excel: a blank or repeated one gets a name, and a formula becomes what it shows.
+		const edits = headings.flatMap((h, i) => {
+			const ref = `${indexToCol(rect.c1 + i)}${rect.r1}`, cell = sheet.cells.get(ref);
+			return cell?.value === h && !cell.formula ? [] : [{ sheet: sheet.name, ref, value: h }];
+		});
+		void this.saveRules(sheet, "make the table", async (b) => {
+			const named = edits.length ? await applyEdits(b, edits, parseXml, serialize) : b;
+			return (await addTable(named, sheet.name, rect, headings, parseXml, serialize)).bytes;
+		}, edits.length > 0);
+	}
+
+	private renameTableAsk(name: string): void {
+		const taken = [...(this.workbook?.tables ?? []).filter((t) => t.name !== name).map((t) => t.name), ...(this.workbook?.names ?? []).map((n) => n.name)];
+		new TextModal(this.app, "Rename table", "Table name", name, (v) => badName(v, taken), (to) => {
+			if (to !== name) void this.saveRules(null, "rename the table", (b) => renameTable(b, name, to, parseXml, serialize));
+		}).open();
+	}
+
+	/** Insert › PivotTable over the selection, or the block around the cell, its first row the headings. */
+	private newPivot(sheet: Sheet, sel: Rect): void {
+		const single = sel.r1 === sel.r2 && sel.c1 === sel.c2;
+		const rect = single ? currentRegion(sheet, sel.r1, sel.c1) : this.usedPart(sheet, sel);
+		if (!rect || rect.r2 <= rect.r1) {
+			new Notice("Select the cells to summarise, a row of headings at the top.");
+			return;
+		}
+		const fields: string[] = [];
+		for (let c = rect.c1; c <= rect.c2; c++) {
+			const v = sheet.cells.get(`${indexToCol(c)}${rect.r1}`)?.value;
+			fields.push(v === null || v === undefined ? "" : String(v));
+		}
+		// Like Excel's field list: rows by the first column of text, the sum of the first column of numbers.
+		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
+		const firstNum = fields.findIndex((_, i) => numeric(i));
+		const firstText = fields.findIndex((_, i) => !numeric(i));
+		const draft: PivotDraft = { row: Math.max(0, firstText), col: -1, values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }] };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, rows: [d.row], cols: d.col >= 0 ? [d.col] : [], values: d.values });
+		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
+		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
+			if (!this.file || this.cantChange("pivot tables")) return;
+			const file = this.file;
+			this.pendingSheet = newSheetName(this.workbook?.sheets.map((s) => s.name) ?? []);
+			void this.plugin.editor.replace(file, async (before) => (await createPivot(before, spec(d), parseXml, serialize)).bytes).catch((e: Error) => {
+				this.pendingSheet = null;
+				new Notice(e instanceof PivotError ? e.message : `Couldn't make the pivot table: ${e.message}`);
+			});
+		}).open();
+	}
+
+	/** Excel's New Name, or Edit Name for the name at `at` in the workbook's list. */
+	private editName(at: number | undefined, sheet?: Sheet, sel?: Rect): void {
+		const wb = this.workbook;
+		if (!wb) return;
+		const sheets = wb.sheets.map((s) => s.name);
+		const old = at === undefined ? undefined : wb.names[at];
+		const scopeOf = (n: { scope?: number }) => (n.scope === undefined ? "" : sheets[n.scope] ?? "");
+		const here = sheet && sel ? this.clipped(sel) : undefined;
+		const ref = here ? `=${sheetPrefix(sheet!.name)}$${indexToCol(here.c1)}$${here.r1}${here.r1 === here.r2 && here.c1 === here.c2 ? "" : `:$${indexToCol(here.c2)}$${here.r2}`}` : "";
+		const draft: NameDraft = old ? { name: old.name, scope: scopeOf(old), formula: `=${fromFileFormula(old.formula)}`, comment: old.comment ?? "" } : { name: "", scope: "", formula: ref, comment: "" };
+		const tables = (wb.tables ?? []).map((t) => t.name);
+		new NameModal(this.app, old ? "Edit name" : "New name", draft, sheets, (d) => {
+			const taken = [...wb.names.filter((n) => n !== old && scopeOf(n) === d.scope).map((n) => n.name), ...tables];
+			return badName(d.name, taken) ?? (this.storedFormula(d.formula) ? null : "Fill in what the name refers to, like =Budget!$B$2.");
+		}, (d) => {
+			const formula = this.storedFormula(d.formula)!;
+			const next = { name: d.name, ...(d.scope ? { scope: d.scope } : {}), formula, ...(d.comment ? { comment: d.comment } : {}) };
+			void this.saveRules(null, "save the name", (b) => changeName(b, { ...(old ? { old: { name: old.name, ...(old.scope !== undefined ? { scope: scopeOf(old) } : {}) } } : {}), next }, parseXml, serialize), true);
+		}).open();
+	}
+
+	private manageNames(): void {
+		const wb = this.workbook;
+		if (!wb) return;
+		// Hidden names (an add-in's own) are left out, as in Excel's Name Manager.
+		const shown = wb.names.map((n, i) => ({ n, i })).filter(({ n }) => !n.hidden);
+		const list = shown.map(({ n }) => ({ name: n.name, scope: n.scope === undefined ? "" : wb.sheets[n.scope]?.name ?? "", formula: fromFileFormula(n.formula) }));
+		new NamesModal(this.app, list, () => this.editName(undefined), (k) => this.editName(shown[k]!.i), (k) => {
+			const n = shown[k]!.n;
+			new ConfirmModal(this.app, `Delete ${n.name}?`, "Formulas that use it will show #NAME?. Undo brings it back.", "Delete", () => {
+				void this.saveRules(null, "delete the name", (b) => changeName(b, { old: { name: n.name, ...(list[k]!.scope ? { scope: list[k]!.scope } : {}) } }, parseXml, serialize), true);
+			}).open();
+		}).open();
+	}
+
+	/** Whether a cell's number format shows it as a date, as a filter's date groups need. */
+	private isDateCell = (c: Cell): boolean => isDateFormat(this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "");
+
+	/** Saves a change to a filter, and the rows it hides, as one undo step. */
+	private async changeFilter(sheet: Sheet, f: AutoFilter, how: { columns?: Map<number, ColumnFilter>; add?: boolean; remove?: boolean }): Promise<void> {
+		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "autoFilter", "filter")) return;
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, async (before) => this.plugin.editor.afterHiding(await saveFilter(before, sheet, f, how, parseXml, serialize, !!this.workbook?.date1904, this.isDateCell)));
 		} catch (e) {
 			new Notice(e instanceof FilterError ? e.message : `Couldn't filter: ${(e as Error).message}`);
 		}
@@ -1515,6 +1809,7 @@ export class XlsxView extends FileView {
 		corner.onclick = () => this.selectRect(this.live(sheet), { r1: 1, c1: 1, r2: rows, c2: cols });
 		this.eachColumn(head, cols, "th", (c) => {
 			const th = head.createEl("th", { text: indexToCol(c) });
+			this.outlineMarks(th, sheet, "col", c);
 			if (sheet.hiddenCols?.has(c)) th.addClass("is-hidden-col");
 			else if (sheet.hiddenCols?.has(c - 1)) th.addClass("is-after-hidden");
 			th.onclick = (evt) => this.selectRect(this.live(sheet), { r1: 1, c1: c, r2: rows, c2: c }, evt.shiftKey);
@@ -1595,6 +1890,7 @@ export class XlsxView extends FileView {
 		if (h !== undefined) setRowHeight(tr, h);
 		if (sheet.hiddenRows?.has(r)) tr.addClass("is-hidden-row");
 		const rowHead = tr.createEl("th", { text: String(r) });
+		this.outlineMarks(rowHead, sheet, "row", r);
 		if (sheet.hiddenRows?.has(r - 1) && !sheet.hiddenRows.has(r)) rowHead.addClass("is-after-hidden");
 		if (this.canFormat()) this.addRowGrip(rowHead, r);
 		rowHead.onclick = (evt) => this.selectRect(this.live(sheet), { r1: r, c1: 1, r2: r, c2: this.size.cols }, evt.shiftKey);
@@ -2360,9 +2656,11 @@ export class XlsxView extends FileView {
 			const count = vertical ? target.r2 - target.r1 + 1 : target.c2 - target.c1 + 1;
 			const sign = backward ? -1 : 1;
 			const out = fillValues(sources, count, (f, steps) => moveFormula(f, vertical ? sign * steps : 0, vertical ? 0 : sign * steps));
+			// A formula filled from one that doesn't spill stays the old kind, as in Excel.
+			const legacy = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !c.spill; });
 			out.forEach((o, k) => {
 				const n = backward ? at[0]! - (k + 1) : at[at.length - 1]! + k + 1;
-				inputs.push({ ref: refOf(n), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}) });
+				inputs.push({ ref: refOf(n), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(legacy && o.input.startsWith("=") ? { legacy: true } : {}) });
 			});
 		}
 		if (!(await this.saveMany(sheet, inputs))) return;
@@ -2416,7 +2714,8 @@ export class XlsxView extends FileView {
 	private contents(sheet: Sheet, ref: string): Omit<CellInput, "ref"> {
 		const cell = sheet.cells.get(ref);
 		const style = cell?.style ?? this.emptyStyle(sheet, ref);
-		return cell?.formula ? { input: this.editText(cell), style } : { input: "", value: cell?.value ?? null, style };
+		// A formula that doesn't spill goes on as the old kind wherever it's moved or copied, as Excel keeps it.
+		return cell?.formula ? { input: this.editText(cell), style, ...(cell.spill ? {} : { legacy: true }) } : { input: "", value: cell?.value ?? null, style, ...(cell?.rich ? { rich: cell.rich } : {}) };
 	}
 
 	/** The used part of a selection: a whole column selected copies down to the last row with data, not the margin. */
@@ -2494,7 +2793,7 @@ export class XlsxView extends FileView {
 		const grid: Omit<CellInput, "ref">[][] = own ? own.cells
 			: table ? table.map((r) => r.map((c) => (!c ? { input: "" } : c.num !== undefined ? { input: "", value: c.num } : { input: c.text })))
 			: parseTsv(text).map((r) => r.map((input) => ({ input })));
-		const h = grid.length, w = Math.max(...grid.map((r) => r.length));
+		const h = grid.length, w = grid.reduce((m, r) => Math.max(m, r.length), -Infinity);
 		if (!h || !w) return false;
 		const selH = sel.r2 - sel.r1 + 1, selW = sel.c2 - sel.c1 + 1;
 		// A selection that's a whole number of copies of what's pasted gets filled with it, as in Excel.
@@ -2674,6 +2973,7 @@ export class XlsxView extends FileView {
 		if (this.canFormat()) item("Format…", "paintbrush", () => this.openFormatMenu(sheet, evt));
 		item("Sort A to Z", "arrow-down-a-z", () => this.whenFresh(sheet, (s) => void this.sortCells(s, sel, false)));
 		item("Sort Z to A", "arrow-down-z-a", () => this.whenFresh(sheet, (s) => void this.sortCells(s, sel, true)));
+		item("Custom sort…", "arrow-up-down", () => this.whenFresh(sheet, (s) => this.customSort(s, sel)));
 		if (this.canFormat()) {
 			// Data › Filter: the sheet has one filter, over the block of cells around the active cell.
 			const own = sheet.autoFilters?.find((f) => !f.table);
@@ -2682,8 +2982,9 @@ export class XlsxView extends FileView {
 				if (f) void this.changeFilter(s, f, { remove: true });
 			}));
 			else item("Add filters", "filter", () => this.whenFresh(sheet, (s) => this.addFilter(s, sel)));
-			if (this.file && !isOdsFile(this.file)) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
+			if (this.file) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
+			if (this.file && !isOdsFile(this.file)) this.ruleItems(menu, sheet, sel);
 		}
 		if (this.canFormat()) {
 			const merged = (sheet.merges ?? []).some((m) => m.r1 <= sel.r2 && sel.r1 <= m.r2 && m.c1 <= sel.c2 && sel.c1 <= m.c2);
@@ -2769,6 +3070,16 @@ export class XlsxView extends FileView {
 				const shown = near(sheet.hiddenCols, sel.c1, sel.c2);
 				if (shown.length) hideItem(`Unhide ${n(shown.length, "column", "columns")}`, "col", shown, false);
 			}
+			// Data › Group and Ungroup: whole rows or columns, as selected (rows, unless only columns are).
+			if (!isOdsFile(this.file)) {
+				const groupItem = (title: string, icon: string, axis: "row" | "col", lines: number[], by: 1 | -1) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => void this.groupLines(sheet, axis, lines, by)));
+				const axis: "row" | "col" = wholeRows || !wholeCols ? "row" : "col";
+				const lines = axis === "row" ? range(sel.r1, sel.r2) : range(sel.c1, sel.c2);
+				const what = axis === "row" ? (lines.length === 1 ? `row ${sel.r1}` : `rows ${sel.r1}–${sel.r2}`) : (lines.length === 1 ? `column ${indexToCol(sel.c1)}` : `columns ${indexToCol(sel.c1)}–${indexToCol(sel.c2)}`);
+				const levels = axis === "row" ? sheet.outline?.rows : sheet.outline?.cols;
+				groupItem(`Group ${what}`, "list-tree", axis, lines, 1);
+				if (lines.some((k) => (levels?.get(k) ?? 0) > 0)) groupItem(`Ungroup ${what}`, "list-x", axis, lines, -1);
+			}
 		}
 		menu.addSeparator();
 		const a = parseA1(this.highlight ?? "");
@@ -2796,6 +3107,93 @@ export class XlsxView extends FileView {
 			return;
 		}
 		new SheetPasswordModal(this.app, sheet.name, (password) => !!sheetPasswordMatches(p.password, password), run).open();
+	}
+
+	/** Outline groups' summaries by row or column, worked out once per sheet as read. */
+	private outlines = new WeakMap<Sheet, { row: { groups: OutlineGroup[]; at: Map<number, OutlineGroup[]> }; col: { groups: OutlineGroup[]; at: Map<number, OutlineGroup[]> } }>();
+
+	private outlineOf(sheet: Sheet, axis: "row" | "col"): { groups: OutlineGroup[]; at: Map<number, OutlineGroup[]> } {
+		let o = this.outlines.get(sheet);
+		if (!o) {
+			const make = (levels: Map<number, number> | undefined, before: boolean | undefined) => {
+				const groups = levels?.size ? outlineGroups(levels, before) : [];
+				return { groups, at: groupBySummary(groups) };
+			};
+			o = { row: make(sheet.outline?.rows, sheet.outline?.above), col: make(sheet.outline?.cols, sheet.outline?.left) };
+			this.outlines.set(sheet, o);
+		}
+		return o[axis];
+	}
+
+	/** A heading in an outline group gets the group's bar; a group's summary heading, the button that collapses it. */
+	private outlineMarks(th: HTMLElement, sheet: Sheet, axis: "row" | "col", k: number): void {
+		if (!sheet.outline) return;
+		const level = (axis === "row" ? sheet.outline.rows : sheet.outline.cols).get(k);
+		if (level) {
+			th.addClass("ingot-outlined");
+			th.style.setProperty("--ingot-outline", String(level));
+		}
+		const list = this.outlineOf(sheet, axis).at.get(k);
+		if (!list?.length) return;
+		const hidden = axis === "row" ? sheet.hiddenRows : sheet.hiddenCols;
+		const marked = (axis === "row" ? sheet.outline.collapsedRows : sheet.outline.collapsedCols).has(k);
+		// A group is shut when its lines are all hidden (or, alone on its line, when the file marks it collapsed).
+		const shutOf = (x: OutlineGroup) => {
+			if (marked && list.length === 1) return true;
+			if (!hidden) return false;
+			for (let y = x.start; y <= x.end; y++) if (!hidden.has(y)) return false;
+			return true;
+		};
+		const { group: g, collapse } = summaryButton(list, shutOf);
+		const shut = !collapse;
+		const what = axis === "row" ? (g.start === g.end ? `row ${g.start}` : `rows ${g.start}–${g.end}`) : (g.start === g.end ? `column ${indexToCol(g.start)}` : `columns ${indexToCol(g.start)}–${indexToCol(g.end)}`);
+		th.addClass("has-outline-btn");
+		const btn = th.createSpan({ cls: `ingot-outline-btn${shut ? " is-collapsed" : ""}`, text: shut ? "+" : "−", attr: { role: "button", "aria-label": `${shut ? "Expand" : "Collapse"} ${what}` } });
+		btn.addEventListener("pointerdown", (evt) => evt.stopPropagation());
+		btn.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			evt.preventDefault();
+			void this.toggleOutline(this.live(sheet), axis, g, !shut);
+		});
+	}
+
+	/** Collapses an outline group (hides it) or expands it again, as one undo step. */
+	private async toggleOutline(sheet: Sheet, axis: "row" | "col", g: OutlineGroup, collapse: boolean): Promise<void> {
+		this.editing?.finish();
+		if (!this.file || this.cantChange()) return;
+		const what = axis === "row" ? "rows" : "columns";
+		if (this.refuseProtected(sheet, axis === "row" ? "formatRows" : "formatColumns", `${collapse ? "collapse" : "expand"} ${what}`)) return;
+		const { groups } = this.outlineOf(sheet, axis);
+		const collapsed = (axis === "row" ? sheet.outline?.collapsedRows : sheet.outline?.collapsedCols) ?? new Set<number>();
+		const { hide, show } = toggleGroup(g, groups, collapsed, collapse);
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, async (before) => {
+				const after = await setOutline(before, sheet.name, axis, { hide, show, summary: g.summary, collapsed: collapse }, parseXml, serialize);
+				return axis === "row" ? this.plugin.editor.afterHiding(after) : after;
+			});
+		} catch (e) {
+			new Notice(`Couldn't ${collapse ? "collapse" : "expand"} ${what}: ${(e as Error).message}`);
+		}
+	}
+
+	/** Data › Group (by 1) or Ungroup (by -1): rows or columns one level deeper into the outline, or one out. */
+	private async groupLines(sheet: Sheet, axis: "row" | "col", lines: number[], by: 1 | -1): Promise<void> {
+		this.editing?.finish();
+		if (!this.file || this.cantChange()) return;
+		const what = axis === "row" ? "rows" : "columns";
+		if (this.refuseProtected(sheet, axis === "row" ? "formatRows" : "formatColumns", `${by > 0 ? "group" : "ungroup"} ${what}`)) return;
+		const levels = (axis === "row" ? sheet.outline?.rows : sheet.outline?.cols) ?? new Map<number, number>();
+		if (by > 0 && lines.some((k) => (levels.get(k) ?? 0) >= MAX_OUTLINE)) {
+			new Notice(`These ${what} are grouped ${MAX_OUTLINE} deep already, as deep as Excel goes.`);
+			return;
+		}
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, (before) => setOutline(before, sheet.name, axis, { lines, by }, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't ${by > 0 ? "group" : "ungroup"} ${what}: ${(e as Error).message}`);
+		}
 	}
 
 	/** Hides rows or columns, or shows them again, as one undo step. */
@@ -2922,7 +3320,7 @@ export class XlsxView extends FileView {
 	 * step. Merging keeps only the top-left cell's contents, so it asks first when others have some, as Excel does.
 	 */
 	private async mergeCells(sheet: Sheet, sel: { r1: number; c1: number; r2: number; c2: number }, merge: boolean, center: boolean): Promise<void> {
-		if (!this.file || this.cantChange("merged cells") || this.refuseProtected(sheet, "formatCells", "merge cells")) return;
+		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "formatCells", "merge cells")) return;
 		const file = this.file;
 		const rect = { r1: sel.r1, c1: sel.c1, r2: Math.min(sel.r2, this.size.rows), c2: Math.min(sel.c2, this.size.cols) };
 		const run = async () => {
@@ -2951,19 +3349,44 @@ export class XlsxView extends FileView {
 	 * Sorts rows by the column of the active cell, as Excel's Sort A to Z / Z to A: the selected rows, or with one cell
 	 * selected, the block of cells around it, leaving out its headings. One undo step.
 	 */
-	private async sortCells(sheet: Sheet, sel: Rect, descending: boolean, byCol?: number): Promise<void> {
-		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "sort", "sort")) return;
+	/** The block a sort works on, the column it goes by unless told, and whether its first row looks like headings. */
+	private sortBlock(sheet: Sheet, sel: Rect, byCol?: number, guess = false): { block: Rect; keyCol: number; header: boolean } | null {
 		const active = this.highlight ? parseA1(this.highlight) : null;
 		const single = sel.r1 === sel.r2 && sel.c1 === sel.c2;
 		const block = single ? currentRegion(sheet, sel.r1, sel.c1) : this.usedPart(sheet, sel);
 		if (!block || block.r2 <= block.r1) {
 			new Notice(single ? "There's nothing around this cell to sort." : "Select more than one row to sort.");
-			return;
+			return null;
 		}
 		const keyCol = byCol ?? (active && active.col >= block.c1 && active.col <= block.c2 ? active.col : block.c1);
 		const styles = this.workbook?.styles ?? [];
+		return { block, keyCol, header: (single || guess) && hasHeader(sheet, block, keyCol, (c) => !!styles[c?.style ?? 0]?.bold) };
+	}
+
+	/** Excel's Sort window: several levels, and whether the first row is headings. */
+	private customSort(sheet: Sheet, sel: Rect): void {
+		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "sort", "sort")) return;
+		const found = this.sortBlock(sheet, sel, undefined, true);
+		if (!found) return;
+		const { block, keyCol, header } = found;
+		const columns = Array.from({ length: block.c2 - block.c1 + 1 }, (_, i) => block.c1 + i).map((col) => ({
+			col,
+			name: (h: boolean) => {
+				const title = h ? sheet.cells.get(`${indexToCol(col)}${block.r1}`)?.text.trim() : "";
+				return title ? `${title} (column ${indexToCol(col)})` : `Column ${indexToCol(col)}`;
+			},
+		}));
+		new SortModal(this.app, columns, header, keyCol, (levels, h) => this.whenFresh(sheet, (s) => void this.sortCells(s, block, false, undefined, { levels, header: h }))).open();
+	}
+
+	private async sortCells(sheet: Sheet, sel: Rect, descending: boolean, byCol?: number, custom?: { levels: SortLevel[]; header: boolean }): Promise<void> {
+		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "sort", "sort")) return;
+		const found = custom ? { block: sel, keyCol: custom.levels[0]?.col ?? sel.c1, header: custom.header } : this.sortBlock(sheet, sel, byCol);
+		if (!found) return;
+		const { block, keyCol } = found;
 		const r = { ...block };
-		if (single && hasHeader(sheet, block, keyCol, (c) => !!styles[c?.style ?? 0]?.bold)) r.r1++;
+		if (found.header) r.r1++;
+		if (r.r2 <= r.r1) return;
 		const why = cantSort(sheet, r);
 		if (why) {
 			new Notice(why);
@@ -2974,7 +3397,8 @@ export class XlsxView extends FileView {
 			return !!p && p.row >= r.r1 && p.row <= r.r2 && p.col >= r.c1 && p.col <= r.c2;
 		};
 		const rows = Array.from({ length: r.r2 - r.r1 + 1 }, (_, i) => r.r1 + i);
-		const order = sortOrder(rows.map((row) => sheet.cells.get(`${indexToCol(keyCol)}${row}`)), descending);
+		const levels = custom?.levels ?? [{ col: keyCol, descending }];
+		const order = sortOrderBy(rows.map((row) => levels.map((l) => sheet.cells.get(`${indexToCol(l.col)}${row}`))), levels.map((l) => l.descending));
 		if (order.every((from, i) => from === i)) return;
 		// Notes, comments and links go with their cells.
 		const moves = new Map(order.map((from, i) => [rows[from]!, rows[i]!]));
@@ -3069,18 +3493,35 @@ export class XlsxView extends FileView {
 		item("Align center", "align-center", () => void this.format(sheet, { align: cur?.align === "center" ? null : "center" }), cur?.align === "center");
 		item("Align right", "align-right", () => void this.format(sheet, { align: cur?.align === "right" ? null : "right" }), cur?.align === "right");
 		item("Wrap text", "wrap-text", () => void this.format(sheet, { wrap: !cur?.wrap }), !!cur?.wrap);
+		item("Vertical alignment…", "align-vertical-justify-center", () => this.openPicker(evt, ([["Top", "top"], ["Middle", "center"], ["Bottom", "bottom"]] as const).map(([t, v]) => ({
+			title: t, checked: (cur?.valign ?? "bottom") === v, run: () => void this.format(sheet, { valign: v }),
+		}))));
+		item("Text direction…", "rotate-ccw", () => this.openPicker(evt, ([["Level", 0], ["Angle up (45°)", 45], ["Angle down (-45°)", -45], ["Up (90°)", 90], ["Down (-90°)", -90], ["Stacked", 255]] as const).map(([t, r]) => ({
+			title: t, checked: (cur?.rotate ?? 0) === r, run: () => void this.format(sheet, { rotate: r || null }),
+		}))));
+		item("Increase indent", "arrow-right-to-line", () => void this.format(sheet, { indentBy: 1 }));
+		if (cur?.indent) item("Decrease indent", "arrow-left-to-line", () => void this.format(sheet, { indentBy: -1 }));
 		menu.addSeparator();
-		item("Number format…", "hash", () => this.openPicker(evt, NUMBER_FORMATS.map(([t, f]) => ({ title: t, checked: (cur?.fmt ?? "General") === f, run: () => void this.format(sheet, { numFmt: f }) }))));
+		item("Number format…", "hash", () => {
+			const now = cur?.fmt ?? "General";
+			const value = sheet.cells.get(this.highlight ?? "")?.value;
+			this.openPicker(evt, [
+				...NUMBER_FORMATS.map(([t, f]) => ({ title: t, checked: now === f, run: () => void this.format(sheet, { numFmt: f }) })),
+				{ title: "Custom…", checked: !NUMBER_FORMATS.some(([, f]) => f === now), run: () => new NumberFormatModal(this.app, now, typeof value === "number" ? value : 1234.5, !!this.workbook?.date1904, (f) => void this.format(sheet, { numFmt: f })).open() },
+			]);
+		});
 		item("More decimals", "plus", () => void this.format(sheet, { numFmt: adjustDecimals(cur?.fmt ?? "General", 1) }));
 		item("Fewer decimals", "minus", () => void this.format(sheet, { numFmt: adjustDecimals(cur?.fmt ?? "General", -1) }));
 		menu.addSeparator();
 		item("Text color…", "baseline", () => this.openPicker(evt, [
 			{ title: "Automatic", checked: !cur?.color, run: () => void this.format(sheet, { color: null }) },
 			...TEXT_COLORS.map(([t, c]) => ({ title: t, color: c, checked: cur?.color === c, run: () => void this.format(sheet, { color: c }) })),
+			{ title: "Custom…", checked: !!cur?.color && !TEXT_COLORS.some(([, c]) => c === cur.color), color: cur?.color && !TEXT_COLORS.some(([, c]) => c === cur.color) ? cur.color : undefined, run: () => new ColorModal(this.app, "Text color", cur?.color ?? "#000000", (c) => void this.format(sheet, { color: c })).open() },
 		]));
 		item("Fill color…", "paint-bucket", () => this.openPicker(evt, [
 			{ title: "No fill", checked: !cur?.fill, run: () => void this.format(sheet, { fill: null }) },
 			...FILL_COLORS.map(([t, c]) => ({ title: t, color: c, checked: cur?.fill === c, run: () => void this.format(sheet, { fill: c }) })),
+			{ title: "Custom…", checked: !!cur?.fill && !FILL_COLORS.some(([, c]) => c === cur.fill), color: cur?.fill && !FILL_COLORS.some(([, c]) => c === cur.fill) ? cur.fill : undefined, run: () => new ColorModal(this.app, "Fill color", cur?.fill ?? "#ffff00", (c) => void this.format(sheet, { fill: c })).open() },
 		]));
 		item("Borders…", "square-dashed", () => this.openPicker(evt, BORDERS.map(([t, b]) => ({ title: t, checked: false, run: () => void this.format(sheet, { borders: b }) }))));
 		item("Font size…", "a-large-small", () => {
@@ -3283,7 +3724,8 @@ export class XlsxView extends FileView {
 				this.gridEl?.querySelectorAll(".is-match").forEach((el) => el.removeClass("is-match"));
 				for (const ref of this.matched) this.cellEl(ref)?.addClass("is-match");
 			},
-			replace: (index: number, refs: string[], query: string, replacement: string) => {
+			sheet: () => this.sheetIndex,
+			replace: (index: number, refs: string[], query: string, replacement: string, options: FindOptions) => {
 				const shown = this.workbook?.sheets[index];
 				if (shown) this.whenFresh(shown, (sheet) => {
 					if (!this.file) return;
@@ -3293,7 +3735,7 @@ export class XlsxView extends FileView {
 						// Text stays text, even when what's left of it looks like a number.
 						const text = typeof cell?.value === "string" && !cell.formula ? cell.value : null;
 						const before = text ?? this.editText(cell);
-						const after = replaceAll(before, query, replacement);
+						const after = replaceAll(before, query, replacement, options);
 						if (after !== before) inputs.push({ ref, input: after, ...(text !== null ? { value: after } : {}) });
 					}
 					if (!inputs.length) {
@@ -3433,12 +3875,63 @@ function mergeEdges(td: HTMLElement, m: Merge, ref: string): void {
 	if (p.row < m.r2) st.removeProperty("--ingot-b-bottom");
 }
 
+/**
+ * Rich text, run by run. A run with its own font is drawn with only that font, as Excel does (a word un-bolded in a bold
+ * cell shows plain); one without takes the cell's. Sizes are relative to the cell's, in points.
+ */
+function paintRuns(td: HTMLElement, runs: RichRun[], cell: CellStyle | undefined, cellPt: number): void {
+	// Underlines carry down to every span in CSS, so each run draws its own.
+	td.style.textDecoration = "";
+	const filled = td.hasClass("ingot-filled");
+	const auto = cell?.fill ? (luminance(cell.fill) > 0.4 ? "#000000" : "#ffffff") : "var(--text-normal)";
+	for (const run of runs) {
+		const span = td.createSpan({ text: run.text });
+		const st = span.style;
+		const look = run.own ? run : { bold: cell?.bold, italic: cell?.italic, underline: cell?.underline, strike: cell?.strike };
+		st.fontWeight = look.bold ? "bold" : "normal";
+		st.fontStyle = look.italic ? "italic" : "normal";
+		st.textDecoration = [look.underline ? "underline" : "", look.strike ? "line-through" : ""].filter(Boolean).join(" ");
+		if (run.color) {
+			// As for a cell's own colour: black in a dark theme, or white in a light one, without a fill can't be read.
+			const l = luminance(run.color), dark = td.doc.body.hasClass("theme-dark");
+			st.color = filled || !((dark && l < 0.12) || (!dark && l > 0.85)) ? run.color : auto;
+		} else if (run.own) st.color = auto;
+		let em = run.size && cellPt ? run.size / cellPt : 1;
+		if (run.vert) {
+			st.verticalAlign = run.vert === "superscript" ? "super" : "sub";
+			em *= 0.75;
+		}
+		if (em !== 1) st.fontSize = `${Math.round(em * 1000) / 1000}em`;
+		if (run.font) st.fontFamily = `"${run.font.replace(/["\\]/g, "")}", var(--font-text)`;
+	}
+}
+
+/** Turns a cell's text as Excel's Orientation does: up or down a side, stacked, or at an angle. */
+function turnText(td: HTMLElement, rotate: number | undefined): void {
+	if (!rotate || !td.firstChild) return;
+	const span = createSpan({ cls: "ingot-turned" });
+	while (td.firstChild) span.appendChild(td.firstChild);
+	td.appendChild(span);
+	if (rotate === 255) span.addClass("ingot-stacked");
+	else if (rotate === 90) span.addClass("ingot-up");
+	else if (rotate === -90) span.addClass("ingot-down");
+	else span.style.setProperty("--ingot-turn", `${-rotate}deg`);
+}
+
 function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 	const st = td.style;
 	st.fontWeight = s?.bold ? "bold" : "";
 	st.fontStyle = s?.italic ? "italic" : "";
 	st.textDecoration = [s?.underline ? "underline" : "", s?.strike ? "line-through" : ""].filter(Boolean).join(" ");
 	st.textAlign = s?.align ?? "";
+	st.verticalAlign = s?.valign === "center" ? "middle" : s?.valign ?? "";
+	td.toggleClass("ingot-valign-top", s?.valign === "top");
+	td.toggleClass("ingot-valign-center", s?.valign === "center");
+	// Excel's indent is about three spaces a step, from the side the text is aligned to.
+	if (s?.indent && s.align !== "center") st.setProperty("--ingot-indent", `${s.indent * 9}px`);
+	else st.removeProperty("--ingot-indent");
+	td.toggleClass("ingot-indent-right", !!s?.indent && s.align === "right");
+	td.toggleClass("ingot-indent-left", !!s?.indent && s.align !== "right" && s.align !== "center");
 	td.toggleClass("ingot-wrap", !!s?.wrap);
 	st.backgroundColor = s?.fill ?? "";
 	td.toggleClass("ingot-filled", !!s?.fill);
@@ -3515,7 +4008,9 @@ function luminance(hex: string): number {
 	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-/** Which rows and columns are hidden: drawing them differently needs the grid drawn again. */
+/** Which rows and columns are hidden, and how they're grouped: drawing them differently needs the grid drawn again. */
 function hiddenKey(sheet: Sheet): string {
-	return `${[...(sheet.hiddenRows ?? [])].join(",")}|${[...(sheet.hiddenCols ?? [])].join(",")}`;
+	const o = sheet.outline;
+	const outline = o ? `|${[...o.rows].join(",")}|${[...o.cols].join(",")}|${[...o.collapsedRows].join(",")}|${[...o.collapsedCols].join(",")}` : "";
+	return `${[...(sheet.hiddenRows ?? [])].join(",")}|${[...(sheet.hiddenCols ?? [])].join(",")}${outline}`;
 }

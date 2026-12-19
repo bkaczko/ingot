@@ -25,7 +25,7 @@ export class ChartModal extends Modal {
 			new Setting(form).setName("Kind").addDropdown((d) => {
 				// A kind Ingot doesn't list stays as it is until another is picked.
 				if (!facts.kind) d.addOption("", facts.current!);
-				for (const k of [...CHART_KINDS, ...NEWER_KINDS_LIST]) d.addOption(k.kind, k.label);
+				for (const k of facts.classicOnly ? CHART_KINDS : [...CHART_KINDS, ...NEWER_KINDS_LIST]) d.addOption(k.kind, k.label);
 				d.setValue(facts.kind ?? "").onChange((v) => (kind = (v || null) as AnyKind | null));
 				d.selectEl.addClass("ingot-chart-kind");
 			});

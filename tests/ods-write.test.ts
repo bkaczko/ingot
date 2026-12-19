@@ -32,7 +32,7 @@ const look = (wb: Workbook, sheet: number, ref: string): CellStyle | undefined =
 	const s = wb.sheets[sheet]!;
 	return wb.styles?.[s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0];
 };
-const LOOK = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "wrap", "size", "font", "border", "diagonal"] as const;
+const LOOK = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "valign", "wrap", "rotate", "indent", "size", "font", "border", "diagonal"] as const;
 
 /** Every cell's contents and format, and every column width and row height, the same in both. */
 function same(a: Workbook, b: Workbook): void {
@@ -110,6 +110,9 @@ test("saves typed values, formulas, formats, widths and heights into the .ods fi
 	await format(5, 5, 5, 5, { borders: "thick-outside", size: 16, font: "Courier New" });
 	await format(6, 6, 6, 6, { borders: "double-bottom", numFmt: "0.00E+00" });
 	await format(5, 8, 5, 8, { numFmt: "#,##0.000;[Red]-#,##0.000" });
+	await format(4, 8, 4, 8, { valign: "top", rotate: 90, indent: 2, align: "right" });
+	await format(7, 8, 7, 8, { valign: "center", rotate: -45 });
+	await format(10, 8, 10, 8, { rotate: 255, indent: 1 });
 	await format(1, 1, 1, 1, { clear: true });
 	x = await setColumnWidths(x, name, [8], 150, parseXml, serialize);
 	x = await setColumnWidths(x, name, [30], 40, parseXml, serialize);
@@ -488,4 +491,89 @@ test("sheets added, renamed, deleted, moved, hidden and shown in an .ods file, w
 	const pivot = await ods(`<table:table table:name="A"><table:table-row>${n(1)}</table:table-row></table:table><table:table table:name="B"><table:table-row>${n(1)}</table:table-row></table:table>`
 		+ `<table:data-pilot-tables><table:data-pilot-table table:name="P" table:target-range-address="B.A3:B.B5"><table:source-cell-range table:cell-range-address="A.A1:A.A1"/></table:data-pilot-table></table:data-pilot-tables>`);
 	await assert.rejects(step(pivot, { kind: "delete", sheet: "A" }), /pivot table reads A/);
+});
+
+test("merging and unmerging cells is saved into the .ods file as LibreOffice saves merged cells", async () => {
+	const { setMerge } = await import("../src/merge");
+	const body = '<table:table table:name="Data"><table:table-column table:number-columns-repeated="5"/>'
+		+ '<table:table-row><table:table-cell office:value-type="string"><text:p>Title</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>gone</text:p></table:table-cell><table:table-cell table:number-columns-repeated="3"/></table:table-row>'
+		+ '<table:table-row table:number-rows-repeated="3"><table:table-cell table:number-columns-repeated="5"/></table:table-row>'
+		+ '<table:table-row><table:table-cell table:number-columns-spanned="2" table:number-rows-spanned="1" office:value-type="string"><text:p>Old</text:p></table:table-cell><table:covered-table-cell/><table:table-cell table:number-columns-repeated="3"/></table:table-row>'
+		+ "</table:table>";
+	const original = await ods(body);
+	let x = await odsToXlsx(original, parseXml);
+	assert.deepEqual((await readWorkbook(x, parseXml)).sheets[0]!.merges, [{ r1: 5, c1: 1, r2: 5, c2: 2 }]);
+	x = (await setMerge(x, "Data", { r1: 1, c1: 1, r2: 2, c2: 3 }, true, parseXml, serialize)).bytes;
+	x = (await setMerge(x, "Data", { r1: 5, c1: 1, r2: 5, c2: 2 }, false, parseXml, serialize)).bytes;
+	const saved = await saveOds(original, x, parseXml, serialize);
+	const wb = await read(saved);
+	assert.deepEqual(wb.sheets[0]!.merges, [{ r1: 1, c1: 1, r2: 2, c2: 3 }]);
+	assert.equal(wb.sheets[0]!.cells.get("A1")?.value, "Title");
+	assert.equal(wb.sheets[0]!.cells.get("B1")?.value ?? null, null);
+	assert.equal(wb.sheets[0]!.cells.get("A5")?.value, "Old");
+	const content = await (await JSZip.loadAsync(saved)).file("content.xml")!.async("string");
+	assert.match(content, /<table:table-cell [^>]*table:number-columns-spanned="3" table:number-rows-spanned="2"[^>]*><text:p>Title<\/text:p><\/table:table-cell><table:covered-table-cell\/><table:covered-table-cell\/>/);
+	assert.equal((content.match(/covered-table-cell/g) ?? []).length, 5);
+});
+
+test("an .ods sheet's filter is read with its conditions, and adding, changing and removing one is saved", async () => {
+	const { saveFilter } = await import("../src/filter");
+	const rows = [["Fruit", "Qty"], ["Apple", 5], ["Pear", 2], ["Plum", 9], ["Apple", 1]];
+	const row = (cells: (string | number)[], hidden = false) => `<table:table-row${hidden ? ' table:visibility="filter"' : ""}>${cells.map((v) => typeof v === "number" ? `<table:table-cell office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>` : `<table:table-cell office:value-type="string"><text:p>${v}</text:p></table:table-cell>`).join("")}</table:table-row>`;
+	const body = `<table:table table:name="Data"><table:table-column table:number-columns-repeated="2"/>${rows.map((r, i) => row(r, i === 2)).join("")}</table:table>`
+		+ '<table:database-ranges><table:database-range table:name="__Anonymous_Sheet_DB__0" table:target-range-address="Data.A1:Data.B5" table:display-filter-buttons="true"><table:filter><table:filter-condition table:field-number="1" table:value="3" table:operator="&gt;" table:data-type="number"/></table:filter></table:database-range></table:database-ranges>';
+	const original = await ods(body);
+	let x = await odsToXlsx(original, parseXml);
+	let sheet = (await readWorkbook(x, parseXml)).sheets[0]!;
+	const af = sheet.autoFilters![0]!;
+	assert.deepEqual([af.range, [...af.columns]], [{ r1: 1, c1: 1, r2: 5, c2: 2 }, [[2, { custom: [{ op: "greaterThan", val: "3" }], and: false }]]]);
+	assert.deepEqual([...(sheet.hiddenRows ?? [])], [3]);
+	// Show only apples: the Qty condition stays, Fruit gets a list.
+	x = await saveFilter(x, sheet, af, { columns: new Map([...af.columns, [1, { values: ["Apple"], blank: false }]]) }, parseXml, serialize, false, () => false);
+	let saved = await saveOds(original, x, parseXml, serialize);
+	let content = await (await JSZip.loadAsync(saved)).file("content.xml")!.async("string");
+	assert.match(content, /<table:filter><table:filter-and><table:filter-condition table:field-number="0" table:value="Apple" table:operator="="><table:filter-set-item table:value="Apple"\/><\/table:filter-condition><table:filter-condition table:field-number="1" table:value="3" table:operator="&gt;" table:data-type="number"\/><\/table:filter-and><\/table:filter>/);
+	sheet = (await read(saved)).sheets[0]!;
+	assert.deepEqual([...(sheet.hiddenRows ?? [])].sort(), [3, 4, 5]);
+	assert.deepEqual([...sheet.autoFilters![0]!.columns.keys()].sort(), [1, 2]);
+	assert.match(content, /<table:table-row table:visibility="filter">/);
+	// Removing the filter takes the database range away and shows the rows.
+	x = await odsToXlsx(saved, parseXml);
+	const s2 = (await readWorkbook(x, parseXml)).sheets[0]!;
+	x = await saveFilter(x, s2, s2.autoFilters![0]!, { remove: true }, parseXml, serialize, false, () => false);
+	saved = await saveOds(saved, x, parseXml, serialize);
+	content = await (await JSZip.loadAsync(saved)).file("content.xml")!.async("string");
+	assert.doesNotMatch(content, /database-range/);
+	sheet = (await read(saved)).sheets[0]!;
+	assert.deepEqual([sheet.autoFilters?.length ?? 0, sheet.hiddenRows?.size ?? 0], [0, 0]);
+	// And a new one.
+	x = await saveFilter(x, sheet, { range: { r1: 1, c1: 1, r2: 5, c2: 2 }, columns: new Map() }, { add: true }, parseXml, serialize, false, () => false);
+	saved = await saveOds(saved, x, parseXml, serialize);
+	content = await (await JSZip.loadAsync(saved)).file("content.xml")!.async("string");
+	assert.match(content, /<table:database-ranges><table:database-range table:name="__Anonymous_Sheet_DB__0" table:target-range-address="Data\.A1:Data\.B5" table:display-filter-buttons="true"\/><\/table:database-ranges>/);
+});
+
+test("a chart inserted in an .ods file is saved as an embedded chart object reading the sheet's cells", async () => {
+	const { insertChart } = await import("../src/chart-insert");
+	const original = new Uint8Array(readFileSync("tests/fixtures/budget.ods"));
+	let x = await odsToXlsx(original, parseXml);
+	x = (await insertChart(x, "Budget", "Budget!A1:C4", "column", "Spend", await readWorkbook(x, parseXml), parseXml, serialize)).bytes;
+	const saved = await saveOds(original, x, parseXml, serialize);
+	const zip = await JSZip.loadAsync(saved);
+	const content = await zip.file("content.xml")!.async("string");
+	assert.match(content, /<draw:frame [^>]*table:end-cell-address="Budget\.M16"[^>]*><draw:object [^>]*draw:notify-on-update-of-ranges="Budget\.\$A\$2:\.\$A\$4 Budget\.\$B\$2:\.\$B\$4 Budget\.\$B\$1 Budget\.\$C\$2:\.\$C\$4 Budget\.\$C\$1" xlink:href="\.\/Object 2"/);
+	const chart = await zip.file("Object 2/content.xml")!.async("string");
+	assert.match(chart, /<chart:chart [^>]*chart:class="chart:bar"><chart:title><text:p>Spend<\/text:p><\/chart:title>/);
+	assert.match(chart, /<chart:series chart:style-name="s0" chart:values-cell-range-address="Budget\.\$B\$2:\.\$B\$4" chart:label-cell-address="Budget\.\$B\$1" chart:class="chart:bar">/);
+	assert.match(await zip.file("META-INF/manifest.xml")!.async("string"), /manifest:full-path="Object 2\/"[^>]*manifest:media-type="application\/vnd\.oasis\.opendocument\.chart"/);
+	// Ingot reads it back as a chart of the same cells; a second save adds nothing.
+	const back = await odsToXlsx(saved, parseXml);
+	const backZip = await JSZip.loadAsync(back);
+	const charts = Object.keys(backZip.files).filter((n) => /^xl\/charts\/chart\d+\.xml$/.test(n));
+	assert.equal(charts.length, 2);
+	assert.match((await Promise.all(charts.map((c) => backZip.file(c)!.async("string")))).join(""), /Budget!\$C\$2:\$C\$4/);
+	assert.equal(await saveOds(saved, back, parseXml, serialize), saved);
+	// A kind an .ods file can't hold here is refused.
+	const y = (await insertChart(await odsToXlsx(original, parseXml), "Budget", "Budget!A1:B4", "waterfall", "", await readWorkbook(x, parseXml), parseXml, serialize)).bytes;
+	await assert.rejects(saveOds(original, y, parseXml, serialize), /column, bar, line, area, pie and doughnut/);
 });

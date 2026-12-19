@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cantSort, currentRegion, hasHeader, sortOrder } from "../src/sort";
+import { cantSort, currentRegion, hasHeader, sortOrder, sortOrderBy } from "../src/sort";
 import type { Cell, Sheet } from "../src/xlsx";
 
 const c = (value: Cell["value"], extra: Partial<Cell> = {}): Cell => ({ value, text: String(value ?? ""), ...extra });
@@ -57,4 +57,12 @@ test("notes and their boxes move with sorted rows", async () => {
 	assert.match(vml, /<x:Row>3<\/x:Row>/);
 	// Outside the sorted columns, nothing moves.
 	assert.equal(await moveRowExtras(before, "Budget", new Map([[2, 4]]), 2, 5, parseXml, serialize), before);
+});
+
+test("sorting by several levels: ties on the first column go by the next, each level its own way", () => {
+	const c = (value: string | number | null) => (value === null ? undefined : { value, text: String(value) });
+	const rows = [["East", 5], ["West", 9], ["East", 7], [null, 1], ["west", 2], ["East", 7]].map(([a, b]) => [c(a!), c(b!)]);
+	assert.deepEqual(sortOrderBy(rows, [false, true]), [2, 5, 0, 1, 4, 3]);
+	assert.deepEqual(sortOrderBy(rows, [true, false]), [4, 1, 0, 2, 5, 3]);
+	assert.deepEqual(sortOrderBy(rows.map((r) => [r[0]]), [false]), sortOrder(rows.map((r) => r[0]), false));
 });

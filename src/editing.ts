@@ -1,5 +1,5 @@
 import { Notice, TFile } from "obsidian";
-import { withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, sameValue, toFileFormula } from "./calc";
+import { VOLATILE, withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, sameValue, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { CellEdit, applyEdits } from "./xlsx-write";
 import { CellValue, Workbook, parseA1, readWorkbook } from "./xlsx";
@@ -9,7 +9,7 @@ import { parseXml, serializeXml as serialize } from "./xml";
 import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
 import { Shift, parseRefBody, upperRefs } from "./refs";
 import { formatNumber } from "./format";
-import { applyNumberFormats, textCells } from "./styles";
+import { applyNumberFormats, textCells, type RichRun } from "./styles";
 import { Typed, typedValue } from "./typed";
 
 /** Saves kept per workbook for undo, as many as Excel keeps. */
@@ -74,6 +74,43 @@ export class WorkbookEditor {
 			this.forget(file.path);
 			return null;
 		}
+	}
+
+	/**
+	 * As Excel does when it opens a file: works out again the formulas that use TODAY() or NOW(), and those that depend
+	 * on them, and puts their results in `wb` to be shown. Nothing is saved. Only cells IronCalc agreed with as the file
+	 * was saved change. True when some did.
+	 */
+	freshen(file: TFile, wb: Workbook): Promise<boolean> {
+		if (wb.csv || wb.date1904 || freshened.has(wb) || this.tooSlow.has(file.path)) return Promise.resolve(false);
+		freshened.add(wb);
+		const now = heldAt(wb);
+		if (now === null) return Promise.resolve(false);
+		return this.enqueue(async () => {
+			// A calculator already running has TODAY() as today, and the workbook may have changed since.
+			const had = this.calcs.get(file.path);
+			if ((had && had.mtime === file.stat.mtime && !had.client.dead) || (await this.plugin.workbooks.get(file)) !== wb) return false;
+			this.forget(file.path);
+			const entry = { mtime: file.stat.mtime, client: new CalcClient() };
+			this.calcs.set(file.path, entry);
+			try {
+				await entry.client.load(wb, now);
+				const changed = (await entry.client.thaw()).changed ?? [];
+				let any = false;
+				for (const c of changed) {
+					const cell = c.trusted ? wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref) : undefined;
+					if (!cell) continue;
+					cell.value = c.value;
+					cell.text = typeof c.value === "number" ? formatNumber(c.value, wb.styles?.[cell.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof c.value === "boolean" ? (c.value ? "TRUE" : "FALSE") : c.value ?? "";
+					any = true;
+				}
+				return any;
+			} catch (e) {
+				this.forget(file.path);
+				if (e instanceof CalcTimeout) this.tooSlow.add(file.path);
+				return false;
+			}
+		});
 	}
 
 	/** Sets several cells of one sheet as if typed (a paste, a cleared range, a fill), as one save and one undo step. */
@@ -357,13 +394,13 @@ export class WorkbookEditor {
 		const asText = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@") ? await textCells(before, target.name, literal, wb.styles, parseXml) : new Set<string>();
 		const notFormulas: string[] = [];
 		const todo = inputs.map((i): Todo => {
-			const base = { ref: i.ref, style: i.style };
+			const base = { ref: i.ref, style: i.style, ...(i.legacy ? { legacy: true } : {}) };
 			// A table's headings are text, as typed or shown.
 			if (isHeading(wb, target.name, i.ref)) {
 				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
 				return { ...base, formula: "", value: shown || null };
 			}
-			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value };
+			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value, ...(i.rich && typeof i.value === "string" ? { rich: i.rich } : {}) };
 			const input = i.input.trim();
 			if (input.startsWith("=") && input.length > 1) {
 				const whole = csv ? input.slice(1) : completeFormula(input.slice(1));
@@ -460,6 +497,10 @@ export interface CellInput {
 	value?: CellValue;
 	/** A format from the file's style list to give the cell (pasting cells copied in the same workbook). */
 	style?: number;
+	/** The looks of the parts of a text `value` (rich text moved or copied); kept only while they spell it out. */
+	rich?: RichRun[];
+	/** A formula moved or copied from a cell that didn't spill, kept as Excel had it (an old formula, read with @). */
+	legacy?: boolean;
 }
 
 /** A cell about to change: a formula ("=A1*2"), or else a value. */
@@ -467,6 +508,8 @@ interface Todo extends Typed {
 	ref: string;
 	style?: number;
 	formula: string;
+	rich?: RichRun[];
+	legacy?: boolean;
 }
 
 const extension = (path: string) => path.slice(path.lastIndexOf(".") + 1).toLowerCase();
@@ -505,9 +548,29 @@ function push(stacks: Map<string, Step[]>, path: string, step: Step): void {
 	stacks.set(path, stack);
 }
 
+/** Workbooks already worked out again on opening. */
+const freshened = new WeakSet<Workbook>();
+
+/**
+ * The moment a workbook's TODAY() and NOW() were last worked out, as a date serial in this time zone; null when it has
+ * none. A cell that's just =NOW() holds it; otherwise it's when the file was saved.
+ */
+function heldAt(wb: Workbook): number | null {
+	let any = false;
+	for (const s of wb.sheets) {
+		for (const c of s.cells.values()) {
+			if (!c.formula || !VOLATILE.test(c.formula)) continue;
+			if (/^\s*NOW\s*\(\s*\)\s*$/i.test(c.formula) && typeof c.value === "number") return c.value;
+			any = true;
+		}
+	}
+	if (!any || wb.savedAt === undefined) return null;
+	return (wb.savedAt - new Date(wb.savedAt).getTimezoneOffset() * 60000) / 86400000 + 25569;
+}
+
 /** The edit for the typed cell itself. `result` is what its formula came to. */
 function editFor(sheet: string, t: Todo, result: CellValue, isError: boolean): CellEdit {
-	if (!t.formula) return { sheet, ref: t.ref, value: t.value };
+	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}) };
 	const unknown = isError && isEngineGap(result, null);
-	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result };
+	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result, ...(t.legacy ? { legacy: true } : {}) };
 }

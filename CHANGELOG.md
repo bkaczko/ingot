@@ -2,11 +2,17 @@
 
 ## Unreleased
 
+- Custom number formats and colours: Number format, Text colour and Fill colour in the cell menu each have Custom…, with a preview of the cell as the format shows it.
+- Vertical alignment, text direction (angled, up, down, stacked) and indent in the cell menu, saved as Excel and LibreOffice save them, `.ods` files included.
+- Text with several looks in one cell (a bold word, a red one, a superscript) shows as Excel shows it.
+- Find and replace has Match case, Match entire cell contents and This sheet only, and takes Excel's wildcards (* ? and ~).
+- Custom sort… in the cell menu sorts by several columns, each A to Z or Z to A, with or without headings, as Excel's Sort does.
+- Filter buttons can also filter by a condition (equals, greater than, begins with, contains and the rest, one or two joined by And or Or), the top or bottom items or percent, or above or below average. Filters Excel set by date groups now work out too.
 - Insert chart in the cell menu: a column, bar, line, area, pie or doughnut chart of the cells picked (or of the block around the one picked), placed beside them, which Excel opens and changes like its own.
 - Shapes, text boxes, lines and arrows, and groups of them, are drawn where Excel places them, with their fill, outline and text.
 - Sparklines (line, column and win/loss) are drawn in their cells, with Excel's markers and colours, and redraw as their cells change.
 - Slicers are drawn with their buttons, the picked ones shaded, for pivot tables and tables, and timelines with their periods. Clicking a slicer filters its table or pivot table, and clicking a timeline's period filters its pivot tables to those dates, as in Excel.
-- Refresh pivot tables in the file's menu works each pivot table out again from the cells it reads (sums, counts, averages and the rest, with its filters, hidden items and grouped dates or numbers), as Excel's Refresh does, keeping its layout.
+- Refresh pivot tables in the cell menu works each pivot table out again from the cells it reads (sums, counts, averages and the rest, with its filters, hidden items and grouped dates or numbers), as Excel's Refresh does, keeping its layout.
 - The chart pencil changes the kind of any chart, Excel's newer kinds (waterfall, funnel, histogram, Pareto, box and whisker, treemap, sunburst) included, to and from each other and the classic kinds. Insert chart offers them too.
 - Convert to .xlsx keeps the charts and pictures of an `.xlsb` as they are, and those of an `.xls` too: its charts' kinds, series, titles, legends and series colours, and its pictures where the file puts them.
 - Trendlines show their equation and R² when Excel's chart says to.
@@ -36,6 +42,15 @@
 - Refresh pivot tables works out "Show values as" cells too (% of total, of a row, column or parent, difference from, % difference, running total, rank and index), as Excel shows them.
 - In an `.ods` file, sheets can be added, renamed, moved, hidden and deleted, with what refers to them following as in LibreOffice, and formulas over several sheets (=SUM(Jan:Dec!B5)), number formats with three or four sections, conditions, thousands, fractions or digits shown as spaces, and cells' locking are saved.
 - Notes, and adding or changing charts, work in workbooks saved as Strict Open XML, which Excel opens without repair.
+- GROUPBY, PIVOTBY, TRIMRANGE and trim references (A1:.A50) work out their cells, with Excel's totals and headings, and new formulas whose results fill several cells are saved so Excel treats them as its own (no @ added).
+- TODAY and NOW show the current date and time when a workbook opens, as in Excel (not yet in a workbook that counts dates from 1904, as old Mac files do).
+- Text with several looks in one cell keeps them through sort, fill, paste and moving cells.
+- Group rows and Group columns in the cell menu, with the buttons to collapse and expand them, as Excel's outline.
+- Define name… and Names… in the cell menu add, change, rename and delete names (a renamed one follows into every formula that uses it). Data validation… sets a list, whole number, decimal, date, time, text length or custom rule on the cells picked; Conditional formatting… adds a highlight, top or bottom, above or below average, duplicate, blank or error rule, colour scale or data bar; Clear formatting rules takes them off.
+- Format as table makes the cells picked an Excel table, which can be renamed (formulas using its name follow) or converted back to a range.
+- Insert pivot table… makes a pivot table of the cells picked on a new sheet: a row field and one or more values, or one value with a column field (sum, count, average, max or min), laid out as Excel lays it out.
+- GROUPBY and PIVOTBY results act as Excel's do: typed over or blocked by other cells they show #SPILL!, a new one typed in works out, and large ones take moments, not minutes. Functions given by name to BYROW, MAP, SCAN and REDUCE, and formulas whose results fill several cells, are saved so Excel reads them as its own.
+- In an `.ods` file, merging and unmerging cells, filters (adding, changing and removing them, read from LibreOffice's AutoFilter too) and inserting a column, bar, line, area, pie or doughnut chart are saved as LibreOffice saves them.
 
 ## 0.2.0
 

@@ -80,7 +80,7 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 			// A value is shown with data when a row holding it isn't hidden by another filter.
 			seen.set(key, (seen.get(key) ?? false) || !hidden?.has(r));
 		}
-		const picked = (v: string) => !filter || ("other" in filter ? true : v === "(blank)" ? filter.blank : filter.values.some((x) => x.toLowerCase() === v.toLowerCase()));
+		const picked = (v: string) => !filter || (!("values" in filter) ? true : v === "(blank)" ? filter.blank : filter.values.some((x) => x.toLowerCase() === v.toLowerCase()));
 		const sorted = [...seen.keys()].sort((a, b) => (a === "(blank)" ? 1 : b === "(blank)" ? -1 : Number(a) - Number(b) || a.localeCompare(b)));
 		items = sorted.map((text) => ({ text, picked: picked(text), noData: !seen.get(text) }));
 		if (tableCache.getAttribute("sortOrder") === "descending") items.reverse();

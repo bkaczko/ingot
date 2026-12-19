@@ -95,6 +95,8 @@ export interface ChartFacts {
 	data: string;
 	/** Why the kind and data can't be changed, when they can't. */
 	why?: string;
+	/** Only the classic kinds are offered (an .ods file has no form for the newer ones). */
+	classicOnly?: boolean;
 	/** null for a map, whose look Ingot doesn't change. */
 	look: ChartLook | null;
 	/** A newer kind of chart (treemap, waterfall…) whose cells can change, though its kind can't. */

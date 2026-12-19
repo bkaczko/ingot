@@ -6,6 +6,7 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
 import { adjustDecimals, applyFormat, ptToPx, pxToPt, readStyleSheet, setColumnWidths, setRowHeights } from "../src/styles";
 import { csvToXlsx } from "../src/csv";
+import { formatCodeError } from "../src/format";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -274,3 +275,41 @@ test("a font Hancom Office wrote two ways is one font", async () => {
 	const fonts = /<fonts.*?<\/fonts>/s.exec(await (await JSZip.loadAsync(out)).file("xl/styles.xml")!.async("string"))![0];
 	assert.deepEqual([...fonts.matchAll(/<name val="(\w+)"/g)].map((m) => m[1]), ["A", "F", "C", "New"]);
 });
+
+test("a custom number format and colours are saved as typed, and bad format codes are refused", async () => {
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { numFmt: '[Blue]#,##0.0" kg";[Red]-#,##0.0" kg";"none"', color: "#1f77b4", fill: "#abcdef" }, parseXml, serialize);
+	const b2 = await styleOf(data, "Budget", "B2");
+	assert.equal(b2.cell?.text, "1,500.0 kg");
+	assert.equal(b2.style?.color, "#1f77b4");
+	assert.equal(b2.style?.fill, "#abcdef");
+	assert.match((await parts(data)).get("xl/styles.xml")!, /formatCode="\[Blue\]#,##0\.0&quot; kg&quot;;\[Red\]-#,##0\.0&quot; kg&quot;;&quot;none&quot;"/);
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { numFmt: "0.0,,\"M\"" }, parseXml, serialize);
+	assert.equal((await styleOf(data, "Budget", "B2")).cell?.text, "0.0M");
+
+	for (const ok of ["0.00", "#,##0;(#,##0)", "[<1000]0;0.0,\"k\"", "yyyy-mm-dd hh:mm", "\\$0", "@"]) assert.equal(formatCodeError(ok), null, ok);
+	for (const bad of ["", "0\"kg", "[Red0", "0]", "0;0;0;0;0", "0".repeat(256)]) assert.notEqual(formatCodeError(bad), null, bad);
+});
+
+test("vertical alignment, text direction and indent are saved as Excel writes them, and read back", async () => {
+	let data = await applyFormat(fixture("ironcalc-budget.xlsx"), "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { valign: "top", rotate: -90, indent: 3 }, parseXml, serialize);
+	data = await applyFormat(data, "Budget", { r1: 3, c1: 2, r2: 3, c2: 2 }, { valign: "center", rotate: 255, align: "right", indent: 1 }, parseXml, serialize);
+	data = await applyFormat(data, "Budget", { r1: 4, c1: 2, r2: 4, c2: 2 }, { rotate: 45 }, parseXml, serialize);
+	const styles = (await parts(data)).get("xl/styles.xml")!;
+	assert.match(styles, /<alignment [^>]*vertical="top"[^>]*textRotation="180"|<alignment [^>]*textRotation="180"[^>]*vertical="top"/);
+	assert.match(styles, /indent="3"/);
+	assert.deepEqual(pick((await styleOf(data, "Budget", "B2")).style), { valign: "top", rotate: -90, indent: 3, align: "left" });
+	assert.deepEqual(pick((await styleOf(data, "Budget", "B3")).style), { valign: "center", rotate: 255, indent: 1, align: "right" });
+	assert.deepEqual(pick((await styleOf(data, "Budget", "B4")).style), { rotate: 45 });
+	// A step in or out goes from each cell's own indent; centring takes the indent away, as in Excel.
+	let stepped = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 3, c2: 2 }, { indentBy: 1 }, parseXml, serialize);
+	assert.equal((await styleOf(stepped, "Budget", "B2")).style?.indent, 4);
+	assert.equal((await styleOf(stepped, "Budget", "B3")).style?.indent, 2);
+	stepped = await applyFormat(stepped, "Budget", { r1: 2, c1: 2, r2: 2, c2: 2 }, { align: "center" }, parseXml, serialize);
+	assert.deepEqual(pick((await styleOf(stepped, "Budget", "B2")).style), { valign: "top", rotate: -90, align: "center" });
+	// Back to level, bottom and no indent: nothing of them is left.
+	data = await applyFormat(data, "Budget", { r1: 2, c1: 2, r2: 4, c2: 2 }, { valign: "bottom", rotate: null, indent: null, align: null }, parseXml, serialize);
+	for (const ref of ["B2", "B3", "B4"]) assert.deepEqual(pick((await styleOf(data, "Budget", ref)).style), {}, ref);
+});
+
+const pick = (s?: { valign?: string; rotate?: number; indent?: number; align?: string }) =>
+	Object.fromEntries(Object.entries({ valign: s?.valign, rotate: s?.rotate, indent: s?.indent, align: s?.align }).filter(([, v]) => v !== undefined));

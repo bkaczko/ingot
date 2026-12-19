@@ -11,6 +11,8 @@ import type { Shift } from "./refs";
 import { anchorSheet, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
 import { isDateFormat } from "./format";
 import { OdsSheetChange, OdsSheetError, changeOdsSheets } from "./ods-sheets";
+import { odsFilterProblem, writeOdsFilter } from "./ods-filter";
+import { ODS_COL_CM, ODS_ROW_CM, OdsChartError, endCell, newCharts, odfChart } from "./ods-chart";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -49,6 +51,8 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const stylesDoc = stylesXml ? parseXml(stylesXml.replace(/^\uFEFF/, "")) : null;
 	const now = await readWorkbook(edited, parseXml);
 	let was: Workbook;
+	// The .xlsx copy of the file as it stands, before Ingot's changes.
+	let base: Uint8Array;
 	if (shift) {
 		// Rows or columns inserted or deleted: the file's own move first, then what's left to save is compared with it.
 		const tablesNow = sheetTables(doc);
@@ -60,8 +64,12 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		zip.file("content.xml", serialize(doc));
 		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
-		was = await readWorkbook(await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml), parseXml);
-	} else was = await readWorkbook(await odsToXlsx(original, parseXml), parseXml);
+		base = await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml);
+		was = await readWorkbook(base, parseXml);
+	} else {
+		base = await odsToXlsx(original, parseXml);
+		was = await readWorkbook(base, parseXml);
+	}
 
 	// Sheets added, renamed, deleted, moved, hidden or shown: the file's own change first, as for rows above.
 	const steps = sheetSteps(was, now);
@@ -90,10 +98,14 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 		if (settings) zip.file("settings.xml", serialize(settings));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
-		was = await readWorkbook(await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml), parseXml);
+		base = await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml);
+		was = await readWorkbook(base, parseXml);
 	}
 
 	if (was.sheets.length !== now.sheets.length || was.sheets.some((s, i) => s.name !== now.sheets[i]!.name)) refuse("added, removed or renamed sheets");
+	// Excel's newer charts (waterfall, treemap and the rest) have no form in an .ods file.
+	const chartEx = async (d: Uint8Array) => Object.keys((await JSZip.loadAsync(d)).files).filter((n) => /chartEx\d*\.xml$/i.test(n)).length;
+	if ((await chartEx(edited)) > (await chartEx(base))) throw new OdsSaveError("Ingot can save column, bar, line, area, pie and doughnut charts in .ods files. Pick one of those, or convert the file to .xlsx (in the file's menu).");
 	// A name whose cells were all deleted reads as #REF! on its own, or after its sheet's name: the same.
 	const names = (wb: Workbook) => JSON.stringify(wb.names).replace(/(?:'(?:[^']|'')*'|[^"!'(),;:]+)!#REF!/g, "#REF!");
 	if (names(was) !== names(now)) refuse("changed names");
@@ -105,7 +117,71 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const sheetName = new Map(sheetNames(odsNames).map((n, i) => [n.toLowerCase(), odsNames[i]!] as const));
 
 	const out = new OdsDoc(doc, stylesDoc, now.date1904, sheetName);
+	// Charts inserted in Ingot: an embedded chart object each, in a frame on its sheet.
+	const added = await newCharts(base, edited, parseXml);
+	if (added.length) {
+		const manifestXml = await zip.file("META-INF/manifest.xml")?.async("string");
+		const manifest = manifestXml ? parseXml(manifestXml.replace(/^\uFEFF/, "")) : null;
+		const MANIFEST = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+		const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", XLINK = "http://www.w3.org/1999/xlink";
+		let n = 1;
+		for (const c of added) {
+			// A name no embedded object has, chart or not (LibreOffice keeps some as a plain file "Object 1").
+			while (zip.file(`Object ${n}`) || Object.keys(zip.files).some((f) => f.startsWith(`Object ${n}/`))) n++;
+			const width = (c.to.col - c.from.col) * ODS_COL_CM, height = (c.to.row - c.from.row) * ODS_ROW_CM;
+			let made: { content: string; ranges: string[] };
+			try {
+				made = odfChart(c.xml, sheetName, { width, height }, parseXml);
+			} catch (e) {
+				if (e instanceof OdsChartError) throw new OdsSaveError(e.message);
+				throw e;
+			}
+			zip.file(`Object ${n}/content.xml`, made.content);
+			if (manifest) {
+				for (const [path, type] of [[`Object ${n}/`, "application/vnd.oasis.opendocument.chart"], [`Object ${n}/content.xml`, "text/xml"]] as const) {
+					const e = manifest.createElementNS(MANIFEST, "manifest:file-entry");
+					e.setAttributeNS(MANIFEST, "manifest:full-path", path);
+					if (path.endsWith("/")) e.setAttributeNS(MANIFEST, "manifest:version", "1.3");
+					e.setAttributeNS(MANIFEST, "manifest:media-type", type);
+					manifest.documentElement.appendChild(e);
+				}
+			}
+			const frame = doc.createElementNS(DRAW, "draw:frame");
+			frame.setAttributeNS(TABLE, "table:end-cell-address", endCell(odsNames[c.sheet] ?? "", c.to));
+			frame.setAttributeNS(TABLE, "table:end-x", "0cm");
+			frame.setAttributeNS(TABLE, "table:end-y", "0cm");
+			frame.setAttributeNS(DRAW, "draw:z-index", String(n));
+			frame.setAttributeNS(DRAW, "draw:name", `Chart ${n}`);
+			frame.setAttributeNS(SVG, "svg:width", `${width.toFixed(3)}cm`);
+			frame.setAttributeNS(SVG, "svg:height", `${height.toFixed(3)}cm`);
+			frame.setAttributeNS(SVG, "svg:x", "0cm");
+			frame.setAttributeNS(SVG, "svg:y", "0cm");
+			const object = doc.createElementNS(DRAW, "draw:object");
+			object.setAttributeNS(DRAW, "draw:notify-on-update-of-ranges", made.ranges.join(" "));
+			object.setAttributeNS(XLINK, "xlink:href", `./Object ${n}`);
+			object.setAttributeNS(XLINK, "xlink:type", "simple");
+			object.setAttributeNS(XLINK, "xlink:show", "embed");
+			object.setAttributeNS(XLINK, "xlink:actuate", "onLoad");
+			frame.appendChild(object);
+			out.frame(c.sheet, c.from.row, c.from.col, frame);
+			n++;
+		}
+		if (manifest) zip.file("META-INF/manifest.xml", serialize(manifest));
+	}
 	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, i, was.sheets[i]!, sheet, was, now);
+	// Filters (Data › AutoFilter): the sheet's database range with buttons.
+	const filterKey = (sheet: Sheet) => {
+		const af = sheet.autoFilters?.find((f) => !f.table);
+		return af ? JSON.stringify([af.range, [...af.columns].sort(([a], [b]) => a - b)]) : "";
+	};
+	for (const [i, sheet] of now.sheets.entries()) {
+		if (filterKey(sheet) === filterKey(was.sheets[i]!)) continue;
+		const af = sheet.autoFilters?.find((f) => !f.table) ?? null;
+		const problem = af && odsFilterProblem(af);
+		if (problem) refuse(problem);
+		writeOdsFilter(doc, body!, odsNames[i]!, i, af);
+		out.changed = true;
+	}
 	const frozen = now.sheets.map((s, i) => [odsNames[i]!, s.frozen, was.sheets[i]!.frozen] as const)
 		.filter(([, a, b]) => (a?.rows ?? 0) !== (b?.rows ?? 0) || (a?.cols ?? 0) !== (b?.cols ?? 0));
 	if (!out.changed && !frozen.length && !shift && !steps?.length) return original;
@@ -228,7 +304,7 @@ async function freeze(zip: JSZip, sheets: [string, { rows: number; cols: number 
 // ---------- comparing ----------
 
 /** The parts of a cell's format compared; a change to any other part isn't saved. */
-const LOOK: (keyof CellStyle)[] = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "wrap", "size", "font", "border", "diagonal", "unlocked"];
+const LOOK: (keyof CellStyle)[] = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "valign", "wrap", "rotate", "indent", "size", "font", "border", "diagonal", "unlocked"];
 
 const styleAt = (wb: Workbook, sheet: Sheet, ref: string): CellStyle | undefined => wb.styles?.[sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? 0];
 
@@ -269,6 +345,12 @@ class Runs {
 		parent.insertBefore(el, next);
 		this.runs.push({ el, start: at, n: 1 });
 		return el;
+	}
+
+	/** Puts `now` in the place of `old`, an element this list holds that was replaced in the file. */
+	swap(old: Element, now: Element): void {
+		const r = this.runs.find((x) => x.el === old);
+		if (r) r.el = now;
 	}
 
 	private split(i: number, at: number): Element {
@@ -576,6 +658,13 @@ class OdsDoc {
 		return `${base}${n}`;
 	}
 
+	private frames = new Map<number, { row: number; col: number; frame: Element }[]>();
+
+	/** A drawing's frame to anchor at a cell of sheet `index` (from 1), placed when the sheet is saved. */
+	frame(index: number, row: number, col: number, frame: Element): void {
+		this.frames.set(index, [...(this.frames.get(index) ?? []), { row, col, frame }]);
+	}
+
 	sheet(table: Element, index: number, was: Sheet, now: Sheet, wbWas: Workbook, wbNow: Workbook): void {
 		// Unprotect Sheet: the protection and its password go, as LibreOffice's Tools › Protect Sheet unticked.
 		if (was.protection && !now.protection) {
@@ -679,7 +768,10 @@ class OdsDoc {
 			if (hide === !!was.hiddenRows?.has(r)) continue;
 			this.changed = true;
 			const row = rowRuns.at(r);
-			if (hide) this.set(row, TABLE, "visibility", "collapse");
+			// A row the sheet's filter hides is marked as one, so LibreOffice shows it again when the filter goes.
+			const af = now.autoFilters?.find((f) => !f.table);
+			const filtered = !!af?.columns.size && r > af.range.r1 && r <= af.range.r2;
+			if (hide) this.set(row, TABLE, "visibility", filtered ? "filter" : "collapse");
 			else row.removeAttributeNS(TABLE, "visibility");
 		}
 		for (const r of new Set([...was.heights?.keys() ?? [], ...now.heights?.keys() ?? []])) {
@@ -689,6 +781,36 @@ class OdsDoc {
 			const row = rowRuns.at(r);
 			row.removeAttributeNS(TABLE, "visibility");
 			this.set(row, TABLE, "style-name", this.sized("table-row", h));
+		}
+
+		for (const f of this.frames.get(index) ?? []) {
+			this.changed = true;
+			cellAt(f.row, f.col).appendChild(f.frame);
+		}
+
+		// Merged cells: the first cell spans the others, which become covered cells, as LibreOffice saves them.
+		const key = (m: { r1: number; c1: number; r2: number; c2: number }) => `${m.r1},${m.c1},${m.r2},${m.c2}`;
+		const mergesWas = new Map((was.merges ?? []).map((m) => [key(m), m]));
+		const mergesNow = new Map((now.merges ?? []).map((m) => [key(m), m]));
+		const gone = [...mergesWas].filter(([k]) => !mergesNow.has(k)).map(([, m]) => m);
+		const added = [...mergesNow].filter(([k]) => !mergesWas.has(k)).map(([, m]) => m);
+		if ([...gone, ...added].reduce((n, m) => n + (m.r2 - m.r1 + 1) * (m.c2 - m.c1 + 1), 0) > 100_000) refuse("merged cells that large");
+		const becomes = (row: number, col: number, local: "table-cell" | "covered-table-cell") => {
+			const cell = cellAt(row, col);
+			if (cell.localName === local) return;
+			const out = rename(cell, local);
+			cellRuns.get(rowRuns.at(row))?.swap(cell, out);
+		};
+		for (const [list, merge] of [[gone, false], [added, true]] as const) {
+			for (const m of list) {
+				this.changed = true;
+				for (let r = m.r1; r <= m.r2; r++) for (let c = m.c1; c <= m.c2; c++) if (r !== m.r1 || c !== m.c1) becomes(r, c, merge ? "covered-table-cell" : "table-cell");
+				const anchor = cellAt(m.r1, m.c1);
+				for (const [n, span] of [["number-columns-spanned", m.c2 - m.c1 + 1], ["number-rows-spanned", m.r2 - m.r1 + 1]] as const) {
+					if (merge && span > 1) this.set(anchor, TABLE, n, String(span));
+					else anchor.removeAttributeNS(TABLE, n);
+				}
+			}
 		}
 	}
 
@@ -862,6 +984,12 @@ class OdsDoc {
 
 	private apply(style: Element, parts: (keyof CellStyle)[], look: CellStyle | undefined): void {
 		const text = () => this.props(style, "text"), cellProps = () => this.props(style, "table-cell");
+		// An indent counts from the side the text is aligned to, as in Excel: the right for right-aligned text.
+		const placeIndent = () => {
+			const para = this.props(style, "paragraph");
+			for (const side of ["margin-left", "margin-right"]) para.removeAttributeNS(FO, side);
+			if (look?.indent) this.set(para, FO, look.align === "right" ? "margin-right" : "margin-left", `${look.indent * 7.5}pt`);
+		};
 		const three = (el: Element, ns: string, local: string, value: string | null) => {
 			for (const [n, l] of [[ns, local], [STYLE, `${local}-asian`], [STYLE, `${local}-complex`]] as const) {
 				if (value === null) el.removeAttributeNS(n, l);
@@ -901,8 +1029,25 @@ class OdsDoc {
 						this.props(style, "paragraph").removeAttributeNS(FO, "text-align");
 						this.set(cellProps(), STYLE, "text-align-source", "value-type");
 					}
+					if (look?.indent) placeIndent();
 					break;
 				case "wrap": this.set(cellProps(), FO, "wrap-option", look?.wrap ? "wrap" : "no-wrap"); break;
+				case "valign": this.set(cellProps(), STYLE, "vertical-align", look?.valign === "center" ? "middle" : look?.valign ?? "bottom"); break;
+				case "rotate": {
+					const r = look?.rotate ?? 0;
+					if (r === 255) {
+						this.set(cellProps(), STYLE, "direction", "ttb");
+						cellProps().removeAttributeNS(STYLE, "rotation-angle");
+					} else {
+						cellProps().removeAttributeNS(STYLE, "direction");
+						if (r) this.set(cellProps(), STYLE, "rotation-angle", String(r > 0 ? r : 360 + r));
+						else cellProps().removeAttributeNS(STYLE, "rotation-angle");
+					}
+					break;
+				}
+				case "indent":
+					placeIndent();
+					break;
 				// Locked (LibreOffice's "protected") unless unlocked, as in Excel: it matters once the sheet is protected.
 				case "unlocked": this.set(cellProps(), STYLE, "cell-protect", look?.unlocked ? "none" : "protected"); break;
 				case "size": three(text(), FO, "font-size", look?.size ? `${look.size}pt` : null); break;

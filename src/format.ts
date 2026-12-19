@@ -15,6 +15,33 @@ export function formatNumber(n: number, code: string, date1904 = false): string 
 	return formatPlain(value, section);
 }
 
+/** What's wrong with a number format code, as Excel would refuse it, or null. */
+export function formatCodeError(code: string): string | null {
+	if (!code.trim()) return "Type a format, like #,##0.00 or 0.0%.";
+	if (code.length > 255) return "A format can be at most 255 characters long.";
+	let quoted = false, bracket = false, sections = 1;
+	for (let i = 0; i < code.length; i++) {
+		const ch = code[i]!;
+		if (ch === "\\" && !quoted) { i++; continue; }
+		if (ch === "\"") quoted = !quoted;
+		else if (quoted) continue;
+		else if (ch === "[") { if (bracket) return "A [ is opened twice."; bracket = true; }
+		else if (ch === "]") { if (!bracket) return "There's a ] with no [ before it."; bracket = false; }
+		else if (ch === ";" && !bracket) sections++;
+	}
+	if (quoted) return "A quotation mark isn't closed.";
+	if (bracket) return "A [ isn't closed.";
+	if (sections > 4) return "A format has at most four parts, split by ;.";
+	try {
+		formatNumber(1234.5, code);
+		formatNumber(-1234.5, code);
+		formatNumber(0, code);
+	} catch {
+		return "Ingot can't read that format.";
+	}
+	return null;
+}
+
 function general(n: number): string {
 	if (Number.isInteger(n) && Math.abs(n) < 1e21) return String(n);
 	const s = Number(n.toPrecision(11)).toString();

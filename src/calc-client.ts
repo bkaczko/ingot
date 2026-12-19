@@ -4,9 +4,10 @@ import type { PivotData } from "./pivot-data";
 import type { CellValue, DataTable, DefinedName, LinkedBook, TableDef, Workbook } from "./xlsx";
 
 type Request =
-	| { type: "load"; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
+	| { type: "load"; frozen?: number; timeZone: string; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
 	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
-	| { type: "evaluate"; formulas: string[] };
+	| { type: "evaluate"; formulas: string[] }
+	| { type: "thaw" };
 
 export type CalcRequest = Request & { id: number };
 
@@ -54,15 +55,19 @@ export class CalcClient {
 		this.worker.onerror = (evt) => this.fail(new Error(evt.message || "The calculation engine stopped."));
 	}
 
-	load(wb: Workbook): Promise<CalcResponse> {
+	/** `frozen`: the moment TODAY() and NOW() stand for until thawed. */
+	load(wb: Workbook, frozen?: number): Promise<CalcResponse> {
 		return this.send({
 			type: "load",
+			...(frozen !== undefined ? { frozen } : {}),
+			timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
 			names: wb.names,
 			date1904: wb.date1904,
 			links: wb.links,
 			pivots: wb.pivots,
 			tables: wb.tables,
-			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], filters: s.filters, dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null] => [ref, c.value, c.formula ?? null]) })),
+			// The range a formula's results fill goes too: the calculator reads dynamic arrays (GROUPBY's too) by it.
+			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], filters: s.filters, dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null, string | null] => [ref, c.value, c.formula ?? null, c.spill ?? null]) })),
 		});
 	}
 
@@ -72,6 +77,10 @@ export class CalcClient {
 
 	evaluate(formulas: string[]): Promise<CalcResponse> {
 		return this.send({ type: "evaluate", formulas });
+	}
+
+	thaw(): Promise<CalcResponse> {
+		return this.send({ type: "thaw" });
 	}
 
 	terminate(): void {

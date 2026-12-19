@@ -91,7 +91,7 @@ export function sparklineSvg(g: SparklineGroup, values: (number | null)[], w: nu
 	const pad = 2;
 	const box = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`;
 	if (!present.length) return `${box}</svg>`;
-	let lo = scale?.min ?? Math.min(...present), hi = scale?.max ?? Math.max(...present);
+	let lo = scale?.min ?? present.reduce((a, b) => Math.min(a, b), Infinity), hi = scale?.max ?? present.reduce((a, b) => Math.max(a, b), -Infinity);
 	if (g.type === "column") { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
 	if (g.type === "stacked") { lo = -1; hi = 1; }
 	if (hi === lo) { hi += 1; lo -= 1; }
@@ -99,7 +99,7 @@ export function sparklineSvg(g: SparklineGroup, values: (number | null)[], w: nu
 	const y = (v: number) => pad + (h - 2 * pad) * (1 - (v - lo) / (hi - lo));
 	const r = (v: number) => Math.round(v * 100) / 100;
 	const parts: string[] = [];
-	const hiV = Math.max(...present), loV = Math.min(...present);
+	const hiV = present.reduce((a, b) => Math.max(a, b), -Infinity), loV = present.reduce((a, b) => Math.min(a, b), Infinity);
 	const firstI = nums.findIndex((v) => v !== null), lastI = n - 1 - [...nums].reverse().findIndex((v) => v !== null);
 	const special = (v: number, i: number, normal: string) =>
 		g.show.high && v === hiV ? g.colors.high : g.show.low && v === loV ? g.colors.low : g.show.first && i === firstI ? g.colors.first : g.show.last && i === lastI ? g.colors.last : g.show.negative && v < 0 ? g.colors.negative : normal;
@@ -139,8 +139,8 @@ export function groupScale(g: SparklineGroup, all: (number | null)[][]): { min?:
 	const nums = all.flat().filter((v): v is number => v !== null);
 	const out: { min?: number; max?: number } = {};
 	if (g.min.type === "custom" && g.min.value !== undefined) out.min = g.min.value;
-	else if (g.min.type === "group" && nums.length) out.min = Math.min(...nums);
+	else if (g.min.type === "group" && nums.length) out.min = nums.reduce((a, b) => Math.min(a, b));
 	if (g.max.type === "custom" && g.max.value !== undefined) out.max = g.max.value;
-	else if (g.max.type === "group" && nums.length) out.max = Math.max(...nums);
+	else if (g.max.type === "group" && nums.length) out.max = nums.reduce((a, b) => Math.max(a, b));
 	return out;
 }

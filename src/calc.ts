@@ -24,9 +24,11 @@ const STALE = "\u0000stale";
 /** Shows numbers with 17 significant digits so they can be read back without rounding. */
 const EXACT = "0.0000000000000000E+00";
 
-import { engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, legacyIntersect, relink, rewritePivotCalls, tableRefs } from "./file-formula";
+import { engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, legacyIntersect, relink, rewritePivotCalls, tableRefs, toFileFormula, trimRefsForEngine } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 import type { PivotData } from "./pivot-data";
+import { groupBy, groupCall, groupFunction, pivotBy } from "./groupby";
+import { MAX_COL, MAX_ROW, mapRefs, parseRefBody } from "./refs";
 export { completeFormula, fromFileFormula, toFileFormula, withTable } from "./file-formula";
 
 export interface Recalculated {
@@ -37,8 +39,19 @@ export interface Recalculated {
 	trusted: boolean;
 }
 
+/** A formula Excel works out again whenever it opens the file, as of today or now. */
+export const VOLATILE = /\b(?:TODAY|NOW)\s*\(\s*\)/i;
+
+/** A formula with TODAY() and NOW() replaced by a moment (a date serial), outside its text in quotes. */
+export function freezeTime(formula: string, now: number): string {
+	if (!VOLATILE.test(formula)) return formula;
+	return formula.split('"').map((part, i) => (i % 2 ? part : part.replace(/\bTODAY\s*\(\s*\)/gi, String(Math.floor(now))).replace(/\bNOW\s*\(\s*\)/gi, String(now)))).join('"');
+}
+
 export class Calculator {
 	private model: Model;
+	/** While set, the moment TODAY() and NOW() in cells stand for: when the file was last calculated. */
+	private frozen: number | null;
 	private index = new Map<string, number>();
 	/** IronCalc's latest result for each formula cell, to tell which ones an edit changed. */
 	private last = new Map<string, CellValue>();
@@ -55,12 +68,32 @@ export class Calculator {
 	private tables: TablePlace[] = [];
 	/** By sheet: cells an array formula's results fill, other than its own. */
 	private filled = new Map<string, Set<string>>();
+	/**
+	 * GROUPBY and PIVOTBY cells, which IronCalc doesn't have: worked out here after each recalculation, their results put
+	 * into IronCalc as values. With the area their last results filled, and Excel's saved results to use when they can't.
+	 */
+	/**
+	 * GROUPBY and PIVOTBY cells Ingot works out: where, the call, the area its results fill, what Excel saved there, and
+	 * cells in that area typed over since (which block the results, as Excel's #SPILL!).
+	 */
+	/** Groups whose first cell was typed over: the cells their results filled are reported once more. */
+	private gone: typeof this.groups = [];
+	private groups: { sheet: number; name: string; row: number; col: number; kind: "GROUPBY" | "PIVOTBY"; args: string[]; filled: [number, number]; seen?: [number, number]; saved: { row: number; col: number; value: CellValue }[]; typed: Set<string> }[] = [];
+	/** The sheet GROUPBY's and PIVOTBY's arguments are worked out on. */
+	private groupSheet = -1;
 	/** Each pivot table GETPIVOTDATA can read, with the sheet holding its answers in IronCalc. */
 	private pivots: { data: PivotData; sheet: string; rows: number; r1: number; c1: number; r2: number; c2: number }[] = [];
 
-	constructor(private wb: Workbook) {
+	constructor(private wb: Workbook, frozen?: number, timeZone = "UTC") {
 		init();
-		this.model = new Model("ingot", "en", "UTC", "en");
+		this.frozen = frozen ?? null;
+		try {
+			this.model = new Model("ingot", "en", timeZone, "en");
+		} catch {
+			this.model = new Model("ingot", "en", "UTC", "en");
+		}
+		// IronCalc otherwise works the whole workbook out again on every cell put in; Ingot asks once the cells are in.
+		this.model.pauseEvaluation();
 		wb.sheets.forEach((s, i) => {
 			if (i > 0) this.model.newSheet();
 			this.model.renameSheet(i, s.name);
@@ -115,8 +148,27 @@ export class Calculator {
 				}
 			}
 			for (const [ref, c] of s.cells) {
+				const call = c.formula ? groupCall(c.formula) : null;
 				const p = parseA1(ref);
-				if (!p || filled.has(ref)) continue;
+				if (!call || !p) continue;
+				// What Excel saved there, for when it can't be worked out here.
+				const saved = [{ row: p.row, col: p.col, value: c.value }];
+				let rows = 1, cols = 1;
+				if (c.spill) {
+					const [, b] = c.spill.split(":");
+					const q = parseA1(b ?? "");
+					if (q) {
+						rows = q.row - p.row + 1;
+						cols = q.col - p.col + 1;
+						for (let r = p.row; r <= q.row; r++) for (let k = p.col; k <= q.col; k++) if (r !== p.row || k !== p.col) saved.push({ row: r, col: k, value: s.cells.get(`${indexToCol(k)}${r}`)?.value ?? null });
+					}
+				}
+				this.groups.push({ sheet: i, name: s.name, row: p.row, col: p.col, kind: call.kind, args: call.args, filled: [rows, cols], saved, typed: new Set() });
+			}
+			const grouped = new Set(this.groups.filter((g) => g.sheet === i).map((g) => `${indexToCol(g.col)}${g.row}`));
+			for (const [ref, c] of s.cells) {
+				const p = parseA1(ref);
+				if (!p || filled.has(ref) || grouped.has(ref)) continue;
 				// An old formula's ranges as Excel reads them (an array formula takes them whole).
 				const f = c.formula ? tableRefs(c.formula, this.tables, p.row) : null;
 				const input = f !== null ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}` : inputFor(c.value);
@@ -124,6 +176,7 @@ export class Calculator {
 			}
 		});
 		this.timedEvaluate();
+		this.fillGroups();
 		this.fillTables();
 		for (const s of wb.sheets) {
 			for (const ref of this.tableCells(s)) {
@@ -144,9 +197,55 @@ export class Calculator {
 		}
 	}
 
+	/**
+	 * Keeps the GROUPBY and PIVOTBY cells in step with an edit: one typed over its first cell is gone (its results with
+	 * it), a cell typed in its results' area blocks them, and a new call typed in is worked out from now on.
+	 */
+	private groupEdited(i: number, row: number, col: number, input: string): void {
+		const ref = `${indexToCol(col)}${row}`;
+		for (const g of [...this.groups]) {
+			if (g.sheet !== i) continue;
+			if (g.row === row && g.col === col) {
+				for (let r = 0; r < g.filled[0]; r++) {
+					for (let k = 0; k < g.filled[1]; k++) {
+						const at = `${indexToCol(g.col + k)}${g.row + r}`;
+						if ((r || k) && !g.typed.has(at)) this.model.setUserInput(g.sheet, g.row + r, g.col + k, "");
+					}
+				}
+				this.groups.splice(this.groups.indexOf(g), 1);
+				// Its cells, emptied now, are still saved as changed.
+				this.gone.push(g);
+			} else if (input === "") g.typed.delete(ref);
+			else if (row >= g.row && row < g.row + g.filled[0] && col >= g.col && col < g.col + g.filled[1]) g.typed.add(ref);
+		}
+		// As the file has it (A2:.A100 as _TRO_TRAILING), as groups loaded from the file are.
+		const call = input.startsWith("=") ? groupCall(toFileFormula(input.slice(1))) : null;
+		if (call) this.groups.push({ sheet: i, name: this.wb.sheets[i]!.name, row, col, kind: call.kind, args: call.args, filled: [1, 1], saved: [{ row, col, value: "#NAME?" }], typed: new Set() });
+	}
+
+	/** A block of cells' values, read with one change of number format each way (see valueAt). */
+	private valuesIn(i: number, row: number, col: number, rows: number, cols: number): CellValue[][] {
+		const area = { sheet: i, row, column: col, width: cols, height: rows };
+		const types = Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, k) => this.model.getCellType(i, row + r, col + k)));
+		this.model.updateRangeStyle(area, "num_fmt", "General");
+		const general = types.map((line, r) => line.map((t, k) => (t === 1 ? Number(this.model.getFormattedCellValue(i, row + r, col + k)) : NaN)));
+		this.model.updateRangeStyle(area, "num_fmt", EXACT);
+		return types.map((line, r) => line.map((t, k) => {
+			if (t === 1) {
+				const exact = Number(this.model.getFormattedCellValue(i, row + r, col + k)), g = general[r]![k]!;
+				return Number.isFinite(g) && sameValue(g, exact) ? g : exact;
+			}
+			const text = this.model.getFormattedCellValue(i, row + r, col + k);
+			if (t === 4) return text.toUpperCase() === "TRUE";
+			if (text === "" && this.model.getCellContent(i, row + r, col + k) === "") return null;
+			return text;
+		}));
+	}
+
 	/** A formula from the file, as IronCalc takes it. */
 	private engine(formula: string, sheet?: string, row?: number): string {
-		let f = fromFileFormula(tableRefs(formula, this.tables, row));
+		let f = fromFileFormula(trimRefsForEngine(tableRefs(formula, this.tables, row)));
+		if (this.frozen !== null && sheet !== undefined) f = freezeTime(f, this.frozen);
 		if (f.includes(":")) f = expandSheetRuns(f, this.wb.sheets.map((s) => s.name));
 		if (this.linkSheets.size) f = relink(f, (b, s) => this.linkSheets.get(`${b}|${s.toLowerCase()}`) ?? null, (b, n, at) => this.linkNames.get(`${b}|${at ? `${at.toLowerCase()}!` : ""}${n.toLowerCase()}`) ?? null);
 		if (this.pivots.length && sheet !== undefined) f = rewritePivotCalls(f, (a) => this.pivotLookup(a, sheet));
@@ -286,10 +385,12 @@ export class Calculator {
 		for (const { ref, input } of inputs) {
 			const p = parseA1(ref);
 			if (!p) throw new Error(`"${ref}" isn't a cell reference.`);
+			this.groupEdited(i, p.row, p.col, input);
 			if (input === "") this.model.setUserInput(i, p.row, p.col, "");
 			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${this.engine(input.slice(1), this.wb.sheets[i]!.name, p.row)}` : input);
 		}
 		this.timedEvaluate();
+		this.fillGroups();
 		this.fillTables();
 		const own = this.wb.sheets[i]!;
 		for (const { ref, input } of inputs) {
@@ -311,6 +412,8 @@ export class Calculator {
 		const p = parseA1(ref);
 		if (!p) return null;
 		const type = this.model.getCellType(i, p.row, p.col);
+		// A cell emptied (GROUPBY results that shrank) can read as the number 0.
+		if (["", "'"].includes(this.model.getCellContent(i, p.row, p.col))) return null;
 		if (type === 1) {
 			// IronCalc only exposes values as formatted text. "General" gives the clean form (4300, not 4299.99999999999)
 			// but rounds long fractions, so fall back to 17 digits when the two disagree.
@@ -336,7 +439,7 @@ export class Calculator {
 	evaluate(formulas: string[]): CellValue[] {
 		if (this.scratch < 0) {
 			this.model.newSheet();
-			this.scratch = this.wb.sheets.length;
+			this.scratch = this.wb.sheets.length + this.extra++;
 		}
 		const rows = formulas.map((f, k) => {
 			try {
@@ -355,6 +458,150 @@ export class Calculator {
 		});
 		for (let k = 0; k < formulas.length; k++) if (rows[k]) this.model.setUserInput(this.scratch, k + 1, 1, "");
 		return out;
+	}
+
+	/** A value on any of IronCalc's sheets, by number. */
+	private valueAt(i: number, row: number, col: number): CellValue {
+		const type = this.model.getCellType(i, row, col);
+		if (["", "'"].includes(this.model.getCellContent(i, row, col))) return null;
+		if (type === 1) {
+			const area = { sheet: i, row, column: col, width: 1, height: 1 };
+			this.model.updateRangeStyle(area, "num_fmt", "General");
+			const general = Number(this.model.getFormattedCellValue(i, row, col));
+			this.model.updateRangeStyle(area, "num_fmt", EXACT);
+			const exact = Number(this.model.getFormattedCellValue(i, row, col));
+			return Number.isFinite(general) && sameValue(general, exact) ? general : exact;
+		}
+		const text = this.model.getFormattedCellValue(i, row, col);
+		if (type === 4) return text.toUpperCase() === "TRUE";
+		if (text === "" && this.model.getCellContent(i, row, col) === "") return null;
+		return text;
+	}
+
+	/**
+	 * Works out the GROUPBY and PIVOTBY cells and puts their results into IronCalc as values, then recalculates what
+	 * depends on them. Each argument is worked out on a sheet of Ingot's own, spilling there. A call Ingot can't work out
+	 * (a LAMBDA, a range too big) gets the results Excel saved.
+	 */
+	/**
+	 * The groups in the order to work them out: one reading cells another's results fill comes after it, so it reads
+	 * them as they now are. (One that reads them through another cell's formula isn't seen, and stays as listed.)
+	 */
+	private groupOrder(): typeof this.groups {
+		const reads = (g: (typeof this.groups)[number]) => {
+			const out: { sheet: string; r1: number; c1: number; r2: number; c2: number }[] = [];
+			for (const a of g.args) mapRefs(a, (t) => {
+				const p = parseRefBody(t.body);
+				// A whole column (D:D) or row (2:2) has no end of its own.
+				if (p) out.push({ sheet: (t.sheet ?? g.name).toLowerCase(), r1: p.r1 ?? 1, c1: p.c1 ?? 1, r2: p.r2 ?? MAX_ROW, c2: p.c2 ?? MAX_COL });
+				return t.prefix + t.body;
+			});
+			return out;
+		};
+		// Results run down from the first cell and across as wide as they last were.
+		const feeds = (a: (typeof this.groups)[number], b: (typeof this.groups)[number]) => a !== b && reads(b).some((r) =>
+			r.sheet === a.name.toLowerCase() && r.r2 >= a.row && r.c1 <= a.col + Math.max(1, a.filled[1]) - 1 && r.c2 >= a.col);
+		const left = [...this.groups], out: typeof this.groups = [];
+		while (left.length) {
+			const k = left.findIndex((g) => !left.some((o) => feeds(o, g)));
+			// Groups reading each other's results go in the order listed.
+			out.push(...left.splice(k < 0 ? 0 : k, 1));
+		}
+		return out;
+	}
+
+	private fillGroups(): void {
+		if (!this.groups.length) return;
+		if (this.groupSheet < 0) {
+			this.model.newSheet();
+			this.groupSheet = this.wb.sheets.length + this.extra++;
+		}
+		const at = this.groupSheet;
+		// PIVOTBY takes 11 arguments; the blank checks go past them all.
+		const WIDE = 64, BLANKS = 11;
+		for (const g of this.groupOrder()) {
+			// Last results out of the way first, so they don't block anything spilling.
+			for (let r = 0; r < g.filled[0]; r++) {
+				for (let k = 0; k < g.filled[1]; k++) {
+					if ((r || k) && g.typed.has(`${indexToCol(g.col + k)}${g.row + r}`)) continue;
+					this.model.setUserInput(g.sheet, g.row + r, g.col + k, "");
+				}
+			}
+			const fn = groupFunction(g.args[g.kind === "GROUPBY" ? 2 : 3] ?? "");
+			let grid: CellValue[][] | string | null = null;
+			if (fn) {
+				// Worked out on another sheet, so each reference names the cell's own.
+				const own = `'${g.name.split("'").join("''")}'!`;
+				// A whole column (A:A) or row runs to the last row or column the sheet uses, not a million cells: the cells
+				// past them are empty and add nothing.
+				const used = (name: string | undefined, rows: boolean) => {
+					const at = name === undefined ? g.sheet : this.wb.sheets.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());
+					const sheet = this.wb.sheets[at];
+					const groups = this.groups.filter((x) => x.sheet === at);
+					return Math.max(1, rows ? sheet?.rows ?? 1 : sheet?.cols ?? 1, ...groups.map((x) => rows ? x.row + (x.seen ?? x.filled)[0] + 64 : x.col + (x.seen ?? x.filled)[1] + 8));
+				};
+				const whole = (t: { sheet?: string; body: string }) => {
+					const p = parseRefBody(t.body);
+					if (!p || (p.r1 !== undefined && p.c1 !== undefined)) return t.body;
+					return p.r1 === undefined ? `${indexToCol(p.c1!)}1:${indexToCol(p.c2!)}${used(t.sheet, true)}` : `A${p.r1}:${indexToCol(used(t.sheet, false))}${p.r2!}`;
+				};
+				const named = (a: string) => mapRefs(a, (t) => (t.sheet === undefined && parseRefBody(t.body) ? own + whole(t) : parseRefBody(t.body) ? t.prefix + whole(t) : t.prefix + t.body));
+				const args = g.args.map((a, n) => (a === "" || n === (g.kind === "GROUPBY" ? 2 : 3) ? null : this.engine(named(a), g.name, g.row)));
+				args.forEach((a, n) => {
+					if (a === null) return;
+					this.model.setUserInput(at, 1, n * WIDE + 1, `=ROWS(${a})`);
+					this.model.setUserInput(at, 1, n * WIDE + 2, `=COLUMNS(${a})`);
+					this.model.setUserInput(at, 2, n * WIDE + 1, `=${a}`);
+					// Which of its cells are empty: "=A1:A5" shows an empty cell as 0, and GROUPBY leaves them out. (IronCalc's
+					// ISBLANK takes one cell, but = "" goes cell by cell: true for an empty cell, which reads 0, or for "".)
+					this.model.setUserInput(at, 2, (n + BLANKS) * WIDE + 1, `=(${a})=""`);
+				});
+				this.model.evaluate();
+				const values = args.map((a, n): CellValue[][] | undefined => {
+					if (a === null) return undefined;
+					const rows = this.valueAt(at, 1, n * WIDE + 1), cols = this.valueAt(at, 1, n * WIDE + 2);
+					if (typeof rows !== "number" || typeof cols !== "number" || cols > WIDE || rows * cols > 200_000) return undefined;
+					if (!rows || !cols) return [];
+					const got = this.valuesIn(at, 2, n * WIDE + 1, rows, cols), blank = this.valuesIn(at, 2, (n + BLANKS) * WIDE + 1, rows, cols);
+					return got.map((line, r) => line.map((v, k) => (blank[r]?.[k] === true && v === 0 ? null : v)));
+				});
+				args.forEach((a, n) => {
+					if (a === null) return;
+					this.model.setUserInput(at, 1, n * WIDE + 1, "");
+					this.model.setUserInput(at, 1, n * WIDE + 2, "");
+					this.model.setUserInput(at, 2, n * WIDE + 1, "");
+					this.model.setUserInput(at, 2, (n + BLANKS) * WIDE + 1, "");
+				});
+				const num = (k: number) => { const v = values[k]?.[0]?.[0]; return typeof v === "number" ? v : undefined; };
+				const list = (k: number) => values[k]?.flat().filter((v): v is number => typeof v === "number");
+				const flat = (k: number) => values[k]?.flat();
+				const needed = g.kind === "GROUPBY" ? [0, 1] : [0, 1, 2];
+				if (needed.every((k) => values[k]) && !g.args.some((a, n) => a !== "" && n !== (g.kind === "GROUPBY" ? 2 : 3) && !values[n])) {
+					grid = g.kind === "GROUPBY"
+						? groupBy(values[0]!, values[1]!, fn, { headers: num(3), totalDepth: num(4), sort: list(5), filter: flat(6), relationship: num(7) })
+						: pivotBy(values[0]!, values[1]!, values[2]!, fn, { headers: num(4), rowTotalDepth: num(5), rowSort: list(6), colTotalDepth: num(7), colSort: list(8), filter: flat(9) });
+				}
+			}
+			if (grid === null) {
+				// The results Excel saved, unless a cell they fill has been typed in since: then #SPILL!, as in Excel.
+				const typed = (c: { row: number; col: number }) => g.typed.has(`${indexToCol(c.col)}${c.row}`);
+				if (g.saved.some((c) => (c.row !== g.row || c.col !== g.col) && typed(c))) {
+					g.filled = [1, 1];
+					this.model.setUserInput(g.sheet, g.row, g.col, "#SPILL!");
+				} else for (const c of g.saved) this.model.setUserInput(g.sheet, c.row, c.col, inputFor(c.value) ?? "");
+				continue;
+			}
+			let out = typeof grid === "string" ? [[grid]] : grid;
+			// Results that would cover a cell holding something show #SPILL! instead, as in Excel.
+			// (A cleared cell can keep IronCalc's text mark, "'", and is still empty.)
+			const holds = (r: number, k: number) => !["", "'"].includes(this.model.getCellContent(g.sheet, g.row + r, g.col + k));
+			const blocked = out.some((line, r) => line.some((_, k) => (r || k) && holds(r, k)));
+			if (blocked) out = [["#SPILL!"]];
+			g.filled = [Math.max(1, out.length), out.reduce((m, r) => Math.max(m, r.length), 1)];
+		g.seen = [Math.max(g.seen?.[0] ?? 1, g.filled[0]), Math.max(g.seen?.[1] ?? 1, g.filled[1])];
+			out.forEach((line, r) => line.forEach((v, k) => this.model.setUserInput(g.sheet, g.row + r, g.col + k, inputFor(v) ?? "")));
+		}
+		this.model.evaluate();
 	}
 
 	/** Cells whose value is an error (type 16 in IronCalc, as in Excel). */
@@ -432,6 +679,8 @@ export class Calculator {
 				} finally {
 					this.model.setUserInput(i, in1.row, in1.col, saved1);
 					if (in2) this.model.setUserInput(i, in2.row, in2.col, saved2);
+					// The next table reads its inputs as the sheet stands again.
+					this.model.evaluate();
 				}
 			}
 			for (const r of results) this.model.setUserInput(r.i, r.row, r.col, inputFor(r.value) ?? "");
@@ -454,6 +703,28 @@ export class Calculator {
 		}
 	}
 
+	/**
+	 * Lets TODAY() and NOW() go from the moment they were held at, as Excel does when it opens a file: the formula cells
+	 * whose result that changes.
+	 */
+	thaw(): Recalculated[] {
+		if (this.frozen === null) return [];
+		this.frozen = null;
+		this.wb.sheets.forEach((s, i) => {
+			const filled = this.filled.get(s.name);
+			for (const [ref, c] of s.cells) {
+				const p = parseA1(ref);
+				if (!p || !c.formula || !VOLATILE.test(c.formula) || filled?.has(ref)) continue;
+				const f = tableRefs(c.formula, this.tables, p.row);
+				this.model.setUserInput(i, p.row, p.col, `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}`);
+			}
+		});
+		this.timedEvaluate();
+		this.fillGroups();
+		this.fillTables();
+		return this.changedFormulaCells();
+	}
+
 	/** The workbook's formula cells whose result changed since the last call (or since loading). */
 	changedFormulaCells(): Recalculated[] {
 		const out: Recalculated[] = [];
@@ -464,6 +735,23 @@ export class Calculator {
 				if (sameValue(v, this.last.get(key) ?? null)) continue;
 				this.last.set(key, v);
 				out.push({ sheet: s.name, ref, value: v, trusted: !this.untrusted.has(key) });
+			}
+			// Every cell a GROUPBY's results fill or filled, a new one's or one that grew too: they're saved with it.
+			const own = this.wb.sheets.indexOf(s);
+			for (const g of [...this.groups, ...this.gone]) {
+				if (g.sheet !== own) continue;
+				const [rows, cols] = g.seen ?? g.filled;
+				for (let r = 0; r < rows; r++) {
+					for (let k = 0; k < cols; k++) {
+						const ref = `${indexToCol(g.col + k)}${g.row + r}`;
+						if ((!r && !k) || g.typed.has(ref) || s.cells.get(ref)?.formula) continue;
+						const key = `${s.name}!${ref}`;
+						const v = this.value(s.name, ref);
+						if (sameValue(v, this.last.get(key) ?? s.cells.get(ref)?.value ?? null)) continue;
+						this.last.set(key, v);
+						out.push({ sheet: s.name, ref, value: v, trusted: !this.untrusted.has(key) });
+					}
+				}
 			}
 			for (const [ref, c] of s.cells) {
 				if (!c.formula) continue;
@@ -517,6 +805,8 @@ export function resultEdits(changed: Recalculated[], wb: Workbook, skip: (sheet:
 		const saved = cell?.value ?? null;
 		if (!c.trusted || isEngineGap(c.value, saved)) { stale = true; continue; }
 		if (roundsDifferently(cell?.formula)) stale = true;
+		// A cell another's results fill (GROUPBY's, FILTER's): its value is saved, and Excel lays the results out again.
+		if (!cell?.formula) stale = true;
 		edits.push({ sheet: c.sheet, ref: c.ref, value: c.value, resultOnly: true });
 	}
 	return { edits, stale };

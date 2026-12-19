@@ -186,7 +186,7 @@ export function readPastedHtml(doc: Document): PastedGrid | null {
 		}
 	});
 	// Fill holes (short rows) so every row is as wide as the widest.
-	const w = Math.max(0, ...grid.map((row) => row.length));
+	const w = grid.reduce((m, row) => Math.max(m, row.length), 0);
 	for (const row of grid) for (let c = 0; c < w; c++) if (row[c] === undefined) row[c] = { text: "" };
 	return grid.length && w ? grid : null;
 }

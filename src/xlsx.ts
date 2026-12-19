@@ -5,7 +5,7 @@ import type { PivotData } from "./pivot-data";
 import { formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
 import { moveFormula } from "./refs";
-import { CellStyle, ptToPx, readDxfs, readStyleSheet, sheetColumns, themeColors } from "./styles";
+import { CellStyle, RichRun, ptToPx, readDxfs, readStyleSheet, richRuns, sheetColumns, themeColors } from "./styles";
 import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
 import { AutoFilter, readAutoFilter } from "./filter";
 import { SparklineGroup, readSparklines } from "./sparklines";
@@ -22,6 +22,8 @@ export interface Cell {
 	spill?: string;
 	/** The cell's format in the file's style list, when it has one. */
 	style?: number;
+	/** Text whose words have fonts of their own (bold here, red there), run by run; `value` is the whole of it. */
+	rich?: RichRun[];
 }
 
 export interface Sheet {
@@ -46,6 +48,11 @@ export interface Sheet {
 	protection?: Protection;
 	/** Merged cells (Home › Merge & Center), each drawn as one cell showing its top-left cell. */
 	merges?: { r1: number; c1: number; r2: number; c2: number }[];
+	/**
+	 * Outline groups (Data › Group): each grouped row's and column's level, 1 to 7, and the summary rows and columns whose
+	 * group is collapsed. Summaries sit below and right of their groups unless `above` or `left`.
+	 */
+	outline?: Outline;
 	/** Rows and columns hidden in the file (Hide), which aren't drawn. */
 	hiddenRows?: Set<number>;
 	hiddenCols?: Set<number>;
@@ -91,6 +98,10 @@ export interface DefinedName {
 	/** Index of the sheet the name belongs to; undefined for workbook-wide names. */
 	scope?: number;
 	formula: string;
+	/** The note Excel's Name Manager keeps with it. */
+	comment?: string;
+	/** A name an add-in keeps for itself (Solver's, say), which Excel's Name Manager doesn't list. */
+	hidden?: boolean;
 }
 
 /** An Excel table (Insert › Table), which formulas can refer to by name: Sales[Amount]. */
@@ -106,6 +117,8 @@ export interface TableDef {
 
 export interface Workbook {
 	sheets: Sheet[];
+	/** When the file was last saved (its core properties' modified date), in milliseconds since 1970. */
+	savedAt?: number;
 	names: DefinedName[];
 	date1904: boolean;
 	tables?: TableDef[];
@@ -350,7 +363,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	const rels = await readRels(zip, parseXml, wbPart);
 
 	let shared: string[] = [];
-	let stylesXml: string | null = null, themeXml: string | null = null;
+	let stylesXml: string | null = null, themeXml: string | null = null, sstXml: string | null = null;
 	/** People who wrote threaded comments, by id. */
 	const people = new Map<string, string>();
 	for (const r of rels.values()) {
@@ -358,16 +371,22 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			const xml = await readText(zip, r.target);
 			for (const p of xml ? all(parseXml(xml), "person") : []) people.set(p.getAttribute("id") ?? "", p.getAttribute("displayName") ?? "");
 		}
-		if (r.type.endsWith("/sharedStrings")) {
-			const xml = await readText(zip, r.target);
-			if (xml) shared = all(parseXml(xml), "si").map(richText);
-		} else if (r.type.endsWith("/styles")) stylesXml = await readText(zip, r.target);
+		if (r.type.endsWith("/sharedStrings")) sstXml = await readText(zip, r.target);
+		else if (r.type.endsWith("/styles")) stylesXml = await readText(zip, r.target);
 		else if (r.type.endsWith("/theme")) themeXml = await readText(zip, r.target);
+	}
+	if (sstXml) {
+		const items = all(parseXml(sstXml), "si");
+		shared = items.map(richText);
+		const colors = themeColors(themeXml ? parseXml(themeXml) : null);
+		const runs = items.map((si) => richRuns(si, colors, unescapeText));
+		if (runs.some(Boolean)) RICH.set(shared, runs);
 	}
 	const stylesDoc = stylesXml ? parseXml(stylesXml) : null, themeDoc = themeXml ? parseXml(themeXml) : null;
 	const styles = readStyleSheet(stylesDoc, themeDoc);
 	const dxfs = readDxfs(stylesDoc, themeDoc);
 	const theme = themeColors(themeDoc);
+	const inline: InlineRich = { parse: parseXml, theme };
 	const formats = styles.map((s) => s.fmt);
 	// Empty cells that show something or can be typed in.
 	const visible = new Set<number>();
@@ -390,7 +409,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const protection = xml !== null ? readProtection(xml) : undefined;
 		// On a protected sheet whose rows or columns have formats, which empty cells are locked goes by each one's own.
 		const each = !!protection && (protection.cols.length > 0 || protection.rows.size > 0);
-		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible, each) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible, each);
+		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible, each, inline) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible, each, inline);
 		if (protection) sheet.protection = protection;
 		const frozen = xml !== null ? frozenPanes(xml) : null;
 		if (frozen) sheet.frozen = frozen;
@@ -399,6 +418,15 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (cols.widths.size) sheet.widths = cols.widths;
 			if (cols.defaultWidth) sheet.defaultWidth = cols.defaultWidth;
 			if (cols.hidden.size) sheet.hiddenCols = cols.hidden;
+			if (cols.levels.size || cols.collapsed.size) {
+				const o = outlineOf(sheet);
+				o.cols = cols.levels;
+				o.collapsedCols = cols.collapsed;
+			}
+			if (sheet.outline) {
+				if (cols.above) sheet.outline.above = true;
+				if (cols.left) sheet.outline.left = true;
+			}
 			const merges = sheetMerges(xml);
 			if (merges.length) sheet.merges = merges;
 			// Only a filter that's filtering: rows hidden under one that isn't were hidden by hand.
@@ -470,7 +498,8 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const scope = local === null ? undefined : worksheetAt[Number(local)];
 		// A name for a chart sheet (or a sheet that isn't there) can't be used in a worksheet's formulas.
 		if (local !== null && scope === undefined) continue;
-		names.push({ name, scope, formula: d.textContent });
+		const comment = d.getAttribute("comment"), hidden = d.getAttribute("hidden");
+		names.push({ name, scope, formula: d.textContent, ...(comment ? { comment } : {}), ...(hidden === "1" || hidden === "true" ? { hidden: true } : {}) });
 	}
 	const links: (LinkedBook | null)[] = [];
 	for (const e of all(wb, "externalReference")) {
@@ -478,7 +507,9 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const xml = rid && rels.get(rid) ? await readText(zip, rels.get(rid)!.target) : null;
 		links.push(xml ? readLink(parseXml(xml)) : null);
 	}
-	return { sheets, names, date1904, tables, styles, ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}), ...(links.some((l) => l) ? { links } : {}), ...(pivots.length ? { pivots } : {}) };
+	const coreXml = await readText(zip, [...rootRels.values()].find((r) => r.type.endsWith("/core-properties"))?.target ?? "docProps/core.xml");
+	const modified = coreXml ? Date.parse(all(parseXml(coreXml), "modified")[0]?.textContent?.trim() ?? "") : NaN;
+	return { sheets, names, date1904, tables, styles, ...(Number.isFinite(modified) ? { savedAt: modified } : {}), ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}), ...(links.some((l) => l) ? { links } : {}), ...(pivots.length ? { pivots } : {}) };
 }
 
 /** What a workbook keeps of one it links to: its sheet names, names and the cell values Excel last saw. */
@@ -586,7 +617,25 @@ interface RawCell {
 	f: { text: string; t: string | null; si: string | null; ref: string | null; table?: DataTableAttrs } | null;
 	/** Rich text of the first <is>, null when there's no <is>. */
 	is: string | null;
+	/** The first <is>'s runs, when it has formatted ones. */
+	rich?: RichRun[];
 }
+
+export interface Outline {
+	rows: Map<number, number>;
+	cols: Map<number, number>;
+	collapsedRows: Set<number>;
+	collapsedCols: Set<number>;
+	above?: boolean;
+	left?: boolean;
+}
+
+/** A sheet's outline, made when it first needs one. */
+export function outlineOf(sheet: Sheet): Outline {
+	return (sheet.outline ??= { rows: new Map(), cols: new Map(), collapsedRows: new Set(), collapsedCols: new Set() });
+}
+
+const yes = (v: string | null | undefined) => v === "1" || v === "true";
 
 /** Turns raw <c> elements into the sheet's cells, in document order; rows come with their r attribute. */
 class SheetBuilder {
@@ -600,9 +649,12 @@ class SheetBuilder {
 		this.sheet = { name, cells: new Map(), rows: 0, cols: 0 };
 	}
 
-	row(r: string | null, ht: string | null = null, custom: string | null = null, hidden: string | null = null): void {
+	row(r: string | null, ht: string | null = null, custom: string | null = null, hidden: string | null = null, level: string | null = null, collapsed: string | null = null): void {
 		this.rowNum = Number(r ?? this.rowNum + 1);
 		this.colNum = 0;
+		const n = Math.min(7, Math.floor(Number(level ?? 0)));
+		if (n > 0) outlineOf(this.sheet).rows.set(this.rowNum, n);
+		if (yes(collapsed)) outlineOf(this.sheet).collapsedRows.add(this.rowNum);
 		if (hidden === "1" || hidden === "true") (this.sheet.hiddenRows ??= new Set()).add(this.rowNum);
 		else if (ht !== null && (custom === "1" || custom === "true")) {
 			const pt = Number(ht);
@@ -701,13 +753,19 @@ export function frozenPanes(xml: string): { rows: number; cols: number } | null 
 	return rows || cols ? { rows, cols } : null;
 }
 
-function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false): Sheet {
+/** What a sheet reader needs to read an inline string's runs: the XML parser and the theme's colours. */
+export interface InlineRich {
+	parse: ParseXml;
+	theme: string[];
+}
+
+function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich): Sheet {
 	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
 	if (!doc) return b.sheet;
 	const data = all(doc, "sheetData")[0];
 	if (!data) return b.sheet;
 	for (const row of children(data, "row")) {
-		b.row(row.getAttribute("r"), row.getAttribute("ht"), row.getAttribute("customHeight"), row.getAttribute("hidden"));
+		b.row(row.getAttribute("r"), row.getAttribute("ht"), row.getAttribute("customHeight"), row.getAttribute("hidden"), row.getAttribute("outlineLevel"), row.getAttribute("collapsed"));
 		for (const c of children(row, "c")) {
 			const v = child(c, "v"), f = child(c, "f"), is = child(c, "is");
 			b.cell({
@@ -715,6 +773,7 @@ function readSheet(name: string, doc: Document | null, shared: string[], formats
 				v: v ? text(v) : null,
 				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref"), ...f.getAttribute("t") === "dataTable" ? { table: { dt2D: f.getAttribute("dt2D"), dtr: f.getAttribute("dtr"), r1: f.getAttribute("r1"), r2: f.getAttribute("r2") } } : {} } : null,
 				is: is ? richText(is) : null,
+				...(is && inline ? { rich: richRuns(is, inline.theme, unescapeText) } : {}),
 			});
 		}
 	}
@@ -734,7 +793,7 @@ const local = (name: string) => name.slice(name.indexOf(":") + 1);
  * sheets. Gives exactly what readSheet gives; returns null for anything it isn't sure of (a DOCTYPE, malformed tags),
  * and the document reader takes over.
  */
-export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false): Sheet | null {
+export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich): Sheet | null {
 	if (xml.includes("<!DOCTYPE")) return null; // custom entities
 	if (xml.includes("\r")) xml = xml.replace(/\r\n?/g, "\n");
 	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
@@ -764,6 +823,8 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 	let into: "v" | "f" | "t" | null = null;
 	let intoDepth = 0;
 	let isDepth = -1, phonetic = 0;
+	/** Where the first <is> starts in the text, its tag, and whether it holds runs (<r>). */
+	let isStart = -1, isTag = "", isRuns = false, isXml = "";
 	let vText = "", fText = "", isText = "";
 	let fAttrs: Map<string, string> | null = null;
 	let hasV = false, hasF = false, hasIs = false;
@@ -810,12 +871,19 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 			const depth = stack.length; // depth of the element just closed
 			if (into && depth === intoDepth) into = null;
 			if (tag === "rPh" && phonetic) phonetic--;
-			if (depth === isDepth) isDepth = -1;
+			if (depth === isDepth) {
+				isDepth = -1;
+				if (isRuns) isXml = xml.slice(isStart, i);
+			}
 			if (dataDepth >= 0) {
 				if (depth === dataDepth + 2 && tag === "c" && cell) {
 					cell.v = hasV ? vText : null;
 					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null, ...fAttrs!.get("t") === "dataTable" ? { table: { dt2D: fAttrs!.get("dt2D") ?? null, dtr: fAttrs!.get("dtr") ?? null, r1: fAttrs!.get("r1") ?? null, r2: fAttrs!.get("r2") ?? null } } : {} } : null;
 					cell.is = hasIs ? unescapeText(isText) : null;
+					if (isXml && inline) {
+						const rich = inlineRuns(isXml, isTag, inline);
+						if (rich) cell.rich = rich;
+					}
 					b.cell(cell);
 					cell = null;
 				}
@@ -827,7 +895,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 		const parent = depth ? local(stack[depth - 1]!) : "";
 		if (dataDepth < 0 && tag === "sheetData") dataDepth = depth;
 		else if (dataDepth >= 0) {
-			if (depth === dataDepth + 1 && tag === "row") b.row(attr(m[3]!, "r"), attr(m[3]!, "ht"), attr(m[3]!, "customHeight"), attr(m[3]!, "hidden"));
+			if (depth === dataDepth + 1 && tag === "row") b.row(attr(m[3]!, "r"), attr(m[3]!, "ht"), attr(m[3]!, "customHeight"), attr(m[3]!, "hidden"), attr(m[3]!, "outlineLevel"), attr(m[3]!, "collapsed"));
 			else if (depth === dataDepth + 2 && tag === "c" && parent === "row") {
 				const src = m[3]!;
 				const t = attr(src, "t");
@@ -837,16 +905,17 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 					continue;
 				}
 				cell = { r: attr(src, "r"), t, s: attr(src, "s"), v: null, f: null, is: null };
-				vText = fText = isText = "";
-				hasV = hasF = hasIs = false;
+				vText = fText = isText = isXml = "";
+				hasV = hasF = hasIs = isRuns = false;
 				fAttrs = null;
 			} else if (cell && depth === dataDepth + 3) {
 				if (tag === "v" && !hasV) { hasV = true; into = "v"; intoDepth = depth; }
 				else if (tag === "f" && !hasF) { hasF = true; fAttrs = attrs(m[3]!); into = "f"; intoDepth = depth; }
-				else if (tag === "is" && !hasIs) { hasIs = true; isDepth = depth; }
+				else if (tag === "is" && !hasIs) { hasIs = true; isDepth = depth; isStart = lt; isTag = m[2]!; }
 			} else if (cell && isDepth >= 0 && depth > isDepth) {
 				if (tag === "rPh") phonetic++;
 				else if (tag === "t" && !into) { into = "t"; intoDepth = depth; }
+				if (tag === "r" && depth === isDepth + 1) isRuns = true;
 			}
 		}
 		if (selfClosing) {
@@ -864,6 +933,22 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 	if (dataDepth >= 0 && !done) return null; // cut off before </sheetData>
 	return b.sheet;
 }
+
+/** The runs of an inline string's <is> element, given as its text; its prefix, if any, is declared for the parser. */
+function inlineRuns(isXml: string, tag: string, inline: InlineRich): RichRun[] | undefined {
+	const colon = tag.indexOf(":");
+	const prefix = colon > 0 ? ` xmlns:${tag.slice(0, colon)}="${NS_MAIN}"` : "";
+	try {
+		const doc = inline.parse(`<w xmlns="${NS_MAIN}"${prefix}>${isXml}</w>`);
+		const is = all(doc, "is")[0];
+		return is ? richRuns(is, inline.theme, unescapeText) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The rich runs of a workbook's shared strings, by index, kept beside the strings themselves. */
+const RICH = new WeakMap<string[], (RichRun[] | undefined)[]>();
 
 function makeCell(raw: RawCell, formula: string | undefined, shared: string[], formats: string[], date1904: boolean): Cell | null {
 	const t = raw.t ?? "n";
@@ -910,7 +995,8 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	const arrayRef = raw.f?.t === "array" ? raw.f.ref : null;
 	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
 	const style = raw.s && raw.s !== "0" ? Number(raw.s) : undefined;
-	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(style ? { style } : {}) };
+	const rich = formula ? undefined : t === "s" && v !== null ? RICH.get(shared)?.[Number(v)] : t === "inlineStr" ? raw.rich : undefined;
+	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(style ? { style } : {}), ...(rich ? { rich } : {}) };
 }
 
 /** "Budget!B4", quoting sheet names that need it: "'Net Worth'!B7". */

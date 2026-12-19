@@ -80,10 +80,41 @@ describe(".ods files", function () {
 			await (plugins as any).ingot.editor.idle();
 			await view.comment(view.workbook.sheets[0], "C2", "Checked");
 			await (plugins as any).ingot.editor.idle();
+			// Merging cells, a filter showing only Rent and Fun, and a new chart are saved into the .ods file too.
+			await view.mergeCells(view.workbook.sheets[0], { r1: 8, c1: 1, r2: 9, c2: 3 }, true, false);
+			await (plugins as any).ingot.editor.idle();
+			await view.changeFilter(view.workbook.sheets[0], { range: { r1: 1, c1: 1, r2: 4, c2: 3 }, columns: new Map() }, { add: true });
+			await (plugins as any).ingot.editor.idle();
+			const af = await until(() => view.workbook.sheets[0].autoFilters?.[0]);
+			await view.changeFilter(view.workbook.sheets[0], af, { columns: new Map([[1, { values: ["Rent", "Fun"], blank: false }]]) });
+			await (plugins as any).ingot.editor.idle();
+			view.newChart(view.workbook.sheets[0], { r1: 1, c1: 1, r2: 4, c2: 3 });
+			const chartForm = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+			const title = chartForm!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!;
+			title.value = "Spend";
+			title.dispatchEvent(new Event("input", { bubbles: true }));
+			Array.from(chartForm!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Insert")!.click();
+			const chartSaved = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			await (plugins as any).ingot.editor.idle();
+			// Sheets: the + after the tabs adds one, which is then renamed.
+			const plus = await until(() => el2().querySelector<HTMLElement>(".ingot-tab-add"));
+			plus?.click();
+			await until(() => view.workbook.sheets.length === 3);
+			await (plugins as any).ingot.editor.idle();
+			await view.changeSheet({ kind: "rename", sheet: view.workbook.sheets[1].name, name: "Extra" }, "Extra");
+			await (plugins as any).ingot.editor.idle();
 			const third = app.workspace.getLeaf("split");
 			await third.openFile(file);
 			const wb3 = await until(() => (third.view as any).workbook);
-			const kept = { frozen: wb3?.sheets[0].frozen, comment: wb3?.sheets[0].comments?.get("C2")?.text, ods: new TextDecoder().decode(new Uint8Array(await app.vault.readBinary(file)).subarray(30, 84)) };
+			const thirdEl = (third.view as any).contentEl as HTMLElement;
+			const spend = await until(() => [...thirdEl.querySelectorAll<HTMLElement>(".ingot-chart:not(.ingot-chart-pane)")].some((el) => el.getAttribute("aria-label") === "Spend"));
+			const s3 = wb3?.sheets[0];
+			const kept = {
+				frozen: s3.frozen, comment: s3.comments?.get("C2")?.text, ods: new TextDecoder().decode(new Uint8Array(await app.vault.readBinary(file)).subarray(30, 84)),
+				merged: (s3.merges ?? []).some((m: any) => m.r1 === 8 && m.c1 === 1 && m.r2 === 9 && m.c2 === 3),
+				filter: [...(s3.autoFilters?.[0]?.columns.get(1)?.values ?? [])], hidden: [...(s3.hiddenRows ?? [])], chart: chartSaved && spend,
+				sheets: wb3.sheets.map((x: any) => x.name),
+			};
 			third.detach();
 			// In a note: a live value and a table.
 			await app.vault.create("Note.md", "Rent is `cell: Budget.ods#Budget!B2`.\n\n![[Budget.ods#Budget!A1:C3]]\n");
@@ -113,7 +144,7 @@ describe(".ods files", function () {
 		expect(r.inserted).toBe(true);
 		expect(r.notice).not.toContain("can't");
 		expect(r.untouched).toBe(true);
-		expect(r.kept).toEqual({ frozen: { rows: 1, cols: 0 }, comment: "Checked", ods: "mimetypeapplication/vnd.oasis.opendocument.spreadsheet" });
+		expect(r.kept).toEqual({ frozen: { rows: 1, cols: 0 }, comment: "Checked", ods: "mimetypeapplication/vnd.oasis.opendocument.spreadsheet", merged: true, filter: ["Rent", "Fun"], hidden: [3], chart: true, sheets: ["Budget", "Extra", "Net Worth"] });
 		expect(r.live).toContain("1,500");
 		expect(r.table).toContain("Rent");
 		expect(r.converted).toBe(true);
