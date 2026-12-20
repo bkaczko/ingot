@@ -50,6 +50,12 @@ function columnFilter(conds: Cond[], or: boolean): ColumnFilter | null {
 		return { values: values.filter((v) => v !== ""), blank: values.includes("") };
 	}
 	if (conds.length === 1 && conds[0]!.op === "empty") return { values: [], blank: true };
+	// Top or bottom: the N largest or smallest values, or N percent of them.
+	const top = conds.length === 1 ? /^(top|bottom) (values|percent)$/.exec(conds[0]!.op) : null;
+	if (top) {
+		const val = Math.floor(Number(conds[0]!.value));
+		return Number.isFinite(val) && val >= 1 ? { top10: { top: top[1] === "top", percent: top[2] === "percent", val } } : null;
+	}
 	if (conds.length > 2 || conds.some((c) => !TO_EXCEL[c.op])) return null;
 	return { custom: conds.map((c) => { const [op, val] = TO_EXCEL[c.op]!(c.value); return { op, val }; }), and: !or };
 }
@@ -103,6 +109,7 @@ export function autoFilterXml(af: AutoFilter): string {
 	const cols = [...af.columns].sort(([a], [b]) => a - b).map(([c, f]) => {
 		const id = c - af.range.c1;
 		if ("values" in f) return `<filterColumn colId="${id}"><filters${f.blank ? ' blank="1"' : ""}>${f.values.map((v) => `<filter val="${esc(v)}"/>`).join("")}</filters></filterColumn>`;
+		if ("top10" in f) return `<filterColumn colId="${id}"><top10${f.top10.top ? "" : ' top="0"'}${f.top10.percent ? ' percent="1"' : ""} val="${f.top10.val}"/></filterColumn>`;
 		if ("custom" in f) return `<filterColumn colId="${id}"><customFilters${f.and ? ' and="1"' : ""}>${f.custom.map((c) => `<customFilter${c.op === "equal" ? "" : ` operator="${c.op}"`} val="${esc(c.val)}"/>`).join("")}</customFilters></filterColumn>`;
 		// Kept as LibreOffice has it; Excel's colour filter stands in, which Ingot leaves alone.
 		return `<filterColumn colId="${id}"><dynamicFilter type="null"/></filterColumn>`;
@@ -113,8 +120,9 @@ export function autoFilterXml(af: AutoFilter): string {
 /** Why a filter can't be saved in an .ods file, or null. */
 export function odsFilterProblem(af: AutoFilter): string | null {
 	for (const f of af.columns.values()) {
-		if ("top10" in f) return "a top or bottom filter";
 		if ("dynamic" in f) return "an above or below average filter";
+		if ("period" in f) return "a filter by date period";
+		if ("color" in f || "icon" in f) return "a filter by colour or icon";
 		if ("values" in f && f.dates?.length) return "a filter by date groups";
 	}
 	return null;
@@ -201,6 +209,10 @@ export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: strin
 				item.setAttributeNS(ns, "table:value", v);
 				c.appendChild(item);
 			}
+			columns.push(c);
+		} else if ("top10" in f) {
+			const c = cond(`${f.top10.top ? "top" : "bottom"} ${f.top10.percent ? "percent" : "values"}`, String(f.top10.val));
+			c.setAttributeNS(ns, "table:data-type", "number");
 			columns.push(c);
 		} else if ("custom" in f) {
 			const conds = f.custom.map((x) => cond(...toOds(x.op, x.val)));

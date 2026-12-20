@@ -5,7 +5,7 @@ import { ColorModal, NumberFormatModal } from "./format-modal";
 import { MergeError, setMerge } from "./merge";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy } from "./sort";
 import { SortLevel, SortModal } from "./sort-modal";
-import { AutoFilter, ColumnFilter, FilterError, columnValues, hiddenBy, saveFilter } from "./filter";
+import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter } from "./filter";
 import { FilterModal } from "./filter-modal";
 import { fillValues } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
@@ -18,7 +18,7 @@ import { parseTsv, toHtml, toTsv } from "./clipboard";
 import type { CellInput } from "./editing";
 import { MAX_COL, MAX_ROW, Shift, moveFormula, transposeFormula } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
-import { FindBar, FindOptions, Match, replaceAll } from "./find";
+import { FindBar, FindOptions, Match, replaceAll, replaceRuns } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
@@ -787,7 +787,7 @@ export class XlsxView extends FileView {
 					void this.changeSheet({ kind: "hide", sheet: name }, showing === name ? next?.name ?? null : showing ?? null);
 				}));
 			}
-			if (sheet && this.file && !isOdsFile(this.file)) {
+			if (sheet && this.file) {
 				const cur = sheet.tabColor;
 				menu.addItem((i) => i.setTitle("Tab color…").setIcon("palette").onClick(() => this.openPicker(evt, [
 					{ title: "No color", checked: !cur, run: () => void this.sheetProp("change the tab color", (b) => setTabColor(b, name, null, parseXml, serialize)) },
@@ -1423,7 +1423,8 @@ export class XlsxView extends FileView {
 		btn.addEventListener("click", (e) => {
 			e.stopPropagation();
 			e.preventDefault();
-			this.whenFresh(sheet, (s) => this.openFilter(s, ref));
+			// Filters by colour and icon go by what conditional formatting shows, formula rules included.
+			this.whenFresh(sheet, (s) => void this.conditionsDone(s).then(() => this.openFilter(s, ref)));
 		});
 		td.appendChild(btn);
 	}
@@ -1435,10 +1436,29 @@ export class XlsxView extends FileView {
 		const col = parseA1(ref)!.col;
 		const now = f.columns.get(col);
 		if (now && "other" in now) {
-			new Notice("This column is filtered by colour, icon or a date period. Change that filter in Excel.");
+			new Notice("This column has a kind of filter Ingot can't work out. Change that filter in Excel.");
 			return;
 		}
 		const { values, blank } = columnValues(sheet, f, col);
+		const ods = !!this.file && isOdsFile(this.file);
+		// The colours and icons the column's cells show, and whether it has dates, for Excel's filters by them.
+		const looks = this.filterLooks(sheet);
+		const fills = new Map<string, string | null>(), fonts = new Map<string, string | null>(), icons = new Map<string, { set: string; id: number | null; glyph?: string; color?: string }>();
+		let dates = false;
+		for (let r = f.range.r1 + 1; r <= f.range.r2 && !ods; r++) {
+			const l = looks.at(r, col);
+			fills.set((l.fill ?? "").toLowerCase(), l.fill?.toLowerCase() ?? null);
+			fonts.set((l.color ?? "").toLowerCase(), l.color?.toLowerCase() ?? null);
+			const icon = this.condLook(sheet, `${indexToCol(col)}${r}`)?.icon;
+			if (icon?.set !== undefined) icons.set(`${icon.set}|${icon.id}`, { set: icon.set, id: icon.id!, glyph: icon.glyph, color: icon.color });
+			const c = sheet.cells.get(`${indexToCol(col)}${r}`);
+			dates ||= typeof c?.value === "number" && this.isDateCell(c);
+		}
+		if (icons.size) icons.set("none", { set: [...icons.values()][0]!.set, id: null });
+		const colors = [
+			...(fills.size > 1 ? [...fills.values()].map((css) => ({ cell: true, css })) : []),
+			...(fonts.size > 1 || (fonts.size === 1 && !fonts.has("")) ? [...fonts.values()].map((css) => ({ cell: false, css })) : []),
+		];
 		// Date groups ticked in Excel show here as the values they take in.
 		let shownAs = now;
 		if (now && "values" in now && now.dates?.length) {
@@ -1448,8 +1468,11 @@ export class XlsxView extends FileView {
 		const heading = sheet.cells.get(ref)?.text || ref;
 		new FilterModal(this.app, heading, {
 			values, blank,
-			basic: !!this.file && isOdsFile(this.file),
-			now: shownAs ?? null,
+			basic: ods,
+			now: shownAs && "color" in shownAs && shownAs.color.dxf !== undefined
+				? { color: { cell: shownAs.color.cell, css: (shownAs.color.cell ? looks.dxf(shownAs.color.dxf)?.fill : looks.dxf(shownAs.color.dxf)?.color)?.toLowerCase() ?? null } }
+				: shownAs ?? null,
+			dates, colors, icons: [...icons.values()],
 			sort: (descending) => void this.sortCells(sheet, { r1: f.range.r1 + 1, c1: f.range.c1, r2: f.range.r2, c2: f.range.c2 }, descending, col),
 			apply: (keep) => {
 				const columns = new Map<number, ColumnFilter>(f.columns);
@@ -1459,6 +1482,12 @@ export class XlsxView extends FileView {
 					const v = typedValue(c.val, { date1904: !!this.workbook?.date1904 }).value;
 					return typeof v === "number" ? { ...c, val: String(v) } : c;
 				}) };
+				// The colour already filtered by keeps its format.
+				if (keep && "color" in keep && now && "color" in now && now.color.dxf !== undefined && keep.color.cell === now.color.cell) {
+					const d = looks.dxf(now.color.dxf);
+					const had = (keep.color.cell ? d?.fill : d?.color)?.toLowerCase() ?? null;
+					if (had === keep.color.css) keep = now;
+				}
 				if (keep) columns.set(col, keep);
 				else columns.delete(col);
 				void this.changeFilter(sheet, f, { columns });
@@ -1486,6 +1515,12 @@ export class XlsxView extends FileView {
 	/** Data validation, conditional formatting, tables and names: Excel's Data and Formulas tabs, in the cell menu. */
 	private ruleItems(menu: Menu, sheet: Sheet, sel: Rect): void {
 		const item = (title: string, icon: string, run: (s: Sheet) => void) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => this.whenFresh(sheet, run)));
+		// An .ods file keeps names; the rest is for .xlsx.
+		if (this.file && isOdsFile(this.file)) {
+			item("Define name…", "tag", (s) => this.editName(undefined, s, sel));
+			item("Names…", "tags", () => this.manageNames());
+			return;
+		}
 		item("Data validation…", "list-checks", (s) => this.editValidation(s, sel));
 		item("Conditional formatting…", "palette", (s) => this.newCondition(s, sel));
 		const rules = (sheet.conditions ?? []).some((b) => b.ranges.some((r) => r.r1 <= sel.r2 && sel.r1 <= r.r2 && r.c1 <= sel.c2 && sel.c1 <= r.c2));
@@ -1520,8 +1555,8 @@ export class XlsxView extends FileView {
 	}
 
 	/** Saves a change to names, rules or tables as one undo step. `recalc` works the formulas out again after. */
-	private async saveRules(sheet: Sheet | null, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, recalc = false): Promise<void> {
-		if (!this.file || this.cantChange("names, rules and tables")) return;
+	private async saveRules(sheet: Sheet | null, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, recalc = false, names = false): Promise<void> {
+		if (!this.file || this.cantChange(names ? undefined : "rules and tables")) return;
 		if (sheet && this.refuseProtected(sheet, "formatCells", doing)) return;
 		this.refocus = true;
 		try {
@@ -1722,7 +1757,7 @@ export class XlsxView extends FileView {
 		}, (d) => {
 			const formula = this.storedFormula(d.formula)!;
 			const next = { name: d.name, ...(d.scope ? { scope: d.scope } : {}), formula, ...(d.comment ? { comment: d.comment } : {}) };
-			void this.saveRules(null, "save the name", (b) => changeName(b, { ...(old ? { old: { name: old.name, ...(old.scope !== undefined ? { scope: scopeOf(old) } : {}) } } : {}), next }, parseXml, serialize), true);
+			void this.saveRules(null, "save the name", (b) => changeName(b, { ...(old ? { old: { name: old.name, ...(old.scope !== undefined ? { scope: scopeOf(old) } : {}) } } : {}), next }, parseXml, serialize), true, true);
 		}).open();
 	}
 
@@ -1735,7 +1770,7 @@ export class XlsxView extends FileView {
 		new NamesModal(this.app, list, () => this.editName(undefined), (k) => this.editName(shown[k]!.i), (k) => {
 			const n = shown[k]!.n;
 			new ConfirmModal(this.app, `Delete ${n.name}?`, "Formulas that use it will show #NAME?. Undo brings it back.", "Delete", () => {
-				void this.saveRules(null, "delete the name", (b) => changeName(b, { old: { name: n.name, ...(list[k]!.scope ? { scope: list[k]!.scope } : {}) } }, parseXml, serialize), true);
+				void this.saveRules(null, "delete the name", (b) => changeName(b, { old: { name: n.name, ...(list[k]!.scope ? { scope: list[k]!.scope } : {}) } }, parseXml, serialize), true, true);
 			}).open();
 		}).open();
 	}
@@ -1748,14 +1783,45 @@ export class XlsxView extends FileView {
 		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "autoFilter", "filter")) return;
 		this.refocus = true;
 		try {
-			await this.plugin.editor.replace(this.file, async (before) => this.plugin.editor.afterHiding(await saveFilter(before, sheet, f, how, parseXml, serialize, !!this.workbook?.date1904, this.isDateCell)));
+			if ([...(how.columns ?? f.columns).values()].some((c) => "color" in c || "icon" in c)) await this.conditionsDone(sheet);
+			const looks = this.filterLooks(sheet);
+			await this.plugin.editor.replace(this.file, async (before) => this.plugin.editor.afterHiding(await saveFilter(before, sheet, f, how, parseXml, serialize, !!this.workbook?.date1904, this.isDateCell, looks)));
 		} catch (e) {
 			new Notice(e instanceof FilterError ? e.message : `Couldn't filter: ${(e as Error).message}`);
 		}
 	}
 
+	/** The cells' colours and icons as shown (conditional formatting's over their own), for filters by them. */
+	private filterLooks(sheet: Sheet): FilterLooks {
+		const wb = this.workbook;
+		const dxfs = wb?.dxfs ?? [];
+		return {
+			at: (row, col) => {
+				const ref = `${indexToCol(col)}${row}`;
+				const style = wb?.styles?.[sheet.cells.get(ref)?.style ?? 0];
+				const l = this.condLook(sheet, ref);
+				return {
+					fill: l?.fill ?? style?.fill,
+					color: l?.color ?? style?.color,
+					...(l?.icon?.set !== undefined ? { icon: { set: l.icon.set, id: l.icon.id! } } : {}),
+				};
+			},
+			dxf: (id) => {
+				const d = dxfs[id];
+				return d && { fill: d.solidFill ?? d.fill, color: d.solidFill ?? d.color };
+			},
+		};
+	}
+
 	/** Conditional formatting worked out for the sheet on screen, and the sheet it was worked out for. */
-	private cond: { sheet: Sheet; looks: Map<string, CondLook> } | null = null;
+	private cond: { sheet: Sheet; looks: Map<string, CondLook>; done?: Promise<void> } | null = null;
+
+	/** The sheet's conditional formatting once its formula rules are worked out too (or can't be). */
+	private async conditionsDone(sheet: Sheet): Promise<void> {
+		if (!sheet.conditions?.length) return;
+		if (this.cond?.sheet !== sheet) this.workOutConditions(sheet);
+		await this.cond?.done;
+	}
 
 	private condLook(sheet: Sheet, ref: string): CondLook | undefined {
 		if (!sheet.conditions?.length) return undefined;
@@ -1770,18 +1836,20 @@ export class XlsxView extends FileView {
 	private workOutConditions(sheet: Sheet): void {
 		const wb = this.workbook;
 		const dxfs = wb?.dxfs ?? [], date1904 = !!wb?.date1904;
-		const now = { sheet, looks: conditionalLooks(sheet, dxfs, date1904) };
+		const now: NonNullable<typeof this.cond> = { sheet, looks: conditionalLooks(sheet, dxfs, date1904) };
 		this.cond = now;
 		const jobs = formulaJobs(sheet);
 		const file = this.file;
 		if (!jobs.length || !file || !wb) return;
-		void this.plugin.editor.evaluate(file, wb, jobs.map((j) => onSheet(j.formula, j.sheet))).then((results) => {
+		now.done = this.plugin.editor.evaluate(file, wb, jobs.map((j) => onSheet(j.formula, j.sheet))).then((results) => {
 			if (!results || this.cond !== now) return;
 			this.cond = { sheet, looks: conditionalLooks(sheet, dxfs, date1904, new Map(jobs.map((j, k) => [j.key, results[k] ?? null]))) };
 			this.gridEl?.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => {
 				if (this.editing?.ref !== td.dataset.ref) this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!));
 			});
 			this.applyMarks();
+		}).catch(() => {
+			// The formula rules stay unshown; nothing else waits on them.
 		});
 	}
 
@@ -3096,7 +3164,7 @@ export class XlsxView extends FileView {
 			else item("Add filters", "filter", () => this.whenFresh(sheet, (s) => this.addFilter(s, sel)));
 			if (this.file) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
-			if (this.file && !isOdsFile(this.file)) this.ruleItems(menu, sheet, sel);
+			if (this.file) this.ruleItems(menu, sheet, sel);
 		}
 		if (this.canFormat()) {
 			const merged = (sheet.merges ?? []).some((m) => m.r1 <= sel.r2 && sel.r1 <= m.r2 && m.c1 <= sel.c2 && sel.c1 <= m.c2);
@@ -3140,7 +3208,7 @@ export class XlsxView extends FileView {
 		}
 		menu.addSeparator();
 		const at = this.highlight;
-		if (at && this.canFormat() && this.file && !isOdsFile(this.file)) {
+		if (at && this.canFormat() && this.file) {
 			const link = sheet.hyperlinks?.get(at);
 			item(link ? "Edit link…" : "Insert link…", "link-2", () => this.insertLink(sheet, at));
 			if (link) item("Remove link", "unlink", () => {
@@ -3192,7 +3260,7 @@ export class XlsxView extends FileView {
 				if (shown.length) hideItem(`Unhide ${n(shown.length, "column", "columns")}`, "col", shown, false);
 			}
 			// Data › Group and Ungroup: whole rows or columns, as selected (rows, unless only columns are).
-			if (!isOdsFile(this.file)) {
+			{
 				const groupItem = (title: string, icon: string, axis: "row" | "col", lines: number[], by: 1 | -1) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => void this.groupLines(sheet, axis, lines, by)));
 				const axis: "row" | "col" = wholeRows || !wholeCols ? "row" : "col";
 				const lines = axis === "row" ? range(sel.r1, sel.r2) : range(sel.c1, sel.c2);
@@ -3241,6 +3309,11 @@ export class XlsxView extends FileView {
 	private insertLink(sheet: Sheet, ref: string): void {
 		if (this.cantChange() || this.refuseProtected(sheet, "insertHyperlinks", "insert links") || this.refuseLocked(sheet, [ref])) return;
 		const cell = sheet.cells.get(ref), now = sheet.hyperlinks?.get(ref);
+		// LibreOffice keeps a link only on text.
+		if (this.file && isOdsFile(this.file) && cell && (cell.formula || (cell.value !== null && typeof cell.value !== "string"))) {
+			new Notice(`In an .ods file a link can only be on text, not on a number, a date or a formula. Convert ${this.file.name} to .xlsx for that.`);
+			return;
+		}
 		const sheets = this.workbook?.sheets.map((x) => x.name) ?? [sheet.name];
 		const shown = cell ? (cell.formula ? "" : cell.text) : "";
 		new LinkModal(this.app, ref, now?.url ?? now?.location ?? "", shown, sheets, sheet.name, (link, text) => {
@@ -3890,7 +3963,9 @@ export class XlsxView extends FileView {
 						const text = typeof cell?.value === "string" && !cell.formula ? cell.value : null;
 						const before = text ?? this.editText(cell);
 						const after = replaceAll(before, query, replacement, options);
-						if (after !== before) inputs.push({ ref, input: after, ...(text !== null ? { value: after } : {}) });
+						// Text in several looks keeps them, each replacement taking the look where its match began.
+						const rich = text !== null && cell?.rich?.length ? replaceRuns(cell.rich, query, replacement, options) : undefined;
+						if (after !== before) inputs.push({ ref, input: after, ...(text !== null ? { value: after } : {}), ...(rich && rich.map((r) => r.text).join("") === after ? { rich } : {}) });
 					}
 					if (!inputs.length) {
 						new Notice("Nothing to replace: the matches are in what the cells show, not what was typed.");

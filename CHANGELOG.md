@@ -2,12 +2,18 @@
 
 ## Unreleased
 
+- Filters by a date period (today, this week, last month, a quarter and the rest), by cell or font colour, and by icon, as in Excel; a column Excel filtered one of these ways no longer stops the others from changing.
+- TODAY() and NOW() are saved as of the save, with the file's save time, so the next opening shows the right day; RAND() and RANDBETWEEN() draw new numbers when a file opens, as in Excel.
+- Replace keeps the looks of text with several looks in one cell.
+- Formulas LibreOffice saved with its own names for Excel's add-in functions (such as `com.sun.star.sheet.addin.Analysis.getEomonth`) are worked out as Excel's (EOMONTH), instead of keeping the value last saved.
 - Protect sheet, in a tab's menu and the cell menu, with an optional password kept as Excel 2010 and later keep it (or as LibreOffice does, in an `.ods` file).
 - Tab color in a tab's menu: Excel's standard colours or any other, shown along the tab.
 - Insert link, Edit link and Remove link in the cell menu: a web page, an email address, a file or a cell in the workbook.
 - Paste special in the cell menu: values, formulas or formats only, or transposed.
 - Ctrl+arrow (Cmd+arrow on a Mac) jumps to the edge of the data, and Ctrl+Shift+arrow selects up to there, as in Excel.
 - Double-clicking the fill handle fills down as far as the column beside the selection goes, as in Excel.
+- In `.ods` files: tab colours, links, grouped rows and columns, names and top or bottom filters, read and saved as LibreOffice keeps them.
+- A hidden column in an `.ods` file keeps its width, so it comes back at its own size when shown again.
 - Custom number formats and colours: Number format, Text colour and Fill colour in the cell menu each have Custom…, with a preview of the cell as the format shows it.
 - Vertical alignment, text direction (angled, up, down, stacked) and indent in the cell menu, saved as Excel and LibreOffice save them, `.ods` files included.
 - Text with several looks in one cell (a bold word, a red one, a superscript) shows as Excel shows it.

@@ -1,6 +1,6 @@
 // Filters as Excel's Data › Filter and a table's header buttons have them: reading which values each column shows,
 // working out which rows that hides, and saving a change. Ingot changes the plain "show these values" kind of filter;
-// a column filtered some other way (by condition, colour, top 10, or date groups) is kept as it is.
+// a column filtered a kind Ingot doesn't know is kept as it is.
 import { indexToCol, newElement, relsPath, resolveTarget, unescapeText } from "./xlsx";
 import type { Cell, Sheet } from "./xlsx";
 import { insertInOrder } from "./xlsx-write";
@@ -16,17 +16,33 @@ export interface FilterCondition { op: FilterOp; val: string }
 /** A date group ticked in the list: a year, or a month of one, a day, down to the second. */
 export interface DateGroupItem { grouping: "year" | "month" | "day" | "hour" | "minute" | "second"; year: number; month?: number; day?: number; hour?: number; minute?: number; second?: number }
 
+/** Excel's date periods (Date Filters › This Month and the rest), as of the day the filter is applied. */
+export const PERIODS = ["today", "yesterday", "tomorrow", "thisWeek", "lastWeek", "nextWeek", "thisMonth", "lastMonth", "nextMonth",
+	"thisQuarter", "lastQuarter", "nextQuarter", "thisYear", "lastYear", "nextYear", "yearToDate",
+	"Q1", "Q2", "Q3", "Q4", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12"] as const;
+export type Period = (typeof PERIODS)[number];
+
 /**
  * One column's filter, as Excel saves it: the values it shows (as displayed, any case) with whether empty cells show
- * and any date groups; one or two conditions; the top or bottom items or percent; above or below average; or another
- * kind (by colour, icon, or a date period like "this month"), which Ingot keeps but can't work out.
+ * and any date groups; one or two conditions; the top or bottom items or percent; above or below average; a date
+ * period; a cell or font colour (a format from the styles' list, or a new colour to add there; null for no fill); an
+ * icon of conditional formatting's (null for none); or another kind, which Ingot keeps but can't work out.
  */
 export type ColumnFilter =
 	| { values: string[]; blank: boolean; dates?: DateGroupItem[] }
 	| { custom: FilterCondition[]; and: boolean }
 	| { top10: { top: boolean; percent: boolean; val: number } }
 	| { dynamic: "aboveAverage" | "belowAverage" }
+	| { period: Period }
+	| { color: { cell: boolean; dxf?: number; css?: string | null } }
+	| { icon: { set: string; id: number | null } }
 	| { other: true };
+
+/** How the cells look, for filters by colour or icon: each cell's fill, font colour and icon as shown, and a format's. */
+export interface FilterLooks {
+	at(row: number, col: number): { fill?: string; color?: string; icon?: { set: string; id: number } };
+	dxf(id: number): { fill?: string; color?: string } | undefined;
+}
 
 export interface AutoFilter {
 	/** The range, headings included. */
@@ -121,6 +137,18 @@ function readColumn(inner: string): ColumnFilter {
 	const dyn = /<(?:\w+:)?dynamicFilter\b([^>]*?)\/?>/.exec(inner);
 	const type = dyn ? attrOf(dyn[1]!, "type") : null;
 	if (type === "aboveAverage" || type === "belowAverage") return { dynamic: type };
+	if (type && (PERIODS as readonly string[]).includes(type)) return { period: type as Period };
+	const color = /<(?:\w+:)?colorFilter\b([^>]*?)\/?>/.exec(inner);
+	if (color) {
+		const dxf = Number(attrOf(color[1]!, "dxfId"));
+		const cell = attrOf(color[1]!, "cellColor");
+		if (Number.isInteger(dxf) && dxf >= 0) return { color: { cell: cell !== "0" && cell !== "false", dxf } };
+	}
+	const icon = /<(?:\w+:)?iconFilter\b([^>]*?)\/?>/.exec(inner);
+	if (icon) {
+		const set = attrOf(icon[1]!, "iconSet"), id = attrOf(icon[1]!, "iconId");
+		if (set && (id === null || /^\d+$/.test(id))) return { icon: { set, id: id === null ? null : Number(id) } };
+	}
 	return { other: true };
 }
 
@@ -183,6 +211,45 @@ function inGroup(parts: number[], g: DateGroupItem): boolean {
 	return true;
 }
 
+/** A day as a count, from its year, month and day. */
+const dayCount = (y: number, m: number, d: number) => Math.round(Date.UTC(y, m - 1, d) / 86400000);
+
+/** Whether a date (its parts) falls in a period, as of `today` (its year, month and day here). */
+export function inPeriod(parts: number[], p: Period, today: [number, number, number]): boolean {
+	const [y, m, d] = parts as [number, number, number];
+	const [ty, tm, td] = today;
+	const n = dayCount(y, m, d), t = dayCount(ty, tm, td);
+	const quarter = (yy: number, mm: number) => yy * 4 + Math.floor((mm - 1) / 3);
+	// Excel's weeks run Sunday to Saturday.
+	const week = t - new Date(t * 86400000).getUTCDay();
+	switch (p) {
+		case "today": return n === t;
+		case "yesterday": return n === t - 1;
+		case "tomorrow": return n === t + 1;
+		case "thisWeek": return n >= week && n < week + 7;
+		case "lastWeek": return n >= week - 7 && n < week;
+		case "nextWeek": return n >= week + 7 && n < week + 14;
+		case "thisMonth": return y * 12 + m === ty * 12 + tm;
+		case "lastMonth": return y * 12 + m === ty * 12 + tm - 1;
+		case "nextMonth": return y * 12 + m === ty * 12 + tm + 1;
+		case "thisQuarter": return quarter(y, m) === quarter(ty, tm);
+		case "lastQuarter": return quarter(y, m) === quarter(ty, tm) - 1;
+		case "nextQuarter": return quarter(y, m) === quarter(ty, tm) + 1;
+		case "thisYear": return y === ty;
+		case "lastYear": return y === ty - 1;
+		case "nextYear": return y === ty + 1;
+		case "yearToDate": return y === ty && n <= t;
+		default: return p[0] === "Q" ? Math.floor((m - 1) / 3) + 1 === Number(p.slice(1)) : m === Number(p.slice(1));
+	}
+}
+
+/** A colour as a filter compares it: lower case, and a font's automatic colour as black. */
+const sameColor = (a: string | null | undefined, b: string | null | undefined) => {
+	// No font colour is Excel's Automatic, which a black chosen for the text isn't.
+	const norm = (c: string | null | undefined) => (c ?? "").toLowerCase();
+	return norm(a) === norm(b);
+};
+
 /** What a cell shows, as a filter compares it. */
 const shown = (sheet: Sheet, row: number, col: number) => (sheet.cells.get(`${indexToCol(col)}${row}`)?.text ?? "").trim();
 
@@ -205,11 +272,32 @@ export function columnValues(sheet: Sheet, f: AutoFilter, col: number): { values
 }
 
 /** The rows (under the headings) that the filter's columns hide. Throws when a column is filtered some other way. */
-export function hiddenBy(sheet: Sheet, f: AutoFilter, date1904 = false, isDate: (c: Cell) => boolean = () => true): { hide: number[]; show: number[] } {
+export function hiddenBy(sheet: Sheet, f: AutoFilter, date1904 = false, isDate: (c: Cell) => boolean = () => true, looks?: FilterLooks, now = new Date()): { hide: number[]; show: number[] } {
 	const rows = Array.from({ length: Math.max(0, f.range.r2 - f.range.r1) }, (_, i) => f.range.r1 + 1 + i);
 	const cell = (row: number, col: number) => sheet.cells.get(`${indexToCol(col)}${row}`);
 	const tests = [...f.columns].map(([col, cf]): ((row: number) => boolean) => {
-		if ("other" in cf) throw new FilterError("Another column here is filtered by colour, icon or a date period, which Ingot can't work out. Change this filter in Excel.");
+		if ("other" in cf) throw new FilterError("Another column here has a kind of filter Ingot can't work out. Change this filter in Excel.");
+		if ("period" in cf) {
+			const today: [number, number, number] = [now.getFullYear(), now.getMonth() + 1, now.getDate()];
+			return (row) => {
+				const c = cell(row, col);
+				return typeof c?.value === "number" && !c.error && isDate(c) && inPeriod(dateParts(c.value, date1904), cf.period, today);
+			};
+		}
+		if ("color" in cf || "icon" in cf) {
+			if (!looks) throw new FilterError("Ingot can't see the cells' colours and icons here yet. Try again in a moment.");
+			if ("icon" in cf) return (row) => {
+				const i = looks.at(row, col).icon;
+				return cf.icon.id === null ? !i : !!i && i.id === cf.icon.id && i.set.toLowerCase() === cf.icon.set.toLowerCase();
+			};
+			const { cell: byFill, dxf } = cf.color;
+			const d = dxf === undefined ? undefined : looks.dxf(dxf);
+			const want = dxf === undefined ? cf.color.css : byFill ? d?.fill : d?.color;
+			return (row) => {
+				const l = looks.at(row, col);
+				return sameColor(byFill ? l.fill : l.color, want);
+			};
+		}
 		if ("values" in cf) {
 			const keep = new Set(cf.values.map((v) => v.toLowerCase()));
 			return (row) => {
@@ -245,6 +333,41 @@ export function hiddenBy(sheet: Sheet, f: AutoFilter, date1904 = false, isDate: 
 	return { hide, show };
 }
 
+/** Adds the format a filter by colour points to, as Excel saves one: a solid fill, or a font colour. Returns its number. */
+async function filterDxf(pkg: Awaited<ReturnType<typeof openPackage>>, css: string | null, cell: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<number> {
+	const path = pkg.find("xl/styles.xml");
+	if (!path) throw new FilterError("This file has no styles part, so a filter by colour can't be saved.");
+	const doc = parseXml((await pkg.read(path)) ?? "");
+	const root = doc.documentElement;
+	const kids = (el: Element, name: string) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === name);
+	let dxfs = kids(root, "dxfs")[0];
+	if (!dxfs) {
+		dxfs = newElement(doc, "dxfs");
+		insertInOrder(root, dxfs, ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst"]);
+	}
+	const dxf = newElement(doc, "dxf");
+	const color = (name: string) => {
+		const c = newElement(doc, name);
+		if (css) c.setAttribute("rgb", `FF${css.replace(/^#/, "").toUpperCase()}`);
+		else c.setAttribute("auto", "1");
+		return c;
+	};
+	// Excel saves the colour to filter by as a solid fill's foreground, a font colour too.
+	const fill = newElement(doc, "fill"), pattern = newElement(doc, "patternFill");
+	if (css || !cell) {
+		pattern.setAttribute("patternType", "solid");
+		pattern.appendChild(color("fgColor"));
+		pattern.appendChild(color("bgColor"));
+	}
+	fill.appendChild(pattern);
+	dxf.appendChild(fill);
+	dxfs.appendChild(dxf);
+	const n = kids(dxfs, "dxf").length;
+	dxfs.setAttribute("count", String(n));
+	pkg.zip.file(path, serialize(doc));
+	return n - 1;
+}
+
 /** The value a top 10 or average filter turns on, which Excel saves with it. */
 function threshold(sheet: Sheet, f: AutoFilter, col: number, cf: ColumnFilter): number | null {
 	const nums: number[] = [];
@@ -264,12 +387,12 @@ function threshold(sheet: Sheet, f: AutoFilter, col: number, cf: ColumnFilter): 
  * Saves a filter: `columns` replaces its filter columns (empty: nothing filtered), and the rows are hidden or shown to
  * match. `add` gives the sheet a filter over `range` first; `remove` takes the sheet's filter away, showing its rows.
  */
-export async function saveFilter(data: Uint8Array, sheet: Sheet, f: AutoFilter, how: { columns?: Map<number, ColumnFilter>; add?: boolean; remove?: boolean }, parseXml: ParseXml, serialize: SerializeXml, date1904 = false, isDate?: (c: Cell) => boolean): Promise<Uint8Array> {
+export async function saveFilter(data: Uint8Array, sheet: Sheet, f: AutoFilter, how: { columns?: Map<number, ColumnFilter>; add?: boolean; remove?: boolean }, parseXml: ParseXml, serialize: SerializeXml, date1904 = false, isDate?: (c: Cell) => boolean, looks?: FilterLooks): Promise<Uint8Array> {
 	const columns = how.remove ? new Map<number, ColumnFilter>() : how.columns ?? f.columns;
 	// Works out the rows first: a column filtered another way stops it here.
 	const rows = how.remove
 		? { hide: [] as number[], show: Array.from({ length: f.range.r2 - f.range.r1 }, (_, i) => f.range.r1 + 1 + i) }
-		: hiddenBy(sheet, { ...f, columns }, date1904, isDate);
+		: hiddenBy(sheet, { ...f, columns }, date1904, isDate, looks);
 	const pkg = await openPackage(data, parseXml);
 	const sheetZip = await pkg.sheetPath(sheet.name);
 	// The part holding the filter: the sheet's own, or its table's.
@@ -321,6 +444,13 @@ export async function saveFilter(data: Uint8Array, sheet: Sheet, f: AutoFilter, 
 					for (const k of ["month", "day", "hour", "minute", "second"] as const) if (g[k] !== undefined) attrs[k] = String(g[k]);
 					add(fs, "dateGroupItem", { ...attrs, dateTimeGrouping: g.grouping });
 				}
+			} else if ("period" in cf) {
+				add(fc, "dynamicFilter", { type: cf.period });
+			} else if ("color" in cf) {
+				const dxf = cf.color.dxf ?? await filterDxf(pkg, cf.color.css ?? null, cf.color.cell, parseXml, serialize);
+				add(fc, "colorFilter", { dxfId: String(dxf), ...(cf.color.cell ? {} : { cellColor: "0" }) });
+			} else if ("icon" in cf) {
+				add(fc, "iconFilter", { iconSet: cf.icon.set, ...(cf.icon.id === null ? {} : { iconId: String(cf.icon.id) }) });
 			} else if ("custom" in cf) {
 				const cs = add(fc, "customFilters", cf.and && cf.custom.length > 1 ? { and: "1" } : {});
 				for (const c of cf.custom) add(cs, "customFilter", { ...(c.op === "equal" ? {} : { operator: c.op }), val: c.val });

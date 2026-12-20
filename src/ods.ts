@@ -28,6 +28,7 @@ const CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const DC = "http://purl.org/dc/elements/1.1/";
 const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const XLINK = "http://www.w3.org/1999/xlink";
+const TABLEOOO = "http://openoffice.org/2009/table";
 const CHART = "urn:oasis:names:tc:opendocument:xmlns:chart:1.0";
 
 /** The most cells a workbook is read with; past it, a sheet's further rows are left out. */
@@ -84,7 +85,7 @@ interface OdsCell {
 interface OdsSheet {
 	name: string;
 	/** A hidden row is marked hidden, as Excel does, apart from a row whose height is 0. */
-	rows: { row: number; cells: OdsCell[]; height?: number; hidden?: boolean }[];
+	rows: { row: number; cells: OdsCell[]; height?: number; hidden?: boolean; level?: number }[];
 	widths: Map<number, number>;
 	merges: string[];
 	/** LibreOffice's AutoFilter on the sheet. */
@@ -104,6 +105,16 @@ interface OdsSheet {
 	validity: Map<string, string[]>;
 	/** Pictures and charts over the cells. */
 	drawings: OdsDrawing[];
+	/** The sheet tab's colour, as "FFRRGGBB". */
+	tabColor?: string;
+	/** Links in cells (LibreOffice's Insert › Hyperlink): a web address, or a place in the workbook as Excel writes it. */
+	links: Map<string, { url: string } | { location: string }>;
+	/** How deep each grouped column is (Data › Group and Outline), and the columns after a collapsed group. */
+	colLevels: Map<number, number>;
+	collapsedCols: Set<number>;
+	/** Hidden columns, which keep their width for when they're shown again. */
+	hiddenCols: Set<number>;
+	collapsedRows: Set<number>;
 }
 
 /** A picture or chart over a sheet: its top-left corner (a cell, from 1, and how far into it in pixels) and size. */
@@ -171,6 +182,23 @@ function argb(c: string | null): string | undefined {
 }
 
 /** A cell's text: its paragraphs on lines, with OpenDocument's runs of spaces, tabs and line breaks. */
+/** A cell's first link: a web address, or (from "#Sheet2.A1") a place in the workbook, as Excel writes it ("Sheet2!A1"). */
+export function cellLink(cell: Element): { url: string } | { location: string } | null {
+	for (const p of children(cell)) {
+		if (p.namespaceURI !== TEXT || (p.localName !== "p" && p.localName !== "h")) continue;
+		const a = p.getElementsByTagNameNS(TEXT, "a")[0];
+		const href = a?.getAttributeNS(XLINK, "href");
+		if (!href) continue;
+		if (!href.startsWith("#")) return { url: href };
+		const place = href.slice(1);
+		const m = /^\$?('(?:[^']|'')+'|[^.']+)\.(\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?)$/.exec(place);
+		if (!m) return { location: place };
+		const sheet = m[1]!.startsWith("'") ? m[1]!.slice(1, -1).replace(/''/g, "'") : m[1]!;
+		return { location: `${/^[A-Za-z_][A-Za-z0-9_.]*$/.test(sheet) && !/^[A-Za-z]{1,3}\d+$/.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`}!${m[2]!.replace(/\$/g, "").toUpperCase()}` };
+	}
+	return null;
+}
+
 function cellText(cell: Element): string {
 	const out: string[] = [];
 	const walk = (el: Element): string => {
@@ -794,6 +822,7 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	const colStyles = new Map<string, number>();
 	const rowStyles = new Map<string, number>();
 	const hiddenTables = new Set<string>();
+	const tabColors = new Map<string, string>();
 	const fontFaces = new Map<string, string>();
 	for (const d of [stylesDoc, doc]) {
 		if (!d) continue;
@@ -828,6 +857,9 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 			} else if (family === "table") {
 				const props = children(el).find((c) => c.localName === "table-properties");
 				if (props && attr(props, TABLE, "display") === "false") hiddenTables.add(n);
+				// ODF 1.3's tab colour, or LibreOffice's own from before it.
+				const tab = props && (attr(props, TABLE, "tab-color") ?? attr(props, TABLEOOO, "tab-color"));
+				if (tab && /^#[0-9a-f]{6}$/i.test(tab)) tabColors.set(n, `FF${tab.slice(1).toUpperCase()}`);
 			}
 		}
 	}
@@ -952,7 +984,9 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	const filters = readOdsFilters(body);
 	for (const table of children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table")) {
 		names(table, sheets.length, definedNames);
-		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [] };
+		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [], links: new Map(), colLevels: new Map(), collapsedCols: new Set(), collapsedRows: new Set(), hiddenCols: new Set() };
+		const tab = tabColors.get(attr(table, TABLE, "style-name") ?? "");
+		if (tab) sheet.tabColor = tab;
 		const frames: { col: number; row: number; frame: Element; absolute: boolean }[] = [];
 		const key = attr(table, TABLE, "protection-key");
 		if (sheet.protected && key) {
@@ -965,7 +999,8 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 		// Columns: widths and the look of their empty cells.
 		const colDefault: (number | undefined)[] = [];
 		let col = 1;
-		const eachCol = (el: Element) => {
+		// A group (Data › Group and Outline) is a level deeper; Excel goes 7 deep.
+		const eachCol = (el: Element, level: number) => {
 			for (const c of children(el)) {
 				if (c.namespaceURI !== TABLE) continue;
 				if (c.localName === "table-column") {
@@ -974,15 +1009,20 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 					const look = lookOf(attr(c, TABLE, "default-cell-style-name"));
 					const hidden = attr(c, TABLE, "visibility") === "collapse";
 					for (let k = 0; k < n && col <= 16384; k++, col++) {
-						if (w !== undefined && n < 1000) sheet.widths.set(col, hidden ? 0 : w);
+						if (w !== undefined && n < 1000) sheet.widths.set(col, w);
+						if (hidden && n < 1000) sheet.hiddenCols.add(col);
+						if (level && n < 1000) sheet.colLevels.set(col, Math.min(level, 7));
 						colDefault[col] = look;
 					}
-				} else if (/^table-(?:header-)?columns$|^table-column-group$/.test(c.localName)) eachCol(c);
+				} else if (c.localName === "table-column-group") {
+					eachCol(c, level + 1);
+					if (attr(c, TABLE, "display") === "false" && col <= 16384) sheet.collapsedCols.add(col);
+				} else if (/^table-(?:header-)?columns$/.test(c.localName)) eachCol(c, level);
 			}
 		};
-		eachCol(table);
+		eachCol(table, 0);
 		let row = 1;
-		const eachRow = (el: Element) => {
+		const eachRow = (el: Element, level: number) => {
 			for (const r of children(el)) {
 				if (r.namespaceURI !== TABLE) continue;
 				if (r.localName === "table-row") {
@@ -1016,6 +1056,9 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 							for (let k = 0; k < n; k++) for (let j = 0; j < repeat; j++) sheet.comments.set(`${indexToCol(c + k)}${row + j}`, comment);
 						}
 						for (const f of children(cell)) if (f.namespaceURI === DRAW && f.localName === "frame" && frames.length < 500) frames.push({ col: c, row, frame: f, absolute: false });
+						// A link: the cell's first, as Excel has one a cell.
+						const link = cellLink(cell);
+						if (link && n * repeat <= 1000) for (let k = 0; k < n; k++) for (let j = 0; j < repeat; j++) sheet.links.set(`${indexToCol(c + k)}${row + j}`, link);
 						const vname = attr(cell, TABLE, "content-validation-name");
 						if (vname) {
 							const at = sheet.validity.get(vname) ?? [];
@@ -1028,17 +1071,20 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 					const filled = cells.some((x) => x.value !== undefined || x.formula);
 					// A run of identical empty rows (the rest of the sheet, often a million) isn't kept; a run of filled ones is.
 					// A run of empty rows with a height or formatting of their own is kept, up to a thousand.
-					const times = filled ? repeat : height !== undefined || hidden || cells.length ? Math.min(repeat, 1000) : 0;
+					const times = filled ? repeat : height !== undefined || hidden || level || cells.length ? Math.min(repeat, 1000) : 0;
 					for (let k = 0; k < times && row + k <= 1048576; k++) {
 						if (total > MAX_CELLS) break;
 						total += cells.length;
-						sheet.rows.push({ row: row + k, cells: k ? cells.map((x) => ({ ...x })) : cells, height, hidden });
+						sheet.rows.push({ row: row + k, cells: k ? cells.map((x) => ({ ...x })) : cells, height, hidden, ...level ? { level: Math.min(level, 7) } : {} });
 					}
 					row += repeat;
-				} else if (/^table-(?:header-)?rows$|^table-row-group$/.test(r.localName)) eachRow(r);
+				} else if (r.localName === "table-row-group") {
+					eachRow(r, level + 1);
+					if (attr(r, TABLE, "display") === "false" && row <= 1048576) sheet.collapsedRows.add(row);
+				} else if (/^table-(?:header-)?rows$/.test(r.localName)) eachRow(r, level);
 			}
 		};
-		eachRow(table);
+		eachRow(table, 0);
 		// Pictures and charts placed on the sheet rather than in a cell.
 		for (const shapes of children(table).filter((x) => x.namespaceURI === TABLE && x.localName === "shapes")) {
 			for (const f of children(shapes)) if (f.namespaceURI === DRAW && f.localName === "frame" && frames.length < 500) frames.push({ col: 1, row: 1, frame: f, absolute: true });
@@ -1336,10 +1382,19 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 					default: return f ? `<c r="${ref}"${s} t="str">${f}<v>${escText(c.value ?? "")}</v></c>` : `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${escText(c.value ?? "")}</t></is></c>`;
 				}
 			});
-			const ht = (r.height !== undefined ? ` ht="${(r.height * 0.75).toFixed(2)}" customHeight="1"` : "") + (r.hidden ? ' hidden="1"' : "");
+			const ht = (r.height !== undefined ? ` ht="${(r.height * 0.75).toFixed(2)}" customHeight="1"` : "") + (r.hidden ? ' hidden="1"' : "")
+				+ (r.level ? ` outlineLevel="${r.level}"` : "") + (sheet.collapsedRows.has(r.row) ? ' collapsed="1"' : "");
 			if (cells.length || ht) parts.push(`<row r="${r.row}"${ht}>${cells.join("")}</row>`);
 		}
-		const cols = [...sheet.widths.entries()].sort((a, b) => a[0] - b[0]).map(([c, w]) => `<col min="${c}" max="${c}" width="${w === 0 ? 0 : Math.max(0, (w - 5) / 7).toFixed(2)}"${w === 0 ? ' hidden="1"' : ""} customWidth="1"/>`);
+		// The row after a collapsed group, marked as Excel marks it, if nothing else put it in.
+		const had = new Set(sheet.rows.map((r) => r.row));
+		for (const r of sheet.collapsedRows) if (!had.has(r)) parts.push(`<row r="${r}" collapsed="1"/>`);
+		parts.sort((a, b) => Number(/r="(\d+)"/.exec(a)![1]) - Number(/r="(\d+)"/.exec(b)![1]));
+		const colKeys = [...new Set([...sheet.widths.keys(), ...sheet.colLevels.keys(), ...sheet.collapsedCols, ...sheet.hiddenCols])].sort((a, b) => a - b);
+		const cols = colKeys.map((c) => {
+			const w = sheet.widths.get(c), level = sheet.colLevels.get(c);
+			return `<col min="${c}" max="${c}"${w === undefined ? "" : ` width="${w === 0 ? 0 : Math.max(0, (w - 5) / 7).toFixed(2)}" customWidth="1"`}${sheet.hiddenCols.has(c) ? ' hidden="1"' : ""}${level ? ` outlineLevel="${level}"` : ""}${sheet.collapsedCols.has(c) ? ' collapsed="1"' : ""}/>`;
+		});
 		const fr = sheet.frozen;
 		const pane = fr ? `<sheetViews><sheetView workbookViewId="0"><pane${fr.cols ? ` xSplit="${fr.cols}"` : ""}${fr.rows ? ` ySplit="${fr.rows}"` : ""} topLeftCell="${indexToCol(fr.cols + 1)}${fr.rows + 1}" activePane="${fr.rows ? (fr.cols ? "bottomRight" : "bottomLeft") : "topRight"}" state="frozen"/></sheetView></sheetViews>` : "";
 		// Notes: their text, and the boxes Excel draws for them.
@@ -1376,8 +1431,14 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			zip.file(`xl/drawings/_rels/drawing${i + 1}.xml.rels`, `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${drawingRels.join("")}</Relationships>`);
 			sheetRels.push(`<Relationship Id="rId3" Type="${rel}/drawing" Target="../drawings/drawing${i + 1}.xml"/>`);
 		}
+		// Links: a web address by a relationship each, as Excel keeps them; a place in the workbook in the link itself.
+		const links = [...sheet.links].map(([ref, l], k) => {
+			if ("location" in l) return `<hyperlink ref="${ref}" location="${esc(renameSheets(l.location))}"/>`;
+			sheetRels.push(`<Relationship Id="rId${10 + k}" Type="${rel}/hyperlink" Target="${esc(l.url)}" TargetMode="External"/>`);
+			return `<hyperlink ref="${ref}" r:id="rId${10 + k}"/>`;
+		});
 		if (sheetRels.length) zip.file(`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels.join("")}</Relationships>`);
-		zip.file(`xl/worksheets/sheet${i + 1}.xml`, `${decl}<worksheet xmlns="${main}" xmlns:r="${rel}"><dimension ref="A1:${indexToCol(maxCol)}${maxRow}"/>`
+		zip.file(`xl/worksheets/sheet${i + 1}.xml`, `${decl}<worksheet xmlns="${main}" xmlns:r="${rel}">${sheet.tabColor ? `<sheetPr><tabColor rgb="${sheet.tabColor}"/></sheetPr>` : ""}<dimension ref="A1:${indexToCol(maxCol)}${maxRow}"/>`
 			+ pane
 			+ (cols.length ? `<cols>${cols.join("")}</cols>` : "")
 			+ `<sheetData>${parts.join("")}</sheetData>`
@@ -1392,6 +1453,7 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 				});
 				return dv.length ? `<dataValidations count="${dv.length}">${dv.join("")}</dataValidations>` : "";
 			})()
+			+ (links.length ? `<hyperlinks>${links.join("")}</hyperlinks>` : "")
 			+ (sheet.drawings.length ? '<drawing r:id="rId3"/>' : "")
 			+ (notes.length ? '<legacyDrawing r:id="rId2"/>' : "")
 			+ "</worksheet>");

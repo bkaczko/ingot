@@ -42,6 +42,9 @@ export interface Recalculated {
 /** A formula Excel works out again whenever it opens the file, as of today or now. */
 export const VOLATILE = /\b(?:TODAY|NOW)\s*\(\s*\)/i;
 
+/** A formula that draws new random numbers whenever Excel works it out (RANDARRAY spills, so it isn't one of these). */
+export const RANDOM = /\b(?:RAND|RANDBETWEEN)\s*\(/i;
+
 /** A formula with TODAY() and NOW() replaced by a moment (a date serial), outside its text in quotes. */
 export function freezeTime(formula: string, now: number): string {
 	if (!VOLATILE.test(formula)) return formula;
@@ -52,6 +55,8 @@ export class Calculator {
 	private model: Model;
 	/** While set, the moment TODAY() and NOW() in cells stand for: when the file was last calculated. */
 	private frozen: number | null;
+	/** RAND and RANDBETWEEN cells held at the numbers Excel saved until thawed ("Sheet!A1"). */
+	private randoms = new Set<string>();
 	private index = new Map<string, number>();
 	/** IronCalc's latest result for each formula cell, to tell which ones an edit changed. */
 	private last = new Map<string, CellValue>();
@@ -171,7 +176,10 @@ export class Calculator {
 				if (!p || filled.has(ref) || grouped.has(ref)) continue;
 				// An old formula's ranges as Excel reads them (an array formula takes them whole).
 				const f = c.formula ? tableRefs(c.formula, this.tables, p.row) : null;
-				const input = f !== null ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}` : inputFor(c.value);
+				// While held at the file's moment, a random number is the one Excel saved; thawing draws a new one.
+				const held = this.frozen !== null && !!c.formula && !c.spill && RANDOM.test(c.formula) && c.value !== null;
+				if (held) this.randoms.add(`${s.name}!${ref}`);
+				const input = f !== null && !held ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}` : inputFor(c.value);
 				if (input !== null) this.model.setUserInput(i, p.row, p.col, input);
 			}
 		});
@@ -710,11 +718,13 @@ export class Calculator {
 	thaw(): Recalculated[] {
 		if (this.frozen === null) return [];
 		this.frozen = null;
+		const randoms = this.randoms;
+		this.randoms = new Set();
 		this.wb.sheets.forEach((s, i) => {
 			const filled = this.filled.get(s.name);
 			for (const [ref, c] of s.cells) {
 				const p = parseA1(ref);
-				if (!p || !c.formula || !VOLATILE.test(c.formula) || filled?.has(ref)) continue;
+				if (!p || !c.formula || !(VOLATILE.test(c.formula) || randoms.has(`${s.name}!${ref}`)) || filled?.has(ref)) continue;
 				const f = tableRefs(c.formula, this.tables, p.row);
 				this.model.setUserInput(i, p.row, p.col, `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}`);
 			}

@@ -614,3 +614,19 @@ async function workbookPath(read: (p: string) => Promise<string | null>, parseXm
 	}
 	return "xl/workbook.xml";
 }
+
+/** The file's save time (docProps/core.xml) set to now, as Excel sets it: what the next opening takes TODAY() to have been. */
+export async function stampSaved(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, when = new Date()): Promise<Uint8Array> {
+	const zip = await JSZip.loadAsync(bytes);
+	const rels = await zip.file("_rels/.rels")?.async("string");
+	const rel = rels ? [...rels.matchAll(/<Relationship\b[^>]*>/g)].map((m) => m[0]).find((r) => /\/core-properties"/.test(r)) : undefined;
+	const path = (rel && /Target="\/?([^"]+)"/.exec(rel)?.[1]) || "docProps/core.xml";
+	const xml = await zip.file(path)?.async("string");
+	if (!xml) return bytes;
+	const doc = parseXml(xml.replace(/^\uFEFF/, ""));
+	const el = doc.getElementsByTagNameNS("http://purl.org/dc/terms/", "modified")[0];
+	if (!el) return bytes;
+	el.textContent = `${when.toISOString().slice(0, 19)}Z`;
+	zip.file(path, serialize(doc));
+	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}

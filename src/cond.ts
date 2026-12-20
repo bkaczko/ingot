@@ -62,7 +62,8 @@ export interface CondLook {
 	border?: CellStyle["border"];
 	/** A data bar: how far across the cell (0 to 1) and its colour. */
 	bar?: { to: number; color: string };
-	icon?: { glyph: string; color: string };
+	/** Its set and number there (Excel's iconId), for filters by icon. */
+	icon?: { glyph: string; color: string; set?: string; id?: number };
 	/** The rule shows only the bar or icon. */
 	hideValue?: boolean;
 }
@@ -559,8 +560,8 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 						const t = threshold(c, ns, sheet);
 						if (t !== undefined && (c.gte ? v >= t : v > t)) level = k;
 					});
-					const icon = icons[s.reverse ? icons.length - 1 - level : level] ?? icons[0]!;
-					look.icon = icon;
+					const id = Math.min(s.reverse ? icons.length - 1 - level : level, icons.length - 1);
+					look.icon = { ...icons[id]!, set: s.set, id };
 					if (!s.showValue) look.hideValue = true;
 					hit = true;
 					break;

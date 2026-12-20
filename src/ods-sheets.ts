@@ -10,6 +10,7 @@ const CALCEXT = "urn:org:documentfoundation:names:experimental:calc:xmlns:calcex
 const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const CHART = "urn:oasis:names:tc:opendocument:xmlns:chart:1.0";
 const CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
+const XLINK = "http://www.w3.org/1999/xlink";
 
 export type OdsSheetChange =
 	| { kind: "rename"; from: string; to: string }
@@ -174,6 +175,12 @@ export function changeOdsSheets(doc: Document, stylesDoc: Document | null, chart
 					if ((ns === TABLE && (local === "formula" || local === "expression" || local === "condition")) || (ns === CALCEXT && local === "value") || (ns === STYLE && local === "condition")) {
 						const v = mapOdfFormula(a.value, change, order);
 						if (v !== a.value) set(v);
+						continue;
+					}
+					// A link to a place on a renamed sheet follows it; one to a deleted sheet stays, as in Excel.
+					if (ns === XLINK && local === "href" && a.value.startsWith("#")) {
+						const v = mapList(a.value.slice(1), change, order);
+						if (v && v !== a.value.slice(1)) set(`#${v}`);
 						continue;
 					}
 					const isRef = (ns === TABLE && ["base-cell-address", "end-cell-address", "print-ranges", "target-range-address", "cell-range-address", "condition-source-range-address", "cell-address"].includes(local))

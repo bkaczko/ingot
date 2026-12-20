@@ -23,7 +23,7 @@ async function richBook(): Promise<string> {
 }
 
 /** A workbook saved on 15 March 2023 whose A1 is =TODAY() and B1 =A1+1, with the values they had then. */
-async function todayBook(): Promise<string> {
+async function todayBook(rule = false): Promise<string> {
 	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 	const ns = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
 	const zip = new JSZip();
@@ -32,7 +32,38 @@ async function todayBook(): Promise<string> {
 	zip.file("docProps/core.xml", `<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:modified xsi:type="dcterms:W3CDTF">2023-03-15T12:00:00Z</dcterms:modified></cp:coreProperties>`);
 	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${ns} xmlns:r="${rel}"><sheets><sheet name="Days" sheetId="1" r:id="rId1"/></sheets></workbook>`);
 	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
-	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${ns}><sheetData><row r="1"><c r="A1"><f>TODAY()</f><v>45000</v></c><c r="B1"><f>A1+1</f><v>45001</v></c><c r="C1"><v>7</v></c></row></sheetData></worksheet>`);
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${ns}><sheetData><row r="1"><c r="A1"><f>TODAY()</f><v>45000</v></c><c r="B1"><f>A1+1</f><v>45001</v></c><c r="C1"><v>7</v></c></row></sheetData>${rule ? '<conditionalFormatting sqref="C1"><cfRule type="expression" priority="1"><formula>$C$1&gt;5</formula></cfRule></conditionalFormatting>' : ""}</worksheet>`);
+	return Buffer.from(await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" })).toString("base64");
+}
+
+/** A workbook whose A2:A5 are dates (today, 40 days ago, today, today) and B2:B5 text, yellow but for B4, filtered to yellow. */
+async function colourBook(): Promise<string> {
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const ns = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
+	const today = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000) + 25569;
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${ns} xmlns:r="${rel}"><sheets><sheet name="Days" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Days!$A$1:$B$5</definedName></definedNames></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/></Relationships>`);
+	zip.file("xl/styles.xml", `<?xml version="1.0"?><styleSheet ${ns}><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="3"><xf/><xf numFmtId="14" applyNumberFormat="1"/><xf fillId="2" applyFill="1"/></cellXfs><dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor rgb="FFFFFF00"/></patternFill></fill></dxf></dxfs></styleSheet>`);
+	const row = (r: number, day: number, yellow: boolean, hidden = false) => `<row r="${r}"${hidden ? ' hidden="1"' : ""}><c r="A${r}" s="1"><v>${day}</v></c><c r="B${r}" t="inlineStr"${yellow ? ' s="2"' : ""}><is><t>b${r}</t></is></c></row>`;
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${ns}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Day</t></is></c><c r="B1" t="inlineStr"><is><t>Name</t></is></c></row>${row(2, today, true)}${row(3, today - 40, true)}${row(4, today, false, true)}${row(5, today, true)}</sheetData><autoFilter ref="A1:B5"><filterColumn colId="1"><colorFilter dxfId="0"/></filterColumn></autoFilter></worksheet>`);
+	return Buffer.from(await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" })).toString("base64");
+}
+
+/** A formula rule colours a name yellow when its score is over 10: only the calculation engine can say which. */
+async function ruleBook(): Promise<string> {
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const ns = `xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`);
+	zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+	zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${ns} xmlns:r="${rel}"><sheets><sheet name="Scores" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Scores!$A$1:$B$5</definedName></definedNames></workbook>`);
+	zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/></Relationships>`);
+	zip.file("xl/styles.xml", `<?xml version="1.0"?><styleSheet ${ns}><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs><dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor rgb="FFFFFF00"/></patternFill></fill></dxf></dxfs></styleSheet>`);
+	const row = (r: number, score: number) => `<row r="${r}"><c r="A${r}" t="inlineStr"><is><t>n${r}</t></is></c><c r="B${r}"><v>${score}</v></c></row>`;
+	zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${ns}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Score</t></is></c></row>${row(2, 5)}${row(3, 20)}${row(4, 3)}${row(5, 30)}</sheetData><autoFilter ref="A1:B5"/><conditionalFormatting sqref="A2:A5"><cfRule type="expression" dxfId="0" priority="1"><formula>$B2&gt;10</formula></cfRule></conditionalFormatting></worksheet>`);
 	return Buffer.from(await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" })).toString("base64");
 }
 
@@ -264,6 +295,72 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 		expect(r.errors).toEqual([]);
 	});
 
+	it("filters by a date period and by colour, working with a colour filter saved by Excel", async function () {
+		const book = await colourBook();
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Colours.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Colours.xlsx", "", false);
+			const p = (plugins as any).ingot;
+			await (window as any).__ingotSettle(800);
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const settle = async () => {
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(500);
+			};
+			const hidden = async () => [...((await p.workbooks.get(file)).sheets[0].hiddenRows ?? [])].sort();
+			const set = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
+				el.value = value;
+				el.dispatchEvent(new Event("input"));
+				el.dispatchEvent(new Event("change"));
+			};
+			const dropdowns = (el: HTMLElement): HTMLSelectElement[] => (window as any).__ingotDropdowns(el);
+			const open = async (ref: string) => {
+				td(ref).querySelector<HTMLElement>(".ingot-filter-btn")!.click();
+				await (window as any).__ingotSettle(400);
+				return [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
+			};
+			const ok = async (modal: HTMLElement) => {
+				[...modal.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText.trim() === "OK")!.click();
+				await settle();
+			};
+			const out: Record<string, unknown> = {};
+			try {
+				out.opened = await hidden();
+				// Day: today. The colour filter Excel saved on Name still hides B4's row.
+				let m = await open("A1");
+				out.offered = [...dropdowns(m)[0]!.options].map((o) => o.value);
+				set(dropdowns(m)[0]!, "period");
+				set(dropdowns(m).find((s) => [...s.options].some((o) => o.value === "thisMonth"))!, "today");
+				await ok(m);
+				out.today = await hidden();
+				// Name: no fill, in place of yellow.
+				m = await open("B1");
+				out.reopened = { by: dropdowns(m)[0]!.value, picked: [...m.querySelectorAll<HTMLElement>(".ingot-filter-item")].find((l) => l.querySelector<HTMLInputElement>('input[type="radio"]')?.checked)?.innerText.trim() };
+				set(dropdowns(m)[0]!, "color");
+				const plain = [...m.querySelectorAll<HTMLElement>(".ingot-filter-item")].find((l) => l.innerText.trim() === "No fill")!.querySelector<HTMLInputElement>("input")!;
+				plain.checked = true;
+				plain.dispatchEvent(new Event("change"));
+				await ok(m);
+				out.plain = await hidden();
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.opened).toEqual([4]);
+		// The date column has no colours, so only a date period is offered beside the usual kinds.
+		expect(r.offered).toEqual(["values", "custom", "top10", "aboveAverage", "belowAverage", "period"]);
+		expect(r.today).toEqual([3, 4]);
+		expect(r.reopened).toEqual({ by: "color", picked: "Cell colour #FFFF00" });
+		expect(r.plain).toEqual([2, 3, 5]);
+		expect(r.errors).toEqual([]);
+	});
+
 	it("works out TODAY() again on opening, as Excel does, without saving", async function () {
 		const book = await todayBook();
 		const r = await browser.executeObsidian(async ({ app }, book) => {
@@ -281,6 +378,99 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 		expect(r.b1).toBe(String(r.today + 1));
 		expect(r.c1).toBe("7");
 		expect(r.saved).toBe(true);
+	});
+
+	it("works out TODAY() again on opening when the sheet has a formula rule too", async function () {
+		const book = await todayBook(true);
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			await app.vault.createBinary("TodayRule.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("TodayRule.xlsx", "", false);
+			await (window as any).__ingotSettle(3000);
+			const grid = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const shown = (ref: string) => grid.querySelector<HTMLElement>(`td[data-ref=${ref}]`)!.innerText.trim();
+			const today = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000) + 25569;
+			return { a1: shown("A1"), today, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.a1).toBe(String(r.today));
+		expect(r.errors).toEqual([]);
+	});
+
+	it("filters by a colour a formula rule gives, opened before the rule is worked out", async function () {
+		const book = await ruleBook();
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Rule.xlsx", bytes.buffer);
+			const p = (plugins as any).ingot;
+			const out: Record<string, unknown> = {};
+			try {
+				await app.workspace.openLinkText("Rule.xlsx", "", false);
+				// The filter button as soon as it's drawn, without waiting for the engine.
+				let btn: HTMLElement | null = null;
+				for (let i = 0; i < 200 && !btn; i++) {
+					btn = document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap td[data-ref=A1] .ingot-filter-btn");
+					if (!btn) await new Promise((res) => setTimeout(res, 10));
+				}
+				// The filter window opens once the rule is worked out: a new one, not one another test left open.
+				const before = new Set(document.querySelectorAll(".modal"));
+				btn!.click();
+				let m: HTMLElement | undefined;
+				for (let i = 0; i < 500 && !m; i++) {
+					m = [...document.querySelectorAll<HTMLElement>(".modal")].filter((x) => !before.has(x)).pop();
+					if (!m) await new Promise((res) => setTimeout(res, 10));
+				}
+				const by = (window as any).__ingotDropdowns(m!)[0] as HTMLSelectElement;
+				out.offered = [...by.options].map((o) => o.value);
+				by.value = "color";
+				by.dispatchEvent(new Event("input"));
+				by.dispatchEvent(new Event("change"));
+				await (window as any).__ingotSettle(200);
+				// The colour choices: the list's radio buttons (the values' list has checkboxes).
+				const items = [...m!.querySelectorAll<HTMLElement>(".ingot-filter-item")].filter((l) => l.querySelector('input[type="radio"]'));
+				out.colours = items.map((l) => (l.textContent ?? "").trim());
+				const yellow = items.find((l) => (l.textContent ?? "").trim() === "Cell colour #FFFF00")?.querySelector<HTMLInputElement>("input");
+				if (!yellow) throw new Error(`no yellow among ${JSON.stringify(out.colours)}`);
+				yellow.checked = true;
+				yellow.dispatchEvent(new Event("change"));
+				[...m!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText.trim() === "OK")!.click();
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(500);
+				out.hidden = [...((await p.workbooks.get(file)).sheets[0].hiddenRows ?? [])].sort();
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.offered).toContain("color");
+		expect([...(r.colours as string[])].sort()).toEqual(["Cell colour #FFFF00", "No fill"]);
+		expect(r.hidden).toEqual([2, 4]);
+		expect(r.errors).toEqual([]);
+	});
+
+	it("saves TODAY() as of today with the file's save time, so it's right the next time the file opens", async function () {
+		const book = await todayBook();
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const p = (plugins as any).ingot;
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Today2.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Today2.xlsx", "", false);
+			await (window as any).__ingotSettle(2500);
+			// An edit away from the dates: the save takes TODAY() as of now too.
+			await p.editor.edit(file, "Days", "C1", "8");
+			await p.editor.idle();
+			const wb = await p.workbooks.get(file);
+			const today = Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000) + 25569;
+			const cells = wb.sheets[0].cells;
+			const savedAt = wb.savedAt as number;
+			return { a1: cells.get("A1")?.value, b1: cells.get("B1")?.value, c1: cells.get("C1")?.value, today, fresh: Math.abs(Date.now() - savedAt) < 10 * 60000 };
+		}, book);
+		expect(r.a1).toBe(r.today);
+		expect(r.b1).toBe(r.today + 1);
+		expect(r.c1).toBe(8);
+		expect(r.fresh).toBe(true);
 	});
 
 	it("groups rows, collapses and expands the group from its button, and ungroups", async function () {

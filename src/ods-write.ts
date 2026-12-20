@@ -3,7 +3,7 @@
 // and formulas, cell formats, column widths and row heights. Everything else in the file stays exactly as it was.
 
 import JSZip from "jszip";
-import { Cell, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook } from "./xlsx";
+import { Cell, DefinedName, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook } from "./xlsx";
 import { BorderLine, CellStyle } from "./styles";
 import { odsToXlsx, sheetNames } from "./ods";
 import { MAX_COL, MAX_ROW, mapRefs, shiftSpan } from "./refs";
@@ -27,7 +27,9 @@ const CONFIG = "urn:oasis:names:tc:opendocument:xmlns:config:1.0";
 const OOO = "http://openoffice.org/2004/office";
 const XMLNS = "http://www.w3.org/2000/xmlns/";
 const LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
-const PREFIXES: [string, string][] = [["table", TABLE], ["office", OFFICE], ["text", TEXT], ["style", STYLE], ["fo", FO], ["number", NUMBER], ["of", OF], ["dc", DC], ["loext", LOEXT]];
+const XLINK = "http://www.w3.org/1999/xlink";
+const TABLEOOO = "http://openoffice.org/2009/table";
+const PREFIXES: [string, string][] = [["table", TABLE], ["office", OFFICE], ["text", TEXT], ["style", STYLE], ["fo", FO], ["number", NUMBER], ["of", OF], ["dc", DC], ["loext", LOEXT], ["xlink", XLINK]];
 
 /** A change Ingot can't save in an .ods file. */
 export class OdsSaveError extends Error {}
@@ -106,9 +108,9 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	// Excel's newer charts (waterfall, treemap and the rest) have no form in an .ods file.
 	const chartEx = async (d: Uint8Array) => Object.keys((await JSZip.loadAsync(d)).files).filter((n) => /chartEx\d*\.xml$/i.test(n)).length;
 	if ((await chartEx(edited)) > (await chartEx(base))) throw new OdsSaveError("Ingot can save column, bar, line, area, pie and doughnut charts in .ods files. Pick one of those, or convert the file to .xlsx (in the file's menu).");
-	// A name whose cells were all deleted reads as #REF! on its own, or after its sheet's name: the same.
-	const names = (wb: Workbook) => JSON.stringify(wb.names).replace(/(?:'(?:[^']|'')*'|[^"!'(),;:]+)!#REF!/g, "#REF!");
-	if (names(was) !== names(now)) refuse("changed names");
+	// Their order doesn't matter: a name is found by its sheet and name.
+	const names = (wb: Workbook) => refless(JSON.stringify([...wb.names].sort((a, b) => (nameKey(a) < nameKey(b) ? -1 : nameKey(a) > nameKey(b) ? 1 : 0))));
+	const namesChanged = names(was) !== names(now);
 	const body = doc.getElementsByTagNameNS(OFFICE, "spreadsheet")[0];
 	const tables = body ? children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table") : [];
 	if (tables.length !== was.sheets.length) throw new OdsSaveError("The file changed while it was being saved. Try again.");
@@ -117,13 +119,18 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const sheetName = new Map(sheetNames(odsNames).map((n, i) => [n.toLowerCase(), odsNames[i]!] as const));
 
 	const out = new OdsDoc(doc, stylesDoc, now.date1904, sheetName);
+	// Names (Define name, Names…): each added, changed or deleted one, workbook-wide or a sheet's.
+	if (namesChanged) {
+		writeOdsNames(doc, body!, tables, was.names, now.names, sheetName, odsNames);
+		out.changed = true;
+	}
 	// Charts inserted in Ingot: an embedded chart object each, in a frame on its sheet.
 	const added = await newCharts(base, edited, parseXml);
 	if (added.length) {
 		const manifestXml = await zip.file("META-INF/manifest.xml")?.async("string");
 		const manifest = manifestXml ? parseXml(manifestXml.replace(/^\uFEFF/, "")) : null;
 		const MANIFEST = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
-		const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0", XLINK = "http://www.w3.org/1999/xlink";
+		const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 		let n = 1;
 		for (const c of added) {
 			// A name no embedded object has, chart or not (LibreOffice keeps some as a plain file "Object 1").
@@ -309,6 +316,95 @@ const LOOK: (keyof CellStyle)[] = ["fmt", "bold", "italic", "underline", "strike
 const styleAt = (wb: Workbook, sheet: Sheet, ref: string): CellStyle | undefined => wb.styles?.[sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? 0];
 
 const content = (c: Cell | undefined) => JSON.stringify([c?.value === "" ? null : c?.value ?? null, c?.formula ?? "", !!c?.error, c?.spill ?? ""]);
+
+/** A name's key: its sheet (none for the workbook's) and its name, which Excel matches whatever its case. */
+const nameKey = (n: { scope?: number; name: string }) => `${n.scope ?? ""}|${n.name.toLowerCase()}`;
+/** A reference to deleted cells reads as #REF! on its own, or after its sheet's name: the same. */
+const refless = (s: string) => s.replace(/(?:'(?:[^']|'')*'|[^"!'(),;:]+)!#REF!/g, "#REF!");
+
+/**
+ * Puts the names that changed into the file: LibreOffice's named range for a reference to cells, a named expression
+ * for anything else. The names the file has that Ingot doesn't show (print areas, several ranges at once) stay.
+ */
+function writeOdsNames(doc: Document, body: Element, tables: Element[], was: DefinedName[], now: DefinedName[], sheetName: ReadonlyMap<string, string>, odsNames: string[]): void {
+	const wasBy = new Map(was.map((n) => [nameKey(n), n]));
+	const nowBy = new Map(now.map((n) => [nameKey(n), n]));
+	const prefix = doc.documentElement.lookupPrefix(TABLE) ?? "table";
+	const make = (local: string) => doc.createElementNS(TABLE, `${prefix}:${local}`);
+	const set = (el: Element, local: string, value: string) => el.setAttributeNS(TABLE, `${prefix}:${local}`, value);
+	const listOf = (scope: number | undefined, create: boolean): Element | null => {
+		const holder = scope === undefined ? body : tables[scope];
+		if (!holder) return null;
+		let list = children(holder).find((c) => c.namespaceURI === TABLE && c.localName === "named-expressions") ?? null;
+		if (!list && create) {
+			list = make("named-expressions");
+			if (scope === undefined) {
+				// After the sheets, before database ranges and the rest.
+				const last = children(body).filter((c) => c.namespaceURI === TABLE && c.localName === "table").pop();
+				body.insertBefore(list, last ? last.nextSibling : null);
+			} else {
+				// After the rows, before LibreOffice's own extensions (conditional formats and the like).
+				holder.insertBefore(list, children(holder).find((c) => c.namespaceURI !== TABLE) ?? null);
+			}
+		}
+		return list;
+	};
+	// The file's element for a name, as the reader named it (characters Excel doesn't allow become "_").
+	const find = (n: DefinedName): Element | undefined => {
+		const list = listOf(n.scope, false);
+		return list ? children(list).filter((c) => c.namespaceURI === TABLE && /^named-(?:range|expression)$/.test(c.localName))
+			.find((c) => (attr(c, TABLE, "name") ?? "").replace(/(?!^)[^\p{L}\p{N}_.]/gu, "_").toLowerCase() === n.name.toLowerCase()) : undefined;
+	};
+	const quote = (excel: string) => {
+		const own = sheetName.get(excel.toLowerCase()) ?? excel;
+		return /^[A-Za-z_][A-Za-z0-9_]*$/.test(own) ? own : `'${own.replace(/'/g, "''")}'`;
+	};
+	const element = (n: DefinedName): Element => {
+		if (n.comment) refuse("a name's comment");
+		const el0 = odsNames[n.scope ?? 0] ?? odsNames[0] ?? "";
+		const base = `$${/^[A-Za-z_][A-Za-z0-9_]*$/.test(el0) ? el0 : `'${el0.replace(/'/g, "''")}'`}.$A$1`;
+		const m = /^('(?:[^']|'')+'|[^!'()]+)!(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?$/.exec(n.formula.trim());
+		const el = make(m ? "named-range" : "named-expression");
+		set(el, "name", n.name);
+		set(el, "base-cell-address", base);
+		if (m) {
+			const q = `$${quote(m[1]!.startsWith("'") ? m[1]!.slice(1, -1).replace(/''/g, "'") : m[1]!)}`;
+			set(el, "cell-range-address", `${q}.${m[2]!.toUpperCase()}${m[3] ? `:${q}.${m[3].toUpperCase()}` : ""}`);
+		} else set(el, "expression", odfFormula(n.formula, sheetName));
+		return el;
+	};
+	for (const [key, n] of wasBy) {
+		const next = nowBy.get(key);
+		if (next && refless(JSON.stringify(next)) === refless(JSON.stringify(n))) continue;
+		const el = find(n);
+		if (next) {
+			const made = element(next);
+			if (el) el.parentNode!.replaceChild(made, el);
+			else listOf(next.scope, true)!.appendChild(made);
+		} else if (el) {
+			const list = el.parentNode as Element;
+			list.removeChild(el);
+			if (!children(list).length) list.parentNode!.removeChild(list);
+		}
+	}
+	for (const [key, n] of nowBy) {
+		if (wasBy.has(key)) continue;
+		// A name the file has that Ingot didn't show (several ranges at once, say) is replaced, not doubled.
+		const el = find(n);
+		if (el) el.parentNode!.replaceChild(element(n), el);
+		else listOf(n.scope, true)?.appendChild(element(n));
+	}
+}
+
+/** A place in the workbook as Excel writes it ("'Sheet 2'!A1", or a name) as an .ods link writes it ("'Sheet 2'.A1"). */
+export function odfPlace(location: string, sheetName: ReadonlyMap<string, string> = new Map()): string {
+	const m = /^('(?:[^']|'')+'|[^!']+)!\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec(location.trim());
+	if (!m) return location.trim();
+	const excel = m[1]!.startsWith("'") ? m[1]!.slice(1, -1).replace(/''/g, "'") : m[1]!;
+	const sheet = sheetName.get(excel.toLowerCase()) ?? excel;
+	const q = /^[A-Za-z_][A-Za-z0-9_]*$/.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`;
+	return `${q}.${m[2]!.toUpperCase()}${m[3]}${m[4] ? `:${q}.${m[4].toUpperCase()}${m[5]}` : ""}`;
+}
 
 // ---------- the file ----------
 
@@ -824,6 +920,123 @@ class OdsDoc {
 				for (const [n, span] of [["number-columns-spanned", m.c2 - m.c1 + 1], ["number-rows-spanned", m.r2 - m.r1 + 1]] as const) {
 					if (merge && span > 1) this.set(anchor, TABLE, n, String(span));
 					else anchor.removeAttributeNS(TABLE, n);
+				}
+			}
+		}
+
+		// Links (Insert › Hyperlink): the cell's text as a link. A cell whose text was written again gets its link back.
+		const linkKey = (l: { url?: string; location?: string } | undefined) => (l ? JSON.stringify([l.url ?? "", l.location ?? ""]) : "");
+		for (const ref of new Set([...was.hyperlinks?.keys() ?? [], ...now.hyperlinks?.keys() ?? []])) {
+			const before = was.hyperlinks?.get(ref), after = now.hyperlinks?.get(ref);
+			if (linkKey(before) === linkKey(after) && content(was.cells.get(ref)) === content(now.cells.get(ref))) continue;
+			const at = parseA1(ref)!;
+			this.changed = true;
+			this.link(cellAt(at.row, at.col), after);
+		}
+
+		// The sheet tab's colour, in the sheet's own table style.
+		if ((was.tabColor ?? "") !== (now.tabColor ?? "")) {
+			if (now.tabColor && !/^#[0-9a-f]{6}$/i.test(now.tabColor)) refuse("that tab colour");
+			this.changed = true;
+			this.tabColor(table, now.tabColor ?? null);
+		}
+
+		// Groups (Data › Group and Outline): rows and columns in nested groups, a collapsed one marked as such.
+		for (const axis of ["row", "col"] as const) {
+			const levels = (o?: Sheet["outline"]) => JSON.stringify([...(axis === "row" ? o?.rows : o?.cols) ?? []].filter(([, n]) => n > 0).sort(([a], [b]) => a - b));
+			const shut = (o?: Sheet["outline"]) => JSON.stringify([...(axis === "row" ? o?.collapsedRows : o?.collapsedCols) ?? []].sort((a, b) => a - b));
+			if (levels(was.outline) === levels(now.outline) && shut(was.outline) === shut(now.outline)) continue;
+			this.changed = true;
+			this.groups(table, axis, axis === "row" ? rowRuns : colRuns, now.outline);
+		}
+	}
+
+	/** Makes the cell's text a link to `link`, or plain text again with none. */
+	private link(cell: Element, link: { url?: string; location?: string } | undefined): void {
+		const paras = children(cell).filter((p) => p.namespaceURI === TEXT && (p.localName === "p" || p.localName === "h"));
+		// The old link goes, its text staying.
+		for (const p of paras) {
+			for (const a of Array.from(p.getElementsByTagNameNS(TEXT, "a"))) {
+				while (a.firstChild) a.parentNode!.insertBefore(a.firstChild, a);
+				a.parentNode!.removeChild(a);
+			}
+		}
+		const href = link?.url ?? (link?.location ? `#${odfPlace(link.location, this.sheetName)}` : "");
+		if (!href) return;
+		// LibreOffice keeps a link only in text: on a number, a date or a formula it's dropped.
+		if (attr(cell, TABLE, "formula") || (attr(cell, OFFICE, "value-type") ?? "string") !== "string") refuse("links on numbers, dates or formulas");
+		let p = paras[0];
+		if (!p) {
+			p = this.el(TEXT, "p");
+			cell.appendChild(p);
+		}
+		const a = this.el(TEXT, "a");
+		this.set(a, XLINK, "href", href);
+		this.set(a, XLINK, "type", "simple");
+		while (p.firstChild) a.appendChild(p.firstChild);
+		p.appendChild(a);
+	}
+
+	/** Sets the table's tab colour, in a table style of its own (another sheet sharing its style keeps the old one). */
+	private tabColor(table: Element, color: string | null): void {
+		const name = attr(table, TABLE, "style-name");
+		const own = name ? children(this.auto).find((c) => c.namespaceURI === STYLE && c.localName === "style" && attr(c, STYLE, "name") === name && attr(c, STYLE, "family") === "table") : undefined;
+		const shared = !!name && Array.from(this.doc.getElementsByTagNameNS(TABLE, "table")).filter((t) => attr(t, TABLE, "style-name") === name).length > 1;
+		let style = own;
+		if (!own || shared) {
+			style = own ? own.cloneNode(true) as Element : this.el(STYLE, "style");
+			const fresh = this.fresh("ingot-ta");
+			this.set(style, STYLE, "name", fresh);
+			this.set(style, STYLE, "family", "table");
+			this.auto.appendChild(style);
+			this.set(table, TABLE, "style-name", fresh);
+		}
+		let props = children(style!).find((c) => c.namespaceURI === STYLE && c.localName === "table-properties");
+		if (!props) {
+			props = this.el(STYLE, "table-properties");
+			this.set(props, TABLE, "display", "true");
+			style!.appendChild(props);
+		}
+		props.removeAttributeNS(TABLEOOO, "tab-color");
+		if (color) this.set(props, TABLE, "tab-color", color.toLowerCase());
+		else props.removeAttributeNS(TABLE, "tab-color");
+	}
+
+	/**
+	 * Puts the sheet's rows (or columns) into groups as the outline has them: the file's own groups are taken apart, and
+	 * each group at each level wraps its rows again, outside in. A group can't take in some of the header rows LibreOffice
+	 * prints on each page and not the others.
+	 */
+	private groups(table: Element, axis: "row" | "col", runs: Runs, outline: Sheet["outline"]): void {
+		const local = axis === "row" ? "table-row-group" : "table-column-group";
+		const header = axis === "row" ? "table-header-rows" : "table-header-columns";
+		for (const g of Array.from(table.getElementsByTagNameNS(TABLE, local)).reverse()) {
+			while (g.firstChild) g.parentNode!.insertBefore(g.firstChild, g);
+			g.parentNode!.removeChild(g);
+		}
+		const levels = (axis === "row" ? outline?.rows : outline?.cols) ?? new Map<number, number>();
+		const collapsed = (axis === "row" ? outline?.collapsedRows : outline?.collapsedCols) ?? new Set<number>();
+		const before = axis === "row" ? !!outline?.above : !!outline?.left;
+		const max = Math.max(0, ...levels.values());
+		for (let level = 1; level <= max; level++) {
+			const lines = [...levels].filter(([, n]) => n >= level).map(([k]) => k).sort((a, b) => a - b);
+			for (let i = 0; i < lines.length;) {
+				let j = i;
+				while (j + 1 < lines.length && lines[j + 1] === lines[j]! + 1) j++;
+				const start = lines[i]!, end = lines[j]!;
+				i = j + 1;
+				const first = runs.at(start), last = runs.at(end);
+				if (first.parentNode !== last.parentNode) {
+					if ((first.parentNode as Element).localName === header || (last.parentNode as Element).localName === header) refuse(`a group that takes in some of the ${axis === "row" ? "rows" : "columns"} printed on every page`);
+					throw new OdsSaveError("The file's groups couldn't be rebuilt. Try again.");
+				}
+				const group = this.el(TABLE, local);
+				if (collapsed.has(before ? start - 1 : end + 1)) this.set(group, TABLE, "display", "false");
+				first.parentNode!.insertBefore(group, first);
+				for (let el: Node | null = first; el;) {
+					const next: Node | null = el === last ? null : el.nextSibling;
+					group.appendChild(el);
+					el = next;
 				}
 			}
 		}
@@ -1434,7 +1647,6 @@ export function odfFormula(formula: string, sheetName: ReadonlyMap<string, strin
 
 const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const CHART = "urn:oasis:names:tc:opendocument:xmlns:chart:1.0";
-const XLINK = "http://www.w3.org/1999/xlink";
 const ROW_GROUPS = /^table-(?:header-)?rows$|^table-row-group$/;
 const COL_GROUPS = /^table-(?:header-)?columns$|^table-column-group$/;
 

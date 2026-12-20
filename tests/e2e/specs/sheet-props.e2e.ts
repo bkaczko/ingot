@@ -3,6 +3,7 @@
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
+import { readFileSync } from "fs";
 
 /** One sheet, "Data": A1:A5 numbers, B1 =A1*2, C1 text, A8 a number below a gap. */
 async function book(): Promise<string> {
@@ -157,5 +158,81 @@ describe("Sheet settings, links, keys and Paste special", function () {
 		expect(r.link).toEqual([{ url: "https://example.com" }, true, "site"]);
 		expect(r.protect).toEqual([true, true]);
 		expect(r.refused).toBe(true);
+	});
+
+	it("in an .ods file: colours a tab, changes a link and groups rows, saved as LibreOffice keeps them", async function () {
+		const ods = readFileSync("tests/fixtures/libreoffice-props.ods").toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, ods) => {
+			const w = window as any;
+			const p = (app as any).plugins.plugins.ingot;
+			const bytes = Uint8Array.from(atob(ods), (c) => c.charCodeAt(0));
+			const old = app.vault.getAbstractFileByPath("Props.ods");
+			if (old) await app.vault.delete(old);
+			const f = await app.vault.createBinary("Props.ods", bytes.buffer);
+			await app.workspace.openLinkText("Props.ods#S!A1", "", false);
+			await w.__ingotSettle(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const view = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-view")!;
+			const grid = () => view().querySelector<HTMLElement>(".ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const select = (ref: string) => { if (!td(ref).hasClass("is-highlighted") || grid().querySelector(".is-in-range")) td(ref).click(); };
+			const settle = async () => { await p.editor.idle(); await w.__ingotSettle(800); };
+			const items = () => [...document.querySelectorAll<HTMLElement>(".menu .menu-item")];
+			const choose = async (title: string | RegExp) => {
+				await w.__ingotSettle(300);
+				const item = items().find((i) => (typeof title === "string" ? i.innerText.trim() === title : title.test(i.innerText.trim())));
+				if (!item) throw new Error(`No menu item "${title}" in ${items().map((i) => i.innerText.trim()).join(", ")}`);
+				item.click();
+			};
+			const cellMenu = (ref: string) => td(ref).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 60 }));
+			const sheet = async () => (await p.workbooks.get(f)).sheets[0];
+			const out: Record<string, unknown> = {};
+			out.read = [(await sheet()).tabColor, td("A1").hasClass("ingot-hyperlink")];
+
+			view().querySelector<HTMLElement>(".ingot-tab")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+			await choose("Tab color…");
+			await choose("Red");
+			await settle();
+
+			select("A1");
+			cellMenu("A1");
+			await choose("Edit link…");
+			await w.__ingotSettle(300);
+			const input = document.querySelector<HTMLInputElement>(".modal input")!;
+			input.value = "https://ingot.test/x";
+			input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			await settle();
+
+			select("A8");
+			grid().focus();
+			grid().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", shiftKey: true, bubbles: true }));
+			cellMenu("A9");
+			await choose(/^Group rows 8.9$/);
+			await settle();
+
+			// A link on a number is refused up front: LibreOffice keeps links only on text.
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			select("A4");
+			cellMenu("A4");
+			await choose("Insert link…");
+			await w.__ingotSettle(300);
+			out.refused = !document.querySelector(".modal input") && [...document.querySelectorAll(".notice")].some((n) => /only be on text/.test(n.textContent ?? ""));
+
+			const s = await sheet();
+			out.after = [s.tabColor, s.hyperlinks?.get("A1")?.url, s.outline?.rows.get(8), s.outline?.rows.get(9)];
+			const saved = new Uint8Array(await app.vault.readBinary(f));
+			let bin = "";
+			for (const b of saved) bin += String.fromCharCode(b);
+			out.file = btoa(bin);
+			return out;
+		}, ods);
+		const xml = await (await JSZip.loadAsync(Buffer.from(r.file as string, "base64"))).file("content.xml")!.async("string");
+		expect(r.read).toEqual(["#00b050", true]);
+		expect(r.after).toEqual(["#ff0000", "https://ingot.test/x", 1, 1]);
+		expect(r.refused).toBe(true);
+		expect(xml).toContain('table:tab-color="#ff0000"');
+		expect(xml).toContain('<text:a xlink:href="https://ingot.test/x" xlink:type="simple">site</text:a>');
+		// Rows 8 and 9 join the group of rows 5 to 7 beside them, as in Excel: the group now ends after row 9.
+		expect(xml).toMatch(/<text:p>9<\/text:p><\/table:table-cell>(?:(?!<table:table-row[ >]).)*<\/table:table-row><\/table:table-row-group><\/table:table>/);
 	});
 });

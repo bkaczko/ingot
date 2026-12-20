@@ -17,6 +17,8 @@ export interface CellStyle {
 	strike?: true;
 	color?: string;
 	fill?: string;
+	/** A format's (a dxf's) solid fill, which a filter by cell colour goes by. */
+	solidFill?: string;
 	align?: "left" | "center" | "right";
 	/** Up and down in the cell; bottom, Excel's usual, is left out. */
 	valign?: "top" | "center";
@@ -399,6 +401,9 @@ export function readDxfs(doc: Document | null, theme: Document | null): Partial<
 		if (p && p.getAttribute("patternType") !== "none") {
 			const fill = cssColor(children(p, "bgColor")[0], colors, "fill") ?? cssColor(children(p, "fgColor")[0], colors, "fill");
 			if (fill) out.fill = fill;
+			// A filter by colour saves the colour, a cell's or its text's, as a fill's foreground.
+			const solid = cssColor(children(p, "fgColor")[0], colors, "fill");
+			if (solid) out.solidFill = solid;
 		}
 		const nf = children(dxf, "numFmt")[0]?.getAttribute("formatCode");
 		if (nf) out.fmt = nf;

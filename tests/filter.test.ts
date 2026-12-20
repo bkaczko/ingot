@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
-import { ColumnFilter, FilterError, columnValues, hiddenBy, meets, readAutoFilter, saveFilter } from "../src/filter";
-import type { Sheet } from "../src/xlsx";
+import { ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, inPeriod, meets, readAutoFilter, saveFilter } from "../src/filter";
+import type { Cell, Sheet } from "../src/xlsx";
 import { readWorkbook } from "../src/xlsx";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -118,4 +118,103 @@ test("conditions, top 10 and average filters are saved as Excel writes them, and
 	assert.deepEqual(r.hidden, [3, 4]);
 	assert.match(r.xml!, /<dynamicFilter type="aboveAverage" val="706.8333/);
 	assert.deepEqual(r.back, { dynamic: "aboveAverage" });
+});
+
+test("date periods, as Excel works them out on the day", () => {
+	const today: [number, number, number] = [2026, 12, 19]; // a Saturday
+	const at = (y: number, m: number, d: number) => [y, m, d, 0, 0, 0];
+	assert.ok(inPeriod(at(2026, 12, 19), "today", today));
+	assert.ok(inPeriod(at(2026, 12, 18), "yesterday", today));
+	assert.ok(inPeriod(at(2026, 12, 20), "tomorrow", today));
+	// Weeks run Sunday to Saturday.
+	assert.ok(inPeriod(at(2026, 12, 13), "thisWeek", today));
+	assert.ok(!inPeriod(at(2026, 12, 12), "thisWeek", today));
+	assert.ok(inPeriod(at(2026, 12, 12), "lastWeek", today));
+	assert.ok(inPeriod(at(2026, 12, 20), "nextWeek", today));
+	assert.ok(inPeriod(at(2027, 1, 5), "nextMonth", today));
+	assert.ok(inPeriod(at(2026, 11, 30), "lastMonth", today));
+	assert.ok(inPeriod(at(2026, 10, 1), "thisQuarter", today));
+	assert.ok(inPeriod(at(2027, 2, 1), "nextQuarter", today));
+	assert.ok(inPeriod(at(2025, 7, 1), "lastYear", today));
+	assert.ok(inPeriod(at(2026, 12, 19), "yearToDate", today));
+	assert.ok(!inPeriod(at(2026, 12, 20), "yearToDate", today));
+	assert.ok(inPeriod(at(2019, 5, 2), "Q2", today));
+	assert.ok(inPeriod(at(2019, 5, 2), "M5", today));
+	assert.ok(!inPeriod(at(2019, 5, 2), "M6", today));
+});
+
+test("a filter by font colour keeps the colour as Excel does, and tells Automatic from black", async () => {
+	const ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+	const rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	const book = async (dxf: string, filter: string) => {
+		const zip = new JSZip();
+		zip.file("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
+		zip.file("_rels/.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+		zip.file("xl/workbook.xml", `<?xml version="1.0"?><workbook ${ns} xmlns:r="${rel}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+		zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${rel}/styles" Target="styles.xml"/></Relationships>`);
+		zip.file("xl/styles.xml", `<?xml version="1.0"?><styleSheet ${ns}><fonts count="3"><font><sz val="11"/></font><font><color rgb="FFFF0000"/><sz val="11"/></font><font><color rgb="FF000000"/><sz val="11"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><cellXfs count="3"><xf/><xf fontId="1" applyFont="1"/><xf fontId="2" applyFont="1"/></cellXfs>${dxf}</styleSheet>`);
+		// Red, Automatic, black, red.
+		const rows = [1, 0, 2, 1].map((s, i) => `<row r="${i + 2}"><c r="A${i + 2}" s="${s}" t="inlineStr"><is><t>t${i + 2}</t></is></c></row>`).join("");
+		zip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0"?><worksheet ${ns}><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>T</t></is></c></row>${rows}</sheetData><autoFilter ref="A1:A5">${filter}</autoFilter></worksheet>`);
+		return zip.generateAsync({ type: "uint8array" });
+	};
+	const looksOf = (wb: Awaited<ReturnType<typeof readWorkbook>>): FilterLooks => ({
+		at: (row) => ({ color: wb.styles?.[wb.sheets[0]!.cells.get(`A${row}`)?.style ?? 0]?.color }),
+		dxf: (id) => { const d = wb.dxfs?.[id]; return d && { fill: d.solidFill ?? d.fill, color: d.solidFill ?? d.color }; },
+	});
+	// Excel keeps a font colour to filter by as a fill's foreground.
+	const excel = await readWorkbook(await book('<dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/><bgColor rgb="FFFF0000"/></patternFill></fill></dxf></dxfs>', '<filterColumn colId="0"><colorFilter dxfId="0" cellColor="0"/></filterColumn>'), parseXml);
+	const sheet = excel.sheets[0]!;
+	assert.deepEqual(hiddenBy(sheet, sheet.autoFilters![0]!, false, () => false, looksOf(excel)).show, [2, 5]);
+	// Saved: red as Excel keeps it, and Automatic as Excel's Automatic, which leaves out the black text.
+	const plain = await book("", "");
+	const plainWb = await readWorkbook(plain, parseXml);
+	const f = plainWb.sheets[0]!.autoFilters![0]!;
+	for (const [css, rgb, show] of [["#ff0000", 'rgb="FFFF0000"', [2, 5]], [null, 'auto="1"', [3]]] as const) {
+		const out = await saveFilter(plain, plainWb.sheets[0]!, f, { columns: new Map([[1, { color: { cell: false, css } }]]) }, parseXml, serialize, false, () => false, looksOf(plainWb));
+		const styles = await (await JSZip.loadAsync(out)).file("xl/styles.xml")!.async("string");
+		assert.match(styles, new RegExp(`<dxf><fill><patternFill patternType="solid"><fgColor ${rgb}/><bgColor ${rgb}/></patternFill></fill></dxf>`));
+		const again = await readWorkbook(out, parseXml);
+		assert.deepEqual(hiddenBy(again.sheets[0]!, again.sheets[0]!.autoFilters![0]!, false, () => false, looksOf(again)).show, show);
+	}
+});
+
+test("reads, works out and saves filters by date period, colour and icon", async () => {
+	const af = readAutoFilter(`<autoFilter ref="A1:C5"><filterColumn colId="0"><dynamicFilter type="thisMonth" val="46357" maxVal="46388"/></filterColumn><filterColumn colId="1"><colorFilter dxfId="0"/></filterColumn><filterColumn colId="2"><iconFilter iconSet="3Arrows" iconId="2"/></filterColumn></autoFilter>`)!;
+	assert.deepEqual(af.columns.get(1), { period: "thisMonth" });
+	assert.deepEqual(af.columns.get(2), { color: { cell: true, dxf: 0 } });
+	assert.deepEqual(af.columns.get(3), { icon: { set: "3Arrows", id: 2 } });
+	assert.deepEqual(readAutoFilter(`<autoFilter ref="A1:A2"><filterColumn colId="0"><colorFilter dxfId="3" cellColor="0"/></filterColumn></autoFilter>`)!.columns.get(1), { color: { cell: false, dxf: 3 } });
+	const cell = (value: number | string, text = String(value)): Cell => ({ value, text });
+	const sheet: Sheet = { name: "S", rows: 5, cols: 3, cells: new Map([
+		["A2", cell(46370)], ["A3", cell(46340)], ["A4", cell(46375)], ["A5", cell(46376)],
+		["B2", cell("x")], ["B3", cell("y")], ["B4", cell("z")], ["B5", cell("w")],
+	]) };
+	const fill: Record<number, string> = { 2: "#FFFF00", 4: "#ffff00", 5: "#00ff00" };
+	const icon: Record<number, number> = { 2: 2, 3: 2, 4: 2, 5: 0 };
+	const looks: FilterLooks = {
+		at: (row, col) => (col === 2 ? { fill: fill[row] } : col === 3 ? (icon[row] === undefined ? {} : { icon: { set: "3Arrows", id: icon[row]! } }) : {}),
+		dxf: (id) => (id === 0 ? { fill: "#ffff00" } : undefined),
+	};
+	// 19 December 2026: A2 (46370 = 13 Dec), A4, A5 are this month; A3 is November.
+	const hidden = hiddenBy(sheet, af, false, () => true, looks, new Date(2026, 11, 19));
+	assert.deepEqual(hidden.show, [2, 4]);
+	assert.deepEqual(hidden.hide, [3, 5]);
+	assert.throws(() => hiddenBy(sheet, af, false, () => true), FilterError);
+	// Saved: a new colour gets its format added to the styles, as Excel's.
+	const zip = new JSZip();
+	zip.file("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>');
+	zip.file("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+	zip.file("xl/workbook.xml", '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>');
+	zip.file("xl/_rels/workbook.xml.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>');
+	zip.file("xl/styles.xml", '<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf/></cellXfs></styleSheet>');
+	zip.file("xl/worksheets/sheet1.xml", '<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/><autoFilter ref="A1:C5"/></worksheet>');
+	const columns = new Map<number, ColumnFilter>([[1, { period: "M12" }], [2, { color: { cell: true, css: "#00ff00" } }], [3, { icon: { set: "3Arrows", id: null } }]]);
+	const out = await saveFilter(await zip.generateAsync({ type: "uint8array" }), sheet, { range: af.range, columns: new Map() }, { columns }, parseXml, serialize, false, () => true, { ...looks, at: (r, c) => (c === 3 ? {} : looks.at(r, c)) });
+	const z = await JSZip.loadAsync(out);
+	const ws = await z.file("xl/worksheets/sheet1.xml")!.async("string");
+	assert.match(ws, /<filterColumn colId="0"><dynamicFilter type="M12"\/><\/filterColumn><filterColumn colId="1"><colorFilter dxfId="0"\/><\/filterColumn><filterColumn colId="2"><iconFilter iconSet="3Arrows"\/><\/filterColumn>/);
+	assert.match(await z.file("xl/styles.xml")!.async("string"), /<dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"\/><bgColor rgb="FF00FF00"\/><\/patternFill><\/fill><\/dxf><\/dxfs>/);
+	// Only row 5 is green and in December.
+	assert.match(ws, /<row r="2"[^>]*hidden="1"/);
 });

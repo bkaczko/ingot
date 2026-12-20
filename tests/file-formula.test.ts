@@ -33,3 +33,12 @@ test("typed names are upper-cased when prefixed, and a LET's names don't leak to
 	assert.equal(toFileFormula("rate*LET(rate,2,rate)"), "rate*_xlfn.LET(_xlpm.rate,2,_xlpm.rate)");
 	assert.equal(toFileFormula("LET(x,Sheet1!x,x)"), "_xlfn.LET(_xlpm.x,Sheet1!x,_xlpm.x)");
 });
+
+test("LibreOffice's names for Excel's add-in functions are worked out as Excel's", async () => {
+	const { libreOfficeAddIns, engineFormula } = await import("../src/file-formula");
+	assert.equal(libreOfficeAddIns("com.sun.star.sheet.addin.Analysis.getEomonth(A5,1)"), "EOMONTH(A5,1)");
+	assert.equal(libreOfficeAddIns("1+COM.SUN.STAR.SHEET.ADDIN.ANALYSIS.GETNETWORKDAYS(A1,B1)*2"), "1+NETWORKDAYS(A1,B1)*2");
+	// Text that only looks like one stays.
+	assert.equal(libreOfficeAddIns('"com.sun.star.sheet.addin.Analysis.getEomonth(A5,1)"'), '"com.sun.star.sheet.addin.Analysis.getEomonth(A5,1)"');
+	assert.equal(engineFormula("com.sun.star.sheet.addin.Analysis.getEomonth(A5,1)"), "EOMONTH(A5,1)");
+});

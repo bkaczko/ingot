@@ -65,3 +65,40 @@ export function replaceAll(text: string, query: string, replacement: string, o: 
 	if (!pattern) return text;
 	return text.replace(pattern, (m) => (m === "" ? m : replacement));
 }
+
+/**
+ * Rich text's runs with every match swapped, as Excel's Replace does: each replacement takes the look of the character
+ * its match began at, and the rest of the text keeps its own.
+ */
+export function replaceRuns<R extends { text: string }>(runs: R[], query: string, replacement: string, o: FindOptions = {}): R[] {
+	const pattern = findPattern(query, o, true);
+	const text = runs.map((r) => r.text).join("");
+	if (!pattern) return runs;
+	// The run each character of the text is in.
+	const owner: number[] = [];
+	runs.forEach((r, k) => { for (let i = 0; i < r.text.length; i++) owner.push(k); });
+	const out: R[] = [];
+	const push = (k: number, s: string) => {
+		if (!s) return;
+		const last = out[out.length - 1];
+		if (last && (last as unknown as { _k: number })._k === k) last.text += s;
+		else out.push(Object.assign({ ...runs[k]!, text: s }, { _k: k }));
+	};
+	const keep = (from: number, to: number) => { for (let i = from; i < to; i++) push(owner[i]!, text[i]!); };
+	let at = 0;
+	for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
+		if (m[0] === "") {
+			pattern.lastIndex++;
+			continue;
+		}
+		keep(at, m.index);
+		push(owner[m.index]!, replacement);
+		at = m.index + m[0].length;
+	}
+	keep(at, text.length);
+	return out.map((r) => {
+		const { _k, ...rest } = r as unknown as { _k: number } & R;
+		void _k;
+		return rest as unknown as R;
+	});
+}

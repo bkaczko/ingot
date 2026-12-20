@@ -440,6 +440,7 @@ const AGGREGATE_FNS = ["", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT"
 /** `mask` is null when every cell is kept; `cells` lists the kept ones. Null for a reference it can't read. */
 export type KeepCells = (ref: string, nested: boolean, hidden: boolean) => { mask: string | null; cells: string[] } | null;
 export function engineFormula(formula: string, keep?: KeepCells): string {
+	formula = libreOfficeAddIns(formula);
 	if (!/AGGREGATE\s*\(/i.test(formula)) return formula;
 	const t = lex(formula);
 	const write = (a: number, b: number): string => {
@@ -461,6 +462,20 @@ export function engineFormula(formula: string, keep?: KeepCells): string {
 		return out;
 	};
 	return write(0, t.length);
+}
+
+/**
+ * LibreOffice's names for Excel's Analysis ToolPak functions, which it sometimes saves in an .xlsx file
+ * ("com.sun.star.sheet.addin.Analysis.getEomonth"), as Excel's own (EOMONTH). Only for working them out: the file keeps
+ * what it says, which LibreOffice reads and Excel shows as #NAME?.
+ */
+export function libreOfficeAddIns(formula: string): string {
+	if (!/com\.sun\.star\.sheet\.addin\.analysis\.get/i.test(formula)) return formula;
+	const t = lex(formula);
+	return t.map((tok, i) => {
+		const m = tok.k === "name" && at(t, i + 1).k === "(" ? /^com\.sun\.star\.sheet\.addin\.analysis\.get([a-z][a-z0-9.]*)$/i.exec(tok.v) : null;
+		return m ? m[1]!.toUpperCase() : tok.v;
+	}).join("");
 }
 
 function aggregate(parts: string[], keep?: KeepCells): string | null {

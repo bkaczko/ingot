@@ -1,5 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
-import type { ColumnFilter, FilterCondition, FilterOp } from "./filter";
+import { PERIODS, type ColumnFilter, type FilterCondition, type FilterOp, type Period } from "./filter";
 
 export interface FilterChoice {
 	/** The values listed, in order, and whether the column has empty cells. */
@@ -12,6 +12,21 @@ export interface FilterChoice {
 	apply: (filter: ColumnFilter | null) => void;
 	/** Values and conditions only (an .ods file has no top or bottom or average filter). */
 	basic?: boolean;
+	/** The column has dates, so it can be filtered by a date period. */
+	dates?: boolean;
+	/** The cell colours (null: no fill) and font colours its cells show, to filter by; empty when they're all alike. */
+	colors?: { cell: boolean; css: string | null }[];
+	/** The icons of conditional formatting its cells show (id null: no icon), to filter by. */
+	icons?: { set: string; id: number | null; glyph?: string; color?: string }[];
+}
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/** A date period as Excel's Date Filters list it. */
+export function periodLabel(p: Period): string {
+	if (/^Q\d$/.test(p)) return `Quarter ${p.slice(1)}`;
+	if (/^M\d+$/.test(p)) return MONTHS[Number(p.slice(1)) - 1]!;
+	if (p === "yearToDate") return "Year to date";
+	return p.replace(/([A-Z])/g, " $1").replace(/^./, (c) => c.toUpperCase()).replace(/ (\w)/g, (_m, c: string) => ` ${c.toLowerCase()}`);
 }
 
 /** Excel's Custom Filter choices: each one comparison, the text ones by wildcards. */
@@ -64,12 +79,17 @@ export class FilterModal extends Modal {
 				b.buttonEl.type = "button";
 			});
 		const now = c.now;
-		let by = !now || "values" in now ? "values" : "custom" in now ? "custom" : "top10" in now ? "top10" : "dynamic" in now ? now.dynamic : "values";
+		let by = !now || "values" in now ? "values" : "custom" in now ? "custom" : "top10" in now ? "top10" : "dynamic" in now ? now.dynamic
+			: "period" in now ? "period" : "color" in now ? "color" : "icon" in now ? "icon" : "values";
+		const colors = c.colors ?? [], icons = c.icons ?? [];
 		const panes: Record<string, HTMLElement> = {};
 		new Setting(this.contentEl).setName("Filter by").addDropdown((d) => d
 			.addOption("values", "Values").addOption("custom", "Condition")
-			.then((d) => { if (!c.basic || by === "top10") d.addOption("top10", "Top or bottom"); })
+			.addOption("top10", "Top or bottom")
 			.then((d) => { if (!c.basic || by === "aboveAverage" || by === "belowAverage") d.addOption("aboveAverage", "Above average").addOption("belowAverage", "Below average"); })
+			.then((d) => { if (!c.basic && (c.dates || by === "period")) d.addOption("period", "Date period"); })
+			.then((d) => { if (!c.basic && (colors.length || by === "color")) d.addOption("color", "Colour"); })
+			.then((d) => { if (!c.basic && (icons.length || by === "icon")) d.addOption("icon", "Icon"); })
 			.setValue(by).onChange((v) => {
 				by = v;
 				for (const [k, el] of Object.entries(panes)) el.toggle(k === v);
@@ -79,6 +99,9 @@ export class FilterModal extends Modal {
 		const topPane = panes.top10 = this.contentEl.createDiv();
 		panes.aboveAverage = this.contentEl.createDiv({ text: "Shows the rows whose number is above the column's average.", cls: "setting-item-description" });
 		panes.belowAverage = this.contentEl.createDiv({ text: "Shows the rows whose number is below the column's average.", cls: "setting-item-description" });
+		const periodPane = panes.period = this.contentEl.createDiv();
+		const colorPane = panes.color = this.contentEl.createDiv({ cls: "ingot-filter-list" });
+		const iconPane = panes.icon = this.contentEl.createDiv({ cls: "ingot-filter-list" });
 		for (const [k, el] of Object.entries(panes)) el.toggle(k === by);
 
 		// A condition, or two joined by And or Or, as Excel's Custom AutoFilter.
@@ -106,6 +129,37 @@ export class FilterModal extends Modal {
 				t.setValue(String(top.val)).onChange((v) => { top.val = Number(v); });
 			})
 			.addDropdown((d) => d.addOption("items", "items").addOption("percent", "percent").setValue(top.percent ? "percent" : "items").onChange((v) => { top.percent = v === "percent"; }));
+		// A date period, as of today.
+		let period: Period = now && "period" in now ? now.period : "thisMonth";
+		new Setting(periodPane).setName("Show dates in")
+			.addDropdown((d) => {
+				for (const p of PERIODS) d.addOption(p, periodLabel(p));
+				d.setValue(period).onChange((v) => { period = v as Period; });
+			});
+
+		// A cell or font colour, or an icon: one of those the column shows, as Excel's Filter by Color lists them.
+		const pick = <T,>(pane: HTMLElement, name: string, items: T[], isNow: (t: T) => boolean, draw: (el: HTMLElement, t: T) => void) => {
+			let picked = items.find(isNow) ?? items[0];
+			items.forEach((t, i) => {
+				const el = pane.createEl("label", { cls: "ingot-filter-item" });
+				const radio = el.createEl("input", { attr: { type: "radio", name, value: String(i) } });
+				radio.checked = t === picked;
+				radio.addEventListener("change", () => { if (radio.checked) picked = t; });
+				draw(el, t);
+			});
+			return () => picked;
+		};
+		const color = pick(colorPane, "ingot-filter-color", colors, (k) => !!now && "color" in now && now.color.cell === k.cell && (now.color.css ?? null) === k.css, (el, k) => {
+			const swatch = el.createSpan({ cls: "ingot-filter-swatch" });
+			if (k.css) swatch.style.backgroundColor = k.css;
+			el.createSpan({ text: k.cell ? (k.css ? `Cell colour ${k.css.toUpperCase()}` : "No fill") : (k.css ? `Font colour ${k.css.toUpperCase()}` : "Automatic font colour") });
+		});
+		const icon = pick(iconPane, "ingot-filter-icon", icons, (k) => !!now && "icon" in now && now.icon.id === k.id, (el, k) => {
+			if (k.id === null) { el.createSpan({ text: "No icon" }); return; }
+			const g = el.createSpan({ text: k.glyph ?? "?", cls: "ingot-filter-icon" });
+			if (k.color) g.style.color = k.color;
+			el.createSpan({ text: `Icon ${k.id + 1} of ${k.set}` });
+		});
 		const error = this.contentEl.createDiv({ cls: "ingot-sheet-error mod-warning" });
 
 		const search = valuesPane.createEl("input", { cls: "ingot-filter-search", attr: { type: "search", placeholder: "Search", "aria-label": "Search values" } });
@@ -164,6 +218,18 @@ export class FilterModal extends Modal {
 				}
 				this.close();
 				c.apply({ top10: { ...top, val: Math.floor(top.val) } });
+				return;
+			}
+			if (by === "period") {
+				this.close();
+				c.apply({ period });
+				return;
+			}
+			if (by === "color" || by === "icon") {
+				const k = by === "color" ? color() : undefined, i = by === "icon" ? icon() : undefined;
+				if (!k && !i) return;
+				this.close();
+				c.apply(k ? { color: { cell: k.cell, css: k.css } } : { icon: { set: i!.set, id: i!.id } });
 				return;
 			}
 			if (by === "aboveAverage" || by === "belowAverage") {

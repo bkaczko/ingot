@@ -362,3 +362,37 @@ test("TODAY() and NOW() start held at when the file was calculated, then move on
 	assert.deepEqual(calc.thaw(), []);
 	calc.free();
 });
+
+test("stampSaved sets the file's save time, as Excel does on save", async () => {
+	const JSZip = (await import("jszip")).default;
+	const { DOMParser, XMLSerializer } = await import("@xmldom/xmldom");
+	const { stampSaved } = await import("../src/xlsx-write");
+	const zip = new JSZip();
+	zip.file("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>');
+	zip.file("docProps/core.xml", '<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:modified xsi:type="dcterms:W3CDTF">2023-03-15T12:00:00Z</dcterms:modified></cp:coreProperties>');
+	const parse = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+	const ser = (d: Document) => new XMLSerializer().serializeToString(d as unknown as Node);
+	const out = await stampSaved(await zip.generateAsync({ type: "uint8array" }), parse, ser, new Date("2026-12-20T05:06:07.890Z"));
+	const core = await (await JSZip.loadAsync(out)).file("docProps/core.xml")!.async("string");
+	assert.match(core, /<dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-20T05:06:07Z<\/dcterms:modified>/);
+});
+
+test("RAND() and RANDBETWEEN() start at the numbers Excel saved, then draw new ones, as Excel does on opening", () => {
+	const cell = (formula: string, value: Cell["value"]): Cell => ({ value, text: "", formula });
+	const wb: Workbook = {
+		names: [], date1904: false,
+		sheets: [{ name: "S", rows: 1, cols: 4, cells: new Map([["A1", cell("RAND()", 0.25)], ["B1", cell("A1*4", 1)], ["C1", cell("RANDBETWEEN(10,10)", 3)], ["D1", cell("C1+1", 4)]]) }],
+	};
+	const calc = new Calculator(wb, 46000.5);
+	// Held at the saved numbers, everything agrees with the file, so all of it can be trusted.
+	assert.deepEqual(calc.changedFormulaCells(), []);
+	const changed = new Map(calc.thaw().map((c) => [c.ref, c]));
+	const a1 = changed.get("A1")!;
+	assert.equal(a1.trusted, true);
+	assert.ok(typeof a1.value === "number" && a1.value >= 0 && a1.value < 1 && a1.value !== 0.25);
+	const b1 = changed.get("B1")!;
+	assert.equal(b1.trusted, true);
+	assert.ok(Math.abs((b1.value as number) - (a1.value as number) * 4) < 1e-12);
+	assert.deepEqual(changed.get("C1"), { sheet: "S", ref: "C1", value: 10, trusted: true });
+	assert.deepEqual(changed.get("D1"), { sheet: "S", ref: "D1", value: 11, trusted: true });
+});

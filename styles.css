@@ -1184,6 +1184,9 @@
 .ingot-filter-search { width: 100%; margin-bottom: 8px; }
 .ingot-filter-list { max-height: 280px; overflow-y: auto; border: 1px solid var(--background-modifier-border); border-radius: 4px; padding: 4px 8px; }
 .ingot-filter-item { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+/* Filter by colour or icon: a swatch of each colour, and each icon. */
+.ingot-filter-swatch { width: 16px; height: 16px; border: 1px solid var(--background-modifier-border); border-radius: 2px; flex: none; }
+.ingot-filter-icon { width: 16px; text-align: center; flex: none; }
 
 /* The fill handle on the selection's corner, and the cells a drag will fill. */
 .ingot-grid tbody tr:not(.ingot-frozen-row) > td.ingot-fill-corner:not(.is-frozen-col) { position: relative; }

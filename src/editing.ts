@@ -1,7 +1,7 @@
 import { Notice, TFile } from "obsidian";
-import { VOLATILE, withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, sameValue, toFileFormula } from "./calc";
+import { RANDOM, type Recalculated, VOLATILE, withTable, completeFormula, inputFor, isEngineGap, resultEdits, roundsDifferently, sameValue, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
-import { CellEdit, applyEdits } from "./xlsx-write";
+import { CellEdit, applyEdits, stampSaved } from "./xlsx-write";
 import { CellValue, Workbook, parseA1, readWorkbook } from "./xlsx";
 import type IngotPlugin from "./main";
 import { csvStyle, isCsv, isOdsFile, readSheetFile, setSavePassword, writeSheetFile } from "./files";
@@ -32,7 +32,7 @@ interface Step {
  * asks the spreadsheet app to recalculate when it opens it.
  */
 export class WorkbookEditor {
-	private calcs = new Map<string, { mtime: number; client: CalcClient }>();
+	private calcs = new Map<string, CalcEntry>();
 	/** Workbooks whose recalculation timed out this session; edits to them skip it. */
 	private tooSlow = new Set<string>();
 	private undoStack = new Map<string, Step[]>();
@@ -67,7 +67,7 @@ export class WorkbookEditor {
 				this.forget(file.path);
 				entry = { mtime: file.stat.mtime, client: new CalcClient() };
 				this.calcs.set(file.path, entry);
-				await entry.client.load(wb);
+				await (entry.ready = loadCalc(entry, wb));
 			}
 			return (await entry.client.evaluate(formulas)).results ?? null;
 		} catch {
@@ -87,15 +87,29 @@ export class WorkbookEditor {
 		const now = heldAt(wb);
 		if (now === null) return Promise.resolve(false);
 		return this.enqueue(async () => {
-			// A calculator already running has TODAY() as today, and the workbook may have changed since.
+			if ((await this.plugin.workbooks.get(file)) !== wb) return false;
+			// A calculator already started (for conditional formatting, say) went on from the file's moment to now as it
+			// started: its results are the ones to show.
 			const had = this.calcs.get(file.path);
-			if ((had && had.mtime === file.stat.mtime && !had.client.dead) || (await this.plugin.workbooks.get(file)) !== wb) return false;
-			this.forget(file.path);
-			const entry = { mtime: file.stat.mtime, client: new CalcClient() };
-			this.calcs.set(file.path, entry);
+			let changed: Recalculated[];
+			if (had && had.mtime === file.stat.mtime && !had.client.dead) {
+				try {
+					await had.ready;
+				} catch {
+					return false;
+				}
+				if (this.calcs.get(file.path) !== had || !had.fresh) return false;
+				changed = had.fresh;
+			} else changed = [];
 			try {
-				await entry.client.load(wb, now);
-				const changed = (await entry.client.thaw()).changed ?? [];
+				if (!had || this.calcs.get(file.path) !== had || had.mtime !== file.stat.mtime || had.client.dead) {
+					this.forget(file.path);
+					const entry: CalcEntry = { mtime: file.stat.mtime, client: new CalcClient() };
+					this.calcs.set(file.path, entry);
+					await entry.client.load(wb, now);
+					changed = (await entry.client.thaw()).changed ?? [];
+					entry.fresh = changed;
+				}
 				let any = false;
 				for (const c of changed) {
 					const cell = c.trusted ? wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref) : undefined;
@@ -423,6 +437,8 @@ export class WorkbookEditor {
 		const edits: CellEdit[] = [];
 		let recalculated = false;
 		let stale = false;
+		// Saved with the moment TODAY() and NOW() were worked out at, which the file's save time tells the next opening.
+		let dated = false;
 		if (!this.tooSlow.has(file.path)) {
 			// A heavy workbook takes a while: a note says so, until it's done.
 			let working: Notice | null = null;
@@ -434,7 +450,7 @@ export class WorkbookEditor {
 					this.forget(file.path);
 					entry = { mtime: file.stat.mtime, client: new CalcClient() };
 					this.calcs.set(file.path, entry);
-					await entry.client.load(wb);
+					await (entry.ready = loadCalc(entry, wb));
 				}
 				const r = await entry.client.set(target.name, todo.map((t) => ({ ref: t.ref, input: t.formula || (inputFor(t.calc ?? t.value) ?? "") })));
 				let unknown = false;
@@ -446,10 +462,19 @@ export class WorkbookEditor {
 				});
 				// A formula IronCalc can't calculate: saved without a result, and the spreadsheet app fills it in.
 				if (unknown) new Notice("Ingot can't calculate a formula here yet. It's saved, and your spreadsheet app will calculate it when it next opens the file.");
-				const results = resultEdits(r.changed ?? [], wb, (s, cell) => s === target.name && typed.has(cell));
+				// TODAY() and NOW() as of now, as Excel saves them, the first time the file is saved after it opened; a cell
+				// this edit worked out again has its newer result.
+				const again = new Set((r.changed ?? []).map((c) => `${c.sheet}!${c.ref}`));
+				const fresh = (entry.fresh ?? []).filter((c) => !again.has(`${c.sheet}!${c.ref}`));
+				const results = resultEdits([...fresh, ...(r.changed ?? [])], wb, (s, cell) => s === target.name && typed.has(cell));
 				edits.push(...results.edits);
 				stale = results.stale;
 				recalculated = true;
+				if (entry.fresh) {
+					entry.fresh = undefined;
+					entry.thawed = true;
+				}
+				dated = !!entry.thawed;
 			} catch (e) {
 				this.forget(file.path);
 				edits.length = 0;
@@ -476,6 +501,7 @@ export class WorkbookEditor {
 			const formats = new Map(todo.filter((t) => t.numFmt && t.style === undefined).map((t) => [t.ref, t.numFmt!]));
 			if (!csv && formats.size) after = await applyNumberFormats(after, target.name, formats, parseXml, serialize);
 			if (also) after = await also(after);
+			if (dated && !csv) after = await stampSaved(after, parseXml, serialize);
 		} catch (e) {
 			this.forget(file.path); // the calculator already took the edit
 			throw e;
@@ -554,21 +580,50 @@ function push(stacks: Map<string, Step[]>, path: string, step: Step): void {
 /** Workbooks already worked out again on opening. */
 const freshened = new WeakSet<Workbook>();
 
+/** A workbook's calculator, and the TODAY() and NOW() cells it worked out again when it started that aren't saved yet. */
+interface CalcEntry {
+	mtime: number;
+	client: CalcClient;
+	fresh?: Recalculated[];
+	/** Its start (loadCalc), for whoever finds it still starting. */
+	ready?: Promise<void>;
+	/** It started at the moment the file was saved and then went on to now (so its results are as of now). */
+	thawed?: boolean;
+}
+
+/**
+ * Starts a calculator on the workbook as Excel opens a file: at the moment TODAY() and NOW() were last worked out, so its
+ * results can be checked against the saved ones, and then on to now. Without that moment, at now.
+ */
+async function loadCalc(entry: CalcEntry, wb: Workbook): Promise<void> {
+	const now = wb.csv || wb.date1904 ? null : heldAt(wb);
+	if (now === null) {
+		await entry.client.load(wb);
+		return;
+	}
+	await entry.client.load(wb, now);
+	entry.fresh = (await entry.client.thaw()).changed ?? [];
+}
+
+
 /**
  * The moment a workbook's TODAY() and NOW() were last worked out, as a date serial in this time zone; null when it has
  * none. A cell that's just =NOW() holds it; otherwise it's when the file was saved.
  */
 function heldAt(wb: Workbook): number | null {
-	let any = false;
+	let any = false, random = false;
 	for (const s of wb.sheets) {
 		for (const c of s.cells.values()) {
-			if (!c.formula || !VOLATILE.test(c.formula)) continue;
+			if (!c.formula) continue;
+			if (RANDOM.test(c.formula) && !c.spill) random = true;
+			if (!VOLATILE.test(c.formula)) continue;
 			if (/^\s*NOW\s*\(\s*\)\s*$/i.test(c.formula) && typeof c.value === "number") return c.value;
 			any = true;
 		}
 	}
-	if (!any || wb.savedAt === undefined) return null;
-	return (wb.savedAt - new Date(wb.savedAt).getTimezoneOffset() * 60000) / 86400000 + 25569;
+	if (any && wb.savedAt !== undefined) return (wb.savedAt - new Date(wb.savedAt).getTimezoneOffset() * 60000) / 86400000 + 25569;
+	// Random numbers only need holding at the ones saved; any moment does (TODAY() without one is as before: now).
+	return random ? (Date.now() - new Date().getTimezoneOffset() * 60000) / 86400000 + 25569 : null;
 }
 
 /** The edit for the typed cell itself. `result` is what its formula came to. */

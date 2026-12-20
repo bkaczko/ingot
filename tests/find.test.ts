@@ -32,3 +32,13 @@ test("replace: every match, wildcards greedy as in Excel, replacement taken as t
 	assert.equal(replaceAll("total", "total", "x", { wholeCell: true }), "x");
 	assert.equal(replaceAll("totals", "total", "x", { wholeCell: true }), "totals");
 });
+
+test("Replace keeps rich text: each replacement takes the look where its match began", async () => {
+	const { replaceRuns } = await import("../src/find-match");
+	const runs = [{ text: "Total " }, { text: "cost", bold: true as const }, { text: " cost", color: "#ff0000" }];
+	assert.deepEqual(replaceRuns(runs, "cost", "price"), [{ text: "Total " }, { text: "price", bold: true }, { text: " price", color: "#ff0000" }]);
+	// A match across two runs takes the first one's look.
+	assert.deepEqual(replaceRuns(runs, "l c", "L-C"), [{ text: "TotaL-C" }, { text: "ost", bold: true }, { text: " cost", color: "#ff0000" }]);
+	assert.deepEqual(replaceRuns(runs, "COST", "x", { matchCase: true }), runs);
+	assert.deepEqual(replaceRuns([{ text: "ab" }, { text: "c", italic: true as const }], "*", "z", { wholeCell: true }), [{ text: "z" }]);
+});

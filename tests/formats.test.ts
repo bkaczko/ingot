@@ -155,3 +155,14 @@ test("a .fods file saves as a flat file: edits, inserted rows (moving its charts
 	const s = findSheet(await readWorkbook(await odsToXlsx(await fodsToOds(saved), parseXml), parseXml), "Data")!;
 	assert.deepEqual([s.cells.get("B2")?.value, s.cells.get("A4")?.text, s.cells.get("A3")?.text, s.frozen], [100, "Feb", undefined, { rows: 1, cols: 0 }]);
 });
+
+test("a password-protected .xlsb is encrypted as an .xlsx is, and opens once unlocked", async () => {
+	const { decryptWorkbook, encryptWorkbook, newKey } = await import("../src/crypt/office");
+	const { isCompoundFile } = await import("../src/crypt/cfb");
+	const plain = new Uint8Array(readFileSync("tests/fixtures/calamine-formula-values.xlsb"));
+	const locked = await encryptWorkbook(plain, newKey("secret", new Map(), "SHA-512", 1000));
+	assert.ok(isCompoundFile(locked));
+	assert.throws(() => xlsbToXlsx(locked), /password-protected/);
+	const wb = await readWorkbook(xlsbToXlsx((await decryptWorkbook(locked, "secret")).xlsx), parseXml);
+	assert.deepEqual([wb.sheets[0]!.cells.get("A1")?.value, wb.sheets[0]!.cells.get("A1")?.formula], [3, "1+2"]);
+});
