@@ -141,6 +141,11 @@
 	color: var(--text-on-accent);
 }
 
+/* Tab Color: a band along the tab's foot, as Excel shows it on the sheet showing. */
+.ingot-tab.has-color {
+	box-shadow: inset 0 -3px 0 var(--ingot-tab-color);
+}
+
 /* Adds a sheet after the one showing. */
 .ingot-tab-add {
 	flex: none;

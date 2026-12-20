@@ -400,7 +400,7 @@ export class WorkbookEditor {
 				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
 				return { ...base, formula: "", value: shown || null };
 			}
-			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value, ...(i.rich && typeof i.value === "string" ? { rich: i.rich } : {}) };
+			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value, ...(i.rich && typeof i.value === "string" ? { rich: i.rich } : {}), ...(i.error ? { error: true } : {}) };
 			const input = i.input.trim();
 			if (input.startsWith("=") && input.length > 1) {
 				const whole = csv ? input.slice(1) : completeFormula(input.slice(1));
@@ -501,6 +501,8 @@ export interface CellInput {
 	rich?: RichRun[];
 	/** A formula moved or copied from a cell that didn't spill, kept as Excel had it (an old formula, read with @). */
 	legacy?: boolean;
+	/** `value` is an error (#N/A and the like) to keep as one: Paste special › Values of a cell showing an error. */
+	error?: boolean;
 }
 
 /** A cell about to change: a formula ("=A1*2"), or else a value. */
@@ -510,6 +512,7 @@ interface Todo extends Typed {
 	formula: string;
 	rich?: RichRun[];
 	legacy?: boolean;
+	error?: boolean;
 }
 
 const extension = (path: string) => path.slice(path.lastIndexOf(".") + 1).toLowerCase();
@@ -570,7 +573,7 @@ function heldAt(wb: Workbook): number | null {
 
 /** The edit for the typed cell itself. `result` is what its formula came to. */
 function editFor(sheet: string, t: Todo, result: CellValue, isError: boolean): CellEdit {
-	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}) };
+	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}), ...(t.error ? { error: true } : {}) };
 	const unknown = isError && isEngineGap(result, null);
 	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result, ...(t.legacy ? { legacy: true } : {}) };
 }

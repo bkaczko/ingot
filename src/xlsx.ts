@@ -5,7 +5,7 @@ import type { PivotData } from "./pivot-data";
 import { formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
 import { moveFormula } from "./refs";
-import { CellStyle, RichRun, ptToPx, readDxfs, readStyleSheet, richRuns, sheetColumns, themeColors } from "./styles";
+import { CellStyle, RichRun, ptToPx, readDxfs, readStyleSheet, readTabColor, richRuns, sheetColumns, themeColors } from "./styles";
 import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
 import { AutoFilter, readAutoFilter } from "./filter";
 import { SparklineGroup, readSparklines } from "./sparklines";
@@ -64,6 +64,8 @@ export interface Sheet {
 	autoFilters?: AutoFilter[];
 	/** A sheet hidden in the file (Hide, or "very hidden" by a macro): no tab. */
 	hidden?: boolean;
+	/** Its tab's colour (Tab Color), as CSS. */
+	tabColor?: string;
 	/** Conditional formatting rules. */
 	conditions?: CondBlock[];
 	/** Dropdown lists and other checks on what's typed (Data › Data Validation). */
@@ -444,6 +446,8 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (conditions.length) sheet.conditions = conditions;
 			const validations = sheetValidations(xml, parseXml);
 			if (validations.length) sheet.validations = validations;
+			const tab = /<(?:\w+:)?tabColor\b/.test(xml) ? readTabColor(xml, theme, parseXml) : undefined;
+			if (tab) sheet.tabColor = tab;
 		}
 		if (xml !== null && /<(?:\w+:)?hyperlink\b/.test(xml)) {
 			const links = await sheetHyperlinks(zip, parseXml, target.target, xml);

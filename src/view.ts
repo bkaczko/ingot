@@ -10,13 +10,13 @@ import { FilterModal } from "./filter-modal";
 import { fillValues } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
 import { SparklineGroup, groupScale, sparklineSvg, sparklineValues } from "./sparklines";
-import { Cell, CellComment, Hyperlink, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
+import { Cell, CellComment, CellValue, Hyperlink, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
 import { CondLook, conditionalLooks, formulaJobs, listItems, onSheet, validationAt } from "./cond";
 import { formatNumber, isDateFormat } from "./format";
 import { Picture, readPictures } from "./pictures";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
 import type { CellInput } from "./editing";
-import { MAX_COL, MAX_ROW, Shift, moveFormula } from "./refs";
+import { MAX_COL, MAX_ROW, Shift, moveFormula, transposeFormula } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
 import { FindBar, FindOptions, Match, replaceAll } from "./find";
 import type IngotPlugin from "./main";
@@ -29,6 +29,9 @@ import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, checkablePassword, emptyCellStyle, sheetPasswordMatches, wholeLineUnlocked } from "./protection";
 import { SheetPasswordModal } from "./password-modal";
+import { LinkError, protectSheet, setCellStyles, setHyperlink, setTabColor } from "./sheet-props";
+import { LinkModal, ProtectSheetModal } from "./sheet-props-modal";
+import { fillDownTo, jump } from "./jump";
 import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun, adjustDecimals, applyCellFormats, applyFormat, setColumnWidths, setHidden, setOutline, setRowHeights, unprotectSheet } from "./styles";
 import { MAX_OUTLINE, OutlineGroup, groupBySummary, outlineGroups, summaryButton, toggleGroup } from "./outline";
 import { parseXml, serializeXml as serialize } from "./xml";
@@ -89,6 +92,23 @@ const NUMBER_FORMATS: [string, string][] = [
 const TEXT_COLORS: [string, string][] = [
 	["Red", "#ff0000"], ["Dark red", "#c00000"], ["Orange", "#ed7d31"], ["Green", "#00b050"], ["Dark green", "#006100"],
 	["Blue", "#0070c0"], ["Purple", "#7030a0"], ["Gray", "#808080"],
+];
+/** A copied cell's value for Paste special › Values; `typed` is what was typed in one still being saved. */
+interface PastedValue { value: CellValue; error?: boolean; typed?: string }
+
+/** Paste Special: everything, or only the values, formulas or formats, or turned so rows become columns. */
+type PasteMode = "all" | "values" | "formulas" | "formats" | "transpose";
+
+/** Whether a cell has something in it (a value or a formula), as Ctrl+arrow and the fill handle go by. */
+const filledIn = (sheet: Sheet) => (r: number, c: number) => {
+	const cell = sheet.cells.get(`${indexToCol(c)}${r}`);
+	return !!cell && (cell.formula !== undefined || (cell.value !== null && cell.value !== ""));
+};
+
+// Excel's Standard Colors, as its Tab Color menu lists them.
+const TAB_COLORS: [string, string][] = [
+	["Dark red", "#c00000"], ["Red", "#ff0000"], ["Orange", "#ffc000"], ["Yellow", "#ffff00"], ["Light green", "#92d050"],
+	["Green", "#00b050"], ["Light blue", "#00b0f0"], ["Blue", "#0070c0"], ["Dark blue", "#002060"], ["Purple", "#7030a0"],
 ];
 const FILL_COLORS: [string, string][] = [
 	["Light yellow", "#fff2cc"], ["Yellow", "#ffff00"], ["Light green", "#e2efda"], ["Light blue", "#ddebf7"],
@@ -232,7 +252,7 @@ export class XlsxView extends FileView {
 	/** Matches of the open find on the sheet on screen. */
 	private matched = new Set<string>();
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
-	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; cut: boolean } | null = null;
+	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; values: PastedValue[][]; cut: boolean } | null = null;
 	/** The file's charts, as last read, and the reading they're from. */
 	private charts: { reading: number; list: ChartResult[] } = { reading: 0, list: [] };
 	/** Frees the charts on screen. */
@@ -664,7 +684,7 @@ export class XlsxView extends FileView {
 
 	/** What the tabs show: each sheet's name and whether it's hidden, chart sheets, and the one showing. */
 	private tabsFor(wb: Workbook): string {
-		return JSON.stringify([wb.sheets.map((s) => [s.name, !!s.hidden]), wb.chartSheets ?? [], this.sheetIndex, this.chartSheet]);
+		return JSON.stringify([wb.sheets.map((s) => [s.name, !!s.hidden, s.tabColor ?? ""]), wb.chartSheets ?? [], this.sheetIndex, this.chartSheet]);
 	}
 
 	/** The sheet tabs, chart sheets among them in the file's order. */
@@ -693,6 +713,10 @@ export class XlsxView extends FileView {
 			if (s.hidden && i !== this.sheetIndex) return;
 			const tab = tabs.createEl("button", { cls: "ingot-tab", text: s.name });
 			if (i === this.sheetIndex && !this.chartSheet) tab.addClass("is-active");
+			if (s.tabColor) {
+				tab.addClass("has-color");
+				tab.setCssProps({ "--ingot-tab-color": s.tabColor });
+			}
 			this.keepEdit(tab);
 			this.tabActions(tab, wb, s.name);
 			tab.onclick = () => {
@@ -763,6 +787,15 @@ export class XlsxView extends FileView {
 					void this.changeSheet({ kind: "hide", sheet: name }, showing === name ? next?.name ?? null : showing ?? null);
 				}));
 			}
+			if (sheet && this.file && !isOdsFile(this.file)) {
+				const cur = sheet.tabColor;
+				menu.addItem((i) => i.setTitle("Tab color…").setIcon("palette").onClick(() => this.openPicker(evt, [
+					{ title: "No color", checked: !cur, run: () => void this.sheetProp("change the tab color", (b) => setTabColor(b, name, null, parseXml, serialize)) },
+					...TAB_COLORS.map(([t, c]) => ({ title: t, color: c, checked: cur === c, run: () => void this.sheetProp("change the tab color", (b) => setTabColor(b, name, c, parseXml, serialize)) })),
+					{ title: "Custom…", checked: !!cur && !TAB_COLORS.some(([, c]) => c === cur), color: cur && !TAB_COLORS.some(([, c]) => c === cur) ? cur : undefined, run: () => new ColorModal(this.app, "Tab color", cur ?? "#4472c4", (c) => void this.sheetProp("change the tab color", (b) => setTabColor(b, name, c, parseXml, serialize))).open() },
+				])));
+			}
+			if (sheet) menu.addItem((i) => i.setTitle(sheet.protection ? "Unprotect sheet" : "Protect sheet…").setIcon(sheet.protection ? "lock-open" : "lock").onClick(() => (sheet.protection ? this.unprotect(sheet) : this.protect(sheet))));
 			const hidden = wb.sheets.filter((x) => x.hidden);
 			if (hidden.length) {
 				menu.addSeparator();
@@ -2107,7 +2140,16 @@ export class XlsxView extends FileView {
 		if (!this.highlight) return;
 		const moves: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
 		const move = moves[evt.key];
-		if (move && evt.shiftKey) {
+		if (move && mod && !evt.altKey) {
+			// Ctrl+arrow (Cmd+arrow on a Mac): to the edge of the filled cells; with Shift, selects to there.
+			evt.preventDefault();
+			const from = parseA1(evt.shiftKey ? this.extent ?? this.highlight : this.highlight);
+			if (!from) return;
+			const filled = filledIn(sheet);
+			const [row, col] = jump(filled, from.row, from.col, move[0], move[1], this.size.rows, this.size.cols, { rows: sheet.hiddenRows, cols: sheet.hiddenCols });
+			if (evt.shiftKey) this.extendBy(sheet, row - from.row, col - from.col);
+			else this.activate(sheet, row, col);
+		} else if (move && evt.shiftKey) {
 			evt.preventDefault();
 			this.extendBy(sheet, move[0], move[1]);
 		} else if (move || evt.key === "Tab") {
@@ -2142,6 +2184,16 @@ export class XlsxView extends FileView {
 		this.reveal(row, "nearest", col);
 		this.extendTo(sheet, ref);
 		this.cellEl(ref)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+	}
+
+	/** Makes (row, col) the active cell, scrolled into view. */
+	private activate(sheet: Sheet, row: number, col: number): void {
+		const ref = `${indexToCol(col)}${row}`;
+		this.reveal(row, "nearest", col);
+		const td = this.cellEl(ref);
+		if (!td || !this.infoEl) return;
+		this.select(sheet, ref, td, this.infoEl);
+		td.scrollIntoView({ block: "nearest", inline: "nearest" });
 	}
 
 	private move(sheet: Sheet, dRow: number, dCol: number): void {
@@ -2571,7 +2623,15 @@ export class XlsxView extends FileView {
 		td.addClass("ingot-fill-corner");
 		const handle = td.createDiv({ cls: "ingot-fill-handle", attr: { "aria-label": "Drag to fill" } });
 		handle.addEventListener("click", (e) => e.stopPropagation());
-		handle.addEventListener("dblclick", (e) => e.stopPropagation());
+		handle.addEventListener("dblclick", (e) => {
+			e.stopPropagation();
+			// As in Excel: fills down as far as the column beside the selection goes.
+			const sheet = this.currentSheet();
+			if (!sheet) return;
+			const filled = filledIn(sheet);
+			const end = fillDownTo(filled, sel, this.size.rows);
+			if (end !== null) this.whenFresh(sheet, (s) => void this.autoFill(s, sel, { r1: sel.r2 + 1, c1: sel.c1, r2: end, c2: sel.c2 }));
+		});
 		handle.addEventListener("pointerdown", (evt) => {
 			if (evt.pointerType === "mouse" && evt.button !== 0) return;
 			evt.preventDefault();
@@ -2728,7 +2788,15 @@ export class XlsxView extends FileView {
 		const r = this.usedPart(sheet, sel);
 		const { shown, cells } = this.rangeContents(sheet, r);
 		const text = toTsv(shown);
-		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: r.r1, c1: r.c1, cells, cut };
+		// What each cell shows, for Paste special › Values: its result (an error kept as one), or, for one still being
+		// saved or not worked out yet, what it shows.
+		const values = cells.map((row, i) => row.map((c, k): PastedValue => {
+			const cell = sheet.cells.get(c.ref);
+			if (this.drafts.has(`${sheet.name}!${c.ref}`)) return c.input.trim().startsWith("=") ? { value: null, typed: shown[i]![k]! } : c.value !== undefined ? { value: c.value } : { value: null, typed: c.input };
+			if (cell?.formula && cell.value === null) return { value: cell.text || null };
+			return cell?.error ? { value: cell.value, error: true } : { value: cell?.value ?? null };
+		}));
+		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: r.r1, c1: r.c1, cells, values, cut };
 		return { text, html: toHtml(shown) };
 	}
 
@@ -2759,16 +2827,20 @@ export class XlsxView extends FileView {
 	 * Pastes at the selection. Cells copied from Ingot keep their formulas, moved along as in a spreadsheet; anything
 	 * else comes in as typed. One copied cell fills a larger selection.
 	 */
-	private async paste(sheet: Sheet, text: string, html = ""): Promise<void> {
+	private async paste(sheet: Sheet, text: string, html = "", mode: PasteMode = "all"): Promise<void> {
 		// Cells Ingot copied from this workbook; formats only mean something in the file they came from.
 		const own = this.clip && this.clip.file === this.file?.path && sameText(this.clip.text, text) ? this.clip : null;
 		// A cut is pasted once: it's let go of first, so that a second paste can't empty what's typed there meanwhile.
+		if (own?.cut && mode !== "all") {
+			new Notice("Paste special works on copied cells. Copy them instead of cutting.");
+			return;
+		}
 		if (own?.cut) this.clip = null;
 		let done = false;
 		try {
 			// Cells from another app: an HTML table brings their formats along, as in Excel.
 			const table = !own && html && !isCsv(this.file!) ? readPastedHtml(new DOMParser().parseFromString(html, "text/html")) : null;
-			done = await this.pasteCells(sheet, text, own, table);
+			done = await this.pasteCells(sheet, text, own, table, mode);
 		} catch (e) {
 			new Notice(`Couldn't paste: ${(e as Error).message}`);
 		}
@@ -2776,7 +2848,7 @@ export class XlsxView extends FileView {
 	}
 
 	/** False when nothing was pasted and a cut can be tried again. */
-	private async pasteCells(sheet: Sheet, text: string, own: XlsxView["clip"], table: PastedGrid | null = null): Promise<boolean> {
+	private async pasteCells(sheet: Sheet, text: string, own: XlsxView["clip"], table: PastedGrid | null = null, mode: PasteMode = "all"): Promise<boolean> {
 		const sel = this.selection();
 		if (!sel || !this.file || (!text && !table)) return false;
 		const file = this.file;
@@ -2793,7 +2865,11 @@ export class XlsxView extends FileView {
 		const grid: Omit<CellInput, "ref">[][] = own ? own.cells
 			: table ? table.map((r) => r.map((c) => (!c ? { input: "" } : c.num !== undefined ? { input: "", value: c.num } : { input: c.text })))
 			: parseTsv(text).map((r) => r.map((input) => ({ input })));
-		const h = grid.length, w = grid.reduce((m, r) => Math.max(m, r.length), -Infinity);
+		// Each cell to paste and where in what was copied it came from; Transpose turns rows into columns.
+		const width = grid.reduce((m, r) => Math.max(m, r.length), 0);
+		let slots = grid.map((row, r) => Array.from({ length: width }, (_, c) => ({ cell: row[c] ?? { input: "" }, sr: r, sc: c, from: table?.[r]?.[c] ?? null })));
+		if (mode === "transpose") slots = Array.from({ length: width }, (_, c) => slots.map((row) => row[c]!));
+		const h = slots.length, w = slots[0]?.length ?? 0;
 		if (!h || !w) return false;
 		const selH = sel.r2 - sel.r1 + 1, selW = sel.c2 - sel.c1 + 1;
 		// A selection that's a whole number of copies of what's pasted gets filled with it, as in Excel.
@@ -2805,18 +2881,40 @@ export class XlsxView extends FileView {
 		}
 		const pasted = new Map<string, CellInput>();
 		const formats = new Map<string, CellFormat>();
+		const styles = new Map<string, number>();
 		const merges: Rect[] = [];
 		for (let r = 0; r < rows; r++) {
 			for (let c = 0; c < cols; c++) {
-				const from = table?.[r % h]?.[c % w];
-				if (from?.format) formats.set(`${indexToCol(sel.c1 + c)}${sel.r1 + r}`, from.format);
-				if (from?.span) merges.push({ r1: sel.r1 + r, c1: sel.c1 + c, r2: sel.r1 + r + from.span.rows - 1, c2: sel.c1 + c + from.span.cols - 1 });
-				const cell = grid[r % h]?.[c % w] ?? { input: "" };
-				let v = cell.input;
+				const slot = slots[r % h]![c % w]!;
+				const from = slot.from;
 				const row = sel.r1 + r, col = sel.c1 + c;
-				if (own && !own.cut && v.startsWith("=")) v = `=${moveFormula(v.slice(1), row - (own.r1 + (r % h)), col - (own.c1 + (c % w)))}`;
 				const ref = `${indexToCol(col)}${row}`;
-				pasted.set(ref, { ...cell, ref, input: v });
+				const looks = mode === "all" || mode === "transpose" || mode === "formats";
+				if (looks && from?.format) formats.set(ref, from.format);
+				const span = mode === "transpose" && from?.span ? { rows: from.span.cols, cols: from.span.rows } : from?.span;
+				if (looks && span) merges.push({ r1: row, c1: col, r2: row + span.rows - 1, c2: col + span.cols - 1 });
+				const cell = slot.cell;
+				if (mode === "formats") {
+					// Only the looks: what's in the cell stays.
+					if (own && cell.style !== undefined) styles.set(ref, cell.style);
+					continue;
+				}
+				if (mode === "values" && own) {
+					const got = own.values[slot.sr]?.[slot.sc] ?? { value: null };
+					// An unsaved formula's result isn't known yet: nothing to paste there.
+					if (got.typed !== undefined) pasted.set(ref, got.typed.trim().startsWith("=") ? { ref, input: "" } : { ref, input: got.typed });
+					else pasted.set(ref, { ref, input: "", value: got.value, ...(got.error ? { error: true } : {}), ...(cell.rich ? { rich: cell.rich } : {}) });
+					continue;
+				}
+				let v = cell.input;
+				if (own && !own.cut && v.startsWith("=")) {
+					const fromRow = own.r1 + slot.sr, fromCol = own.c1 + slot.sc;
+					const block = { r1: own.r1, c1: own.c1, r2: own.r1 + own.cells.length - 1, c2: own.c1 + (own.cells[0]?.length ?? 1) - 1 };
+					v = `=${mode === "transpose" ? transposeFormula(v.slice(1), { row: fromRow, col: fromCol }, { row, col }, block, { row: sel.r1, col: sel.c1 }) : moveFormula(v.slice(1), row - fromRow, col - fromCol)}`;
+				}
+				// Formulas (and values) without the copied cells' formats keep the formats already there.
+				const { style, ...rest } = cell;
+				pasted.set(ref, mode === "formulas" || mode === "values" ? { ...rest, ref, input: v } : { ...rest, ...(style !== undefined ? { style } : {}), ref, input: v });
 			}
 		}
 		// A cut moves its cells: what's left behind is emptied, as part of the same step when it's on this sheet.
@@ -2844,12 +2942,23 @@ export class XlsxView extends FileView {
 			}
 			return out;
 		} : undefined;
+		// Formats alone: nothing typed in, only the looks, from this workbook's own formats or another app's.
+		if (mode === "formats") {
+			const own = styles.size ? (bytes: Uint8Array) => setCellStyles(bytes, sheet.name, styles, parseXml, serialize) : null;
+			const make = own ?? also;
+			if (!make || isCsv(file)) return false;
+			if (this.cantChange() || this.refuseProtected(sheet, "formatCells", "change formats")) return false;
+			this.refocus = true;
+			await this.plugin.editor.replace(file, make).catch((e: Error) => new Notice(`Couldn't paste: ${e.message}`));
+			return true;
+		}
+		if (!pasted.size) return false;
 		if (!(await this.saveMany(sheet, [...(sameSheet ? left : []), ...pasted.values()], check, also))) return changed;
 		if (!sameSheet && own) await this.plugin.editor.editMany(file, own.sheet, left, check).catch((e: Error) => new Notice(`Couldn't empty the cut cells: ${e.message}`));
 		return true;
 	}
 
-	private async pasteFromClipboard(sheet: Sheet): Promise<void> {
+	private async pasteFromClipboard(sheet: Sheet, mode: PasteMode = "all"): Promise<void> {
 		let text = "";
 		try {
 			text = await navigator.clipboard.readText();
@@ -2866,7 +2975,7 @@ export class XlsxView extends FileView {
 		} catch {
 			// plain text only
 		}
-		await this.paste(sheet, text, html);
+		await this.paste(sheet, text, html, mode);
 	}
 
 	/** Empties every cell in the selection (its formatting stays). */
@@ -2967,6 +3076,9 @@ export class XlsxView extends FileView {
 		item("Cut", "scissors", () => this.whenFresh(sheet, (s) => void this.copyToClipboard(s, true, sel)));
 		item("Copy", "copy", () => this.whenFresh(sheet, (s) => void this.copyToClipboard(s, false, sel)));
 		item("Paste", "clipboard-paste", () => void this.pasteFromClipboard(sheet));
+		item("Paste special…", "clipboard-list", () => this.openPicker(evt, ([["Values", "values"], ["Formulas", "formulas"], ["Formats", "formats"], ["Transpose", "transpose"]] as const).map(([t, m]) => ({
+			title: t, checked: false, run: () => void this.pasteFromClipboard(sheet, m),
+		}))));
 		item("Clear", "eraser", () => this.clearSelection(sheet));
 		if (sel.r2 > sel.r1) item("Fill down", "arrow-down-to-line", () => this.fillSelection(sheet, true));
 		if (sel.c2 > sel.c1) item("Fill right", "arrow-right-to-line", () => this.fillSelection(sheet, false));
@@ -3021,11 +3133,20 @@ export class XlsxView extends FileView {
 			if (comment) item("Delete comment", "message-square-x", () => void this.comment(sheet, ref, null));
 		}
 		this.structureItems(menu, sheet, sel);
-		if (sheet.protection && this.file && !isReadOnly(this.file)) {
+		if (this.canFormat()) {
 			menu.addSeparator();
-			menu.addItem((i) => i.setTitle("Unprotect sheet").setIcon("lock-open").onClick(() => this.unprotect(sheet)));
+			if (sheet.protection) menu.addItem((i) => i.setTitle("Unprotect sheet").setIcon("lock-open").onClick(() => this.unprotect(sheet)));
+			else menu.addItem((i) => i.setTitle("Protect sheet…").setIcon("lock").onClick(() => this.protect(sheet)));
 		}
 		menu.addSeparator();
+		const at = this.highlight;
+		if (at && this.canFormat() && this.file && !isOdsFile(this.file)) {
+			const link = sheet.hyperlinks?.get(at);
+			item(link ? "Edit link…" : "Insert link…", "link-2", () => this.insertLink(sheet, at));
+			if (link) item("Remove link", "unlink", () => {
+				if (!this.refuseProtected(sheet, "insertHyperlinks", "remove links") && !this.refuseLocked(sheet, [at])) void this.sheetProp("remove the link", (b) => setHyperlink(b, sheet.name, at, null, parseXml, serialize));
+			});
+		}
 		if (this.highlight) item("Copy link to cell", "link", () => void navigator.clipboard.writeText(this.linkFor(sheet, this.highlight!)).then(() => new Notice("Copied the cell's link.")));
 		menu.showAtMouseEvent(evt);
 	}
@@ -3107,6 +3228,39 @@ export class XlsxView extends FileView {
 			return;
 		}
 		new SheetPasswordModal(this.app, sheet.name, (password) => !!sheetPasswordMatches(p.password, password), run).open();
+	}
+
+	/** Protect Sheet, as in Excel: an optional password, and every locked cell can't be changed until it's unprotected. */
+	private protect(sheet: Sheet): void {
+		const file = this.file;
+		if (!file || this.cantChange()) return;
+		new ProtectSheetModal(this.app, sheet.name, (password) => void this.sheetProp("protect the sheet", (b) => protectSheet(b, sheet.name, password, isOdsFile(file), parseXml, serialize))).open();
+	}
+
+	/** Insert Link or Edit Link on a cell: its address and, if given, the text the cell shows. */
+	private insertLink(sheet: Sheet, ref: string): void {
+		if (this.cantChange() || this.refuseProtected(sheet, "insertHyperlinks", "insert links") || this.refuseLocked(sheet, [ref])) return;
+		const cell = sheet.cells.get(ref), now = sheet.hyperlinks?.get(ref);
+		const sheets = this.workbook?.sheets.map((x) => x.name) ?? [sheet.name];
+		const shown = cell ? (cell.formula ? "" : cell.text) : "";
+		new LinkModal(this.app, ref, now?.url ?? now?.location ?? "", shown, sheets, sheet.name, (link, text) => {
+			const add = (b: Uint8Array) => setHyperlink(b, sheet.name, ref, link, parseXml, serialize);
+			// An empty cell shows its address, as Excel's does; text typed replaces what it showed.
+			const show = text || (cell ? "" : "url" in link ? link.url : link.location);
+			if (show && show !== shown) void this.saveMany(sheet, [{ ref, input: show, value: show }], undefined, add);
+			else void this.sheetProp("save the link", add);
+		}).open();
+	}
+
+	/** Saves a change to a sheet's own settings (protection, tab colour, links). */
+	private async sheetProp(doing: string, make: (before: Uint8Array) => Promise<Uint8Array>): Promise<void> {
+		if (!this.file || this.cantChange()) return;
+		this.refocus = true;
+		try {
+			await this.plugin.editor.replace(this.file, make);
+		} catch (e) {
+			new Notice(e instanceof LinkError ? e.message : `Couldn't ${doing}: ${(e as Error).message}`);
+		}
 	}
 
 	/** Outline groups' summaries by row or column, worked out once per sheet as read. */

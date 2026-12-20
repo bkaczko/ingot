@@ -126,7 +126,7 @@ export function themeColors(doc: Document | null): string[] {
  * really "the usual text" (dark 1) or "the usual background" (light 1): those stay automatic, so they follow
  * Obsidian's light or dark theme.
  */
-function cssColor(el: Element | undefined, theme: string[], role: "text" | "fill"): string | undefined {
+function cssColor(el: Element | undefined, theme: string[], role: "text" | "fill" | "tab"): string | undefined {
 	if (!el || el.getAttribute("auto") === "1") return undefined;
 	let hex: string | null = null;
 	const rgb = el.getAttribute("rgb"), th = el.getAttribute("theme"), ix = el.getAttribute("indexed");
@@ -141,6 +141,16 @@ function cssColor(el: Element | undefined, theme: string[], role: "text" | "fill
 	if (!hex || !/^[0-9A-Fa-f]{6}$/.test(hex)) return undefined;
 	const tint = Number(el.getAttribute("tint") ?? 0);
 	return `#${(tint ? applyTint(hex, tint) : hex).toLowerCase()}`;
+}
+
+/** A sheet's tab colour (Tab Color), as CSS, from its <sheetPr><tabColor>. */
+export function readTabColor(xml: string, theme: string[], parseXml: (xml: string) => Document): string | undefined {
+	const data = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
+	const m = /<(?:\w+:)?tabColor\b((?:\s+[\w:]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*\/?>/.exec(data < 0 ? xml : xml.slice(0, data));
+	if (!m) return undefined;
+	// Only the colour's own attributes: any other (a prefixed one) would need its namespace.
+	const own = [...m[1]!.matchAll(/\s(rgb|theme|tint|indexed|auto)\s*=\s*("[^"]*"|'[^']*')/g)].map((a) => ` ${a[1]}=${a[2]}`).join("");
+	return cssColor(parseXml(`<c${own}/>`).documentElement, theme, "tab");
 }
 
 /** One run of a cell's rich text: its words, and what of the font differs from the cell's own. */

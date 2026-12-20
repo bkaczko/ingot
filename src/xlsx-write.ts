@@ -25,6 +25,8 @@ export interface CellEdit {
 	rich?: RichRun[];
 	/** A formula moved from a cell that didn't spill: saved as the old kind, as it was, even if it could spill. */
 	legacy?: boolean;
+	/** `value` is an error, like #N/A, kept as an error rather than as text (Paste special › Values of an error). */
+	error?: boolean;
 }
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -383,7 +385,10 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 				c.setAttribute("cm", spilling);
 			}
 		}
-		writeValue(doc, c, e.value, !!e.formula, e.formula ? undefined : e.rich);
+		if (!e.formula && e.error && typeof e.value === "string" && isErrorValue(e.value)) {
+			c.setAttribute("t", "e");
+			appendV(doc, c, e.value);
+		} else writeValue(doc, c, e.value, !!e.formula, e.formula ? undefined : e.rich);
 		growDimension(ws, pos.row, pos.col);
 	}
 	return formulas;
@@ -482,7 +487,7 @@ function runElement(doc: Document, run: RichRun): Element {
 	return r;
 }
 
-function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[]): Element | null {
+export function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[]): Element | null {
 	let rowEl: Element | null = null;
 	let rowAfter: Element | null = null;
 	let lastRow = 0;

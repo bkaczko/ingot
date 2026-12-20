@@ -133,6 +133,48 @@ export function moveFormula(formula: string, dRow: number, dCol: number): string
 	});
 }
 
+/**
+ * A formula pasted with Transpose, as Excel does it: copied from (fromRow, fromCol) in the block `src`, pasted at
+ * (toRow, toCol) with the block's top-left at (topRow, topCol).
+ * - A reference to cells in the copied block follows them to where they're pasted, its $ signs turned with it ($A1
+ *   becomes A$1).
+ * - Any other cell reference that's relative in both its row and column turns with the paste (what was to the right of
+ *   the cell is now below it); one with a $ stays as it is. A range with anything relative in it turns as a whole.
+ * - Whole rows or columns just move, as in any paste.
+ */
+export function transposeFormula(formula: string, from: { row: number; col: number }, to: { row: number; col: number }, src: { r1: number; c1: number; r2: number; c2: number }, top: { row: number; col: number }): string {
+	const dRow = to.row - from.row, dCol = to.col - from.col;
+	const inside = (r: number, c: number) => r >= src.r1 && r <= src.r2 && c >= src.c1 && c <= src.c2;
+	return mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		if (!p) return t.prefix + t.body;
+		let q: RefParts;
+		const whole = p.r1 === undefined || p.c1 === undefined || p.r2 === undefined || p.c2 === undefined;
+		if (whole) {
+			const r = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dRow);
+			const c = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dCol);
+			q = { ...p, r1: r(p.r1, p.abs.r1), r2: r(p.r2, p.abs.r2), c1: c(p.c1, p.abs.c1), c2: c(p.c2, p.abs.c2) };
+		} else if (!t.sheet && inside(p.r1!, p.c1!) && inside(p.r2!, p.c2!)) {
+			const at = (r: number, c: number): [number, number] => [top.row + (c - src.c1), top.col + (r - src.r1)];
+			const [r1, c1] = at(p.r1!, p.c1!), [r2, c2] = at(p.r2!, p.c2!);
+			q = { ...p, r1, c1, r2, c2, abs: { r1: p.abs.c1, c1: p.abs.r1, r2: p.abs.c2, c2: p.abs.r2 } };
+		} else if (Object.values(p.abs).every(Boolean) || (p.single && (p.abs.r1 || p.abs.c1))) {
+			return t.prefix + t.body;
+		} else {
+			const turn = (r: number, c: number): [number, number] => [to.row + (c - from.col), to.col + (r - from.row)];
+			const [r1, c1] = turn(p.r1!, p.c1!), [r2, c2] = turn(p.r2!, p.c2!);
+			q = { ...p, r1, c1, r2, c2 };
+		}
+		// A range whose corners swapped sides is written top-left first.
+		const abs = { ...q.abs };
+		if (q.r1 !== undefined && q.r2 !== undefined && q.r1 > q.r2) { [q.r1, q.r2] = [q.r2, q.r1]; [abs.r1, abs.r2] = [abs.r2, abs.r1]; }
+		if (q.c1 !== undefined && q.c2 !== undefined && q.c1 > q.c2) { [q.c1, q.c2] = [q.c2, q.c1]; [abs.c1, abs.c2] = [abs.c2, abs.c1]; }
+		q.abs = abs;
+		const bad = [q.r1, q.r2].some((n) => n !== undefined && (n < 1 || n > MAX_ROW)) || [q.c1, q.c2].some((n) => n !== undefined && (n < 1 || n > MAX_COL));
+		return bad ? `${t.prefix}#REF!` : t.prefix + refBodyText(q);
+	});
+}
+
 /** Rows (or columns) inserted or deleted on one sheet: `count` of them, starting at `at` (1-based). */
 export interface Shift {
 	sheet: string;

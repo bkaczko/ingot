@@ -2,7 +2,7 @@
 import { sha1, sha256, sha384, sha512 } from "./crypt/sha";
 
 /** Changes a protected sheet can allow. */
-export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects" | "sort" | "autoFilter" | "pivotTables";
+export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects" | "sort" | "autoFilter" | "pivotTables" | "insertHyperlinks";
 
 export interface Protection {
 	/** The changes this sheet allows. */
@@ -17,7 +17,7 @@ export interface Protection {
 
 // In <sheetProtection>, an attribute that's true protects that thing. Most are protected unless the file says otherwise;
 // objects (comments, pictures) is the exception, though Excel always writes it.
-const PROTECTED_BY_DEFAULT: Allowance[] = ["formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "deleteColumns", "deleteRows", "sort", "autoFilter", "pivotTables"];
+const PROTECTED_BY_DEFAULT: Allowance[] = ["formatCells", "formatColumns", "formatRows", "insertColumns", "insertRows", "deleteColumns", "deleteRows", "insertHyperlinks", "sort", "autoFilter", "pivotTables"];
 
 const attr = (src: string, n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(src)?.[1];
 const truthy = (v: string | undefined) => v === "1" || v === "true";
@@ -128,32 +128,36 @@ export function checkablePassword(p: SheetPassword): boolean {
 export function sheetPasswordMatches(p: SheetPassword, password: string): boolean | undefined {
 	if (p.kind === "none") return true;
 	if (p.kind === "legacy") return legacyHashes(password).includes(p.hash.padStart(4, "0"));
-	// LibreOffice's: one hash of the password's UTF-8, no salt.
+	// LibreOffice's: one hash of the password, no salt.
 	if (p.kind === "hashed" && p.algorithm.startsWith("ODF-")) {
 		const digest = DIGESTS[p.algorithm.slice(4)];
 		if (!digest) return undefined;
 		// LibreOffice hashes the password's UTF-16 (as Excel's own files do); the OpenDocument standard says UTF-8.
-		const utf16 = new Uint8Array(password.length * 2);
-		for (let i = 0; i < password.length; i++) {
-			utf16[i * 2] = password.charCodeAt(i) & 0xff;
-			utf16[i * 2 + 1] = password.charCodeAt(i) >> 8;
-		}
-		return [utf16, new TextEncoder().encode(password)].some((bytes) => b64(digest(bytes)) === p.hash);
+		return [utf16le(password), new TextEncoder().encode(password)].some((bytes) => b64(digest(bytes)) === p.hash);
 	}
 	const digest = DIGESTS[p.algorithm.toUpperCase()] ?? DIGESTS[p.algorithm];
 	if (!digest) return undefined;
-	const utf16 = new Uint8Array(password.length * 2);
+	return spunHash(digest, password, unb64(p.salt), p.spin) === p.hash;
+}
+
+const utf16le = (password: string) => {
+	const bytes = new Uint8Array(password.length * 2);
 	for (let i = 0; i < password.length; i++) {
-		utf16[i * 2] = password.charCodeAt(i) & 0xff;
-		utf16[i * 2 + 1] = password.charCodeAt(i) >> 8;
+		bytes[i * 2] = password.charCodeAt(i) & 0xff;
+		bytes[i * 2 + 1] = password.charCodeAt(i) >> 8;
 	}
-	const salt = unb64(p.salt);
+	return bytes;
+};
+
+/** Excel 2010 and later: the salt and the password's UTF-16 hashed, then hashed again with a counter, `spin` times. */
+function spunHash(digest: (d: Uint8Array) => Uint8Array, password: string, salt: Uint8Array, spin: number): string {
+	const utf16 = utf16le(password);
 	const first = new Uint8Array(salt.length + utf16.length);
 	first.set(salt);
 	first.set(utf16, salt.length);
 	let h = digest(first);
 	const buf = new Uint8Array(h.length + 4);
-	for (let i = 0; i < Math.min(p.spin, 10_000_000); i++) {
+	for (let i = 0; i < Math.min(spin, 10_000_000); i++) {
 		buf.set(h);
 		buf[h.length] = i & 0xff;
 		buf[h.length + 1] = (i >>> 8) & 0xff;
@@ -161,5 +165,16 @@ export function sheetPasswordMatches(p: SheetPassword, password: string): boolea
 		buf[h.length + 3] = (i >>> 24) & 0xff;
 		h = digest(buf);
 	}
-	return b64(h) === p.hash;
+	return b64(h);
+}
+
+/**
+ * The <sheetProtection> attributes for a new password, as Excel's Protect Sheet keeps it (SHA-512, a random salt, spun
+ * 100,000 times), or for an .ods file as LibreOffice keeps it (one SHA-1 of the password's UTF-16, which is how it
+ * reads back through readProtection). No password gives none.
+ */
+export function newPasswordAttrs(password: string, odf: boolean, salt = crypto.getRandomValues(new Uint8Array(16))): Record<string, string> {
+	if (!password) return {};
+	if (odf) return { algorithmName: "ODF-SHA-1", hashValue: b64(sha1(utf16le(password))), saltValue: "", spinCount: "0" };
+	return { algorithmName: "SHA-512", hashValue: spunHash(sha512, password, salt, 100_000), saltValue: b64(salt), spinCount: "100000" };
 }

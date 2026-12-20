@@ -103,7 +103,7 @@ test("Unprotect sheet: passwords are checked as Excel and LibreOffice keep them,
 		assert.equal(sheetPasswordMatches(findSheet(wb, "Ascii")!.protection!.password, "secret"), true);
 		assert.equal(findSheet(wb, "Open")!.protection!.password.kind, "none");
 	}
-	// Excel 2010 and later: SHA-512 with a salt, spun 100,000 times (Excel's own file, password "password").
+	// Excel 2010 and later: SHA-512 with a salt, spun 100,000 times.
 	const excel = sheetPassword('<sheetProtection algorithmName="SHA-512" hashValue="7GXbaWxQMB9CNWrD2Xx3AcrsT8Y/zOrbQEzADTAqhB/G+8sROdOqzeBqo3Gh4WFV5mjlEW4hjUKmWnJ2kEgHvA==" saltValue="8hYVvsJ3KbyaYQ1M+uw/9Q==" spinCount="100000" sheet="1"/>');
 	assert.equal(excel.kind, "hashed");
 	const after = await readWorkbook(await unprotectSheet(xlsx, "S", parseXml, serialize), parseXml);

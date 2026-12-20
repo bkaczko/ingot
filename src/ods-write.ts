@@ -671,6 +671,21 @@ class OdsDoc {
 			for (const a of ["protected", "protection-key", "protection-key-digest-algorithm", "protection-key-digest-algorithm-2"]) table.removeAttributeNS(TABLE, a);
 			for (const c of Array.from(table.childNodes)) if (c.nodeType === 1 && (c as Element).localName === "table-protection") table.removeChild(c);
 			this.changed = true;
+		} else if (!was.protection && now.protection) {
+			// Protect Sheet, as LibreOffice's Tools › Protect Sheet writes it: a SHA-1 of the password's UTF-16.
+			this.set(table, TABLE, "protected", "true");
+			const pw = now.protection.password;
+			if (pw.kind === "hashed" && pw.algorithm === "ODF-SHA-1") {
+				this.set(table, TABLE, "protection-key", pw.hash);
+				this.set(table, TABLE, "protection-key-digest-algorithm", "http://www.w3.org/2000/09/xmldsig#sha1");
+			} else if (pw.kind !== "none") refuse("a sheet password kept this way");
+			if (this.doc.documentElement.lookupPrefix(LOEXT)) {
+				const p = this.el(LOEXT, "table-protection");
+				this.set(p, LOEXT, "select-protected-cells", "true");
+				this.set(p, LOEXT, "select-unprotected-cells", "true");
+				table.insertBefore(p, table.firstChild);
+			}
+			this.changed = true;
 		} else if (JSON.stringify(was.protection ?? null) !== JSON.stringify(now.protection ?? null)) refuse("sheet protection");
 
 		const counter = (local: string) => (el: Element, n: number) => {
