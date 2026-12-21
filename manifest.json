@@ -1,7 +1,7 @@
 {
 	"id": "ingot",
 	"name": "Ingot",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"minAppVersion": "1.8.7",
 	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas and charts, and trace them in a formula graph. Edit .ods files and view .xls files. Link to cells and show live cell values and tables in your notes.",
 	"author": "Brogan Kaczkofsky",

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - Pictures and charts can be moved, resized and deleted by dragging them or with Delete, and **Insert picture** in the cell menu puts a picture from the vault at the selected cell, as Excel keeps them.
 - **Update links** in the cell menu and the command palette reads linked workbooks again from the vault, and Ingot says when a linked file has changed.
