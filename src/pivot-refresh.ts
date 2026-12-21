@@ -47,6 +47,25 @@ export interface PivotPlan {
 	from: number[];
 	/** The label and date filters each record must pass. */
 	tests: ((rec: CellValue[]) => boolean)[];
+	/** Calculated fields: each worked out from the sums of the fields it names, over a group's records. */
+	calc: Map<number, (recs: CellValue[][]) => Value>;
+	/** The fields calculated fields read. */
+	calcReads: Set<number>;
+	/** Value and top-10 filters on row or column fields, outer fields first. */
+	valueFilters: ValueFilter[];
+}
+
+type Value = number | string | boolean | null;
+
+/** A value or top-10 filter: which items of field `f` show, within each item of the fields outside it (`parents`), by
+ *  their totals of a value. `shown` are the items the pivot table showed when last laid out, as "field:item" paths. */
+interface ValueFilter {
+	f: number;
+	parents: number[];
+	fld: number;
+	fn: Fn;
+	pass: (totals: Value[]) => boolean[];
+	shown: Set<string>;
 }
 
 /** The plan for one pivot table, or a reason it can't be refreshed here. */
@@ -78,7 +97,8 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 	});
 	const shared = cacheFields.map((_, f) => groups[f]?.items ?? own[f]!);
 	// Fields Ingot can't match records to: worked out (calculated fields), or grouped in a way it doesn't follow.
-	const odd = cacheFields.map((f, i) => f.getAttribute("formula") !== null || (f.getAttribute("databaseField") === "0" && !groups[i]) || (!!kid(f, "fieldGroup") && !!kid(kid(f, "fieldGroup"), "groupItems") && !groups[i]?.range && !groups[i]?.discrete));
+	const formulas = cacheFields.map((f) => f.getAttribute("formula"));
+	const odd = cacheFields.map((f, i) => formulas[i] !== null || (f.getAttribute("databaseField") === "0" && !groups[i]) || (!!kid(f, "fieldGroup") && !!kid(kid(f, "fieldGroup"), "groupItems") && !groups[i]?.range && !groups[i]?.discrete));
 	const groupIndex = (f: number, v: CellValue): number | null => {
 		const g = groups[f]!;
 		if (g.discrete) {
@@ -165,7 +185,19 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		if (!SHOW_AS.has(d.show.as)) return `it shows values as "${d.show.as}"`;
 		if (["percent", "difference", "percentDiff"].includes(d.show.as) && !d.show.item) return "a value's base item can't be read";
 	}
-	for (const d of dataFields) used.add(d.fld);
+	// Calculated fields are worked out from other fields' sums; calculated items aren't followed.
+	if (kid(root, "calculatedItems") || kid(croot, "calculatedItems") || pfItems.some((items) => items.some((it) => /^(1|true)$/.test(it.getAttribute("f") ?? "")))) return "it has calculated items";
+	const calc = new Map<number, (recs: CellValue[][]) => Value>();
+	const calcReads = new Set<number>();
+	const from0 = fields.map((_, f) => groups[f]?.base ?? f);
+	for (const d of dataFields) {
+		if (formulas[d.fld] === null || formulas[d.fld] === undefined) { used.add(d.fld); continue; }
+		if (d.fn !== "sum") return `its calculated field "${fields[d.fld]}" is summarised other than by Sum`;
+		const fn = calcField(d.fld, fields, formulas, from0);
+		if (typeof fn === "string") return fn;
+		for (const f of fn.reads) { used.add(f); calcReads.add(f); }
+		calc.set(d.fld, fn.run);
+	}
 
 	const axes = new Map<number, El[]>();
 	const axis = (fieldsName: string, itemsName: string) => {
@@ -225,15 +257,28 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		const d = dataFields[Math.max(r.data, c.data)] ?? dataFields[0]!;
 		cells.push({ ref: `${indexToCol(dataCol + ci)}${dataRow + ri}`, match: [...r.match, ...c.match], fld: d.fld, fn: r.fn ?? c.fn ?? d.fn, row: r.match, col: c.match, show: d.show });
 	}));
-	const from = fields.map((_, f) => groups[f]?.base ?? f);
-	// Label and date filters (a timeline's too), by the conditions Excel saves with each; value and top-10 filters
-	// depend on the totals, which Ingot leaves to Excel.
+	if (cells.some((c) => calc.has(c.fld) && c.fn !== "sum")) return `its calculated field "${fields[cells.find((c) => calc.has(c.fld) && c.fn !== "sum")!.fld]}" has a subtotal other than Sum`;
+	const from = from0;
+	// Label and date filters (a timeline's too), by the conditions Excel saves with each; value and top-10 filters by
+	// each item's total, worked out after them.
 	const tests: ((rec: CellValue[]) => boolean)[] = [];
+	const valueFilters: ValueFilter[] = [];
 	for (const fl of kids(kid(root, "filters"), "filter")) {
 		const type = fl.getAttribute("type") ?? "";
-		if (/^(value|count|percent|sum)/.test(type)) return "it has a value or top-10 filter";
 		const f = num(fl.getAttribute("fld"));
 		if (odd[f]) return `its field "${fields[f]}" is calculated`;
+		if (/^(value|count|percent|sum)/.test(type)) {
+			const vf = valueFilter(fl, type, f, rowOrder, colOrder, dataFields, rows.filter((l) => !l.skip).map((l) => l.match), cols.filter((l) => !l.skip).map((l) => l.match), shared);
+			if (typeof vf === "string") return vf;
+			if (formulas[vf.fld] !== null && !calc.has(vf.fld)) {
+				const fn = calcField(vf.fld, fields, formulas, from0);
+				if (typeof fn === "string") return fn;
+				for (const f of fn.reads) { used.add(f); calcReads.add(f); }
+				calc.set(vf.fld, fn.run);
+			}
+			valueFilters.push(vf);
+			continue;
+		}
 		const ext = Array.from(fl.getElementsByTagNameNS("*", "pivotFilter"))[0];
 		const whole = /^(1|true)$/.test(ext?.getAttribute("useWholeDay") ?? "") || type.startsWith("date");
 		const cf = Array.from(fl.getElementsByTagNameNS("*", "customFilters"))[0];
@@ -246,7 +291,68 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 			return and ? ok.every(Boolean) : ok.some(Boolean);
 		});
 	}
-	return { sheet, name, source, fields, keep, cells, axes, is, from, tests };
+	// Outer fields first, as their filters decide which items the inner ones are counted within.
+	valueFilters.sort((a, b) => a.parents.length - b.parents.length);
+	return { sheet, name, source, fields, keep, cells, axes, is, from, tests, calc, calcReads, valueFilters };
+}
+
+/** A value or top-10 filter as Ingot follows it, or why it can't. */
+function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrder: number[], dataFields: { fld: number; fn: Fn }[], rowLines: [number, El][][], colLines: [number, El][][], shared: El[][]): ValueFilter | string {
+	const order = rowOrder.includes(f) ? rowOrder : colOrder.includes(f) ? colOrder : null;
+	if (!order) return "it has a value filter on a field that isn't a row or column";
+	const measure = fl.getAttribute("iMeasureFld");
+	const d = measure === null ? undefined : dataFields[Number(measure)];
+	if (!d) return "it has a value filter Ingot can't read";
+	const parents = order.slice(0, order.indexOf(f));
+	const at = (field: number, el: El) => `${field}:${shared[field]!.indexOf(el)}`;
+	const shown = new Set<string>();
+	for (const m of rowOrder.includes(f) ? rowLines : colLines) {
+		const path = [...parents, f].map((x) => m.find(([g]) => g === x));
+		if (path.every(Boolean)) shown.add(path.map((p) => at(p![0], p![1])).join(","));
+	}
+	const col = Array.from(fl.getElementsByTagNameNS("*", "filterColumn"))[0];
+	if (type.startsWith("value")) {
+		const cf = Array.from(col?.getElementsByTagNameNS("*", "customFilters") ?? [])[0];
+		const conds = cf ? Array.from(cf.getElementsByTagNameNS("*", "customFilter")).map((c) => ({ op: c.getAttribute("operator") ?? "equal", val: c.getAttribute("val") ?? "" })) : [];
+		if (!conds.length) return "it has a value filter Ingot can't read";
+		const and = /^(1|true)$/.test(cf!.getAttribute("and") ?? "");
+		const pass = (totals: Value[]) => totals.map((t) => {
+			const ok = conds.map((c) => meets(typeof t === "number" ? t : null, c.op, c.val, false, false));
+			return and ? ok.every(Boolean) : ok.some(Boolean);
+		});
+		return { f, parents, fld: d.fld, fn: d.fn, pass, shown };
+	}
+	const t10 = Array.from(col?.getElementsByTagNameNS("*", "top10") ?? [])[0];
+	const n = Number(t10?.getAttribute("val"));
+	if (!t10 || !Number.isFinite(n)) return "it has a top-10 filter Ingot can't read";
+	const top = !/^(0|false)$/.test(t10.getAttribute("top") ?? "1");
+	const pass = (totals: Value[]) => {
+		const ranked = totals.map((t, i) => ({ t: typeof t === "number" ? t : null, i })).filter((x): x is { t: number; i: number } => x.t !== null).sort((a, b) => (top ? b.t - a.t : a.t - b.t));
+		const out = totals.map(() => false);
+		if (type === "count") {
+			// The top n, and any tied with the last of them.
+			const k = Math.max(0, Math.floor(n));
+			const edge = ranked[Math.min(k, ranked.length) - 1]?.t;
+			for (const x of ranked) if (k > 0 && edge !== undefined && (top ? x.t >= edge : x.t <= edge)) out[x.i] = true;
+			return out;
+		}
+		// The top items until they make up n percent of the total (or a sum of n), the one that gets there included.
+		const all = ranked.reduce((a, x) => a + x.t, 0);
+		const goal = type === "percent" ? (all * n) / 100 : n;
+		let sum = 0;
+		for (const x of ranked) {
+			if (sum >= goal) break;
+			out[x.i] = true;
+			sum += x.t;
+		}
+		return out;
+	};
+	return { f, parents, fld: d.fld, fn: d.fn, pass, shown };
+}
+
+/** A cache item as Ingot names it in a notice. */
+function itemText(item: El): string {
+	return item.localName === "m" ? "(blank)" : item.localName === "b" ? (/^(1|true)$/.test(item.getAttribute("v") ?? "") ? "TRUE" : "FALSE") : item.getAttribute("v") ?? "";
 }
 
 /** Whether a cell's value is the cache's item: text ignoring case, as Excel groups it. */
@@ -414,17 +520,19 @@ function records(plan: PivotPlan, wb: Workbook): CellValue[][] | string {
 			if (!mm) return "its named range isn't one block of cells";
 			sheet = mm[1]!.replace(/''/g, "'");
 			ref = `${mm[2]}${mm[3]}:${mm[4]}${mm[5]}`;
-		} else return `its source "${plan.source.name}" isn't in the workbook`;
+		} else return `its source "${plan.source.name}" isn't in the workbook. Change its source in Excel`;
 	}
 	const s = wb.sheets.find((x) => x.name.toLowerCase() === (sheet ?? "").toLowerCase());
 	const mm = /^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/i.exec(ref ?? "");
+	// Its sheet was deleted: Excel keeps the pivot table's values but can't refresh it either.
+	if (!s && sheet) return `the sheet it reads, ${sheet}, isn't in the workbook. Change its source in Excel`;
 	if (!s || !mm) return "its cells can't be found";
 	const c0 = colToIndex(mm[1]!), r0 = Number(mm[2]), c1 = mm[3] ? colToIndex(mm[3]) : c0, r1 = mm[4] ? Number(mm[4]) : r0;
 	const at = (r: number, c: number) => s.cells.get(`${indexToCol(c)}${r}`)?.value ?? null;
 	// Its columns by heading, as the cache names them.
 	const heads = Array.from({ length: c1 - c0 + 1 }, (_, i) => String(at(r0, c0 + i) ?? "").trim().toLowerCase());
 	const cols = plan.fields.map((f) => heads.indexOf(f.trim().toLowerCase()));
-	if (cols.some((c, i) => c < 0 && (plan.keep.has(i) || plan.axes.has(i) || plan.cells.some((x) => x.fld === i)))) return "a column it summarises was renamed or removed";
+	if (cols.some((c, i) => c < 0 && !plan.calc.has(i) && plan.from[i] === i && (plan.keep.has(i) || plan.axes.has(i) || plan.calcReads.has(i) || plan.cells.some((x) => x.fld === i)))) return "a column it summarises was renamed or removed";
 	const out: CellValue[][] = [];
 	for (let r = r0 + 1; r <= r1; r++) out.push(cols.map((c) => (c < 0 ? null : at(r, c0 + c))));
 	return out;
@@ -463,13 +571,15 @@ export interface RefreshReport {
 	newItems: string[];
 	/** Pivot tables left as they were, with why. */
 	skipped: string[];
+	/** Items a value or top-10 filter now shows or hides, which Excel lays out again when it refreshes. */
+	refiltered: string[];
 }
 
 /** The workbook with every pivot table's values worked out again from its cells (Excel's Refresh All). */
 export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { fromCache?: boolean } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
 	const zip = await JSZip.loadAsync(bytes);
 	const wb = await readWorkbook(bytes, parseXml);
-	const report: RefreshReport = { tables: 0, changed: 0, newItems: [], skipped: [] };
+	const report: RefreshReport = { tables: 0, changed: 0, newItems: [], skipped: [], refiltered: [] };
 	const text = async (path: string) => {
 		const f = Object.keys(zip.files).find((n) => n.toLowerCase() === path.toLowerCase());
 		return f ? (await zip.file(f)!.async("string")).replace(/^\uFEFF/, "") : null;
@@ -499,7 +609,48 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			if (typeof plan === "string") { report.skipped.push(`${sheetName}: ${plan}`); continue; }
 			const rows = opts.fromCache ? await cacheRecords(cacheRel!.target, parseXml(cacheXml), text, relsOf, parseXml) : records(plan, wb);
 			if (typeof rows === "string") { report.skipped.push(`${plan.name}: ${rows}`); continue; }
-			const kept = rows.filter((rec) => [...plan.keep].every(([f, items]) => items.some((it) => plan.is(f, rec, it))) && plan.tests.every((t) => t(rec)));
+			let kept = rows.filter((rec) => [...plan.keep].every(([f, items]) => items.some((it) => plan.is(f, rec, it))) && plan.tests.every((t) => t(rec)));
+			const summary = (fld: number, fn: Fn, recs: CellValue[][]): Value => {
+				const c = plan.calc.get(fld);
+				if (c) return recs.length ? c(recs) : null;
+				return summarise(fn, recs.map((rec) => rec[plan.from[fld]!] ?? null));
+			};
+			// Value and top-10 filters: each item's total within the items outside it, then only the items that pass.
+			for (const vf of plan.valueFilters) {
+				const itemKey = (f: number, rec: CellValue[]) => {
+					const k = (plan.axes.get(f) ?? []).findIndex((it) => plan.is(f, rec, it));
+					return k < 0 ? null : `${f}:${k}`;
+				};
+				const pathOf = (rec: CellValue[]) => {
+					const path = [...vf.parents, vf.f].map((f) => itemKey(f, rec));
+					return path.some((p) => p === null) ? null : path as string[];
+				};
+				const groups = new Map<string, Map<string, CellValue[][]>>();
+				for (const rec of kept) {
+					const path = pathOf(rec);
+					if (!path) continue;
+					const parent = path.slice(0, -1).join(","), own = path.join(",");
+					if (!groups.has(parent)) groups.set(parent, new Map());
+					const g = groups.get(parent)!;
+					if (!g.has(own)) g.set(own, []);
+					g.get(own)!.push(rec);
+				}
+				const passing = new Set<string>(), failing = new Set<string>();
+				for (const g of groups.values()) {
+					const keys = [...g.keys()];
+					const ok = vf.pass(keys.map((k) => summary(vf.fld, vf.fn, g.get(k)!)));
+					keys.forEach((k, i) => (ok[i] ? passing : failing).add(k));
+				}
+				kept = kept.filter((rec) => !failing.has(pathOf(rec)?.join(",") ?? ""));
+				// Items that pass now and aren't shown, or are shown and don't pass: Excel lays them out again.
+				const label = (key: string) => {
+					const [f, k] = key.split(",").at(-1)!.split(":").map(Number) as [number, number];
+					const el = plan.axes.get(f)?.[k];
+					return `${plan.fields[f]}: ${el ? itemText(el) : "(blank)"}`;
+				};
+				for (const k of passing) if (!vf.shown.has(k)) report.refiltered.push(`${label(k)} (now passes its filter)`);
+				for (const k of vf.shown) if (!passing.has(k)) report.refiltered.push(`${label(k)} (no longer passes its filter)`);
+			}
 			// Items Excel doesn't know yet: Refresh in Excel gives them rows or columns.
 			for (const [f, items] of plan.axes) {
 				for (const rec of kept) {
@@ -515,7 +666,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const id = (el: El) => { let n = ids.get(el); if (n === undefined) ids.set(el, n = ids.size); return n; };
 			const valueOf = (c: ValueCell, match: [number, El][]) => {
 				const key = `${c.fld}|${c.fn}|${match.map(([f, it]) => `${f}:${id(it)}`).sort().join(",")}`;
-				if (!memo.has(key)) memo.set(key, summarise(c.fn, kept.filter((rec) => match.every(([f, it]) => plan.is(f, rec, it))).map((rec) => rec[plan.from[c.fld]!] ?? null)));
+				if (!memo.has(key)) memo.set(key, summary(c.fld, c.fn, kept.filter((rec) => match.every(([f, it]) => plan.is(f, rec, it)))) as number | string | null);
 				return memo.get(key)!;
 			};
 			for (const c of plan.cells) {
@@ -738,4 +889,218 @@ export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: 
 	zip.file(cache.name, serialize(cache.doc));
 	const out = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 	return refreshPivots(out, parseXml, serialize);
+}
+
+/**
+ * A calculated field's formula as a function of a group's records: as in Excel, each field it names stands for the sum
+ * of that field over the group (text and empty cells count as 0), and another calculated field for its own result.
+ * Returns why when Ingot can't follow the formula.
+ */
+export function calcField(f: number, fields: string[], formulas: (string | null)[], from: number[]): { run: (recs: CellValue[][]) => Value; reads: number[] } | string {
+	const reads = new Set<number>();
+	const parsed = new Map<number, Node>();
+	const parse = (g: number, seen: number[]): string | null => {
+		if (parsed.has(g)) return null;
+		if (seen.includes(g)) return `its calculated field "${fields[f]}" refers to itself`;
+		const node = parseCalc(formulas[g] ?? "", fields);
+		if (typeof node === "string") return `its calculated field "${fields[g]}" ${node}`;
+		parsed.set(g, node);
+		for (const x of names(node)) {
+			if (formulas[x] === null || formulas[x] === undefined) { reads.add(x); continue; }
+			const bad = parse(x, [...seen, g]);
+			if (bad) return bad;
+		}
+		return null;
+	};
+	const bad = parse(f, []);
+	if (bad) return bad;
+	const run = (recs: CellValue[][]): Value => {
+		const sums = new Map<number, Value>();
+		const field = (g: number): Value => {
+			if (!sums.has(g)) {
+				if (parsed.has(g) && g !== f) sums.set(g, evalCalc(parsed.get(g)!, field));
+				else sums.set(g, recs.reduce((a: number, rec) => { const v = rec[from[g]!]; return a + (typeof v === "number" ? v : 0); }, 0));
+			}
+			return sums.get(g)!;
+		};
+		return evalCalc(parsed.get(f)!, field);
+	};
+	return { run, reads: [...reads] };
+}
+
+type Node =
+	| { k: "num"; v: number }
+	| { k: "str"; v: string }
+	| { k: "field"; f: number }
+	| { k: "neg" | "pct"; a: Node }
+	| { k: "op"; op: string; a: Node; b: Node }
+	| { k: "call"; name: string; args: Node[] };
+
+function names(n: Node): number[] {
+	switch (n.k) {
+		case "field": return [n.f];
+		case "neg": case "pct": return names(n.a);
+		case "op": return [...names(n.a), ...names(n.b)];
+		case "call": return n.args.flatMap(names);
+		default: return [];
+	}
+}
+
+const CALC_FNS = new Set(["SUM", "AVERAGE", "MIN", "MAX", "COUNT", "PRODUCT", "ABS", "ROUND", "ROUNDUP", "ROUNDDOWN", "INT", "SQRT", "POWER", "MOD", "IF", "AND", "OR", "NOT", "IFERROR"]);
+
+/** A calculated field's formula as a tree: numbers, text, field names (bare or in apostrophes), + - * / ^ & %,
+ *  comparisons and a few functions. A string says why it can't be read. */
+export function parseCalc(formula: string, fields: string[]): Node | string {
+	const src = formula.replace(/^\s*=/, "");
+	let i = 0;
+	const space = () => { while (i < src.length && /\s/.test(src[i]!)) i++; };
+	const fieldOf = (name: string) => fields.findIndex((x) => x.trim().toLowerCase() === name.trim().toLowerCase());
+	const fail = (why: string): never => { throw new Error(why); };
+	const primary = (): Node => {
+		space();
+		const ch = src[i];
+		if (ch === "(") { i++; const n = compare(); space(); if (src[i] !== ")") fail("has a bracket that isn't closed"); i++; return n; }
+		if (ch === "-") { i++; return { k: "neg", a: unary() }; }
+		if (ch === "+") { i++; return unary(); }
+		if (ch === '"') {
+			let j = i + 1, text = "";
+			for (; j < src.length; j++) { if (src[j] === '"') { if (src[j + 1] === '"') { text += '"'; j++; continue; } break; } text += src[j]; }
+			i = j + 1;
+			return { k: "str", v: text };
+		}
+		if (ch === "'") {
+			let j = i + 1, name = "";
+			for (; j < src.length; j++) { if (src[j] === "'") { if (src[j + 1] === "'") { name += "'"; j++; continue; } break; } name += src[j]; }
+			i = j + 1;
+			const f = fieldOf(name);
+			if (f < 0) fail(`refers to "${name}", which isn't one of its fields`);
+			return { k: "field", f };
+		}
+		const numM = /^(\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(src.slice(i));
+		if (numM) { i += numM[0].length; return { k: "num", v: Number(numM[0]) }; }
+		const word = /^[\p{L}_\\][\p{L}\p{N}_.]*/u.exec(src.slice(i));
+		if (word) {
+			i += word[0].length;
+			space();
+			if (src[i] === "(") {
+				const name = word[0].toUpperCase();
+				if (!CALC_FNS.has(name)) fail(`uses ${name}, which Ingot can't work out`);
+				i++;
+				const args: Node[] = [];
+				space();
+				if (src[i] === ")") i++;
+				else for (;;) {
+					args.push(compare());
+					space();
+					if (src[i] === ",") { i++; continue; }
+					if (src[i] === ")") { i++; break; }
+					fail("can't be read");
+				}
+				return { k: "call", name, args };
+			}
+			if (/^(TRUE|FALSE)$/i.test(word[0])) return { k: "num", v: /^TRUE$/i.test(word[0]) ? 1 : 0 };
+			const f = fieldOf(word[0]);
+			if (f < 0) fail(`refers to "${word[0]}", which isn't one of its fields`);
+			return { k: "field", f };
+		}
+		return fail("can't be read");
+	};
+	const postfix = (): Node => { let n = primary(); space(); while (src[i] === "%") { i++; n = { k: "pct", a: n }; space(); } return n; };
+	const unary = (): Node => { space(); if (src[i] === "-") { i++; return { k: "neg", a: unary() }; } if (src[i] === "+") { i++; return unary(); } return postfix(); };
+	const binary = (next: () => Node, ops: string[]) => (): Node => {
+		let n = next();
+		for (;;) {
+			space();
+			const op = ops.find((o) => src.startsWith(o, i));
+			if (!op) return n;
+			i += op.length;
+			n = { k: "op", op, a: n, b: next() };
+		}
+	};
+	const power = binary(unary, ["^"]);
+	const product = binary(power, ["*", "/"]);
+	const sum = binary(product, ["+", "-"]);
+	const concat = binary(sum, ["&"]);
+	const compare = binary(concat, ["<>", "<=", ">=", "=", "<", ">"]);
+	try {
+		const n = compare();
+		space();
+		if (i < src.length) fail("can't be read");
+		return n;
+	} catch (e) {
+		return (e as Error).message;
+	}
+}
+
+/** A calculated field's tree worked out, `field` giving each field's sum. Errors are Excel's (#DIV/0!, #VALUE!). */
+export function evalCalc(n: Node, field: (f: number) => Value): Value {
+	const isErr = (v: Value): v is string => typeof v === "string" && v.startsWith("#");
+	const numOf = (v: Value): number | string => (isErr(v) ? v : typeof v === "number" ? v : typeof v === "boolean" ? (v ? 1 : 0) : v === null || v === "" ? 0 : Number.isFinite(Number(v)) ? Number(v) : "#VALUE!");
+	const go = (x: Node): Value => {
+		switch (x.k) {
+			case "num": return x.v;
+			case "str": return x.v;
+			case "field": return field(x.f);
+			case "neg": { const a = numOf(go(x.a)); return typeof a === "string" ? a : -a; }
+			case "pct": { const a = numOf(go(x.a)); return typeof a === "string" ? a : a / 100; }
+			case "op": {
+				const av = go(x.a), bv = go(x.b);
+				if (isErr(av)) return av;
+				if (isErr(bv)) return bv;
+				if (x.op === "&") return `${String(av ?? "")}${String(bv ?? "")}`;
+				if (["=", "<>", "<", ">", "<=", ">="].includes(x.op)) {
+					const lower = (v: Value) => (typeof v === "string" ? v.toLowerCase() : numOf(v));
+					const a = lower(av), b = lower(bv);
+					const c = typeof a === typeof b ? (a < b ? -1 : a > b ? 1 : 0) : typeof a === "string" ? 1 : -1;
+					return x.op === "=" ? c === 0 : x.op === "<>" ? c !== 0 : x.op === "<" ? c < 0 : x.op === ">" ? c > 0 : x.op === "<=" ? c <= 0 : c >= 0;
+				}
+				const a = numOf(av), b = numOf(bv);
+				if (typeof a === "string") return a;
+				if (typeof b === "string") return b;
+				switch (x.op) {
+					case "+": return a + b;
+					case "-": return a - b;
+					case "*": return a * b;
+					case "/": return b === 0 ? "#DIV/0!" : a / b;
+					default: { const r = a ** b; return Number.isFinite(r) ? r : "#NUM!"; }
+				}
+			}
+			case "call": {
+				const vals = x.args.map(go);
+				const nums: number[] = [];
+				for (const v of vals) { const k = numOf(v); if (typeof k === "string") { if (x.name !== "IFERROR" && x.name !== "IF") return k; } else nums.push(k); }
+				const arg = (k: number): number | string => numOf(vals[k] ?? 0);
+				const two = (fn: (a: number, b: number) => Value): Value => { const a = arg(0), b = arg(1); return typeof a === "string" ? a : typeof b === "string" ? b : fn(a, b); };
+				switch (x.name) {
+					case "SUM": return nums.reduce((a, b) => a + b, 0);
+					case "PRODUCT": return nums.reduce((a, b) => a * b, 1);
+					case "AVERAGE": return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : "#DIV/0!";
+					case "MIN": return nums.length ? Math.min(...nums) : 0;
+					case "MAX": return nums.length ? Math.max(...nums) : 0;
+					case "COUNT": return nums.length;
+					case "ABS": return Math.abs(nums[0] ?? 0);
+					case "INT": return Math.floor(nums[0] ?? 0);
+					case "SQRT": return (nums[0] ?? 0) < 0 ? "#NUM!" : Math.sqrt(nums[0] ?? 0);
+					case "ROUND": case "ROUNDUP": case "ROUNDDOWN": return two((a, d) => {
+						const m = 10 ** Math.trunc(d), v = Math.abs(a) * m;
+						const r = x.name === "ROUND" ? Math.round(v + 1e-9) : x.name === "ROUNDUP" ? Math.ceil(v - 1e-9) : Math.floor(v + 1e-9);
+						return (Math.sign(a) * r) / m;
+					});
+					case "POWER": return two((a, b) => { const r = a ** b; return Number.isFinite(r) ? r : "#NUM!"; });
+					case "MOD": return two((a, b) => (b === 0 ? "#DIV/0!" : a - b * Math.floor(a / b)));
+					case "AND": return nums.every((v) => v !== 0);
+					case "OR": return nums.some((v) => v !== 0);
+					case "NOT": return (nums[0] ?? 0) === 0;
+					case "IF": {
+						const c = numOf(vals[0] ?? 0);
+						if (typeof c === "string") return c;
+						return c !== 0 ? (vals[1] ?? true) : (vals[2] ?? false);
+					}
+					case "IFERROR": return isErr(vals[0] ?? null) ? (vals[1] ?? 0) : (vals[0] ?? 0);
+				}
+				return "#NAME?";
+			}
+		}
+	};
+	return go(n);
 }

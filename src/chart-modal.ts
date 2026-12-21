@@ -1,5 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
-import { AnyKind, AxisChange, CHART_KINDS, ChartChange, ChartFacts, LEGEND_PLACES, LegendPlace, NEWER_KINDS_LIST } from "./chart-edit";
+import { AnyKind, AxisChange, CHART_KINDS, ChartChange, ChartFacts, LEGEND_PLACES, LegendPlace, MAP_LABELS, MapLook, NEWER_KINDS_LIST } from "./chart-edit";
 
 /** Changes a chart's title, kind, the cells it charts and its look. `save` gets only what was changed, and answers with
  *  why it couldn't be saved, or null once it was; the window stays open on a reason, so it can be fixed. */
@@ -47,14 +47,45 @@ export class ChartModal extends Modal {
 		const colors: (string | null)[] = look ? look.colors.map(() => null) : [];
 		let labels = look?.labels ?? false, legend: LegendPlace = look?.legend ?? "right";
 		const axes: AxisChange = {};
+		const map: Partial<MapLook> = {};
 		if (look) {
-			if (look.colors.length) new Setting(form).setName(look.slices ? "Slice colours" : "Series colours").setHeading();
-			look.colors.forEach((c, i) => {
+			if (look.colors.length && !facts.legendOnly) new Setting(form).setName(look.map ? "Value colours" : look.shapes ? "Shape colours" : look.slices ? "Slice colours" : "Series colours").setDesc(look.shapes ? "A shape's colour goes to the shapes inside it that have none of their own." : "").setHeading();
+			if (!facts.legendOnly) look.colors.forEach((c, i) => {
 				new Setting(form).setName(c.name).addColorPicker((p) => {
-					p.setValue(c.color || OFFICE[i % OFFICE.length]!).onChange((v) => (colors[i] = v));
+					p.setValue(c.color || c.auto || OFFICE[i % OFFICE.length]!).onChange((v) => (colors[i] = v));
 				}).controlEl.addClass("ingot-chart-color");
 			});
-			new Setting(form).setName("Data labels").setDesc("Show each point's value on the chart.").addToggle((t) => {
+			const was = look.map;
+			if (was) {
+				new Setting(form).setName("Colour scale").addDropdown((d) => {
+					d.addOption("2", "Two colours").addOption("3", "Three colours");
+					d.setValue(String(was.scale)).onChange((v) => {
+						if (Number(v) === was.scale) delete map.scale;
+						else map.scale = Number(v) as 2 | 3;
+					});
+					d.selectEl.addClass("ingot-chart-scale");
+				});
+				const place = (name: string, desc: string, key: "min" | "mid" | "max", placeholder: string) =>
+					new Setting(form).setName(name).setDesc(desc).addText((t) => {
+						t.setPlaceholder(placeholder).setValue(was[key]).onChange((v) => {
+							if (v.trim() === was[key]) delete map[key];
+							else map[key] = v.trim();
+						});
+						t.inputEl.addClass(`ingot-chart-scale-${key}`);
+					});
+				place("Lowest colour at", "A number, a percent like 10%, or empty for the lowest value.", "min", "Lowest value");
+				place("Midpoint at", "For three colours: a number, or a percent. Empty for halfway.", "mid", "50%");
+				place("Highest colour at", "A number, a percent like 90%, or empty for the highest value.", "max", "Highest value");
+				new Setting(form).setName("Map labels").setDesc("The regions' names on the map.").addDropdown((d) => {
+					for (const l of MAP_LABELS) d.addOption(l.labels, l.label);
+					d.setValue(was.labels).onChange((v) => {
+						if (v === was.labels) delete map.labels;
+						else map.labels = v as MapLook["labels"];
+					});
+					d.selectEl.addClass("ingot-chart-map-labels");
+				});
+			}
+			if (!facts.legendOnly) new Setting(form).setName("Data labels").setDesc("Show each point's value on the chart.").addToggle((t) => {
 				t.setValue(labels).onChange((v) => (labels = v));
 				t.toggleEl.addClass("ingot-chart-labels");
 			});
@@ -63,7 +94,7 @@ export class ChartModal extends Modal {
 				d.setValue(legend).onChange((v) => (legend = v as LegendPlace));
 				d.selectEl.addClass("ingot-chart-legend");
 			});
-			if (look.axes) {
+			if (look.axes && !facts.legendOnly) {
 				const was = look.axes;
 				const field = (name: string, desc: string, key: keyof AxisChange, cls: string, placeholder = "") =>
 					new Setting(form).setName(name).setDesc(desc).addText((t) => {
@@ -102,6 +133,7 @@ export class ChartModal extends Modal {
 				if (labels !== look.labels) change.labels = labels;
 				if (legend !== look.legend) change.legend = legend;
 				if (Object.keys(axes).length) change.axes = { ...axes };
+				if (Object.keys(map).length) change.map = { ...map };
 			}
 			if (!Object.keys(change).length) {
 				this.close();

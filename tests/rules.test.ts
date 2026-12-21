@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { addCondition, addTable, badName, changeName, clearConditions, convertTable, listSource, rectMinus, renameTable, RuleError, setValidation, tableHeadings } from "../src/rules";
+import { addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, listSource, rectMinus, renameTable, RuleError, setValidation, tableHeadings } from "../src/rules";
 import { renameNames } from "../src/file-formula";
 import { validationAt } from "../src/cond";
 
@@ -100,7 +100,7 @@ test("Format as Table: headings, a table part Excel reads, refusals, rename and 
 	const { bytes, name } = await addTable(fixture("references.xlsx"), "Jan", rect(1, 1, 2, 1), ["Amount"], parseXml, serialize);
 	assert.equal(name, "Table1");
 	const read = await readWorkbook(bytes, parseXml);
-	assert.deepEqual(read.tables?.find((t) => t.name === "Table1"), { name: "Table1", sheet: "Jan", ref: "A1:A2", columns: ["Amount"], headerRows: 1, totalsRows: 0 });
+	assert.deepEqual(read.tables?.find((t) => t.name === "Table1"), { name: "Table1", sheet: "Jan", ref: "A1:A2", columns: ["Amount"], headerRows: 1, totalsRows: 0, filterButtons: true, style: { name: "TableStyleMedium2", rowStripes: true, columnStripes: false, firstColumn: false, lastColumn: false } });
 	assert.match(await part(bytes, "[Content_Types].xml"), /\/xl\/tables\/table2\.xml/);
 	assert.match(await part(bytes, "xl/tables/table2.xml"), /id="2"/);
 	await assert.rejects(addTable(bytes, "Sales", rect(2, 2, 6, 3), ["a", "b"], parseXml, serialize), /overlap the table Sales/);
@@ -156,4 +156,79 @@ test("a pivot table reading a table by name follows it when it's renamed, and re
 	const source = async (bytes: Uint8Array) => (await (await JSZip.loadAsync(bytes)).file(cache)!.async("string")).match(/<worksheetSource[^>]*>/)![0];
 	assert.equal(await source(await renameTable(named, t.name, "Sales", parseXml, serialize)), `<worksheetSource name="Sales"/>`);
 	assert.equal(await source(await convertTable(named, t.name, parseXml, serialize)), `<worksheetSource ref="J1:K4" sheet="Net Worth"/>`);
+});
+
+test("Rules Manager: a single rule edited in its place, given other cells, or deleted, the order kept", async () => {
+	const rules = async (wb: Uint8Array) => (await readWorkbook(wb, parseXml)).sheets[0]!.conditions!.flatMap((b) => b.rules.map((r) => ({ p: r.priority, type: r.type, ranges: b.ranges })));
+	const src = new Uint8Array(fixture("cond.xlsx"));
+	// Edit the 2nd rule (between): it stays 2nd, on B2:B4, beside the rule it shares a block with.
+	let wb = await changeCondition(src, "Budget", 2, { spec: { kind: "text", operator: "beginsWith", text: "F" }, look: { fill: "#c6efce", bold: true } }, parseXml, serialize);
+	let xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<conditionalFormatting sqref="B2:B4"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>1000<\/formula><\/cfRule><cfRule type="beginsWith" operator="beginsWith" text="F" dxfId="(\d+)" priority="2"><formula>LEFT\(B2,LEN\("F"\)\)="F"<\/formula><\/cfRule><\/conditionalFormatting>/);
+	const dxf = Number(/type="beginsWith"[^>]*dxfId="(\d+)"/.exec(xml)![1]);
+	assert.deepEqual((await readWorkbook(wb, parseXml)).dxfs![dxf], { fill: "#c6efce", bold: true });
+	// Its cells: a block of its own, after the one it left; its formula follows its new top left.
+	wb = await changeCondition(wb, "Budget", 2, { ranges: [rect(5, 5, 9, 5), rect(2, 7, 2, 7)] }, parseXml, serialize);
+	xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<conditionalFormatting sqref="B2:B4"><cfRule type="cellIs"[^>]*priority="1"[^>]*>[^]*?<\/cfRule><\/conditionalFormatting><conditionalFormatting sqref="E5:E9 G2"><cfRule type="beginsWith"[^>]*priority="2"><formula>LEFT\(E5,LEN\("F"\)\)="F"<\/formula><\/cfRule><\/conditionalFormatting>/);
+	// A rule alone in its block just takes the cells.
+	wb = await changeCondition(wb, "Budget", 5, { ranges: [rect(2, 3, 9, 3)] }, parseXml, serialize);
+	assert.match(await part(wb, "xl/worksheets/sheet1.xml"), /<conditionalFormatting sqref="C2:C9"><cfRule type="dataBar" priority="5">/);
+	// Delete the 3rd: the rest are 1 to 8 in the same order, and an emptied block goes.
+	const was = await rules(wb);
+	wb = await changeCondition(wb, "Budget", 3, { delete: true }, parseXml, serialize);
+	const now = await rules(wb);
+	assert.deepEqual(now.map((r) => r.p).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8]);
+	assert.deepEqual(now.slice().sort((a, b) => a.p - b.p).map((r) => r.type), was.filter((r) => r.p !== 3).sort((a, b) => a.p - b.p).map((r) => r.type));
+	wb = await changeCondition(wb, "Budget", 3, { delete: true }, parseXml, serialize);
+	assert.doesNotMatch(await part(wb, "xl/worksheets/sheet1.xml"), /sqref="A2:A4"/, "its block had nothing else");
+	await assert.rejects(changeCondition(wb, "Budget", 42, { delete: true }, parseXml, serialize), RuleError);
+});
+
+test("Rules Manager: a data bar's Excel 2010 half goes and moves with it; Excel 2010's own rules aren't edited", async () => {
+	const zip = await JSZip.loadAsync(fixture("cond.xlsx"));
+	const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	const id = "{00000000-000E-0000-0000-000001000000}";
+	const x14 = `<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="dataBar" id="${id}"><x14:dataBar minLength="0" maxLength="100"><x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/></x14:dataBar></x14:cfRule><xm:sqref>C2:C4</xm:sqref></x14:conditionalFormatting><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="iconSet" priority="10" id="{1}"><x14:iconSet iconSet="3Stars"><x14:cfvo type="percent"><xm:f>0</xm:f></x14:cfvo></x14:iconSet></x14:cfRule><xm:sqref>E2:E4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>`;
+	zip.file("xl/worksheets/sheet1.xml", sheet.replace(/<cfRule type="dataBar" priority="5">(<dataBar>.*?<\/dataBar>)<\/cfRule>/, `<cfRule type="dataBar" priority="5">$1<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>${id}</x14:id></ext></extLst></cfRule>`).replace("</worksheet>", `${x14}</worksheet>`));
+	const src = await zip.generateAsync({ type: "uint8array" });
+	let wb = await changeCondition(src, "Budget", 5, { ranges: [rect(2, 3, 6, 3)] }, parseXml, serialize);
+	let xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<conditionalFormatting sqref="C2:C6"><cfRule type="dataBar"/);
+	assert.match(xml, /<xm:sqref>C2:C6<\/xm:sqref>/);
+	await assert.rejects(changeCondition(wb, "Budget", 10, { spec: { kind: "containsBlanks" }, look: { bold: true } }, parseXml, serialize), /Excel 2010/);
+	wb = await changeCondition(wb, "Budget", 10, { ranges: [rect(2, 5, 9, 5)] }, parseXml, serialize);
+	assert.match(await part(wb, "xl/worksheets/sheet1.xml"), /<xm:sqref>E2:E9<\/xm:sqref>/);
+	wb = await changeCondition(wb, "Budget", 5, { delete: true }, parseXml, serialize);
+	xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.doesNotMatch(xml, /dataBar/);
+	assert.match(xml, /3Stars/);
+	assert.match(xml, /<x14:cfRule type="iconSet" priority="9"/, "renumbered with the rest");
+	wb = await changeCondition(wb, "Budget", 9, { delete: true }, parseXml, serialize);
+	assert.doesNotMatch(await part(wb, "xl/worksheets/sheet1.xml"), /extLst/, "the emptied extension goes");
+});
+
+test("Rules Manager: an edit keeps what the rule window doesn't show, and a data bar keeps its Excel 2010 half", async () => {
+	const zip = await JSZip.loadAsync(fixture("cond.xlsx"));
+	// Rule 1's format: red text, a bottom border and a number format.
+	const styles = await zip.file("xl/styles.xml")!.async("string");
+	zip.file("xl/styles.xml", styles.replace(/<dxfs count="(\d+)"><dxf>[^]*?<\/dxf>/, (_m, n: string) => `<dxfs count="${n}"><dxf><font><u/><color rgb="FFFF0000"/></font><numFmt numFmtId="200" formatCode="0.0"/><border><bottom style="thin"><color rgb="FF000000"/></bottom></border></dxf>`));
+	const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	const id = "{00000000-000E-0000-0000-000001000000}";
+	const x14 = `<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="dataBar" id="${id}"><x14:dataBar minLength="0" maxLength="100" gradient="0" border="1"><x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/><x14:fillColor rgb="FF638EC6"/><x14:borderColor rgb="FF638EC6"/><x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>C2:C4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>`;
+	zip.file("xl/worksheets/sheet1.xml", sheet.replace(/<cfRule type="dataBar" priority="5">(<dataBar>.*?<\/dataBar>)<\/cfRule>/, `<cfRule type="dataBar" priority="5">$1<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>${id}</x14:id></ext></extLst></cfRule>`).replace("</worksheet>", `${x14}</worksheet>`));
+	const src = await zip.generateAsync({ type: "uint8array" });
+	// Rule 1 edited to bold with a fill: underline, number format and border stay; the red goes (the window cleared it).
+	let wb = await changeCondition(src, "Budget", 1, { spec: { kind: "cellIs", operator: "greaterThan", formulas: ["2000"] }, look: { bold: true, fill: "#ffeb9c" } }, parseXml, serialize);
+	const n = Number(/<cfRule type="cellIs" dxfId="(\d+)" priority="1"|<cfRule type="cellIs"[^>]*dxfId="(\d+)"[^>]*priority="1"/.exec(await part(wb, "xl/worksheets/sheet1.xml"))!.slice(1).find(Boolean));
+	const dxf = [...(await part(wb, "xl/styles.xml")).matchAll(/<dxf>[^]*?<\/dxf>/g)][n]![0];
+	assert.equal(dxf, `<dxf><font><b/><u/></font><numFmt numFmtId="200" formatCode="0.0"/><fill><patternFill><bgColor rgb="FFFFEB9C"/></patternFill></fill><border><bottom style="thin"><color rgb="FF000000"/></bottom></border></dxf>`);
+	// With none of the four, the border alone still makes a format.
+	wb = await changeCondition(src, "Budget", 1, { spec: { kind: "cellIs", operator: "greaterThan", formulas: ["2000"] }, look: {} }, parseXml, serialize);
+	// The data bar: only its colour changes, in both halves.
+	wb = await changeCondition(src, "Budget", 5, { spec: { kind: "dataBar", color: "#ff0000" }, look: {} }, parseXml, serialize);
+	const xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<x14:id>\{00000000-000E-0000-0000-000001000000\}<\/x14:id>/);
+	assert.match(xml, /<x14:dataBar minLength="0" maxLength="100" gradient="0" border="1"><x14:cfvo type="autoMin"\/><x14:cfvo type="autoMax"\/><x14:fillColor rgb="FFFF0000"\/><x14:borderColor rgb="FF638EC6"\/>/);
+	assert.match(xml, /<cfRule type="dataBar" priority="5"><dataBar>.*?<color rgb="FFFF0000"\/><\/dataBar>/);
 });

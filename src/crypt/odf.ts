@@ -36,7 +36,12 @@ interface Encryption {
 /** The key(s) a password-protected .ods file was unlocked with, by the salt they were made with. */
 export interface OdsKey {
 	keys: Map<string, Uint8Array>;
+	/** The salt (base64) of a key Ingot made for a new password, which the file is saved with as LibreOffice saves one. */
+	fresh?: string;
 }
+
+/** The Argon2id settings LibreOffice 24.2 and later make a document's key with. */
+const ARGON2 = { t: 3, m: 65536, p: 4 };
 
 const attr = (src: string, name: string) => new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`).exec(src)?.[1];
 
@@ -239,4 +244,48 @@ export async function encryptOds(plain: Uint8Array, like: Uint8Array, key: OdsKe
 	}
 	zip.file("META-INF/manifest.xml", manifest);
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+/**
+ * A key for a new password, made as LibreOffice 24.2 and later make one (Argon2id from the password's SHA-256). The
+ * keys the file had are kept with it, so a version saved before (put back by undo) can still be read.
+ */
+export async function newOdsKey(password: string, old?: OdsKey): Promise<OdsKey> {
+	const salt = random(16);
+	const key = argon2id(sha256(new TextEncoder().encode(password)), salt, { ...ARGON2, length: 32 });
+	const keys = new Map(old?.keys);
+	keys.set(b64(salt), key);
+	return { keys, fresh: b64(salt) };
+}
+
+/**
+ * A plain .ods file encrypted with a key from newOdsKey, as LibreOffice 24.2 and later save one with a password: the
+ * whole package deflated and sealed with AES-256-GCM as one part, "encrypted-package", beside the mimetype and a
+ * manifest saying how.
+ */
+export async function lockOds(plain: Uint8Array, key: OdsKey): Promise<Uint8Array> {
+	const salt = key.fresh;
+	const k = salt ? key.keys.get(salt) : undefined;
+	if (!salt || !k) throw new WrongPassword();
+	const iv = random(12);
+	const aes = await subtle().importKey("raw", bs(k), "AES-GCM", false, ["encrypt"]);
+	const sealed = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv: bs(iv), tagLength: 128 }, aes, bs(deflateRaw(plain))));
+	const data = new Uint8Array(12 + sealed.length);
+	data.set(iv);
+	data.set(sealed, 12);
+	const manifest = '<?xml version="1.0" encoding="UTF-8"?>\n'
+		+ '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.4" xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0">\n'
+		+ ` <manifest:file-entry manifest:full-path="encrypted-package" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet" manifest:size="${plain.length}">\n`
+		+ "  <manifest:encryption-data>\n"
+		+ `   <manifest:algorithm manifest:algorithm-name="http://www.w3.org/2009/xmlenc11#aes256-gcm" manifest:initialisation-vector="${b64(iv)}"/>\n`
+		+ '   <manifest:start-key-generation manifest:start-key-generation-name="http://www.w3.org/2001/04/xmlenc#sha256" manifest:key-size="32"/>\n'
+		+ `   <manifest:key-derivation manifest:key-derivation-name="urn:org:documentfoundation:names:experimental:office:manifest:argon2id" loext:argon2-iterations="${ARGON2.t}" loext:argon2-memory="${ARGON2.m}" loext:argon2-lanes="${ARGON2.p}" manifest:salt="${salt}" manifest:key-size="32"/>\n`
+		+ "  </manifest:encryption-data>\n"
+		+ " </manifest:file-entry>\n"
+		+ "</manifest:manifest>\n";
+	const out = new JSZip();
+	out.file("mimetype", "application/vnd.oasis.opendocument.spreadsheet", { compression: "STORE" });
+	out.file("encrypted-package", data, { compression: "STORE" });
+	out.file("META-INF/manifest.xml", manifest, { createFolders: false });
+	return out.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }

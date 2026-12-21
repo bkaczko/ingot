@@ -230,22 +230,22 @@ describe("Formatting, column widths and CSV files", function () {
 			await (window as any).__ingotSettle(1500);
 			const diagonal = { file: (await style("C5")).diagonal ?? null, shown: getComputedStyle(td("C5"), "::before").backgroundImage };
 
-			// Add a comment, then edit it, then delete it.
+			// Add a note, then edit it, then delete it.
 			cellMenu("D4");
 			const fresh = items();
-			await choose("Add comment");
+			await choose("New note");
 			await writeComment("Check with the landlord");
 			const added = { file: (await sheet()).comments?.get("D4")?.text ?? null, marked: td("D4").classList.contains("ingot-commented"), shown: leaf().querySelector<HTMLElement>(".ingot-comment")?.innerText ?? null };
 			cellMenu("D4");
 			const commented = items();
-			await choose("Edit comment");
+			await choose("Edit note");
 			await writeComment("Check with the landlord before March");
 			const edited = (await sheet()).comments?.get("D4")?.text ?? null;
 			cellMenu("D4");
-			await choose("Delete comment");
+			await choose("Delete note");
 			await (window as any).__ingotSettle(1500);
 			const deleted = { file: (await sheet()).comments?.get("D4") ?? null, marked: td("D4").classList.contains("ingot-commented") };
-			return { font, diagonal, fresh: fresh.includes("Add comment") && !fresh.includes("Delete comment"), commented: commented.includes("Edit comment") && commented.includes("Delete comment"), added, edited, deleted, errors: (window as any).__ingotErrors };
+			return { font, diagonal, fresh: fresh.includes("New note") && fresh.includes("New comment") && !fresh.includes("Delete note"), commented: commented.includes("Edit note") && commented.includes("Delete note") && !commented.includes("New comment"), added, edited, deleted, errors: (window as any).__ingotErrors };
 		});
 		expect(r.font.file).toBe("Georgia");
 		expect(r.font.shown).toMatch(/^"?Georgia"?,/);
@@ -310,7 +310,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const wb = await p.workbooks.get(f);
 			const bold = { notices: notices(), bold: wb.styles[(await cell("C3"))?.style ?? 0]?.bold ?? null };
 			cellMenu("C3");
-			await choose("Add comment");
+			await choose("New note");
 			await (window as any).__ingotSettle(500);
 			const comment = { notices: notices(), modal: !!document.querySelector(".modal .ingot-comment-input") };
 			document.querySelector<HTMLElement>(".modal-close-button")?.click();
@@ -411,7 +411,7 @@ describe("Formatting, column widths and CSV files", function () {
 			return { menu, shown, thread, firstHasDelete, edited, resolved, resolvedMenu, reopened, deleted: deleted ?? null, notices: [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim()), author: await p.replyAuthor(), errors: (window as any).__ingotErrors };
 		}, book);
 		expect(r.menu).toContain("Reply to comment");
-		expect(r.menu).not.toContain("Edit comment");
+		expect(r.menu).not.toContain("Edit note");
 		expect(r.shown).toContain("Is rent right?");
 		expect(r.thread).toEqual([{ author: "Sam", text: "Is rent right?" }, { author: "Brogan", text: "Checked with the lease." }]);
 		expect(r.firstHasDelete).toBe(false);

@@ -192,7 +192,7 @@ export function meets(cell: { value: unknown; text: string } | undefined, c: Fil
 }
 
 /** A serial date's parts, from Excel's 1900 count (with its 29 February 1900) or the 1904 one. */
-function dateParts(serial: number, date1904: boolean): number[] {
+export function dateParts(serial: number, date1904: boolean): number[] {
 	if (!date1904 && Math.floor(serial) === 60) {
 		const t = Math.round((serial - 60) * 86400);
 		return [1900, 2, 29, Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60];
@@ -204,7 +204,7 @@ function dateParts(serial: number, date1904: boolean): number[] {
 }
 
 /** Whether a date falls in a ticked date group: the same year, and so on down to its grouping. */
-function inGroup(parts: number[], g: DateGroupItem): boolean {
+export function inGroup(parts: number[], g: DateGroupItem): boolean {
 	const want = [g.year, g.month, g.day, g.hour, g.minute, g.second];
 	const depth = GROUPS.indexOf(g.grouping);
 	for (let i = 0; i <= depth; i++) if (want[i] !== undefined && want[i] !== parts[i]) return false;

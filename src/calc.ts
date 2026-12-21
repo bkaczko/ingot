@@ -460,9 +460,11 @@ export class Calculator {
 		this.model.evaluate();
 		const out = formulas.map((_, k) => {
 			if (!rows[k] || this.model.getCellType(this.scratch, k + 1, 1) === 16) return null;
-			const text = this.model.getFormattedCellValue(this.scratch, k + 1, 1);
 			const type = this.model.getCellType(this.scratch, k + 1, 1);
-			return type === 4 ? text.toUpperCase() === "TRUE" : type === 1 ? Number(text) : text;
+			// Numbers as value() reads them: 61, not 60.9999999999999.
+			if (type === 1) return this.valueAt(this.scratch, k + 1, 1);
+			const text = this.model.getFormattedCellValue(this.scratch, k + 1, 1);
+			return type === 4 ? text.toUpperCase() === "TRUE" : text;
 		});
 		for (let k = 0; k < formulas.length; k++) if (rows[k]) this.model.setUserInput(this.scratch, k + 1, 1, "");
 		return out;

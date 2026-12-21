@@ -202,4 +202,68 @@ describe(".ods files", function () {
 		expect(r.damaged).toContain("damaged");
 		expect(r.broken).toContain("damaged");
 	});
+
+	it("sets, changes and removes an .ods file's password, and changes a LibreOffice chart's title and kind", async function () {
+		const book = readFileSync("tests/fixtures/libreoffice-pictures-charts.ods").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Charts.ods", bytes.buffer);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const ingot = { ingot: (plugins as any).ingot };
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const el = () => (leaf.view as any).contentEl as HTMLElement;
+			await until(() => el().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() === "Jan");
+			// The command and the file menu's item are offered for an .ods file.
+			const offered = !!(app as any).commands.findCommand("ingot:set-password")?.checkCallback?.(true);
+			// An encrypted .ods file is a zip of its type, its manifest and one encrypted part.
+			const encrypted = async () => new TextDecoder("latin1").decode(new Uint8Array(await app.vault.readBinary(file))).includes("encrypted-package");
+			await ingot.ingot.editor.setPassword(file, "first pw");
+			await ingot.ingot.editor.idle();
+			const locked = await encrypted();
+			// Unlocked for this session: it still shows, and an edit is saved with the password.
+			const again = app.workspace.getLeaf("split");
+			await again.openFile(file);
+			const el2 = () => (again.view as any).contentEl as HTMLElement;
+			const shows = await until(() => el2().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim() === "Jan");
+			await ingot.ingot.editor.setPassword(file, "second pw");
+			await ingot.ingot.editor.idle();
+			const changed = await encrypted();
+			await ingot.ingot.editor.setPassword(file, "");
+			await ingot.ingot.editor.idle();
+			const removed = !(await encrypted());
+			again.detach();
+			// Edit chart on one of LibreOffice's charts: a new title and kind, saved into its chart object.
+			const chartEl = await until(() => Array.from(el().querySelectorAll<HTMLElement>(".ingot-chart:not(.ingot-chart-pane)")).find((c) => c.getAttribute("aria-label") === "Sales and costs"));
+			const button = chartEl?.querySelector<HTMLButtonElement>(".ingot-chart-edit");
+			button?.click();
+			const modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+			const colours = !!modal?.querySelector(".ingot-chart-color, .ingot-chart-labels, .ingot-chart-min");
+			const setInput = (input: HTMLInputElement | HTMLSelectElement, v: string) => {
+				input.value = v;
+				input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+			};
+			setInput(modal!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!, "Sales 2026");
+			setInput(modal!.querySelector<HTMLSelectElement>(".ingot-chart-kind")!, "line");
+			Array.from(modal!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Save")!.click();
+			const closed = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			await ingot.ingot.editor.idle();
+			const third = app.workspace.getLeaf("split");
+			await third.openFile(file);
+			const el3 = () => (third.view as any).contentEl as HTMLElement;
+			const retitled = await until(() => Array.from(el3().querySelectorAll<HTMLElement>(".ingot-chart:not(.ingot-chart-pane)")).some((c) => c.getAttribute("aria-label") === "Sales 2026"));
+			const notice = Array.from(document.querySelectorAll(".notice")).map((n) => n.textContent).join(" ");
+			return { offered, locked, shows, changed, removed, button: !!button, colours, closed, retitled, notice, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r).toMatchObject({ offered: true, locked: true, shows: true, changed: true, removed: true, button: true, colours: false, closed: true, retitled: true });
+		expect(r.notice).not.toContain("Couldn't");
+	});
 });

@@ -114,6 +114,58 @@ describe("Sheet tabs", function () {
 		expect(s2).toContain("SUM('Q1 Budget'!D2:D4)");
 		expect(await zip.file("xl/charts/chart1.xml")!.async("string")).toContain("'Q1 Budget'!$B$2:$B$4");
 	});
+	it("deletes a sheet with pivot tables and slicers, and undo brings them back", async function () {
+		const book = readFileSync("tests/fixtures/pivot-slicer.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("PivotSheets.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("PivotSheets.xlsx", "", false);
+			const p = (plugins as any).ingot;
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const view = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-view");
+			const tabs = () => Array.from(view()?.querySelectorAll<HTMLElement>(".ingot-tab") ?? []).map((t) => t.textContent);
+			const saved = async () => Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			const out: Record<string, unknown> = {};
+			try {
+				await until(() => tabs().length === 3);
+				const tab = Array.from(view()!.querySelectorAll<HTMLElement>(".ingot-tab")).find((t) => t.textContent === "Pie Charts")!;
+				tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+				(await until(() => Array.from(document.querySelectorAll<HTMLElement>(".menu-item")).find((m) => m.innerText.trim() === "Delete")))!.click();
+				// It has cells: Ingot asks first.
+				(await until(() => Array.from(document.querySelectorAll<HTMLButtonElement>(".modal button")).find((b) => b.innerText.trim() === "Delete")))!.click();
+				await p.editor.idle();
+				await until(() => tabs().length === 2);
+				out.deleted = tabs();
+				out.parts = await saved();
+				out.undone = await p.editor.undo(file);
+				await p.editor.idle();
+				await until(() => tabs().length === 3);
+				out.back = tabs();
+				out.partsBack = await saved();
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.deleted).toEqual(["Raw Data", "Game Progression "]);
+		// Its two pivot tables and their slicers' caches go; the other sheet's pivot table stays.
+		const parts = async (bytes: unknown) => Object.keys((await JSZip.loadAsync(new Uint8Array(bytes as number[]))).files).filter((n) => /slicerCache|pivotTable\d/.test(n)).sort();
+		expect(await parts(r.parts)).toEqual(["xl/pivotTables/_rels/pivotTable3.xml.rels", "xl/pivotTables/pivotTable3.xml"]);
+		expect(r.undone).toBe(true);
+		expect(r.back).toEqual(["Pie Charts", "Raw Data", "Game Progression "]);
+		expect((await parts(r.partsBack)).length).toBe(8);
+		expect(r.errors).toEqual([]);
+	});
+
 	it("merges, merges and centers, and unmerges cells from the cell menu", async function () {
 		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
 		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {

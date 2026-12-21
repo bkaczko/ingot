@@ -113,3 +113,101 @@ test("Show values as: each kind worked out as Excel shows it, empty cells and mi
 	await near14("runMonth", "D10", 0.8674); // % running total, by month
 	assert.equal(await at14("runCity", "C10"), 3); // rank smallest to largest, by month
 });
+
+test("calculated fields: worked out from the sums, as Excel does, not record by record", async () => {
+	const { salesPivot, withCalcField } = await import("./pivot-book");
+	// Rows by region; Sum of Amt and Sum of Qty in B and C; the calculated field in D.
+	const made = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }, { field: 4, fn: "sum" }] }, parseXml, serialize);
+	const bytes = await withCalcField(made.bytes, "Per unit", "Amt/ Qty", { sheet: made.sheet, ref: "D4" }, parseXml, serialize);
+	const { bytes: out, report } = await refreshPivots(bytes, parseXml, serialize);
+	assert.deepEqual(report.skipped, []);
+	// East 3/4; North (5+8+2)/(1+3+6); South 13/7; the grand total 31/21 (not the sum of the rows).
+	const got = await Promise.all(["D5", "D6", "D7", "D8"].map((r) => value(out, made.sheet, r)));
+	assert.deepEqual(got, [3 / 4, 15 / 10, 13 / 7, 31 / 21]);
+	assert.equal((await refreshPivots(out, parseXml, serialize)).report.changed, 0);
+	// Another calculated field can be named, and division by a zero sum is #DIV/0!.
+	const two = await withCalcField(bytes, "Twice", "'Per unit'*2+0/(Qty-Qty)", { sheet: made.sheet, ref: "E4" }, parseXml, serialize);
+	const r2 = await refreshPivots(two, parseXml, serialize);
+	assert.equal(await value(r2.bytes, made.sheet, "E5"), "#DIV/0!");
+	// A field it doesn't have, or a function Ingot can't work out: left for Excel.
+	const bad = await withCalcField(made.bytes, "Odd", "Amt*Price", { sheet: made.sheet, ref: "D4" }, parseXml, serialize);
+	assert.match((await refreshPivots(bad, parseXml, serialize)).report.skipped[0] ?? "", /"Odd" refers to "Price"/);
+	const fn = await withCalcField(made.bytes, "Odd", "VLOOKUP(Amt,1,2)", { sheet: made.sheet, ref: "D4" }, parseXml, serialize);
+	assert.match((await refreshPivots(fn, parseXml, serialize)).report.skipped[0] ?? "", /uses VLOOKUP/);
+});
+
+test("calculated fields: formulas as Excel saves them", async () => {
+	const { parseCalc, evalCalc } = await import("../src/pivot-refresh");
+	const fields = ["Name", "Field A", "Field B", "b", "c"];
+	const sums = [0, 24, 6, 54, 63];
+	const run = (f: string) => {
+		const n = parseCalc(f, fields);
+		if (typeof n === "string") return n;
+		return evalCalc(n, (i) => sums[i]!);
+	};
+	assert.equal(run("'Field A'*20"), 480);
+	assert.equal(run("SUM('Field A', 'Field B')"), 30);
+	assert.equal(run("'Name'*2"), 0);
+	assert.equal(run("2/0"), "#DIV/0!");
+	assert.equal(run("  b* c"), 3402);
+	assert.equal(run("IF(b>c,1,-1)+ROUND(c/b,2)*100"), 116);
+	assert.equal(run("-b^2"), 2916);
+	assert.equal(run("50%*b"), 27);
+	assert.match(String(run("b*(c")), /bracket/);
+});
+
+test("value and top-10 filters: each item's total decides what shows, within each outer item", async () => {
+	const { salesPivot, withFilter, valueFilterXml } = await import("./pivot-book");
+	// Regions' Sum of Amt: East 3, North 15, South 13.
+	const one = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	const greater = (n: number) => valueFilterXml(0, "valueGreaterThan", 0, `<customFilters><customFilter operator="greaterThan" val="${n}"/></customFilters>`);
+	// Every region passes "more than 2": what's shown is right, nothing to report.
+	const passing = await withFilter(one.bytes, greater(2));
+	let r = await refreshPivots(passing, parseXml, serialize);
+	assert.deepEqual([r.report.changed, r.report.refiltered, r.report.skipped], [0, [], []]);
+	// East's Amt edited to 1: it no longer passes "more than 2". Its row empties and the total leaves it out.
+	r = await refreshPivots(await applyEdits(passing, [{ sheet: "Net Worth", ref: "M5", value: 1 }], parseXml, serialize), parseXml, serialize);
+	assert.deepEqual(r.report.refiltered, ["Region: East (no longer passes its filter)"]);
+	assert.deepEqual(await Promise.all(["B4", "B7"].map((ref) => value(r.bytes, one.sheet, ref))), [null, 28]);
+	// Top 2 regions shown when all three are: East is reported, and left out of the total.
+	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "count", 0, `<top10 val="2" filterVal="2"/>`)), parseXml, serialize);
+	assert.deepEqual([r.report.refiltered, await value(r.bytes, one.sheet, "B7")], [["Region: East (no longer passes its filter)"], 28]);
+	// The top 10 of three: all of them.
+	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "count", 0, `<top10 val="10" filterVal="10"/>`)), parseXml, serialize);
+	assert.deepEqual([r.report.refiltered, r.report.changed], [[], 0]);
+	// The top 50 percent: North (15 of 31), then South gets there.
+	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "percent", 0, `<top10 percent="1" val="50" filterVal="50"/>`)), parseXml, serialize);
+	assert.deepEqual(r.report.refiltered, ["Region: East (no longer passes its filter)"]);
+	// The bottom items making up a sum of 3: East alone.
+	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "sum", 0, `<top10 top="0" val="3" filterVal="3"/>`)), parseXml, serialize);
+	assert.deepEqual(r.report.refiltered.sort(), ["Region: North (no longer passes its filter)", "Region: South (no longer passes its filter)"]);
+	// Between 4 and 14: South only... North is 15.
+	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "valueBetween", 0, `<customFilters and="1"><customFilter operator="greaterThanOrEqual" val="4"/><customFilter operator="lessThanOrEqual" val="14"/></customFilters>`)), parseXml, serialize);
+	assert.deepEqual(r.report.refiltered.sort(), ["Region: East (no longer passes its filter)", "Region: North (no longer passes its filter)"]);
+
+	// On the inner field, the top 1 kind within each region: North B (8 of 15), South B (12), East A.
+	const nested = await salesPivot({ rows: [0, 1], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	r = await refreshPivots(await withFilter(nested.bytes, valueFilterXml(1, "count", 0, `<top10 val="1" filterVal="1"/>`)), parseXml, serialize);
+	assert.deepEqual(r.report.refiltered.sort(), ["Kind: A (no longer passes its filter)", "Kind: A (no longer passes its filter)"]);
+	// North's line shows its kinds that pass: B alone, 8.
+	assert.deepEqual(await Promise.all(["A6", "B6", "B7", "B8"].map((ref) => value(r.bytes, nested.sheet, ref))), ["North", 8, null, 8]);
+});
+
+test("calculated items are still left for Excel", async () => {
+	const { salesPivot } = await import("./pivot-book");
+	const one = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(one.bytes);
+	const def = await zip.file("xl/pivotTables/pivotTable1.xml")!.async("string");
+	zip.file("xl/pivotTables/pivotTable1.xml", def.replace('<item t="default"/>', '<item f="1" x="3"/><item t="default"/>'));
+	const { report } = await refreshPivots(await zip.generateAsync({ type: "uint8array" }), parseXml, serialize);
+	assert.match(report.skipped[0] ?? "", /calculated items/);
+});
+
+test("a column only a calculated field reads, renamed: left for Excel rather than read as 0", async () => {
+	const { salesPivot, withCalcField } = await import("./pivot-book");
+	const made = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	const bytes = await withCalcField(made.bytes, "Per unit", "Amt/ Qty", { sheet: made.sheet, ref: "C4" }, parseXml, serialize);
+	assert.deepEqual((await refreshPivots(bytes, parseXml, serialize)).report.skipped, []);
+	const renamed = await applyEdits(bytes, [{ sheet: "Net Worth", ref: "N1", value: "Units" }], parseXml, serialize);
+	assert.match((await refreshPivots(renamed, parseXml, serialize)).report.skipped[0] ?? "", /renamed or removed/);
+});

@@ -1,4 +1,4 @@
-import { App, Modal, Setting } from "obsidian";
+import { App, FuzzySuggestModal, Modal, Setting } from "obsidian";
 
 /** Asks for a sheet's name. `check` says what's wrong with one, or null; `done` gets the name it was given. */
 export class SheetNameModal extends Modal {
@@ -75,4 +75,37 @@ export class ConfirmModal extends Modal {
 	onClose(): void {
 		this.contentEl.empty();
 	}
+}
+
+/** Asks which of several vault files with the same name a link to another workbook means. */
+class LinkedFileModal extends FuzzySuggestModal<string> {
+	private chosen: string | null = null;
+
+	constructor(app: App, name: string, private paths: string[], private done: (path: string | null) => void) {
+		super(app);
+		this.setPlaceholder(`Several files are named ${name}. Which one does this workbook link to?`);
+	}
+
+	getItems(): string[] {
+		return this.paths;
+	}
+
+	getItemText(path: string): string {
+		return path;
+	}
+
+	onChooseItem(path: string): void {
+		this.chosen = path;
+	}
+
+	onClose(): void {
+		super.onClose();
+		// Obsidian closes the list before it reports the pick.
+		window.setTimeout(() => this.done(this.chosen), 0);
+	}
+}
+
+/** The file the user picks from `paths`, or null if they close the list. */
+export function pickLinkedFile(app: App, name: string, paths: string[]): Promise<string | null> {
+	return new Promise((resolve) => new LinkedFileModal(app, name, paths, resolve).open());
 }

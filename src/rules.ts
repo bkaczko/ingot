@@ -371,7 +371,23 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 	const { path, doc } = await sheetDoc(pkg, sheetName, parseXml);
 	const ws = doc.documentElement;
 	for (const r of Array.from(doc.getElementsByTagNameNS("*", "cfRule"))) r.setAttribute("priority", String((Number(r.getAttribute("priority")) || 0) + 1));
-	const first = rects[0]!;
+	const rule = buildRule(doc, spec, rects[0]!);
+	if (!isScale(spec)) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
+	rule.setAttribute("priority", "1");
+	// Attributes in the schema's order read best; Excel doesn't mind.
+	const block = newElement(doc, "conditionalFormatting");
+	block.setAttribute("sqref", rects.map(rectText).join(" "));
+	block.appendChild(rule);
+	insertInOrder(ws, block, SHEET_ORDER);
+	pkg.zip.file(path, serialize(doc));
+	return save(pkg.zip);
+}
+
+const isScale = (spec: ConditionSpec) => spec.kind === "colorScale" || spec.kind === "dataBar";
+
+/** A rule's <cfRule> as Excel writes it, without its priority or format, its formulas for the cells from `first`'s top
+ *  left. */
+function buildRule(doc: Document, spec: ConditionSpec, first: Rect): Element {
 	const cell = `${indexToCol(first.c1)}${first.r1}`;
 	const rule = newElement(doc, "cfRule");
 	const formula = (text: string) => {
@@ -379,21 +395,18 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 		f.textContent = text.replace(/^=/, "");
 		rule.appendChild(f);
 	};
-	const scale = spec.kind === "colorScale" || spec.kind === "dataBar";
 	switch (spec.kind) {
 		case "cellIs":
 			rule.setAttribute("type", "cellIs");
 			rule.setAttribute("operator", spec.operator);
 			for (const f of spec.formulas) formula(f);
 			break;
-		case "text": {
+		case "text":
 			rule.setAttribute("type", spec.operator);
 			rule.setAttribute("operator", spec.operator === "notContainsText" ? "notContains" : spec.operator);
 			rule.setAttribute("text", spec.text);
-			const t = quoted(spec.text);
-			formula(spec.operator === "containsText" ? `NOT(ISERROR(SEARCH(${t},${cell})))` : spec.operator === "notContainsText" ? `ISERROR(SEARCH(${t},${cell}))` : spec.operator === "beginsWith" ? `LEFT(${cell},LEN(${t}))=${t}` : `RIGHT(${cell},LEN(${t}))=${t}`);
+			formula(ownFormula(spec.operator, cell, spec.text)!);
 			break;
-		}
 		case "expression":
 			rule.setAttribute("type", "expression");
 			formula(spec.formula);
@@ -408,13 +421,9 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 			rule.setAttribute("type", "aboveAverage");
 			if (spec.below) rule.setAttribute("aboveAverage", "0");
 			break;
-		case "containsBlanks": case "notContainsBlanks":
+		case "containsBlanks": case "notContainsBlanks": case "containsErrors": case "notContainsErrors":
 			rule.setAttribute("type", spec.kind);
-			formula(`LEN(TRIM(${cell}))${spec.kind === "containsBlanks" ? "=" : ">"}0`);
-			break;
-		case "containsErrors": case "notContainsErrors":
-			rule.setAttribute("type", spec.kind);
-			formula(`${spec.kind === "containsErrors" ? "" : "NOT("}ISERROR(${cell})${spec.kind === "containsErrors" ? "" : ")"}`);
+			formula(ownFormula(spec.kind, cell)!);
 			break;
 		case "duplicateValues": case "uniqueValues":
 			rule.setAttribute("type", spec.kind);
@@ -452,19 +461,132 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 			break;
 		}
 	}
-	if (!scale) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
-	rule.setAttribute("priority", "1");
-	// Attributes in the schema's order read best; Excel doesn't mind.
-	const block = newElement(doc, "conditionalFormatting");
-	block.setAttribute("sqref", rects.map(rectText).join(" "));
-	block.appendChild(rule);
-	insertInOrder(ws, block, SHEET_ORDER);
+	return rule;
+}
+
+/** The formula Excel writes for a rule kind that has one of its own (text, blanks, errors), for the cells from `cell`. */
+function ownFormula(type: string, cell: string, text = ""): string | null {
+	const t = quoted(text);
+	switch (type) {
+		case "containsText": return `NOT(ISERROR(SEARCH(${t},${cell})))`;
+		case "notContainsText": return `ISERROR(SEARCH(${t},${cell}))`;
+		case "beginsWith": return `LEFT(${cell},LEN(${t}))=${t}`;
+		case "endsWith": return `RIGHT(${cell},LEN(${t}))=${t}`;
+		case "containsBlanks": return `LEN(TRIM(${cell}))=0`;
+		case "notContainsBlanks": return `LEN(TRIM(${cell}))>0`;
+		case "containsErrors": return `ISERROR(${cell})`;
+		case "notContainsErrors": return `NOT(ISERROR(${cell}))`;
+		default: return null;
+	}
+}
+
+/** A change to one rule (Excel's Conditional Formatting Rules Manager): deleting it, the cells it applies to, or the
+ *  rule and its format (Edit Rule). */
+export type ConditionChange = { delete: true } | { ranges: Rect[] } | { spec: ConditionSpec; look: ConditionLook };
+
+/**
+ * Changes the rule with `priority` on a sheet. Its place in the order stays; a deleted rule's place goes, the others
+ * numbered 1, 2, 3… again as Excel saves them. A rule Excel 2010 keeps a part of in the sheet's extension list (a data
+ * bar's) changes with it.
+ */
+export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName: string, priority: number, change: ConditionChange, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const { path, doc } = await sheetDoc(pkg, sheetName, parseXml);
+	const all = Array.from(doc.getElementsByTagNameNS("*", "cfRule"));
+	const found = all.filter((r) => Number(r.getAttribute("priority")) === priority);
+	if (!found.length) throw new RuleError("That rule isn't on the sheet any more.");
+	if (found.length > 1) throw new RuleError("Two rules on this sheet share a place in the order, so Ingot can't tell them apart. Change them in Excel.");
+	const rule = found[0]!;
+	const x14 = (rule.parentNode as Element).namespaceURI !== doc.documentElement.namespaceURI;
+	// A data bar's Excel 2010 part: <x14:id> in the rule names the extension's rule.
+	const link = Array.from(rule.getElementsByTagNameNS("*", "id")).find((e) => e.parentNode && (e.parentNode as Element).localName === "ext")?.textContent?.trim();
+	const partner = link ? all.find((r) => r !== rule && r.getAttribute("id") === link) : undefined;
+	const blockOf = (r: Element) => r.parentNode as Element;
+	const sqrefOf = (b: Element) => b.getAttribute("sqref") ?? kids(b, "sqref")[0]?.textContent ?? "";
+	const remove = (r: Element) => {
+		const block = blockOf(r);
+		block.removeChild(r);
+		if (!kids(block, "cfRule").length) dropBlock(block);
+	};
+	/** Gives a rule the cells `sqref`, in a block of its own when its block has other rules. */
+	const place = (r: Element, sqref: string) => {
+		const block = blockOf(r);
+		if (kids(block, "cfRule").length === 1) {
+			if (block.hasAttribute("sqref")) block.setAttribute("sqref", sqref);
+			else if (kids(block, "sqref")[0]) kids(block, "sqref")[0]!.textContent = sqref;
+			return;
+		}
+		const own = doc.createElementNS(block.namespaceURI, block.nodeName);
+		for (const a of Array.from(block.attributes)) if (a.name !== "sqref") own.setAttribute(a.name, a.value);
+		block.parentNode!.insertBefore(own, block.nextSibling);
+		own.appendChild(r);
+		const xm = kids(block, "sqref")[0];
+		if (xm) {
+			const s = doc.createElementNS(xm.namespaceURI, xm.nodeName);
+			s.textContent = sqref;
+			own.appendChild(s);
+		} else own.setAttribute("sqref", sqref);
+	};
+
+	if ("delete" in change) {
+		remove(rule);
+		if (partner) remove(partner);
+		// What's left, numbered 1, 2, 3… in the same order.
+		const left = Array.from(doc.getElementsByTagNameNS("*", "cfRule")).filter((r) => r.hasAttribute("priority"));
+		left.map((r, i) => ({ r, i, p: Number(r.getAttribute("priority")) || 0 })).sort((a, b) => a.p - b.p || a.i - b.i).forEach((x, n) => x.r.setAttribute("priority", String(n + 1)));
+	} else if ("ranges" in change) {
+		if (!change.ranges.length) throw new RuleError("A rule needs cells to apply to.");
+		const sqref = change.ranges.map(rectText).join(" ");
+		place(rule, sqref);
+		if (partner) place(partner, sqref);
+		// The formula Excel makes for text, blank and error rules follows the cells' new top left.
+		if (!x14) {
+			const f = ownFormula(rule.getAttribute("type") ?? "", `${indexToCol(change.ranges[0]!.c1)}${change.ranges[0]!.r1}`, rule.getAttribute("text") ?? "");
+			const el = kids(rule, "formula")[0];
+			if (f && el) el.textContent = f;
+		}
+	} else {
+		if (x14) throw new RuleError("This rule is one of Excel 2010's own kinds, which Ingot can't change. Edit it in Excel.");
+		const block = blockOf(rule);
+		// A data bar Excel 2010 keeps a half of (solid fill, borders, negative bars, axis): only its colour changes.
+		if (partner && change.spec.kind === "dataBar" && rule.getAttribute("type") === "dataBar") {
+			const rgb = argb(change.spec.color);
+			for (const c of [...kids(kids(rule, "dataBar")[0] ?? rule, "color"), ...Array.from(partner.getElementsByTagNameNS("*", "fillColor"))]) {
+				for (const a of ["theme", "tint", "indexed", "auto"]) c.removeAttribute(a);
+				c.setAttribute("rgb", rgb);
+			}
+			pkg.zip.file(path, serialize(doc));
+			return save(pkg.zip);
+		}
+		const fresh = buildRule(doc, change.spec, rectsOf(sqrefOf(block))[0] ?? { r1: 1, c1: 1, r2: 1, c2: 1 });
+		const was = rule.getAttribute("dxfId");
+		if (!isScale(change.spec)) fresh.setAttribute("dxfId", String(await addDxf(pkg, change.look, parseXml, serialize, was === null ? undefined : Number(was))));
+		fresh.setAttribute("priority", String(priority));
+		if (rule.getAttribute("stopIfTrue")) fresh.setAttribute("stopIfTrue", rule.getAttribute("stopIfTrue")!);
+		block.replaceChild(fresh, rule);
+		if (partner) remove(partner);
+	}
 	pkg.zip.file(path, serialize(doc));
 	return save(pkg.zip);
 }
 
+/** Removes an empty block of rules; an empty <x14:conditionalFormattings> (and its <ext> and <extLst>) goes too. */
+function dropBlock(block: Element): void {
+	const parent = block.parentNode as Element;
+	parent.removeChild(block);
+	if (parent.localName === "conditionalFormattings" && !kids(parent).length) {
+		const ext = parent.parentNode as Element;
+		ext.removeChild(parent);
+		if (ext.localName === "ext" && !kids(ext).length) {
+			const lst = ext.parentNode as Element;
+			lst.removeChild(ext);
+			if (!kids(lst).length) lst.parentNode!.removeChild(lst);
+		}
+	}
+}
+
 /** Adds a format for conditional formatting (a <dxf>) to the styles and returns its number. */
-async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, serialize: SerializeXml): Promise<number> {
+async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, serialize: SerializeXml, base?: number): Promise<number> {
 	const stylesPath = pkg.find("xl/styles.xml");
 	if (!stylesPath) throw new RuleError("This file has no styles part, so a rule's format can't be saved.");
 	const doc = parseXml((await pkg.read(stylesPath)) ?? "");
@@ -473,6 +595,42 @@ async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, seriali
 	if (!dxfs) {
 		dxfs = newElement(doc, "dxfs");
 		insertInOrder(root, dxfs, STYLESHEET_ORDER);
+	}
+	// An edited rule's format keeps what the rule window doesn't show (number format, borders, underline, strikethrough).
+	const old = base === undefined ? undefined : kids(dxfs, "dxf")[base];
+	if (old) {
+		const dxf = old.cloneNode(true) as Element;
+		for (const f of kids(dxf, "fill")) dxf.removeChild(f);
+		let font = kids(dxf, "font")[0];
+		if (font) for (const k of kids(font).filter((e) => ["b", "i", "color"].includes(e.localName))) font.removeChild(k);
+		if ((look.bold || look.italic || look.color) && !font) {
+			font = newElement(doc, "font");
+			dxf.insertBefore(font, dxf.firstChild);
+		}
+		if (font) {
+			if (look.italic) font.insertBefore(newElement(doc, "i"), font.firstChild);
+			if (look.bold) font.insertBefore(newElement(doc, "b"), font.firstChild);
+			if (look.color) {
+				const c = newElement(doc, "color");
+				c.setAttribute("rgb", argb(look.color));
+				font.insertBefore(c, kids(font).find((e) => ["name", "family", "charset", "scheme"].includes(e.localName)) ?? null);
+			}
+			if (!kids(font).length) dxf.removeChild(font);
+		}
+		if (look.fill) {
+			const fill = newElement(doc, "fill"), pattern = newElement(doc, "patternFill"), bg = newElement(doc, "bgColor");
+			bg.setAttribute("rgb", argb(look.fill));
+			pattern.appendChild(bg);
+			fill.appendChild(pattern);
+			// After font and number format, before alignment, protection and border.
+			dxf.insertBefore(fill, kids(dxf).find((e) => ["alignment", "protection", "border", "extLst"].includes(e.localName)) ?? null);
+		}
+		if (!kids(dxf).length) throw new RuleError("Pick a format for the rule to apply: a fill, a text colour, bold or italic.");
+		dxfs.appendChild(dxf);
+		const n = kids(dxfs, "dxf").length;
+		dxfs.setAttribute("count", String(n));
+		pkg.zip.file(stylesPath, serialize(doc));
+		return n - 1;
 	}
 	const dxf = newElement(doc, "dxf");
 	if (look.bold || look.italic || look.color) {
@@ -512,20 +670,7 @@ export async function clearConditions(data: ArrayBuffer | Uint8Array, sheetName:
 		if (left) {
 			if (own !== null) block.setAttribute("sqref", left);
 			else if (xm) xm.textContent = left;
-		} else {
-			const parent = block.parentNode as Element;
-			parent.removeChild(block);
-			// An empty <x14:conditionalFormattings> (and its <ext>) goes too.
-			if (parent.localName === "conditionalFormattings" && !kids(parent).length) {
-				const ext = parent.parentNode as Element;
-				ext.removeChild(parent);
-				if (ext.localName === "ext" && !kids(ext).length) {
-					const lst = ext.parentNode as Element;
-					lst.removeChild(ext);
-					if (!kids(lst).length) lst.parentNode!.removeChild(lst);
-				}
-			}
-		}
+		} else dropBlock(block);
 	}
 	pkg.zip.file(path, serialize(doc));
 	return save(pkg.zip);

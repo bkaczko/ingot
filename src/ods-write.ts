@@ -5,14 +5,14 @@
 import JSZip from "jszip";
 import { Cell, DefinedName, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook } from "./xlsx";
 import { BorderLine, CellStyle } from "./styles";
-import { odsToXlsx, sheetNames } from "./ods";
+import { odsChartObjects, odsToXlsx, sheetNames } from "./ods";
 import { MAX_COL, MAX_ROW, mapRefs, shiftSpan } from "./refs";
 import type { Shift } from "./refs";
 import { anchorSheet, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
 import { isDateFormat } from "./format";
 import { OdsSheetChange, OdsSheetError, changeOdsSheets } from "./ods-sheets";
 import { odsFilterProblem, writeOdsFilter } from "./ods-filter";
-import { ODS_COL_CM, ODS_ROW_CM, OdsChartError, endCell, newCharts, odfChart } from "./ods-chart";
+import { ODS_COL_CM, ODS_ROW_CM, OdsChartChange, OdsChartError, changeOdsChart, endCell, newCharts, odfChart, odsChartChange } from "./ods-chart";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -55,6 +55,8 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	let was: Workbook;
 	// The .xlsx copy of the file as it stands, before Ingot's changes.
 	let base: Uint8Array;
+	// The .ods file that copy was made from.
+	let baseOds = original;
 	if (shift) {
 		// Rows or columns inserted or deleted: the file's own move first, then what's left to save is compared with it.
 		const tablesNow = sheetTables(doc);
@@ -66,7 +68,8 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		zip.file("content.xml", serialize(doc));
 		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
-		base = await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml);
+		baseOds = await zip.generateAsync({ type: "uint8array" });
+		base = await odsToXlsx(baseOds, parseXml);
 		was = await readWorkbook(base, parseXml);
 	} else {
 		base = await odsToXlsx(original, parseXml);
@@ -100,7 +103,8 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 		if (settings) zip.file("settings.xml", serialize(settings));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
-		base = await odsToXlsx(await zip.generateAsync({ type: "uint8array" }), parseXml);
+		baseOds = await zip.generateAsync({ type: "uint8array" });
+		base = await odsToXlsx(baseOds, parseXml);
 		was = await readWorkbook(base, parseXml);
 	}
 
@@ -175,6 +179,8 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		}
 		if (manifest) zip.file("META-INF/manifest.xml", serialize(manifest));
 	}
+	// Charts the file has, changed in Ingot (Edit chart: the title, kind, legend or cells), each a change on its own.
+	if (!shift && !steps?.length && await changeCharts(zip, doc, base, edited, baseOds, sheetName, parseXml, serialize)) out.changed = true;
 	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, i, was.sheets[i]!, sheet, was, now);
 	// Filters (Data › AutoFilter): the sheet's database range with buttons.
 	const filterKey = (sheet: Sheet) => {
@@ -186,7 +192,14 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		const af = sheet.autoFilters?.find((f) => !f.table) ?? null;
 		const problem = af && odsFilterProblem(af);
 		if (problem) refuse(problem);
-		writeOdsFilter(doc, body!, odsNames[i]!, i, af);
+		writeOdsFilter(doc, body!, odsNames[i]!, i, af, {
+			// The colour a filter by colour's format stands for, as the view compares it.
+			color: (dxf, cell) => {
+				const d = now.dxfs?.[dxf];
+				return (cell ? d?.solidFill ?? d?.fill : d?.solidFill ?? d?.color)?.toLowerCase() ?? null;
+			},
+			sheet, date1904: !!now.date1904, isDate: (c) => isDateFormat(now.styles?.[c.style ?? 0]?.fmt ?? ""),
+		});
 		out.changed = true;
 	}
 	const frozen = now.sheets.map((s, i) => [odsNames[i]!, s.frozen, was.sheets[i]!.frozen] as const)
@@ -198,6 +211,50 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const mimetype = (await zip.file("mimetype")?.async("string")) ?? "application/vnd.oasis.opendocument.spreadsheet";
 	zip.file("mimetype", mimetype, { compression: "STORE" });
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+/**
+ * Puts the changes made to the file's own charts in the .xlsx copy (`base` before, `edited` after) into their chart
+ * objects, which keep the rest of LibreOffice's look. Returns whether any changed.
+ */
+async function changeCharts(zip: JSZip, doc: Document, base: Uint8Array, edited: Uint8Array, baseOds: Uint8Array, sheetName: ReadonlyMap<string, string>, parseXml: ParseXml, serialize: (doc: Document) => string): Promise<boolean> {
+	const was = await JSZip.loadAsync(base), now = await JSZip.loadAsync(edited);
+	const changed: [string, OdsChartChange][] = [];
+	for (const part of Object.keys(was.files).filter((n) => /^xl\/charts\/chart\d+\.xml$/.test(n))) {
+		const a = await was.file(part)!.async("string"), b = await now.file(part)?.async("string");
+		if (b === undefined || a === b) continue;
+		try {
+			const change = odsChartChange(a, b, sheetName, parseXml);
+			if (change) changed.push([part, change]);
+		} catch (e) {
+			if (e instanceof OdsChartError) throw new OdsSaveError(e.message);
+			throw e;
+		}
+	}
+	if (!changed.length) return false;
+	const objects = await odsChartObjects(baseOds, parseXml);
+	for (const [part, change] of changed) {
+		const folder = objects.get(part);
+		const path = folder ? `${folder}/content.xml` : "";
+		const xml = path ? await zip.file(path)?.async("string") : undefined;
+		if (!xml) throw new OdsSaveError("Ingot can't change this chart in this file. Change it in LibreOffice, or convert the file to .xlsx (in the file's menu).");
+		const chart = parseXml(xml.replace(/^\uFEFF/, ""));
+		let ranges: string[] | null;
+		try {
+			ranges = changeOdsChart(chart, change);
+		} catch (e) {
+			if (e instanceof OdsChartError) throw new OdsSaveError(e.message);
+			throw e;
+		}
+		zip.file(path, serialize(chart));
+		// The frame's list of the cells the chart reads, which LibreOffice redraws it for.
+		if (ranges) {
+			for (const obj of Array.from(doc.getElementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", "object"))) {
+				if ((obj.getAttributeNS(XLINK, "href") ?? "").replace(/^\.\//, "").replace(/\/$/, "") === folder) obj.setAttributeNS("urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", attrName(obj, "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", "notify-on-update-of-ranges"), ranges.join(" "));
+			}
+		}
+	}
+	return true;
 }
 
 /**
@@ -1685,10 +1742,11 @@ function rename(el: Element, local: string): Element {
 /**
  * Inserts or deletes rows or columns of `table` in the .ods file, and moves every reference to them across the file:
  * formulas, named ranges, validations, conditional formats, filters and sorts, print ranges, drawings' anchors and
- * charts' data. What it can't move (pivot tables reading or on the sheet, tracked changes, scenarios and the like) is
- * refused, before anything changes.
+ * charts' data, scenarios, consolidation settings, label ranges, sparklines and detective arrows. A scenario's sheet
+ * changes with the sheet it's for, as in LibreOffice. What it can't move (a pivot table or array formula cut through, a
+ * link to another file's cells cut through, a protected sheet) is refused.
  */
-function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[], table: Element, s: Shift): void {
+function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[], table: Element, s: Shift, scenario = false): void {
 	const name = s.sheet;
 	const row = s.axis === "row";
 	const max = row ? MAX_ROW : MAX_COL;
@@ -1698,10 +1756,35 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 	const docs = [doc, ...stylesDoc ? [stylesDoc] : [], ...charts];
 
 	// What can't be moved.
-	for (const local of ["scenario", "consolidation", "label-ranges", "cell-range-source", "detective", "dde-links"]) {
-		if (all(doc, TABLE, local).length) refuse(`inserted or deleted rows or columns in a file with ${local.replace(/-/g, " ")}`);
+	// A scenario's sheet (Tools › Scenarios) follows the sheet it's for, which LibreOffice changes along with it.
+	const tables = sheetTables(doc);
+	const scenarioOf = (t: Element) => children(t).find((c) => c.namespaceURI === TABLE && c.localName === "scenario");
+	if (!scenario && scenarioOf(table)) refuse("inserted or deleted rows or columns on a scenario's sheet");
+	const scenarios: Element[] = [];
+	for (let k = tables.indexOf(table) + 1; !scenario && k < tables.length && scenarioOf(tables[k]!); k++) scenarios.push(tables[k]!);
+	for (const t of scenarios) {
+		const own = attr(t, TABLE, "name") ?? "";
+		const ranges = attr(scenarioOf(t)!, TABLE, "scenario-ranges");
+		if (ranges && shiftList(ranges, own, { ...s, sheet: own }) === null) refuse("deleted all the cells of a scenario");
 	}
-	if (Array.from(doc.getElementsByTagNameNS("*", "sparkline-groups")).length) refuse("inserted or deleted rows or columns in a file with sparklines");
+	// A link to another file's cells (Sheet › Link to External Data) fills a block that can't be split.
+	{
+		let rr = 1;
+		for (const el of walk(table, "table-row", ROW_GROUPS)) {
+			let cc = 1;
+			for (const cell of cellEls(el)) {
+				const src = children(cell).find((c) => c.namespaceURI === TABLE && c.localName === "cell-range-source");
+				if (src) {
+					const span = count(attr(src, TABLE, row ? "last-row-spanned" : "last-column-spanned"));
+					const lo = row ? rr : cc, hi = lo + span - 1;
+					const split = s.count > 0 ? lo < s.at && hi >= s.at : !(hi < s.at || lo > end) && !(lo >= s.at && hi <= end);
+					if (split) refuse("inserted or deleted rows or columns through a link to another file's cells");
+				}
+				cc += count(attr(cell, TABLE, "number-columns-repeated"));
+			}
+			rr += count(attr(el, TABLE, "number-rows-repeated"));
+		}
+	}
 	// A pivot table moves with its sheet, but can't be cut through or lose what it reads, as in Excel.
 	for (const p of all(doc, TABLE, "data-pilot-table")) {
 		const target = attr(p, TABLE, "target-range-address");
@@ -1953,14 +2036,38 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 				} else if ((ns === TABLE && (local === "cell-range-address" || local === "condition-source-range-address")) || (ns === DRAW && local === "notify-on-update-of-ranges") || (ns === CHART && (local === "values-cell-range-address" || local === "label-cell-address"))) {
 					const v = shiftList(a.value, own, s);
 					if (v !== null) set(v);
-					// A chart series whose cells all went goes too; a label, categories or the like without cells is left out.
-					else if (ns === CHART && local === "values-cell-range-address" && el.localName === "series") el.parentNode?.removeChild(el);
+					// A chart series whose cells all went goes too, as does a detective's arrow to them; a label, categories
+					// or the like without cells is left out.
+					else if ((ns === CHART && local === "values-cell-range-address" && el.localName === "series") || (ns === TABLE && el.localName === "highlighted-range")) el.parentNode?.removeChild(el);
 					else el.removeAttributeNS(ns, local);
+				} else if (ns === TABLE && local === "scenario-ranges") set(shiftList(a.value, own, s) ?? a.value);
+				else if (ns === TABLE && el.localName === "consolidation" && local === "source-cell-range-addresses") {
+					// Data › Consolidate's last settings: without any of its sources left, they go.
+					const v = shiftList(a.value, own, s);
+					if (v === null) el.parentNode?.removeChild(el);
+					else set(v);
+				} else if (ns === TABLE && el.localName === "consolidation" && local === "target-cell-address") set(shiftAnchor(a.value, own, s));
+				else if (ns === TABLE && el.localName === "label-range" && (local === "label-cell-range-address" || local === "data-cell-range-address")) {
+					// A label range (Sheet › Named Ranges › Labels) whose labels or data all went goes with them.
+					const v = shiftRange(a.value, own, s);
+					if (v === null) el.parentNode?.removeChild(el);
+					else set(v);
+				} else if (ns === CALCEXT && el.localName === "sparkline" && (local === "cell-address" || local === "data-range")) {
+					// A sparkline goes with its cell, or when all it draws went.
+					const v = local === "cell-address" ? shiftRange(a.value, own, s) : shiftList(a.value, own, s);
+					if (v === null) el.parentNode?.removeChild(el);
+					else set(v);
 				}
 			}
 		}
 	}
 	tracking?.finish();
+	// Emptied containers go: label ranges, a group's sparklines, a sheet's sparkline groups.
+	for (const el of [...all(doc, TABLE, "label-ranges"), ...all(doc, CALCEXT, "sparklines"), ...all(doc, CALCEXT, "sparkline-group"), ...all(doc, CALCEXT, "sparkline-groups")]) {
+		if (!children(el).length || (el.localName === "sparkline-group" && !children(el).some((c) => c.localName === "sparklines"))) el.parentNode?.removeChild(el);
+	}
+	// The scenarios' sheets, after the sheet they're for.
+	for (const t of scenarios) shiftOds(doc, stylesDoc, charts, t, { ...s, sheet: attr(t, TABLE, "name") ?? "" }, true);
 }
 
 /** The first and last row (or column) of a range address, or null. */

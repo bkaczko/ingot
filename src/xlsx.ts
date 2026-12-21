@@ -115,6 +115,10 @@ export interface TableDef {
 	columns: string[];
 	headerRows: number;
 	totalsRows: number;
+	/** Its look (Table Design): the style's name (none when it has no style) and what the style shows. */
+	style?: { name?: string; rowStripes: boolean; columnStripes: boolean; firstColumn: boolean; lastColumn: boolean };
+	/** It shows filter buttons on its header row. */
+	filterButtons?: boolean;
 }
 
 export interface Workbook {
@@ -145,6 +149,8 @@ export interface LinkedBook {
 	sheets: { name: string; cells: [string, CellValue][] }[];
 	/** Its names formulas use ([1]!Rate): what each refers to, and the sheet it belongs to (an index into `sheets`). */
 	names: { name: string; refersTo: string; sheet?: number }[];
+	/** Where the file is, as Excel saved it: "Book2.xlsx", "../Data/Book2.xlsx", "file:///C:\Reports\Book2.xlsx". */
+	target?: string;
 }
 
 export type ParseXml = (xml: string) => Document;
@@ -490,6 +496,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 				columns: all(table, "tableColumn").map((c) => unescapeText(c.getAttribute("name") ?? "")),
 				headerRows: Number(table.getAttribute("headerRowCount") ?? 1),
 				totalsRows: Number(table.getAttribute("totalsRowCount") ?? 0),
+				...tableLook(table),
 			});
 		}
 	}
@@ -508,12 +515,24 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	const links: (LinkedBook | null)[] = [];
 	for (const e of all(wb, "externalReference")) {
 		const rid = e.getAttributeNS(NS_REL, "id") ?? e.getAttribute("r:id");
-		const xml = rid && rels.get(rid) ? await readText(zip, rels.get(rid)!.target) : null;
-		links.push(xml ? readLink(parseXml(xml)) : null);
+		const part = rid ? rels.get(rid)?.target : undefined;
+		const xml = part ? await readText(zip, part) : null;
+		const link = xml ? readLink(parseXml(xml)) : null;
+		const target = link && part ? await linkTarget(zip, parseXml, part, xml!) : null;
+		links.push(link && target ? { ...link, target } : link);
 	}
 	const coreXml = await readText(zip, [...rootRels.values()].find((r) => r.type.endsWith("/core-properties"))?.target ?? "docProps/core.xml");
 	const modified = coreXml ? Date.parse(all(parseXml(coreXml), "modified")[0]?.textContent?.trim() ?? "") : NaN;
 	return { sheets, names, date1904, tables, styles, ...(Number.isFinite(modified) ? { savedAt: modified } : {}), ...(dxfs.length ? { dxfs } : {}), ...(chartSheets.length ? { chartSheets } : {}), ...(links.some((l) => l) ? { links } : {}), ...(pivots.length ? { pivots } : {}) };
+}
+
+/** The file an external link part points at, from its own relationships; null when Excel didn't know the path (xlPathMissing). */
+async function linkTarget(zip: Parts, parseXml: ParseXml, part: string, xml: string): Promise<string | null> {
+	const id = /<(?:\w+:)?externalBook\b[^>]*?\s(?:\w+:)?id\s*=\s*["']([^"']*)["']/.exec(xml)?.[1];
+	const relsXml = id ? await readText(zip, relsPath(part)) : null;
+	const rel = relsXml ? all(parseXml(relsXml), "Relationship").find((r) => r.getAttribute("Id") === id) : undefined;
+	if (!rel || /xlPathMissing$/i.test(rel.getAttribute("Type") ?? "")) return null;
+	return rel.getAttribute("Target") || null;
 }
 
 /** What a workbook keeps of one it links to: its sheet names, names and the cell values Excel last saw. */
@@ -755,6 +774,16 @@ export function frozenPanes(xml: string): { rows: number; cols: number } | null 
 	if (!/^frozen/.test(attr("state") ?? "")) return null;
 	const rows = Math.max(0, Math.floor(Number(attr("ySplit") ?? 0))), cols = Math.max(0, Math.floor(Number(attr("xSplit") ?? 0)));
 	return rows || cols ? { rows, cols } : null;
+}
+
+/** A table's style options and whether it has filter buttons. */
+function tableLook(table: Element): Pick<TableDef, "style" | "filterButtons"> {
+	const info = all(table, "tableStyleInfo")[0];
+	const on = (k: string) => ["1", "true"].includes(info?.getAttribute(k) ?? "");
+	return {
+		filterButtons: all(table, "autoFilter").length > 0,
+		...(info ? { style: { ...(info.getAttribute("name") ? { name: info.getAttribute("name")! } : {}), rowStripes: on("showRowStripes"), columnStripes: on("showColumnStripes"), firstColumn: on("showFirstColumn"), lastColumn: on("showLastColumn") } } : {}),
+	};
 }
 
 /** What a sheet reader needs to read an inline string's runs: the XML parser and the theme's colours. */

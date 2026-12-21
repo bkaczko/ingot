@@ -676,6 +676,51 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 		expect(r.errors).toEqual([]);
 	});
 
+	it("makes a pivot table with two row fields and a filter", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Pivot2.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Pivot2.xlsx#Budget!B2", "", false);
+			const p = (plugins as any).ingot;
+			await (window as any).__ingotSettle(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`);
+			const out: Record<string, unknown> = {};
+			try {
+				td("B2")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+				await (window as any).__ingotSettle(300);
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Insert pivot table…")!.click();
+				await (window as any).__ingotSettle(400);
+				const modal = () => [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
+				const press = (text: string) => [...modal().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText.trim() === text)!.click();
+				press("Add row field");
+				await (window as any).__ingotSettle(200);
+				press("Add filter");
+				await (window as any).__ingotSettle(200);
+				const selects = (window as any).__ingotDropdowns(modal()) as HTMLSelectElement[];
+				out.picked = selects.map((x) => x.options[x.selectedIndex]?.text);
+				press("Save");
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(1200);
+				const wb = await p.workbooks.get(file);
+				const s = wb.sheets.find((x: any) => x.name === "Sheet3");
+				out.cells = s ? ["A1", "B1", "A3", "B3", "A4", "B4", "A5", "B5", "A10", "B10"].map((ref) => s.cells.get(ref)?.value ?? null) : null;
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.picked).toEqual(["Category", "Jan", "None", "Sum", "Jan", "Feb"]);
+		// Category, then Jan within it, compact as Excel lays it out; the filter above, showing (All).
+		expect(r.cells).toEqual(["Feb", "(All)", "Row Labels", "Sum of Jan", "Food", 420.5, 420.5, 420.5, "Grand Total", 2120.5]);
+		expect(r.errors).toEqual([]);
+	});
+
 	it("raised no uncaught errors", async function () {
 		const errors = await browser.executeObsidian(() => (window as any).__ingotErrors ?? []);
 		expect(errors).toEqual([]);

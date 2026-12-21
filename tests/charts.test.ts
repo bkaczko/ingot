@@ -7,10 +7,10 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { applyEdits } from "../src/xlsx-write";
 import { hasCharts, readCharts } from "../src/chart-read";
 import type { ChartResult } from "../src/chart-read";
-import { notDrawn } from "../src/charts";
+import { chartShapes, notDrawn } from "../src/charts";
 import { decodeRing } from "../src/chart-convert/geo";
 import { readWorkbook } from "../src/xlsx";
-import { NEWER_KINDS, SURFACE_ROW, chartKindsBook, solidChart, surfaceLiteral } from "./chart-kinds";
+import { NEWER_KINDS, SURFACE_ROW, chartKindsBook, encodeRing, mapCache, mapChartEx, solidChart, surfaceLiteral, treeChartEx, withChartEx } from "./chart-kinds";
 import { solidOption } from "../src/chart-3d";
 import { prepare } from "../src/chart-convert/index";
 
@@ -273,26 +273,6 @@ test("surface charts: negatives, equal values, blanks, odd axes, band colours, t
 	await draw({ rows: [[1, 2], [3, 4]], wireframe: true });
 });
 
-/** Bing's point compression of [longitude, latitude] points, written from its published description. */
-function encodeRing(points: number[][]): string {
-	const SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-	let x = 0, y = 0, out = "";
-	for (const [lon, lat] of points) {
-		const nx = Math.round(lon! * 1e5), ny = Math.round(lat! * 1e5);
-		const dx = nx - x, dy = ny - y;
-		x = nx;
-		y = ny;
-		const a = dx < 0 ? -2 * dx - 1 : 2 * dx, b = dy < 0 ? -2 * dy - 1 : 2 * dy;
-		let n = ((a + b) * (a + b + 1)) / 2 + b;
-		do {
-			const digit = n % 32;
-			n = Math.floor(n / 32);
-			out += SAFE[digit + (n ? 32 : 0)];
-		} while (n);
-	}
-	return out;
-}
-
 test("draws an Excel map chart from the region outlines saved in it", async () => {
 	// Bing's published example.
 	assert.deepEqual(decodeRing("vx1vilihnM6hR7mEl2Q"), [[-110.72522, 35.89431], [-110.72578, 35.89393], [-110.72606, 35.89374], [-110.72662, 35.89337]]);
@@ -383,4 +363,56 @@ test("a trendline shows its equation and R² by its end when Excel's chart says 
 	const label = (poly.option?.series as { markPoint?: { data: { label: { formatter: string } }[] } }[]).find((s) => s.markPoint)!.markPoint!.data[0]!.label.formatter;
 	assert.match(label, /^y = \d+(\.\d+)?x² - \d+(\.\d+)?x \+ \d+(\.\d+)?$/);
 	assert.ok(!chart.warnings?.some((w) => /trendline equation/.test(w)));
+});
+
+test("a treemap's or sunburst's shapes take their own colours, numbered through the tree, and pass them inside", async () => {
+	const red = '<cx:dataPt idx="0"><cx:spPr><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></cx:spPr></cx:dataPt>';
+	const green = '<cx:dataPt idx="3"><cx:spPr><a:solidFill><a:srgbClr val="00B050"/></a:solidFill></cx:spPr></cx:dataPt>';
+	const plain = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	for (const layout of ["treemap", "sunburst"] as const) {
+		const auto = chartShapes((await readCharts(await withChartEx(plain, treeChartEx(layout)))).find((c) => c.part === "xl/charts/chartEx1.xml")!)!;
+		const chart = (await readCharts(await withChartEx(plain, treeChartEx(layout, red + green)))).find((c) => c.part === "xl/charts/chartEx1.xml")!;
+		assert.equal(notDrawn(chart), null);
+		const shapes = chartShapes(chart)!;
+		// A branch, then the shapes inside it: as Excel numbers them (HR 0, Salary 1, Recruiters 2, Managers 3…).
+		assert.deepEqual(shapes.slice(0, 7).map((x) => x.name), ["HR", "HR / Salary", "HR / Salary / Recruiters", "HR / Salary / Managers", "HR / Training", "HR / Training / Workshops", "IT"]);
+		assert.equal(shapes.length, 15);
+		const colour = Object.fromEntries(shapes.map((x) => [x.name, x.color]));
+		// HR is red, and so is all of it but Managers, which has its own green.
+		for (const n of ["HR", "HR / Salary", "HR / Salary / Recruiters", "HR / Training", "HR / Training / Workshops"]) assert.equal(colour[n], "#ff0000", `${layout} ${n}`);
+		assert.equal(colour["HR / Salary / Managers"], "#00b050", layout);
+		// The other branches keep Excel's own colours.
+		for (const x of auto.filter((a) => !a.name.startsWith("HR"))) assert.equal(colour[x.name], x.color, x.name);
+		assert.notEqual(auto.find((x) => x.name === "IT")!.color, "#ff0000");
+	}
+});
+
+test("a map's colour scale is its series', with a midpoint and places of its own; its legend and values show as set", async () => {
+	const book = await chartKindsBook(fixture("openpyxl-budget.xlsx"));
+	const draw = async (o: Parameters<typeof mapChartEx>[0]) => (await readCharts(await withChartEx(book, mapChartEx({ cache: mapCache(), ...o })))).find((c) => c.part === "xl/charts/chartEx1.xml")!;
+	const scale = (c: ChartResult) => c.option!.visualMap as { show?: boolean; inRange: { color: string[] }; right?: number; bottom?: number; orient?: string };
+	// Excel's two colours, at the lowest and highest values.
+	const two = await draw({ series: '<cx:valueColors><cx:minColor><a:srgbClr val="FFFFFF"/></cx:minColor><cx:midColor><a:srgbClr val="00FF00"/></cx:midColor><cx:maxColor><a:srgbClr val="0000FF"/></cx:maxColor></cx:valueColors><cx:valueColorPositions count="2"><cx:min><cx:extremeValue/></cx:min><cx:max><cx:extremeValue/></cx:max></cx:valueColorPositions>' });
+	assert.equal(notDrawn(two), null);
+	assert.deepEqual(scale(two).inRange.color, ["#FFFFFF", "#0000FF"]);
+	// No legend: no scale shown.
+	assert.equal(scale(two).show, false);
+	// Three colours, the middle one halfway.
+	const three = await draw({ series: '<cx:valueColors><cx:minColor><a:srgbClr val="FFFFFF"/></cx:minColor><cx:midColor><a:srgbClr val="00FF00"/></cx:midColor><cx:maxColor><a:srgbClr val="0000FF"/></cx:maxColor></cx:valueColors><cx:valueColorPositions count="3"><cx:min><cx:extremeValue/></cx:min><cx:mid><cx:percent val="50"/></cx:mid><cx:max><cx:extremeValue/></cx:max></cx:valueColorPositions>', legend: '<cx:legend pos="b" align="ctr" overlay="0"/>' });
+	assert.deepEqual(scale(three).inRange.color, ["#FFFFFF", "#00FF00", "#0000FF"]);
+	assert.equal(scale(three).orient, "horizontal");
+	assert.equal(scale(three).bottom, 8);
+	// The middle at a number: green sits at 15 of 10 to 30, a quarter of the way.
+	const placed = await draw({ series: '<cx:valueColors><cx:minColor><a:srgbClr val="FFFFFF"/></cx:minColor><cx:midColor><a:srgbClr val="00FF00"/></cx:midColor><cx:maxColor><a:srgbClr val="0000FF"/></cx:maxColor></cx:valueColors><cx:valueColorPositions count="3"><cx:min><cx:extremeValue/></cx:min><cx:mid><cx:number val="15"/></cx:mid><cx:max><cx:extremeValue/></cx:max></cx:valueColorPositions>', legend: '<cx:legend pos="r"/>' });
+	const cs = scale(placed).inRange.color;
+	assert.equal(cs.length, 21);
+	assert.deepEqual([cs[0], cs[5], cs[20]], ["#FFFFFF", "#00FF00", "#0000FF"]);
+	assert.equal(scale(placed).right, 10);
+	// Names off, values on: each region shows its value alone.
+	const values = await draw({ series: '<cx:dataLabels><cx:visibility seriesName="0" categoryName="0" value="1"/></cx:dataLabels>', layout: '<cx:regionLabelLayout val="none"/>' });
+	const data = (values.option!.series as { data: { name: string; label?: { formatter?: string } }[] }[])[0]!.data;
+	assert.deepEqual(data.map((d) => d.label?.formatter), ["10", "30", "20"]);
+	// An older file's colours in layoutPr still count.
+	const old = await draw({ layout: '<cx:valueColors><cx:minColor><a:srgbClr val="FF0000"/></cx:minColor><cx:maxColor><a:srgbClr val="00FF00"/></cx:maxColor></cx:valueColors>' });
+	assert.deepEqual(scale(old).inRange.color, ["#FF0000", "#00FF00"]);
 });

@@ -111,9 +111,9 @@ export default class IngotPlugin extends Plugin {
 		}
 	}
 
-	/** Whether the file is a workbook that can have a password (not a CSV, .ods or .xls file). */
+	/** Whether the file is a workbook that can have a password (not a CSV, flat .fods or .xls file). */
 	private canHavePassword(file: TFile): boolean {
-		return isSheetFile(file) && !isCsv(file) && !isReadOnly(file) && !isOdsFile(file);
+		return isSheetFile(file) && !isCsv(file) && !isReadOnly(file) && file.extension.toLowerCase() !== "fods";
 	}
 
 	/** Asks for the workbook's new password (or whether to remove it) and saves it with that. */
@@ -176,6 +176,16 @@ export default class IngotPlugin extends Plugin {
 			});
 		}
 		this.addCommand({
+			id: "update-links",
+			name: "Update links to other workbooks",
+			checkCallback: (checking) => {
+				const view = this.app.workspace.getActiveViewOfType(XlsxView);
+				if (!view?.canUpdateLinks()) return false;
+				if (!checking) void view.updateLinks();
+				return true;
+			},
+		});
+		this.addCommand({
 			id: "convert-to-xlsx",
 			name: "Convert CSV, .ods or .xls file to .xlsx",
 			checkCallback: (checking) => {
@@ -202,6 +212,9 @@ export default class IngotPlugin extends Plugin {
 			if (isSheetFile(file)) {
 				menu.addItem((item) => item.setTitle("Show formula graph").setIcon("waypoints").onClick(() => void this.showGraph(file)));
 				if (isCsv(file) || isReadOnly(file) || isOdsFile(file)) menu.addItem((item) => item.setTitle("Convert to .xlsx").setIcon("file-spreadsheet").onClick(() => void this.convertToXlsx(file)));
+				// Links are read from the workbook open in a view, as Excel's Edit Links lists those of the open workbook.
+				const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).map((l) => l.view).find((v): v is XlsxView => v instanceof XlsxView && v.file === file);
+				if (view?.canUpdateLinks()) menu.addItem((item) => item.setTitle("Update links").setIcon("link").onClick(() => void view.updateLinks()));
 			}
 			if (!(file instanceof TFolder)) return;
 			menu.addItem((item) => item.setTitle("New spreadsheet").setIcon("sheet").onClick(() => void this.newSpreadsheet(file)));

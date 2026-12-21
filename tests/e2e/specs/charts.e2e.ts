@@ -4,7 +4,7 @@ import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
 import { mkdirSync, readFileSync } from "fs";
 import { decodePng } from "../png";
-import { chartKindsBook } from "../../chart-kinds";
+import { chartKindsBook, mapCache, mapChartEx, treeChartEx, withChartEx } from "../../chart-kinds";
 
 const device = () => String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop");
 
@@ -493,7 +493,7 @@ describe("Charts", function () {
 			const before = data.value;
 			data.value = "Budget!A1:B3";
 			data.dispatchEvent(new Event("input", { bubbles: true }));
-			// Its look too: a treemap has no series colours to pick, only labels and a legend.
+			// Its look too: a colour for each of its three boxes, labels and a legend.
 			const colours = modal!.querySelectorAll(".ingot-chart-color").length;
 			const legend = modal!.querySelector<HTMLSelectElement>(".ingot-chart-legend")!;
 			legend.value = "bottom";
@@ -507,12 +507,89 @@ describe("Charts", function () {
 		}, book);
 		expect(r.errors).toEqual([]);
 		expect(r.at).toBeGreaterThan(-1);
-		expect(r.colours).toBe(0);
+		expect(r.colours).toBe(3);
 		expect(r.before).toBe("Budget!A1:B4");
 		expect(r.closed).toBe(true);
 		const zip = await JSZip.loadAsync(new Uint8Array(r.saved));
 		expect(await zip.file("xl/workbook.xml")!.async("string")).toContain("Budget!$B$2:$B$3");
 		expect(await zip.file("xl/charts/chartEx1.xml")!.async("string")).toContain('<cx:legend pos="b"');
+	});
+
+	it("colours one shape of a treemap, and changes a map's legend, labels and colour scale, from their buttons", async function () {
+		const plain = await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")));
+		const withTree = await withChartEx(plain, treeChartEx("treemap"));
+		const withMap = await withChartEx(withTree, mapChartEx({ cache: mapCache(), legend: '<cx:legend pos="r" align="min" overlay="0"/>' }), "xl/charts/chartEx2.xml");
+		const book = Buffer.from(withMap).toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Finance/Shapes.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Finance/Shapes.xlsx#Budget!A1", "", false);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const root = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap");
+			const ready = () => until(() => (root()?.querySelectorAll(".ingot-chart svg:not(.svg-icon)").length ?? 0) >= 5);
+			await ready();
+			const cancel = async (modal: HTMLElement) => {
+				Array.from(modal.querySelectorAll<HTMLButtonElement>("button")).find((x) => x.textContent === "Cancel")!.click();
+				await until(() => !document.querySelector(".modal .ingot-chart-form"));
+			};
+			/** Opens each chart's window until one matches. */
+			const open = async (match: (m: HTMLElement) => boolean): Promise<HTMLElement | null> => {
+				for (const b of Array.from(root()!.querySelectorAll<HTMLButtonElement>(".ingot-chart-edit"))) {
+					b.click();
+					const modal = await until(() => document.querySelector<HTMLElement>(".modal .ingot-chart-form"));
+					if (modal && match(modal)) return modal;
+					if (modal) await cancel(modal);
+				}
+				return null;
+			};
+			const set = (el: HTMLInputElement | HTMLSelectElement, v: string) => {
+				el.value = v;
+				el.dispatchEvent(new Event("input", { bubbles: true }));
+				el.dispatchEvent(new Event("change", { bubbles: true }));
+			};
+			const save = async (modal: HTMLElement) => {
+				Array.from(modal.querySelectorAll<HTMLButtonElement>("button")).find((x) => x.textContent === "Save")!.click();
+				const closed = await until(() => !document.querySelector(".modal .ingot-chart-form"));
+				await (plugins as any).ingot.editor.idle();
+				await ready();
+				return closed;
+			};
+			// The treemap: a colour for each shape, each branch before the shapes inside it.
+			const tree = await open((m) => m.querySelectorAll(".ingot-chart-color").length === 15);
+			const names = Array.from(tree!.querySelectorAll(".ingot-chart-color")).map((c) => c.closest(".setting-item")!.querySelector(".setting-item-name")!.textContent);
+			set(tree!.querySelectorAll<HTMLInputElement>(".ingot-chart-color input")[3]!, "#00b050");
+			const treeClosed = await save(tree!);
+			// The map: its cells can't change, its look can.
+			const map = await open((m) => !!m.querySelector(".ingot-chart-scale"));
+			const why = map!.querySelector(".ingot-chart-why")?.textContent ?? "";
+			set(map!.querySelector<HTMLSelectElement>(".ingot-chart-legend")!, "bottom");
+			set(map!.querySelector<HTMLSelectElement>(".ingot-chart-map-labels")!, "none");
+			set(map!.querySelector<HTMLSelectElement>(".ingot-chart-scale")!, "3");
+			set(map!.querySelector<HTMLInputElement>(".ingot-chart-scale-mid")!, "25%");
+			set(map!.querySelectorAll<HTMLInputElement>(".ingot-chart-color input")[2]!, "#c00000");
+			const mapClosed = await save(map!);
+			const saved = Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			return { names: names.slice(0, 4), treeClosed, why, mapClosed, saved, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r.names).toEqual(["HR", "HR / Salary", "HR / Salary / Recruiters", "HR / Salary / Managers"]);
+		expect(r.treeClosed).toBe(true);
+		expect(r.why).toContain("Bing");
+		expect(r.mapClosed).toBe(true);
+		const zip = await JSZip.loadAsync(new Uint8Array(r.saved));
+		expect(await zip.file("xl/charts/chartEx1.xml")!.async("string")).toContain('<cx:dataPt idx="3"><cx:spPr><a:solidFill><a:srgbClr val="00B050"/>');
+		const map = await zip.file("xl/charts/chartEx2.xml")!.async("string");
+		expect(map).toContain('<cx:legend pos="b"');
+		expect(map).toContain('<cx:regionLabelLayout val="none"/>');
+		expect(map).toContain('<cx:valueColorPositions count="3"><cx:min><cx:extremeValue/></cx:min><cx:mid><cx:percent val="25"/></cx:mid>');
+		expect(map).toContain('<cx:maxColor><a:srgbClr val="C00000"/></cx:maxColor>');
 	});
 
 	it("won't edit a chart on a protected sheet", async function () {

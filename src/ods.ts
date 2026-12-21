@@ -10,7 +10,7 @@ import type { ParseXml } from "./xlsx";
 import { indexToCol, parseA1 } from "./xlsx";
 import { toFileFormula } from "./file-formula";
 import { notesVml } from "./comments";
-import { autoFilterXml, readOdsFilters } from "./ods-filter";
+import { autoFilterXml, odsFilterDxf, readOdsFilters } from "./ods-filter";
 import type { AutoFilter } from "./filter";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
@@ -128,6 +128,8 @@ interface OdsDrawing {
 	name?: string;
 	image?: { data: Uint8Array; ext: string };
 	chart?: OdsChart;
+	/** The chart object's folder in the file ("Object 1"), for a chart kept as its own part. */
+	object?: string;
 }
 
 /** A LibreOffice chart, as much of it as Excel's chart parts hold. */
@@ -137,6 +139,8 @@ interface OdsChart {
 	grouping: "standard" | "stacked" | "percentStacked";
 	title?: string;
 	legend: boolean;
+	/** Where the legend is, as Excel says it: "r", "l", "t" or "b". */
+	legendPos?: string;
 	series: { name?: string; nameRef?: string; cats?: string; vals: string; xs?: string; sizes?: string; color?: string }[];
 }
 
@@ -478,7 +482,7 @@ async function odsDrawing(zip: JSZip, frame: Element, parseXml: ParseXml): Promi
 		// A flat file keeps the chart's document inside the frame.
 		const inline = children(object).find((x) => x.namespaceURI === OFFICE && x.localName === "document");
 		const chart = xml ? odsChart(parseXml(xml.replace(/^\uFEFF/, ""))) : inline ? odsChart(inline) : undefined;
-		return chart ? { chart, ...name ? { name } : {} } : undefined;
+		return chart ? { chart, ...name ? { name } : {}, ...xml ? { object: href } : {} } : undefined;
 	}
 	const image = children(frame).find((x) => x.namespaceURI === DRAW && x.localName === "image");
 	if (!image) return undefined;
@@ -552,8 +556,11 @@ function odsChart(doc: Document | Element): OdsChart | undefined {
 	}
 	if (!series.length) return undefined;
 	const title = children(chart).find((x) => x.localName === "title");
-	const legend = children(chart).some((x) => x.localName === "legend");
+	const legendEl = children(chart).find((x) => x.localName === "legend");
+	const legend = !!legendEl;
+	const legendPos = ({ start: "l", top: "t", bottom: "b" } as Record<string, string>)[(legendEl ? attr(legendEl, CHART, "legend-position") : null) ?? ""];
 	return {
+		...legendPos ? { legendPos } : {},
 		kind,
 		horizontal: kind === "bar" && flag("vertical"),
 		grouping: flag("percentage") ? "percentStacked" : flag("stacked") ? "stacked" : "standard",
@@ -601,7 +608,7 @@ function chartXml(chart: OdsChart, rename: (formula: string) => string): string 
 	return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:chart>'
 		+ (chart.title ? `<c:title>${text(chart.title)}<c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>` : '<c:autoTitleDeleted val="1"/>')
 		+ `<c:plotArea><c:layout/>${plot}${axisXml}</c:plotArea>`
-		+ (chart.legend ? '<c:legend><c:legendPos val="r"/><c:overlay val="0"/></c:legend>' : "")
+		+ (chart.legend ? `<c:legend><c:legendPos val="${chart.legendPos ?? "r"}"/><c:overlay val="0"/></c:legend>` : "")
 		+ '<c:plotVisOnly val="1"/></c:chart></c:chartSpace>';
 }
 
@@ -982,6 +989,10 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	if (!body) throw new OdsError("The file isn't a spreadsheet: it has no sheets.");
 	names(body, undefined, definedNames);
 	const filters = readOdsFilters(body);
+	// A filter by colour points at a format in the copy's styles, as Excel's does.
+	for (const af of filters.values()) {
+		for (const f of af.columns.values()) if ("color" in f && f.color.dxf === undefined) f.color.dxf = dxfs.push(odsFilterDxf(f.color.css ?? null, f.color.cell)) - 1;
+	}
 	for (const table of children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table")) {
 		names(table, sheets.length, definedNames);
 		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [], links: new Map(), colLevels: new Map(), collapsedCols: new Set(), collapsedRows: new Set(), hiddenCols: new Set() };
@@ -1320,6 +1331,13 @@ export async function odsToFods(saved: Uint8Array, parseXml: ParseXml, serialize
 		else doc.documentElement.insertBefore(copy, doc.documentElement.firstChild);
 	}
 	return new TextEncoder().encode(serialize(doc));
+}
+
+/** The chart object (its folder, or null for one inside a flat file) behind each chart part of odsToXlsx's copy, by the part's path. */
+export async function odsChartObjects(bytes: Uint8Array, parseXml: ParseXml): Promise<Map<string, string | null>> {
+	const { sheets } = await readOds(bytes, parseXml);
+	// Numbered as odsToXlsx numbers them: sheet by sheet, each sheet's in order.
+	return new Map(sheets.flatMap((s) => s.drawings).filter((d) => d.chart).map((d, k) => [`xl/charts/chart${k + 1}.xml`, d.object ?? null]));
 }
 
 export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<Uint8Array> {

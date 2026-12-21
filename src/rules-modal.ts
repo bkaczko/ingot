@@ -1,6 +1,7 @@
 // Windows for names, data validation, conditional formatting and table names.
 import { App, Modal, Setting } from "obsidian";
 import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
+import type { CondRule } from "./cond";
 
 function buttons(el: HTMLElement, close: () => void, save: () => void, extra?: { text: string; run: () => void }): void {
 	const s = new Setting(el);
@@ -220,9 +221,55 @@ export class ValidationModal extends Modal {
 	}
 }
 
-type RuleKind = "cellIs" | "text" | "expression" | "top" | "bottom" | "above" | "below" | "duplicateValues" | "uniqueValues" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "colorScale2" | "colorScale3" | "dataBar";
+type RuleKind = "cellIs" | "text" | "expression" | "top" | "bottom" | "above" | "below" | "duplicateValues" | "uniqueValues" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" | "colorScale2" | "colorScale3" | "dataBar";
 
-/** Excel's New Formatting Rule, the common kinds: a condition and the format it applies. */
+/** A rule as the rule window shows it, to edit. */
+export interface ConditionDraft {
+	kind: RuleKind;
+	operator?: string;
+	textOp?: "containsText" | "notContainsText" | "beginsWith" | "endsWith";
+	value1?: string;
+	value2?: string;
+	rank?: string;
+	percent?: boolean;
+	look?: ConditionLook;
+	colors?: string[];
+	bar?: string;
+	/** The rule's format has parts the window doesn't show (a border, a number format…), which it keeps. */
+	keepsFormat?: boolean;
+}
+
+/** A rule from the file as the rule window shows it, or null when the window can't show all of it (icon sets, dates,
+ *  scales with thresholds of their own): those are edited in Excel. `value` writes a stored formula as typed. */
+export function conditionDraft(rule: CondRule, look: ConditionLook | undefined, value: (formula: string) => string): ConditionDraft | null {
+	const plain = (cfvo: { type: string; val?: string }[], want: string[][]) => cfvo.length === want.length && cfvo.every((c, i) => c.type === want[i]![0] && (want[i]![1] === undefined || Number(c.val) === Number(want[i]![1])));
+	switch (rule.type) {
+		case "cellIs":
+			if (!rule.operator || !rule.formulas.length) return null;
+			return { kind: "cellIs", operator: rule.operator, value1: value(rule.formulas[0]!), value2: rule.formulas[1] !== undefined ? value(rule.formulas[1]) : "", look };
+		case "containsText": case "notContainsText": case "beginsWith": case "endsWith":
+			return rule.text === undefined ? null : { kind: "text", textOp: rule.type, value1: rule.text, look };
+		case "expression":
+			return rule.formulas[0] === undefined ? null : { kind: "expression", value1: `=${rule.formulas[0]}`, look };
+		case "top10":
+			return { kind: rule.bottom ? "bottom" : "top", rank: String(rule.rank ?? 10), percent: !!rule.percent, look };
+		case "aboveAverage":
+			return rule.equalAverage || rule.stdDev ? null : { kind: rule.aboveAverage === false ? "below" : "above", look };
+		case "duplicateValues": case "uniqueValues": case "containsBlanks": case "notContainsBlanks": case "containsErrors": case "notContainsErrors":
+			return { kind: rule.type, look };
+		case "colorScale":
+			if (!rule.scale) return null;
+			if (rule.scale.colors.length === 2 && plain(rule.scale.cfvo, [["min"], ["max"]])) return { kind: "colorScale2", colors: [rule.scale.colors[0]!, "#ffeb84", rule.scale.colors[1]!] };
+			if (rule.scale.colors.length === 3 && plain(rule.scale.cfvo, [["min"], ["percentile", "50"], ["max"]])) return { kind: "colorScale3", colors: [...rule.scale.colors] };
+			return null;
+		case "dataBar":
+			return rule.bar && plain(rule.bar.cfvo, [["min"], ["max"]]) ? { kind: "dataBar", bar: rule.bar.color } : null;
+		default:
+			return null;
+	}
+}
+
+/** Excel's New Formatting Rule (and Edit Rule, given a draft), the common kinds: a condition and the format it applies. */
 export class ConditionModal extends Modal {
 	private saved = false;
 	private kind: RuleKind = "cellIs";
@@ -236,12 +283,24 @@ export class ConditionModal extends Modal {
 	private colors = ["#f8696b", "#ffeb84", "#63be7b"];
 	private bar = "#638ec6";
 
-	constructor(app: App, private toFormula: (typed: string) => string | null, private done: (spec: ConditionSpec, look: ConditionLook) => void, private asNumber: (typed: string) => number | null = () => null) {
+	constructor(app: App, private toFormula: (typed: string) => string | null, private done: (spec: ConditionSpec, look: ConditionLook) => void, private asNumber: (typed: string) => number | null = () => null, private draft?: ConditionDraft) {
 		super(app);
+		if (!draft) return;
+		this.kind = draft.kind;
+		if (draft.operator) this.operator = draft.operator;
+		if (draft.textOp) this.textOp = draft.textOp;
+		this.value1 = draft.value1 ?? "";
+		this.value2 = draft.value2 ?? "";
+		if (draft.rank) this.rank = draft.rank;
+		this.percent = !!draft.percent;
+		if (draft.colors) this.colors = [...draft.colors];
+		if (draft.bar) this.bar = draft.bar;
+		const l = draft.look;
+		if (l) this.look = { fill: l.fill ?? this.look.fill, color: l.color ?? this.look.color, bold: !!l.bold, italic: !!l.italic, useFill: !!l.fill, useColor: !!l.color };
 	}
 
 	onOpen(): void {
-		this.setTitle("New formatting rule");
+		this.setTitle(this.draft ? "Edit formatting rule" : "New formatting rule");
 		this.draw();
 	}
 
@@ -252,7 +311,7 @@ export class ConditionModal extends Modal {
 			const kinds: [RuleKind, string][] = [
 				["cellIs", "have a value"], ["text", "have text"], ["expression", "make a formula TRUE"], ["top", "are in the top"], ["bottom", "are in the bottom"],
 				["above", "are above average"], ["below", "are below average"], ["duplicateValues", "are repeated"], ["uniqueValues", "are unique"],
-				["containsBlanks", "are blank"], ["notContainsBlanks", "aren't blank"], ["containsErrors", "hold errors"],
+				["containsBlanks", "are blank"], ["notContainsBlanks", "aren't blank"], ["containsErrors", "hold errors"], ["notContainsErrors", "hold no errors"],
 				["colorScale2", "all: 2-colour scale"], ["colorScale3", "all: 3-colour scale"], ["dataBar", "all: data bars"],
 			];
 			for (const [k, v] of kinds) dd.addOption(k, v);
@@ -305,7 +364,7 @@ export class ConditionModal extends Modal {
 			}
 			const l = this.look;
 			const look: ConditionLook = { ...(l.useFill ? { fill: l.fill } : {}), ...(l.useColor ? { color: l.color } : {}), ...(l.bold ? { bold: true } : {}), ...(l.italic ? { italic: true } : {}) };
-			if (!made.scale && !look.fill && !look.color && !look.bold && !look.italic) {
+			if (!made.scale && !look.fill && !look.color && !look.bold && !look.italic && !this.draft?.keepsFormat) {
 				err()?.setText("Pick a format for the rule to apply: a fill, a text colour, bold or italic.");
 				return;
 			}
@@ -363,9 +422,10 @@ export class ConditionModal extends Modal {
 	}
 }
 
-export interface PivotDraft { row: number; col: number; values: { field: number; fn: "sum" | "count" | "average" | "max" | "min" }[] }
+export interface PivotDraft { rows: number[]; col: number; values: { field: number; fn: "sum" | "count" | "average" | "max" | "min" }[]; filters: number[] }
 
-/** Insert › PivotTable: a field for the rows, one for the columns if wanted, and the values to summarise. */
+/** Insert › PivotTable: fields for the rows (nested, outer first), one for the columns if wanted, the values to
+ *  summarise, and fields to filter by. */
 export class PivotModal extends Modal {
 	private saved = false;
 
@@ -388,19 +448,34 @@ export class PivotModal extends Modal {
 			this.fields.forEach((f, i) => dd.addOption(String(i), f));
 			dd.setValue(String(value)).onChange((v) => { set(Number(v)); this.draw(); });
 		});
-		pick(new Setting(el).setName("Rows"), d.row, null, (v) => { d.row = v; });
+		const remove = (s: Setting, what: string, list: unknown[], i: number) => s.addExtraButton((b) => b.setIcon("x").setTooltip(`Remove this ${what}`).onClick(() => { list.splice(i, 1); this.draw(); }));
+		const add = (text: string, run: () => void) => new Setting(el).addButton((b) => {
+			b.setButtonText(text).onClick(() => { run(); this.draw(); });
+			b.buttonEl.type = "button";
+		});
+		/** The first field not yet in the rows, columns or filters. */
+		const free = () => Math.max(0, this.fields.findIndex((_, i) => !d.rows.includes(i) && d.col !== i && !d.filters.includes(i)));
+		d.rows.forEach((r, i) => {
+			const s = new Setting(el).setName(i === 0 ? "Rows" : "Then");
+			pick(s, r, null, (v) => { d.rows[i] = v; });
+			if (d.rows.length > 1) remove(s, "row field", d.rows, i);
+		});
+		add("Add row field", () => d.rows.push(free()));
 		pick(new Setting(el).setName("Columns"), d.col, "None", (v) => { d.col = v; });
 		d.values.forEach((v, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Values" : "And");
 			s.addDropdown((dd) => dd.addOption("sum", "Sum").addOption("count", "Count").addOption("average", "Average").addOption("max", "Max").addOption("min", "Min")
 				.setValue(v.fn).onChange((x) => { v.fn = x as typeof v.fn; }));
 			pick(s, v.field, null, (x) => { v.field = x; });
-			if (d.values.length > 1) s.addExtraButton((b) => b.setIcon("x").setTooltip("Remove this value").onClick(() => { d.values.splice(i, 1); this.draw(); }));
+			if (d.values.length > 1) remove(s, "value", d.values, i);
 		});
-		if (d.col < 0) new Setting(el).addButton((b) => {
-			b.setButtonText("Add value").onClick(() => { d.values.push({ field: d.values.at(-1)?.field ?? 0, fn: "count" }); this.draw(); });
-			b.buttonEl.type = "button";
+		add("Add value", () => d.values.push({ field: d.values.at(-1)?.field ?? 0, fn: "count" }));
+		d.filters.forEach((f, i) => {
+			const s = new Setting(el).setName(i === 0 ? "Filters" : "And");
+			pick(s, f, null, (v) => { d.filters[i] = v; });
+			remove(s, "filter", d.filters, i);
 		});
+		add("Add filter", () => d.filters.push(free()));
 		const error = el.createDiv({ cls: "ingot-sheet-error mod-warning" });
 		buttons(el, () => this.close(), () => {
 			if (this.saved) return;
@@ -413,6 +488,134 @@ export class PivotModal extends Modal {
 			this.close();
 			this.done(d);
 		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+/** One rule as the Rules Manager lists it. */
+export interface ManagedRule {
+	/** What it checks, in words. */
+	text: string;
+	/** The cells it applies to, as typed in the window: "B2:C9 E2". */
+	ranges: string;
+	/** Its format, for the preview; a colour scale's colours or a data bar's colour instead. */
+	look?: ConditionLook;
+	scale?: string[];
+	/** Edit Rule, if the rule window can show the rule. */
+	edit?: () => void;
+	range: () => void;
+	remove: () => void;
+}
+
+/** Excel's Conditional Formatting Rules Manager: the rules on the selection (or the whole sheet), first in line at the
+ *  top, each with its format, the cells it applies to, and Edit, Applies to and Delete. */
+export class RulesModal extends Modal {
+	private showing: "selection" | "sheet" = "selection";
+
+	constructor(app: App, private rules: (scope: "selection" | "sheet") => ManagedRule[], private add: () => void) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle("Formatting rules");
+		this.draw();
+	}
+
+	private draw(): void {
+		const el = this.contentEl;
+		el.empty();
+		new Setting(el).setName("Show rules for").addDropdown((dd) => dd.addOption("selection", "The selection").addOption("sheet", "This sheet")
+			.setValue(this.showing).onChange((v) => { this.showing = v as typeof this.showing; this.draw(); }));
+		const rules = this.rules(this.showing);
+		if (!rules.length) el.createEl("p", { text: this.showing === "selection" ? "No rules apply to the selection." : "This sheet has no rules.", cls: "setting-item-description" });
+		const run = (fn: () => void) => () => { this.close(); fn(); };
+		for (const r of rules) {
+			const s = new Setting(el).setName(r.text).setDesc(`Applies to ${r.ranges}`);
+			s.settingEl.addClass("ingot-rule");
+			const preview = createDiv({ cls: "ingot-rule-preview", text: r.scale ? "" : "AaBbCc" });
+			const l = r.look;
+			if (r.scale) preview.setCssStyles({ background: r.scale.length > 1 ? `linear-gradient(to right, ${r.scale.join(", ")})` : r.scale[0]! });
+			else if (l) preview.setCssStyles({ background: l.fill ?? "", color: l.color ?? "", fontWeight: l.bold ? "bold" : "", fontStyle: l.italic ? "italic" : "" });
+			s.controlEl.prepend(preview);
+			s.addExtraButton((b) => {
+				b.setIcon("pencil").setTooltip(r.edit ? "Edit rule" : "Ingot can't show this kind of rule. Edit it in Excel.");
+				if (r.edit) b.onClick(run(r.edit));
+				else b.setDisabled(true);
+			});
+			s.addExtraButton((b) => b.setIcon("scan").setTooltip("Change the cells it applies to").onClick(run(r.range)));
+			s.addExtraButton((b) => b.setIcon("trash").setTooltip("Delete rule").onClick(run(r.remove)));
+		}
+		new Setting(el).addButton((b) => {
+			b.setButtonText("New rule").setCta().onClick(run(this.add));
+			b.buttonEl.type = "button";
+		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+const OPERATOR_WORDS = new Map(OPERATORS);
+
+/** A rule in words, as Excel's Rules Manager lists it. */
+export function describeRule(rule: CondRule): string {
+	const f = (s: string | undefined) => s === undefined ? "" : /^"(?:[^"]|"")*"$/.test(s) ? s : /^-?[\d.]+(?:E[+-]?\d+)?$/i.test(s) ? s : `=${s}`;
+	switch (rule.type) {
+		case "cellIs": {
+			const op = OPERATOR_WORDS.get(rule.operator ?? "") ?? rule.operator ?? "";
+			return /between/i.test(rule.operator ?? "") ? `Cell value ${op} ${f(rule.formulas[0])} and ${f(rule.formulas[1])}` : `Cell value ${op} ${f(rule.formulas[0])}`;
+		}
+		case "containsText": return `Cell value contains "${rule.text ?? ""}"`;
+		case "notContainsText": return `Cell value doesn't contain "${rule.text ?? ""}"`;
+		case "beginsWith": return `Cell value begins with "${rule.text ?? ""}"`;
+		case "endsWith": return `Cell value ends with "${rule.text ?? ""}"`;
+		case "expression": return `Formula: =${rule.formulas[0] ?? ""}`;
+		case "top10": return `${rule.bottom ? "Bottom" : "Top"} ${rule.rank ?? 10}${rule.percent ? "%" : ""}`;
+		case "aboveAverage": return rule.stdDev ? `${rule.stdDev} std dev ${rule.aboveAverage === false ? "below" : "above"} average` : `${rule.aboveAverage === false ? "Below" : "Above"}${rule.equalAverage ? " or equal to" : ""} average`;
+		case "duplicateValues": return "Duplicate values";
+		case "uniqueValues": return "Unique values";
+		case "containsBlanks": return "Blanks";
+		case "notContainsBlanks": return "No blanks";
+		case "containsErrors": return "Errors";
+		case "notContainsErrors": return "No errors";
+		case "timePeriod": return `Dates: ${(rule.timePeriod ?? "").replace(/([A-Z])/g, " $1").toLowerCase()}`;
+		case "colorScale": return `${rule.scale?.colors.length === 3 ? "3" : "2"}-colour scale`;
+		case "dataBar": return "Data bar";
+		case "iconSet": return "Icon set";
+		default: return rule.type;
+	}
+}
+
+/** Table Design › Table Styles: Excel's built-in styles as swatches, by group, and None. */
+export class TableStyleModal extends Modal {
+	constructor(app: App, private current: string | undefined, private styles: { group: string; names: string[] }[], private swatch: (name: string) => { header: string; headerText: string; band1: string; band2: string }, private done: (name: string | null) => void) {
+		super(app);
+	}
+
+	onOpen(): void {
+		this.setTitle("Table style");
+		const el = this.contentEl;
+		const pick = (name: string | null) => () => { this.close(); this.done(name); };
+		new Setting(el).setName("None").setDesc("Plain cells, no style").addButton((b) => {
+			b.setButtonText("None").onClick(pick(null));
+			b.buttonEl.type = "button";
+		});
+		for (const g of this.styles) {
+			el.createEl("h6", { text: g.group });
+			const grid = el.createDiv({ cls: "ingot-table-style" });
+			g.names.forEach((name, i) => {
+				const s = this.swatch(name);
+				const b = grid.createEl("button", { attr: { type: "button", "aria-label": `${g.group} ${i + 1}`, title: name } });
+				if (name === this.current) b.addClass("is-active");
+				b.createDiv({ cls: "ingot-swatch-row" }).setCssStyles({ background: s.header });
+				for (const band of [s.band1, s.band2, s.band1]) b.createDiv({ cls: "ingot-swatch-row" }).setCssStyles({ background: band });
+				b.addEventListener("click", pick(name));
+			});
+		}
 	}
 
 	onClose(): void {

@@ -111,3 +111,63 @@ export async function chartKindsBook(fixture: Uint8Array, surface = surfaceChart
 	zip.file("xl/workbook.xml", wb);
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }
+
+/** Spending by department, team and item: three levels of labels, as a treemap or sunburst charts them. */
+export const TREE_ROWS: [string, string, string, number][] = [
+	["HR", "Salary", "Recruiters", 50000], ["HR", "Salary", "Managers", 70000], ["HR", "Training", "Workshops", 15000],
+	["IT", "Hardware", "Laptops", 40000], ["IT", "Software", "Licenses", 30000], ["Sales", "Travel", "Flights", 25000], ["Sales", "Travel", "Hotels", 20000],
+];
+
+/** A treemap or sunburst of TREE_ROWS, from the chart's own copy of the cells, with `extra` after its name. */
+export function treeChartEx(layout: "treemap" | "sunburst", extra = ""): string {
+	const lvl = (k: number) => `<cx:lvl ptCount="${TREE_ROWS.length}">${TREE_ROWS.map((r, i) => `<cx:pt idx="${i}">${r[k]}</cx:pt>`).join("")}</cx:lvl>`;
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cx:chartSpace xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL}" xmlns:cx="${CX}">`
+		+ `<cx:chartData><cx:data id="0"><cx:strDim type="cat">${lvl(2)}${lvl(1)}${lvl(0)}</cx:strDim><cx:numDim type="size">${lvl(3).replace("<cx:lvl ", '<cx:lvl formatCode="General" ')}</cx:numDim></cx:data></cx:chartData>`
+		+ `<cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="${layout}" uniqueId="{3C7D3A44-1B5E-4F0A-9D2C-0000000000BB}"><cx:tx><cx:txData><cx:v>Spend</cx:v></cx:txData></cx:tx>${extra}`
+		+ `<cx:dataLabels pos="ctr"><cx:visibility seriesName="0" categoryName="1" value="0"/></cx:dataLabels><cx:dataId val="0"/></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>`;
+}
+
+/** A filled map of three countries, as Excel lays one out, with `series` and `chart` parts of its own. */
+export function mapChartEx(o: { series?: string; layout?: string; legend?: string; cache?: string } = {}): string {
+	const pts = (xs: (string | number)[]) => `<cx:lvl ptCount="${xs.length}">${xs.map((x, i) => `<cx:pt idx="${i}">${x}</cx:pt>`).join("")}</cx:lvl>`;
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cx:chartSpace xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL}" xmlns:cx="${CX}">`
+		+ `<cx:chartData><cx:data id="0"><cx:strDim type="cat">${pts(["France", "Germany", "Spain"])}</cx:strDim><cx:numDim type="colorVal">${pts([10, 30, 20]).replace("<cx:lvl ", '<cx:lvl formatCode="General" ')}</cx:numDim>`
+		+ `<cx:strDim type="entityId">${pts(["E0", "E1", "E2"])}</cx:strDim></cx:data></cx:chartData>`
+		+ `<cx:chart><cx:title pos="t" align="ctr" overlay="0"><cx:tx><cx:txData><cx:v>Sales</cx:v></cx:txData></cx:tx></cx:title><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="regionMap" uniqueId="{3C7D3A44-1B5E-4F0A-9D2C-0000000000CC}"><cx:tx><cx:txData><cx:v>Sales</cx:v></cx:txData></cx:tx>${o.series ?? ""}<cx:dataId val="0"/>`
+		+ `<cx:layoutPr>${o.layout ?? ""}<cx:geography cultureLanguage="en-US" cultureRegion="US" attribution="Powered by Bing">${o.cache ?? ""}</cx:geography></cx:layoutPr></cx:series></cx:plotAreaRegion></cx:plotArea>${o.legend ?? ""}</cx:chart></cx:chartSpace>`;
+}
+
+/** A book with one of its newer charts (chartEx1, the treemap) made another. */
+export async function withChartEx(book: Uint8Array, xml: string, part = "xl/charts/chartEx1.xml"): Promise<Uint8Array> {
+	const zip = await JSZip.loadAsync(book);
+	zip.file(part, xml);
+	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+/** Bing's point compression of [longitude, latitude] points, written from its published description. */
+export function encodeRing(points: number[][]): string {
+	const SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+	let x = 0, y = 0, out = "";
+	for (const [lon, lat] of points) {
+		const nx = Math.round(lon! * 1e5), ny = Math.round(lat! * 1e5);
+		const dx = nx - x, dy = ny - y;
+		x = nx;
+		y = ny;
+		const a = dx < 0 ? -2 * dx - 1 : 2 * dx, b = dy < 0 ? -2 * dy - 1 : 2 * dy;
+		let n = ((a + b) * (a + b + 1)) / 2 + b;
+		do {
+			const digit = n % 32;
+			n = Math.floor(n / 32);
+			out += SAFE[digit + (n ? 32 : 0)];
+		} while (n);
+	}
+	return out;
+}
+
+/** A map's saved outlines for its places E0, E1 and E2: three squares side by side. */
+export function mapCache(): string {
+	const square = (x: number) => [[x, 0], [x + 1, 0], [x + 1, 1], [x, 1], [x, 0]];
+	return `<cx:geoCache provider="{E9337A44-BEBE-4D9F-B70C-5C5E7DAFC167}"><cx:clear><cx:geoDataEntityQueryResults>`
+		+ ["France", "Germany", "Spain"].map((name, i) => `<cx:geoDataEntityQueryResult><cx:geoData entityId="E${i}" entityName="${name}" east="${i * 2 + 1}" west="${i * 2}" north="1" south="0"><cx:geoPolygons><cx:geoPolygon polygonId="1" numPoints="5" pcaRings="1,${encodeRing(square(i * 2))}"/></cx:geoPolygons></cx:geoData></cx:geoDataEntityQueryResult>`).join("")
+		+ `</cx:geoDataEntityQueryResults></cx:clear></cx:geoCache>`;
+}

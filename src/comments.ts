@@ -1,6 +1,7 @@
 // Adds, changes and deletes a cell's note (Excel's "New Note"). A note is stored twice: its text in the sheet's
 // comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
-// replies, edits, deletes and resolving (replyToThread, changeThread). Every other part of the file is copied as it was.
+// new threads, replies, edits, deletes and resolving (newThread, replyToThread, changeThread). Every other part of the
+// file is copied as it was.
 import { escapeText, parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -388,4 +389,87 @@ async function person(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml, nam
 /** A new id as Excel writes them: upper case, in braces. */
 function guid(): string {
 	return `{${crypto.randomUUID().toUpperCase()}}`;
+}
+
+const REL_THREADED = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
+const CT_THREADED = "application/vnd.ms-excel.threadedcomments+xml";
+
+/** Starts a threaded comment (Excel 365's New Comment) on a cell, by `author`. As Excel does, it goes in the sheet's
+ *  threaded comments (made if the sheet has none), its author in the workbook's list of people, and a note copy for
+ *  older Excel versions in the sheet's notes, with the box they draw for it. */
+export async function newThread(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, text: string, author: string, parseXml: ParseXml, serialize: SerializeXml, now = new Date()): Promise<Uint8Array> {
+	ref = ref.toUpperCase();
+	if (!parseA1(ref)) throw new Error(`Not a cell: ${ref}`);
+	if (!text.trim()) throw new Error("A comment needs some text.");
+	if (!author.trim()) throw new Error("A comment needs your name.");
+	let pkg = await openPackage(data, parseXml);
+	const sheetPart = (await pkg.sheetPath(sheetName)).replace(/\\/g, "/").replace(/^\//, "");
+	const relsName = relsPath(sheetPart);
+	const relList = async () => {
+		const xml = await pkg.read(relsName);
+		return xml ? Array.from(parseXml(xml).getElementsByTagNameNS("*", "Relationship")).filter((r) => r.getAttribute("TargetMode") !== "External") : [];
+	};
+	const target = (r: Element) => resolveTarget(sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+	const threadedFirst = (await relList()).sort((x, y) => Number(relIs(x, "comments")) - Number(relIs(y, "comments")));
+	for (const r of threadedFirst) {
+		const xml = relIs(r, "comments") || (r.getAttribute("Type") ?? "").endsWith("/threadedComment") ? await pkg.read(target(r)) : null;
+		if (!xml) continue;
+		const threaded = !relIs(r, "comments");
+		if (Array.from(parseXml(xml).getElementsByTagNameNS("*", threaded ? "threadedComment" : "comment")).some((c) => c.getAttribute("ref")?.toUpperCase() === ref)) {
+			throw new Error(threaded ? `${ref} already has a comment. Reply to it instead.` : `${ref} has a note. A cell can have a note or a comment, not both: delete the note first.`);
+		}
+	}
+	// The note copy and its box first, as a note; then the thread, and the note made the thread's copy.
+	pkg = await openPackage(await setComment(data, sheetName, ref, "x", parseXml, serialize), parseXml);
+	const id = guid();
+	const rels = parseXml((await pkg.read(relsName))!);
+	const tcRel = Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => (r.getAttribute("Type") ?? "").endsWith("/threadedComment"));
+	const path = tcRel ? target(tcRel) : freePath(pkg, "xl/threadedComments/threadedComment", ".xml");
+	const doc = parseXml((tcRel ? await pkg.read(path) : null) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<ThreadedComments xmlns="${NS_THREADED}" xmlns:x="${NS_MAIN}"/>`);
+	if (!tcRel) {
+		addRel(rels, REL_THREADED, relativeTarget(sheetPart, path));
+		pkg.zip.file(pkg.find(relsName) ?? relsName, serialize(rels));
+		await addContentType(pkg, parseXml, serialize, path, CT_THREADED);
+	}
+	const root = doc.documentElement;
+	const c = doc.createElementNS(root.namespaceURI ?? NS_THREADED, "threadedComment");
+	c.setAttribute("ref", ref);
+	c.setAttribute("dT", now.toISOString().replace(/(\.\d\d)\dZ$/, "$1"));
+	c.setAttribute("personId", await person(pkg, parseXml, serialize, author.trim()));
+	c.setAttribute("id", id);
+	const body = doc.createElementNS(root.namespaceURI ?? NS_THREADED, "text");
+	body.textContent = escapeText(lines(text));
+	c.appendChild(body);
+	root.insertBefore(c, child(root, "extLst") ?? null);
+	pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
+
+	// The note: by the thread's author "tc={id}", with Excel's text for older versions.
+	const commentsRel = Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => relIs(r, "comments"))!;
+	const notePath = target(commentsRel);
+	const cdoc = parseXml((await pkg.read(notePath))!);
+	const croot = cdoc.documentElement;
+	const ns = croot.namespaceURI ?? NS_MAIN;
+	const note = children(child(croot, "commentList")!, "comment").find((x) => x.getAttribute("ref")?.toUpperCase() === ref)!;
+	const authors = child(croot, "authors")!;
+	const was = Number(note.getAttribute("authorId"));
+	const a = cdoc.createElementNS(ns, "author");
+	a.textContent = `tc=${id}`;
+	authors.appendChild(a);
+	note.setAttribute("authorId", String(children(authors, "author").length - 1));
+	note.setAttribute("shapeId", "0");
+	// The blank author setComment may have added, if nothing else uses it and it's last.
+	const list = children(authors, "author");
+	if (was === list.length - 2 && !list[was]!.textContent && !Array.from(cdoc.getElementsByTagNameNS("*", "comment")).some((x) => Number(x.getAttribute("authorId")) === was)) {
+		authors.removeChild(list[was]!);
+		note.setAttribute("authorId", String(was));
+	}
+	for (const t of children(note, "text")) note.removeChild(t);
+	const tb = cdoc.createElementNS(ns, "text");
+	const t = cdoc.createElementNS(ns, "t");
+	t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+	t.textContent = escapeText(`${LEGACY_INTRO}Comment:\n    ${lines(text)}`);
+	tb.appendChild(t);
+	note.insertBefore(tb, note.firstChild);
+	pkg.zip.file(pkg.find(notePath) ?? notePath, serialize(cdoc));
+	return save(pkg.zip);
 }

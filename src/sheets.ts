@@ -1,11 +1,15 @@
 // Adds, renames, deletes, moves, hides and unhides sheets in an .xlsx file, as Excel does. A renamed sheet's references
 // follow it everywhere a formula can name it (cells, defined names, conditional formats, validations, sparklines, charts,
-// hyperlinks and pivot table sources); references to a deleted sheet become #REF!, as in Excel. Sheet-scoped names keep
-// their sheet when sheets move. A workbook whose structure is protected is refused, as in Excel.
+// hyperlinks and pivot table sources); references to a deleted sheet become #REF!, as in Excel, and so do references to
+// its tables by name. Its pivot tables go with it, and their caches, slicers and timelines when nothing else uses them;
+// pivot tables that read it stay as they were. Sheet-scoped names keep their sheet when sheets move. A workbook whose
+// structure is protected is refused, as in Excel.
 import JSZip from "jszip";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
-import { newElement, relsPath, resolveTarget } from "./xlsx";
+import { colToIndex, newElement, relsPath, resolveTarget } from "./xlsx";
 import { mapRefs } from "./refs";
+import { tableRefs } from "./file-formula";
+import type { TablePlace } from "./file-formula";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
@@ -236,17 +240,31 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		const gone = list[i]!;
 		if (!list.some((s, k) => k !== i && visible(s))) throw new SheetError("A workbook needs at least one visible sheet.");
 		const same = (s: string) => s.toLowerCase() === gone.name.toLowerCase();
-		const sourcing = new Set<string>();
-		await pivotSources((s) => (same(s) && sourcing.add(s), null));
-		if (sourcing.size) throw new SheetError(`A pivot table reads ${gone.name}. Change the pivot table's source in Excel before deleting the sheet.`);
 		const own = gone.path ? await rels(gone.path) : [];
-		if (own.some((r) => r.type.endsWith("/pivotTable"))) throw new SheetError(`${gone.name} has a pivot table. Delete it in Excel.`);
-		// Excel tables on it: formulas reading them by name would need rewriting too.
+		// Its tables: formulas that read them by name read their cells, which become #REF! below, as in Excel.
+		const tables: TablePlace[] = [];
+		const tableIds = new Set<string>();
 		for (const r of own.filter((x) => x.type.endsWith("/table"))) {
-			const t = await load(r.target);
-			const tname = t?.documentElement.getAttribute("name") ?? "";
-			throw new SheetError(`${gone.name} has the table ${tname}. Delete the sheet in Excel, which also rewrites what reads the table.`);
+			const root = (await load(r.target))?.documentElement;
+			const m = /^\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/i.exec(root?.getAttribute("ref") ?? "");
+			if (!root || !m) continue;
+			tableIds.add(root.getAttribute("id") ?? "");
+			const columns = Array.from(root.getElementsByTagNameNS("*", "tableColumn")).map((c) => c.getAttribute("name") ?? "");
+			tables.push({ name: root.getAttribute("displayName") ?? root.getAttribute("name") ?? "", sheet: gone.name, r1: Number(m[2]), c1: colToIndex(m[1]!), r2: Number(m[4]), c2: colToIndex(m[3]!), columns, headerRows: Number(root.getAttribute("headerRowCount") ?? 1), totalsRows: Number(root.getAttribute("totalsRowCount") ?? 0) });
 		}
+		if (tables.length) await eachFormula((f) => tableRefs(f, tables, undefined));
+		// Pivot tables that read it (or a table on it) keep their values, as in Excel; refreshing them fails until their
+		// source is changed, so they aren't refreshed when the file opens.
+		const tableNames = new Set(tables.map((t) => t.name.toLowerCase()));
+		for (const [path, name] of names) {
+			if (!/^xl\/pivotcache\/pivotcachedefinition[^/]*\.xml$/.test(path)) continue;
+			const doc = await load(name);
+			const src = doc ? Array.from(doc.getElementsByTagNameNS("*", "worksheetSource"))[0] : undefined;
+			if (!src || !(same(src.getAttribute("sheet") ?? "\u0000") || tableNames.has((src.getAttribute("name") ?? "").toLowerCase()))) continue;
+			doc!.documentElement.removeAttribute("refreshOnLoad");
+		}
+		const pivotCaches: string[] = [];
+		for (const r of own.filter((x) => x.type.endsWith("/pivotTable"))) for (const c of (await rels(r.target)).filter((x) => x.type.endsWith("/pivotCacheDefinition"))) pivotCaches.push(c.target);
 		// References into it become #REF!; a 3-D run that ends on it ends on the sheet next to it, as in Excel.
 		const names2 = list.map((s) => s.name.toLowerCase());
 		await eachFormula((f) => mapRefs(f, (t) => {
@@ -288,8 +306,9 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		reindex((x) => (x === i ? -1 : x > i ? x - 1 : x), active);
 		await select(order, active);
 		dropAppTitles(await load("docProps/app.xml"));
-		// Its part, and the parts only it used (drawings, comments, charts, pictures).
+		// Its part, and the parts only it used (drawings, comments, charts, pictures, tables, pivot tables).
 		if (gone.path) await removePart(gone.path, zip, names, find, load, docs);
+		await dropOrphans({ sheetId: gone.el.getAttribute("sheetId") ?? "", tableIds, pivotCaches, wb, wbPath, zip, names, find, load, docs, rels });
 		calcOnLoad(wb);
 	} else if (change.kind === "move") {
 		const i = indexOf(change.sheet);
@@ -400,4 +419,123 @@ function titles(app: Document | null): Element[] {
 function dropAppTitles(app: Document | null): void {
 	if (!app) return;
 	for (const n of ["HeadingPairs", "TitlesOfParts"]) for (const el of Array.from(app.getElementsByTagNameNS("*", n))) el.parentNode?.removeChild(el);
+}
+
+interface OrphanCtx {
+	/** The deleted sheet's sheetId, its tables' ids and the pivot caches its pivot tables used. */
+	sheetId: string;
+	tableIds: Set<string>;
+	pivotCaches: string[];
+	wb: Document;
+	wbPath: string;
+	zip: JSZip;
+	names: Map<string, string>;
+	find: (p: string) => string | undefined;
+	load: (p: string) => Promise<Document | null>;
+	docs: Map<string, Document>;
+	rels: (part: string) => Promise<Rel[]>;
+}
+
+/** Holders of references by relationship that go when they hold none (Excel's lists in workbook.xml and extensions). */
+const LISTS = new Set(["pivotCaches", "slicerCaches", "timelineCacheRefs", "slicerList", "timelineRefs", "ext", "extLst"]);
+
+/** Removes the elements of `doc` that name relationship `id`, and the lists and extensions left empty. */
+function unlinkRid(doc: Document, id: string): void {
+	for (const el of Array.from(doc.getElementsByTagNameNS("*", "*"))) {
+		if ((el.getAttributeNS(NS_REL, "id") ?? el.getAttribute("r:id")) !== id) continue;
+		let parent = el.parentNode as Element | null;
+		parent?.removeChild(el);
+		while (parent && parent.nodeType === 1 && LISTS.has(parent.localName) && !Array.from(parent.childNodes).some((n) => n.nodeType === 1)) {
+			const up = parent.parentNode as Element | null;
+			up?.removeChild(parent);
+			parent = up;
+		}
+	}
+}
+
+/**
+ * After a sheet is deleted, as Excel does: the pivot caches no pivot table uses any more, the slicer and timeline
+ * caches whose pivot tables or table were on it, and the slicers and timelines on other sheets that showed them.
+ */
+async function dropOrphans(c: OrphanCtx): Promise<void> {
+	const wbRels = await c.rels(c.wbPath);
+	const drop: string[] = [];
+	/** Drops the workbook's link to a part and what in the workbook names it. */
+	const unlinkFromWorkbook = (part: string) => {
+		for (const r of wbRels.filter((x) => x.target.toLowerCase() === part.toLowerCase())) {
+			r.el.parentNode?.removeChild(r.el);
+			unlinkRid(c.wb, r.id);
+		}
+		drop.push(part);
+	};
+	// Pivot caches the remaining pivot tables still use.
+	const used = new Set<string>();
+	for (const [path] of c.names) {
+		if (!/^xl\/pivottables\/[^/]+\.xml$/.test(path)) continue;
+		for (const r of await c.rels(path)) if (r.type.endsWith("/pivotCacheDefinition")) used.add(r.target.toLowerCase());
+	}
+	for (const cache of new Set(c.pivotCaches.map((p) => p.toLowerCase()))) if (!used.has(cache) && c.find(cache)) unlinkFromWorkbook(cache);
+
+	const goneCaches = new Set<string>();
+	for (const [path, name] of [...c.names]) {
+		if (!/^xl\/(slicercaches|timelinecaches)\/[^/]+\.xml$/.test(path)) continue;
+		const doc = await c.load(name);
+		if (!doc) continue;
+		const root = doc.documentElement;
+		let gone = Array.from(doc.getElementsByTagNameNS("*", "tableSlicerCache")).some((t) => c.tableIds.has(t.getAttribute("tableId") ?? ""));
+		const pts = Array.from(doc.getElementsByTagNameNS("*", "pivotTable"));
+		if (pts.length) {
+			for (const p of pts) if (p.getAttribute("tabId") === c.sheetId) p.parentNode?.removeChild(p);
+			if (!Array.from(doc.getElementsByTagNameNS("*", "pivotTable")).length) gone = true;
+		}
+		if (!gone) continue;
+		const cacheName = root.getAttribute("name") ?? "";
+		goneCaches.add(cacheName);
+		unlinkFromWorkbook(path);
+		// Excel names each slicer cache in the workbook's names.
+		for (const d of Array.from(c.wb.getElementsByTagNameNS("*", "definedName"))) {
+			if (d.getAttribute("name") !== cacheName) continue;
+			const list = d.parentNode as Element;
+			list.removeChild(d);
+			if (!Array.from(list.childNodes).some((n) => n.nodeType === 1)) list.parentNode?.removeChild(list);
+		}
+	}
+	if (goneCaches.size) {
+		const goneShapes = new Set<string>();
+		for (const [path, name] of [...c.names]) {
+			if (!/^xl\/(slicers|timelines)\/[^/]+\.xml$/.test(path)) continue;
+			const doc = await c.load(name);
+			if (!doc) continue;
+			const items = Array.from(doc.documentElement.childNodes).filter((n): n is Element => n.nodeType === 1);
+			for (const el of items) {
+				if (!goneCaches.has(el.getAttribute("cache") ?? "")) continue;
+				goneShapes.add(el.getAttribute("name") ?? "");
+				doc.documentElement.removeChild(el);
+			}
+			if (Array.from(doc.documentElement.childNodes).some((n) => n.nodeType === 1)) continue;
+			// No slicers left in the part: the sheet stops listing it.
+			for (const [rp] of c.names) {
+				if (!/^xl\/worksheets\/_rels\/[^/]+\.rels$/.test(rp)) continue;
+				const sheetPart = rp.replace(/_rels\/([^/]*)\.rels$/, "$1");
+				for (const r of (await c.rels(sheetPart)).filter((x) => x.target.toLowerCase() === path)) {
+					r.el.parentNode?.removeChild(r.el);
+					const sheetDoc = await c.load(sheetPart);
+					if (sheetDoc) unlinkRid(sheetDoc, r.id);
+				}
+			}
+			drop.push(path);
+		}
+		// Their shapes in the drawings.
+		for (const [path, name] of c.names) {
+			if (!/^xl\/drawings\/[^/]+\.xml$/.test(path)) continue;
+			const doc = await c.load(name);
+			for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", "*")) : []) {
+				if (!(el.localName === "slicer" || el.localName === "timeslicer") || !goneShapes.has(el.getAttribute("name") ?? "")) continue;
+				let anchor: Node | null = el;
+				while (anchor && !(anchor.nodeType === 1 && /^(twoCellAnchor|oneCellAnchor|absoluteAnchor)$/.test((anchor as Element).localName))) anchor = anchor.parentNode;
+				anchor?.parentNode?.removeChild(anchor);
+			}
+		}
+	}
+	for (const part of drop) await removePart(part, c.zip, c.names, c.find, c.load, c.docs);
 }

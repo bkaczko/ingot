@@ -5,6 +5,7 @@ import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { SheetChange, SheetError, badSheetName, changeSheets, newSheetName, sheetPrefix } from "../src/sheets";
 import { readWorkbook } from "../src/xlsx";
+import { refreshPivots } from "../src/pivot-refresh";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -109,4 +110,89 @@ test("a workbook whose structure is protected keeps its sheets", async () => {
 	zip.file("xl/workbook.xml", (await zip.file("xl/workbook.xml")!.async("string")).replace("<workbookProtection />", `<workbookProtection lockStructure="1"/>`));
 	const locked = await zip.generateAsync({ type: "uint8array" });
 	await assert.rejects(change(locked, { kind: "rename", sheet: "Budget", name: "B" }), /protected/);
+});
+
+test("deleting a sheet with a table: formulas that read the table by name become #REF!, and the table goes", async () => {
+	const { addTable } = await import("../src/rules");
+	const { applyEdits } = await import("../src/xlsx-write");
+	const made = await addTable(budget(), "Budget", { r1: 1, c1: 1, r2: 4, c2: 3 }, ["Category", "Jan", "Feb"], parseXml, serialize);
+	const data = await applyEdits(made.bytes, [
+		{ sheet: "Net Worth", ref: "D1", value: null, formula: `SUM(${made.name}[Jan])` },
+		{ sheet: "Net Worth", ref: "D2", value: null, formula: `ROWS(${made.name})+1` },
+		{ sheet: "Net Worth", ref: "D3", value: null, formula: `"${made.name}[Jan]"` },
+	], parseXml, serialize);
+	const out = await change(data, { kind: "delete", sheet: "Budget" });
+	const s = (await readWorkbook(out, parseXml)).sheets.find((x) => x.name === "Net Worth")!;
+	assert.deepEqual(["D1", "D2", "D3"].map((r) => s.cells.get(r)?.formula), ["SUM(#REF!)", "ROWS(#REF!)+1", `"${made.name}[Jan]"`]);
+	assert.equal(s.cells.get("D1")?.value, "#REF!");
+	// Saved without the leading =, as Excel keeps formulas.
+	assert.doesNotMatch((await part(out, "xl/worksheets/sheet2.xml"))!, /<f>=/);
+	const zip = await JSZip.loadAsync(out);
+	assert.equal(Object.keys(zip.files).some((n) => n.startsWith("xl/tables/") && !zip.files[n]!.dir), false);
+	assert.doesNotMatch(await zip.file("[Content_Types].xml")!.async("string"), /tables\/table/);
+});
+
+test("deleting a sheet with a table slicer drops the slicer's cache too", async () => {
+	const { tableSlicerBook } = await import("./slicer-book");
+	const two = await change(await tableSlicerBook(), { kind: "add", name: "Other", after: "S" });
+	const out = await change(two, { kind: "delete", sheet: "S" });
+	const zip = await JSZip.loadAsync(out);
+	assert.deepEqual(Object.keys(zip.files).filter((n) => /slicer|tables\//.test(n) && !zip.files[n]!.dir), []);
+	assert.doesNotMatch(await zip.file("xl/_rels/workbook.xml.rels")!.async("string"), /slicerCache/);
+});
+
+test("deleting a sheet with pivot tables: they go, with their slicers, and the cache once no pivot table uses it", async () => {
+	const slicer = () => new Uint8Array(readFileSync("tests/fixtures/pivot-slicer.xlsx"));
+	// Pie Charts has PivotTable2 and PivotTable3 and both slicers; PivotTable4 on Game Progression shares their cache.
+	let out = await change(slicer(), { kind: "delete", sheet: "Pie Charts" });
+	let zip = await JSZip.loadAsync(out);
+	const files = () => Object.keys(zip.files).filter((n) => /pivot|slicer/i.test(n) && !zip.files[n]!.dir).sort();
+	assert.deepEqual(files(), ["xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels", "xl/pivotCache/pivotCacheDefinition1.xml", "xl/pivotCache/pivotCacheRecords1.xml", "xl/pivotTables/_rels/pivotTable3.xml.rels", "xl/pivotTables/pivotTable3.xml"]);
+	let wb = await zip.file("xl/workbook.xml")!.async("string");
+	assert.match(wb, /<pivotCaches><pivotCache cacheId="137" r:id="rId4"\/><\/pivotCaches>/);
+	assert.doesNotMatch(wb, /slicerCache|Slicer_Team/);
+	assert.doesNotMatch(await zip.file("[Content_Types].xml")!.async("string"), /slicer|pivotTable[12]/i);
+	// The other sheet's pivot table still refreshes.
+	assert.deepEqual((await refreshPivots(out, parseXml, serialize, { fromCache: true })).report.skipped, []);
+	// Then the last one: the cache, its records and the workbook's list of caches go too.
+	out = await change(out, { kind: "delete", sheet: "Game Progression " });
+	zip = await JSZip.loadAsync(out);
+	assert.deepEqual(files(), []);
+	wb = await zip.file("xl/workbook.xml")!.async("string");
+	assert.doesNotMatch(wb, /pivotCache/);
+	assert.doesNotMatch(await zip.file("xl/_rels/workbook.xml.rels")!.async("string"), /pivotCache/);
+	assert.doesNotMatch(await zip.file("[Content_Types].xml")!.async("string"), /pivot/i);
+});
+
+test("deleting the sheet a slicer's pivot table is on removes that slicer from the sheet it's shown on", async () => {
+	// Slicer_Team made to filter PivotTable4 on Game Progression (sheetId 4) rather than a table on Pie Charts.
+	const zip0 = await JSZip.loadAsync(readFileSync("tests/fixtures/pivot-slicer.xlsx"));
+	zip0.file("xl/slicerCaches/slicerCache1.xml", (await zip0.file("xl/slicerCaches/slicerCache1.xml")!.async("string")).replace('<pivotTable tabId="3" name="PivotTable2"/>', '<pivotTable tabId="4" name="PivotTable4"/>'));
+	const out = await change(await zip0.generateAsync({ type: "uint8array" }), { kind: "delete", sheet: "Game Progression " });
+	const zip = await JSZip.loadAsync(out);
+	assert.equal(zip.file("xl/slicerCaches/slicerCache1.xml"), null);
+	assert.ok(zip.file("xl/slicerCaches/slicerCache2.xml"));
+	assert.doesNotMatch(await zip.file("xl/slicers/slicer1.xml")!.async("string"), /cache="Slicer_Team"/);
+	assert.match(await zip.file("xl/slicers/slicer1.xml")!.async("string"), /cache="Slicer_Team1"/);
+	const drawing = await zip.file("xl/drawings/drawing1.xml")!.async("string");
+	assert.doesNotMatch(drawing, /name="Team"\//);
+	assert.match(drawing, /name="Team 1"\//);
+	assert.doesNotMatch(await zip.file("xl/workbook.xml")!.async("string"), /"Slicer_Team"/);
+	// The pivot cache stays: Pie Charts' pivot tables use it.
+	assert.match(await zip.file("xl/workbook.xml")!.async("string"), /<pivotCache cacheId="137"/);
+});
+
+test("deleting the sheet a pivot table reads keeps the pivot table and its values; Refresh then leaves it", async () => {
+	const { salesPivot } = await import("./pivot-book");
+	const made = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	const out = await change(made.bytes, { kind: "delete", sheet: "Net Worth" });
+	const zip = await JSZip.loadAsync(out);
+	const cache = await zip.file("xl/pivotCache/pivotCacheDefinition1.xml")!.async("string");
+	// Not refreshed on opening, which would fail: its source isn't there.
+	assert.doesNotMatch(cache, /refreshOnLoad/);
+	assert.ok(zip.file("xl/pivotTables/pivotTable1.xml"));
+	const s = (await readWorkbook(out, parseXml)).sheets.find((x) => x.name === made.sheet)!;
+	assert.equal(s.cells.get("B7")?.value, 31);
+	const { report } = await refreshPivots(out, parseXml, serialize);
+	assert.deepEqual([report.changed, report.skipped], [0, ["PivotTable1: the sheet it reads, Net Worth, isn't in the workbook. Change its source in Excel"]]);
 });

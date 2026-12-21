@@ -2,7 +2,9 @@
 // (its fonts, number formats, other settings) is kept, so the file opens in Excel as the same chart with those changes.
 // Kinds change only between Excel's flat column, bar, line, area, pie and doughnut charts, with one kind per chart;
 // data changes only for those too. The look (series colours, data labels, legend, axis limits and titles) changes for
-// any of Excel's classic charts. The title of any chart can change, the newer kinds' (treemap, waterfall…) included.
+// any of Excel's classic charts, and for the newer kinds (a treemap's or sunburst's shapes take colours of their own).
+// A map's look changes (its legend, labels and colour scale), but not its cells: Excel finds its places with Bing.
+// The title of any chart can change.
 import JSZip from "jszip";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -48,6 +50,26 @@ export const LEGEND_PLACES: { place: LegendPlace; label: string }[] = [
 	{ place: "none", label: "None" },
 ];
 
+/** How a map names its regions: not at all, where they fit, or all of them. */
+export type MapLabels = "none" | "bestFitOnly" | "showAll";
+export const MAP_LABELS: { labels: MapLabels; label: string }[] = [
+	{ labels: "none", label: "None" },
+	{ labels: "bestFitOnly", label: "Best fit only" },
+	{ labels: "showAll", label: "Show all" },
+];
+
+/** A map's region names and colour scale. The colours themselves are the look's `colors`: lowest, midpoint, highest. */
+export interface MapLook {
+	labels: MapLabels;
+	/** Two colours, or three with a midpoint. */
+	scale: 2 | 3;
+	/** Where the lowest, middle and highest colours sit: "" for the lowest or highest value (the middle: halfway),
+	 *  a number, or a percent like "25%". */
+	min: string;
+	mid: string;
+	max: string;
+}
+
 export interface AxisChange {
 	/** The value axis's lowest and highest values; "" for automatic. */
 	min?: string;
@@ -69,14 +91,21 @@ export interface ChartChange {
 	labels?: boolean;
 	legend?: LegendPlace;
 	axes?: AxisChange;
+	/** A map's region names and colour scale. */
+	map?: Partial<MapLook>;
 }
 
 /** A chart's look, as it is in the file. */
 export interface ChartLook {
-	/** Each series (or each slice, for a pie) and its colour: "#rrggbb" as the file sets it, or "" for Excel's own. */
-	colors: { name: string; color: string }[];
+	/** Each series (or each slice, for a pie) and its colour: "#rrggbb" as the file sets it, or "" for Excel's own.
+	 *  `auto`: the colour drawn when the file sets none, where it's known. */
+	colors: { name: string; color: string; auto?: string }[];
 	/** Whether `colors` are a pie's slices. */
 	slices: boolean;
+	/** Whether `colors` are a treemap's or sunburst's shapes, each branch before the shapes inside it. */
+	shapes?: boolean;
+	/** A map's region names and colour scale (its `colors` are the scale's). */
+	map?: MapLook;
 	labels: boolean;
 	legend: LegendPlace;
 	/** null for a chart without axes (a pie). */
@@ -97,10 +126,12 @@ export interface ChartFacts {
 	why?: string;
 	/** Only the classic kinds are offered (an .ods file has no form for the newer ones). */
 	classicOnly?: boolean;
-	/** null for a map, whose look Ingot doesn't change. */
+	/** null for a chart whose look Ingot doesn't change. */
 	look: ChartLook | null;
 	/** A newer kind of chart (treemap, waterfall…) whose cells can change, though its kind can't. */
 	dataOnly?: boolean;
+	/** Of its look, only the legend can change (an .ods file's chart, whose look stays LibreOffice's). */
+	legendOnly?: boolean;
 }
 
 export class ChartEditError extends Error {}
@@ -228,7 +259,8 @@ export function chartFacts(xml: string, parseXml: ParseXml): ChartFacts {
 	if (/purl\.oclc\.org\/ooxml/.test(xml)) xml = fromStrict(xml, true);
 	const doc = parseXml(xml);
 	if (doc.documentElement.namespaceURI === CX) {
-		return { title: titleText(kid(kid(doc.documentElement, CX, "chart"), CX, "title")), kind: null, data: "", why: "Only the title of this kind of chart can be changed in Ingot.", look: chartExLook(doc) };
+		const why = cxLayout(doc) === "regionMap" ? MAP_CELLS : "Only the title of this kind of chart can be changed in Ingot.";
+		return { title: titleText(kid(kid(doc.documentElement, CX, "chart"), CX, "title")), kind: null, data: "", why, look: chartExLook(doc) };
 	}
 	const chart = kid(doc.documentElement, C, "chart");
 	const title = titleText(kid(chart, C, "title"));
@@ -714,6 +746,7 @@ export function editChartXml(xml: string, change: ChartChange, wb: Workbook, par
 		setKind(doc, change.kind);
 	}
 	if (change.title !== undefined && change.title !== facts.title) setTitle(doc, change.title);
+	if (change.map) throw new ChartEditError("Only a map has region names and a colour scale.");
 	if (change.colors || change.labels !== undefined || change.legend || change.axes) {
 		if (!facts.look) throw new ChartEditError("Only the title of this kind of chart can be changed in Ingot.");
 		if (change.colors?.some((c) => c !== null) && ((change.kind && change.kind !== facts.kind) || change.data)) {
@@ -737,7 +770,7 @@ export async function editChart(bytes: Uint8Array, part: string, change: ChartCh
 	const now = newer ? newerKindOf(parseXml(xml)) : chartFacts(xml, parseXml).kind;
 	// To or from a kind Ingot doesn't list (scatter, 3-D…), likewise: its cells charted again as the new kind.
 	if (change.kind && change.kind !== now && (newer || isNewerKind(change.kind) || !now)) {
-		if (change.colors || change.labels !== undefined || change.legend || change.axes) throw new ChartEditError("Save the new kind first, then change its look.");
+		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.map) throw new ChartEditError("Save the new kind first, then change its look.");
 		return (await remakeChart(bytes, part, change.kind, wb, parseXml, serialize, { data: change.data, title: change.title })).bytes;
 	}
 	if (newer) {
@@ -757,7 +790,7 @@ export async function editChart(bytes: Uint8Array, part: string, change: ChartCh
 			zip.file(WORKBOOK_PART, setNames(wbXml, set, parseXml, serialize));
 		}
 		if (change.title !== undefined && change.title !== chartFacts(xml, parseXml).title) setTitle(doc, change.title);
-		if (change.colors || change.labels !== undefined || change.legend || change.axes) setChartExLook(doc, change);
+		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.map) setChartExLook(doc, change);
 		zip.file(name, serialize(doc), { createFolders: false });
 		return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 	}
@@ -767,15 +800,17 @@ export async function editChart(bytes: Uint8Array, part: string, change: ChartCh
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
-/** The facts about one chart in a file. */
-export async function chartFactsIn(bytes: Uint8Array, part: string, parseXml: ParseXml): Promise<ChartFacts> {
+/** The facts about one chart in a file. `shapes`: a treemap's or sunburst's shapes as Ingot draws them, each branch
+ *  before the shapes inside it, so each can take a colour of its own. */
+export async function chartFactsIn(bytes: Uint8Array, part: string, parseXml: ParseXml, shapes?: { name: string; color: string }[]): Promise<ChartFacts> {
 	const zip = await JSZip.loadAsync(bytes);
 	const name = Object.keys(zip.files).find((n) => n.replace(/^\//, "").toLowerCase() === part.toLowerCase());
 	if (!name) throw new ChartEditError("The chart isn't in the file anymore.");
 	const xml = (await zip.file(name)!.async("string")).replace(/^\uFEFF/, "");
-	const facts = chartFacts(xml, parseXml);
+	let facts = chartFacts(xml, parseXml);
 	const doc = parseXml(xml);
 	if (doc.documentElement.namespaceURI !== CX) return facts;
+	if (shapes?.length && facts.look && CX_INSIDE.has(cxLayout(doc))) facts = { ...facts, look: { ...facts.look, colors: shapeColours(doc, shapes), shapes: true } };
 	// A map keeps Bing's finding of its places, which other cells would leave out of date.
 	if (Array.from(doc.getElementsByTagNameNS(CX, "series")).some((x) => x.getAttribute("layoutId") === "regionMap")) return facts;
 	const names = await chartNames(zip, parseXml);
@@ -835,7 +870,7 @@ export function setChartExData(doc: Document, range: string, wb: Workbook, names
 	const layouts = series.map((x) => x.getAttribute("layoutId") ?? "");
 	if (layouts.some((l) => ONE_SERIES.includes(l)) && valueCols.length !== 1) throw new ChartEditError("This kind of chart draws one column of numbers: pick its labels and one column of numbers.");
 	if (layouts.some((l) => LABELLED.includes(l)) && !labelCols.length) throw new ChartEditError("This kind of chart needs a column of labels before the numbers.");
-	if (layouts.includes("regionMap")) throw new ChartEditError("A map's cells can't be changed in Ingot.");
+	if (layouts.includes("regionMap")) throw new ChartEditError(MAP_CELLS);
 	if (layouts.some((l) => l === "paretoLine") && series.length !== 2) throw new ChartEditError("This chart's series can't be changed in Ingot.");
 
 	const chartData = kid(doc.documentElement, CX, "chartData")!;
@@ -1247,55 +1282,208 @@ function cxAxisTitle(ax: Element | undefined): string {
 	return v ? v.textContent ?? "" : Array.from(t?.getElementsByTagNameNS(A, "t") ?? []).map((x) => x.textContent).join("");
 }
 
+const MAP_CELLS = "A map's cells and places can't be changed in Ingot: Excel finds the places with Bing. Do it in Excel.";
+const SCALE = ["minColor", "midColor", "maxColor"];
+const CX_AFTER_POSITIONS = ["dataPt", "dataLabels", "dataId", "layoutPr", "axisId", "extLst"];
+const CX_AFTER_LAYOUT = ["axisId", "extLst"];
+const CX_AFTER_REGION_LABELS = ["visibility", "aggregation", "binning", "geography", "statistics", "subtotals", "extLst"];
+
+/** The "#rrggbb" an spPr's solid fill sets, or "". */
+function cxFill(sp: Element | undefined): string {
+	const fill = sp ? kids(sp, A, "solidFill")[0] : undefined;
+	const c = fill ? kids(fill, A, "srgbClr")[0] : undefined;
+	const v = c?.getAttribute("val") ?? "";
+	return /^[0-9A-Fa-f]{6}$/.test(v) ? `#${v.toLowerCase()}` : "";
+}
+
+/** A series' points coloured on their own, by idx. */
+function cxPoints(s: Element | undefined): Map<number, Element> {
+	return new Map(cxKids(s, "dataPt").map((p) => [Number(p.getAttribute("idx")), p]));
+}
+
+/** A treemap's or sunburst's shapes and the colours the file gives them. */
+function shapeColours(doc: Document, shapes: { name: string; color: string }[]): ChartLook["colors"] {
+	const points = cxPoints(cxSeries(doc)[0]);
+	return shapes.map((x, i) => ({ name: x.name, color: cxFill(cxKid(points.get(i), "spPr")), auto: x.color }));
+}
+
+/** A colour scale's colour, as "#rrggbb" when it's set as one, or "". */
+function scaleColour(el: Element | undefined): string {
+	const c = el ? kids(el, A, "srgbClr")[0] : undefined;
+	const v = c?.getAttribute("val") ?? "";
+	return /^[0-9A-Fa-f]{6}$/.test(v) ? `#${v.toLowerCase()}` : "";
+}
+
+/** Where one of a map's colours sits, as the look shows it. */
+function scaleAt(el: Element | undefined): string {
+	const num = cxKid(el, "number"), pct = cxKid(el, "percent");
+	if (num) return num.getAttribute("val") ?? "";
+	if (pct) return `${pct.getAttribute("val") ?? "0"}%`;
+	return "";
+}
+
+function mapLook(s: Element): MapLook {
+	const layout = cxKid(cxKid(s, "layoutPr"), "regionLabelLayout")?.getAttribute("val");
+	const vc = cxKid(s, "valueColors"), vp = cxKid(s, "valueColorPositions");
+	const scale = vp ? (vp.getAttribute("count") === "3" ? 3 : 2) : cxKid(vc, "midColor") ? 3 : 2;
+	return {
+		labels: layout === "none" || layout === "showAll" ? layout : "bestFitOnly",
+		scale, min: scaleAt(cxKid(vp, "min")), mid: scaleAt(cxKid(vp, "mid")), max: scaleAt(cxKid(vp, "max")),
+	};
+}
+
 function chartExLook(doc: Document): ChartLook | null {
 	const kind = cxLayout(doc);
-	if (!kind || kind === "regionMap") return null;
+	if (!kind) return null;
 	const series = cxSeries(doc);
 	const dl = cxKid(series[0], "dataLabels");
 	const pos = cxKid(cxKid(doc.documentElement, "chart"), "legend")?.getAttribute("pos");
-	const legend: LegendPlace = pos === undefined || pos === null ? "none" : pos === "b" ? "bottom" : pos === "t" ? "top" : pos === "l" ? "left" : "right";
+	const legend: LegendPlace = pos === undefined ? "none" : pos === "b" ? "bottom" : pos === "t" ? "top" : pos === "l" ? "left" : "right";
+	const labels = !!dl && cxKid(dl, "visibility")?.getAttribute("value") !== "0";
+	if (kind === "regionMap") {
+		const vc = cxKid(series[0], "valueColors");
+		const names = ["Lowest values", "Midpoint", "Highest values"];
+		return { colors: SCALE.map((t, i) => ({ name: names[i]!, color: scaleColour(cxKid(vc, t)) })), slices: false, labels, legend, axes: null, map: mapLook(series[0]!) };
+	}
 	const { cat, val } = cxAxes(doc);
 	const scaling = cxKid(val, "valScaling");
 	const bound = (k: string) => {
 		const v = scaling?.getAttribute(k);
 		return v && v !== "auto" ? v : "";
 	};
-	const colour = (s: Element) => {
-		const rgb = cxKid(s, "spPr") && kids(cxKid(s, "spPr")!, A, "solidFill")[0];
-		const c = rgb ? kids(rgb, A, "srgbClr")[0] : undefined;
-		return c ? `#${(c.getAttribute("val") ?? "").toLowerCase()}` : "";
-	};
 	return {
-		colors: CX_COLOURED.has(kind) ? series.map((s, i) => ({ name: cxKid(cxKid(cxKid(s, "tx"), "txData"), "v")?.textContent || `Series ${i + 1}`, color: colour(s) })) : [],
+		colors: CX_COLOURED.has(kind) ? series.map((s, i) => ({ name: cxKid(cxKid(cxKid(s, "tx"), "txData"), "v")?.textContent || `Series ${i + 1}`, color: cxFill(cxKid(s, "spPr")) })) : [],
 		slices: false,
-		labels: !!dl && cxKid(dl, "visibility")?.getAttribute("value") !== "0",
+		labels,
 		legend,
 		axes: CX_AXES.has(kind) && val ? { min: bound("min"), max: bound("max"), catTitle: cxAxisTitle(cat), valTitle: cxAxisTitle(val) } : null,
 	};
 }
 
+/** Puts a solid colour into a newer chart's spPr, in place of the fill it had. */
+function cxPaint(doc: Document, sp: Element, c: string): void {
+	for (const f of kids(sp, A).filter((k) => FILLS.includes(k.localName))) sp.removeChild(f);
+	// The fill goes after the shape's geometry, if it has any, as DrawingML orders them.
+	const after = kids(sp, A).find((k) => !["xfrm", "custGeom", "prstGeom"].includes(k.localName));
+	sp.insertBefore(make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: c.slice(1).toUpperCase() })), after ?? null);
+}
+
+/** Colours one shape of a treemap or sunburst: its dataPt, in order of idx, after the colour scale and before the labels. */
+function paintShape(doc: Document, s: Element, idx: number, c: string): void {
+	let point = cxPoints(s).get(idx);
+	if (!point) {
+		point = make(doc, CX, "dataPt", { idx: String(idx) });
+		const next = cxKids(s, "dataPt").find((p) => Number(p.getAttribute("idx")) > idx);
+		if (next) s.insertBefore(point, next);
+		else placeCx(s, point, ["dataLabels", "dataId", "layoutPr", "axisId", "extLst"]);
+	}
+	let sp = cxKid(point, "spPr");
+	if (!sp) {
+		sp = make(doc, CX, "spPr");
+		point.insertBefore(sp, point.firstChild);
+	}
+	cxPaint(doc, sp, c);
+}
+
+/** One end (or the middle) of a map's colour scale: "" for the lowest or highest value, a number, or a percent. */
+function scalePosition(doc: Document, tag: "min" | "mid" | "max", text: string): Element {
+	const t = text.trim();
+	const name = tag === "min" ? "lowest colour" : tag === "mid" ? "midpoint" : "highest colour";
+	if (!t) return make(doc, CX, tag, {}, tag === "mid" ? make(doc, CX, "percent", { val: "50" }) : make(doc, CX, "extremeValue"));
+	const pct = t.endsWith("%");
+	const n = Number(pct ? t.slice(0, -1).trim() : t);
+	if (!Number.isFinite(n)) throw new ChartEditError(`The ${name}'s place must be a number or a percent like 50%, or empty for ${tag === "mid" ? "halfway" : `the ${tag === "min" ? "lowest" : "highest"} value`}.`);
+	if (pct && (n < 0 || n > 100)) throw new ChartEditError(`The ${name}'s percent must be from 0% to 100%.`);
+	return make(doc, CX, tag, {}, make(doc, CX, pct ? "percent" : "number", { val: String(n) }));
+}
+
+/** A map's region names and colour scale. */
+function setMap(doc: Document, s: Element, change: Partial<MapLook>, colors: (string | null)[] | undefined): void {
+	const was = mapLook(s);
+	const want: MapLook = { ...was, ...change };
+	if (change.labels && change.labels !== was.labels) {
+		let lp = cxKid(s, "layoutPr");
+		if (!lp) {
+			lp = make(doc, CX, "layoutPr");
+			placeCx(s, lp, CX_AFTER_LAYOUT);
+		}
+		let rl = cxKid(lp, "regionLabelLayout");
+		if (!rl) {
+			rl = make(doc, CX, "regionLabelLayout");
+			placeCx(lp, rl, CX_AFTER_REGION_LABELS);
+		}
+		rl.setAttribute("val", change.labels);
+	}
+	// The colours: only those picked change; a scale made three colours gets a midpoint between its ends.
+	let vc = cxKid(s, "valueColors");
+	const fill = [...(colors ?? [])];
+	if (want.scale === 3 && !cxKid(vc, "midColor") && !fill[1]) {
+		const lo = fill[0] || scaleColour(cxKid(vc, "minColor")), hi = fill[2] || scaleColour(cxKid(vc, "maxColor"));
+		if (lo && hi) fill[1] = mix(lo, hi);
+	}
+	if (fill.some((c) => c)) {
+		if (!vc) {
+			vc = make(doc, CX, "valueColors");
+			placeCx(s, vc, ["valueColorPositions", ...CX_AFTER_POSITIONS]);
+		}
+		SCALE.forEach((t, i) => {
+			const c = fill[i];
+			if (!c) return;
+			if (!/^#[0-9a-f]{6}$/i.test(c)) throw new ChartEditError(`"${c}" isn't a colour.`);
+			const old = cxKid(vc, t);
+			const el = make(doc, CX, t, {}, make(doc, A, "srgbClr", { val: c.slice(1).toUpperCase() }));
+			if (old) vc!.replaceChild(el, old);
+			else placeCx(vc!, el, SCALE.slice(i + 1));
+		});
+	}
+	// The places: written whole, as Excel writes them, once any of them (or the number of colours) changes.
+	if (want.scale !== was.scale || want.min !== was.min || want.mid !== was.mid || want.max !== was.max) {
+		const vp = make(doc, CX, "valueColorPositions", { count: String(want.scale) }, scalePosition(doc, "min", want.min));
+		if (want.scale === 3) vp.appendChild(scalePosition(doc, "mid", want.mid));
+		vp.appendChild(scalePosition(doc, "max", want.max));
+		const old = cxKid(s, "valueColorPositions");
+		if (old) s.replaceChild(vp, old);
+		else placeCx(s, vp, CX_AFTER_POSITIONS);
+	}
+}
+
+/** Halfway between two "#rrggbb" colours. */
+function mix(a: string, b: string): string {
+	const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
+	return "#" + [0, 1, 2].map((i) => Math.round((ch(a, i) + ch(b, i)) / 2).toString(16).padStart(2, "0")).join("");
+}
+
 function setChartExLook(doc: Document, change: ChartChange): void {
 	const kind = cxLayout(doc);
-	if (!kind || kind === "regionMap") throw new ChartEditError("Only the title of a map can be changed in Ingot.");
+	if (!kind) throw new ChartEditError("Only the title of this kind of chart can be changed in Ingot.");
 	const series = cxSeries(doc);
-	change.colors?.forEach((c, i) => {
-		const s = series[i];
-		if (!c || !s || !CX_COLOURED.has(kind)) return;
-		if (!/^#[0-9a-f]{6}$/i.test(c)) throw new ChartEditError(`"${c}" isn't a colour.`);
-		let sp = cxKid(s, "spPr");
-		if (!sp) {
-			sp = make(doc, CX, "spPr");
-			placeCx(s, sp, CX_AFTER_SPPR);
-		}
-		for (const f of kids(sp, A).filter((k) => FILLS.includes(k.localName))) sp.removeChild(f);
-		sp.insertBefore(make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: c.slice(1).toUpperCase() })), sp.firstChild);
-	});
+	const isMap = kind === "regionMap";
+	if (change.map && !isMap) throw new ChartEditError("Only a map has region names and a colour scale.");
+	if (isMap) {
+		if (change.map || change.colors) setMap(doc, series[0]!, change.map ?? {}, change.colors);
+	} else {
+		change.colors?.forEach((c, i) => {
+			if (!c) return;
+			if (!/^#[0-9a-f]{6}$/i.test(c)) throw new ChartEditError(`"${c}" isn't a colour.`);
+			// A treemap's or sunburst's colours are its shapes', numbered through the tree.
+			if (CX_INSIDE.has(kind)) return series[0] && paintShape(doc, series[0], i, c);
+			const s = series[i];
+			if (!s || !CX_COLOURED.has(kind)) return;
+			let sp = cxKid(s, "spPr");
+			if (!sp) {
+				sp = make(doc, CX, "spPr");
+				placeCx(s, sp, CX_AFTER_SPPR);
+			}
+			cxPaint(doc, sp, c);
+		});
+	}
 	if (change.labels !== undefined) {
 		for (const s of series) {
 			let dl = cxKid(s, "dataLabels");
 			if (!dl) {
 				if (!change.labels) continue;
-				dl = make(doc, CX, "dataLabels", { pos: CX_INSIDE.has(kind) ? "inEnd" : "outEnd" });
+				// A map's values sit on their regions, where Excel puts them.
+				dl = make(doc, CX, "dataLabels", isMap ? {} : { pos: CX_INSIDE.has(kind) ? "inEnd" : "outEnd" });
 				placeCx(s, dl, CX_AFTER_LABELS);
 			}
 			let v = cxKid(dl, "visibility");

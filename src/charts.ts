@@ -32,6 +32,25 @@ export function notDrawn(chart: ChartResult): string | null {
 	return null;
 }
 
+/** A treemap's or sunburst's shapes as drawn, each branch before the shapes inside it (the order Excel numbers them in),
+ *  named by their path ("HR / Salary") with the colour each is drawn in. Undefined for other charts. */
+export function chartShapes(chart: ChartResult): { name: string; color: string }[] | undefined {
+	const series = chart.option?.series;
+	const first = (Array.isArray(series) ? series[0] : series) as { type?: string; data?: unknown } | undefined;
+	if (!first || (first.type !== "treemap" && first.type !== "sunburst") || !Array.isArray(first.data)) return undefined;
+	const out: { name: string; color: string }[] = [];
+	type Node = { name?: unknown; itemStyle?: { color?: unknown }; children?: unknown };
+	const walk = (nodes: unknown[], path: string[]) => {
+		for (const n of nodes as Node[]) {
+			const here = [...path, typeof n.name === "string" || typeof n.name === "number" ? String(n.name) : ""];
+			out.push({ name: here.join(" / "), color: typeof n.itemStyle?.color === "string" ? n.itemStyle.color.toLowerCase() : "" });
+			if (Array.isArray(n.children)) walk(n.children, here);
+		}
+	};
+	walk(first.data, []);
+	return out;
+}
+
 /** Draws a chart into an element, at the chart's size. Returns what frees it. */
 export function drawChart(el: HTMLElement, chart: ChartResult): () => void {
 	const why = notDrawn(chart);

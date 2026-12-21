@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { changeThread, replyToThread, setComment } from "../src/comments";
+import { changeThread, newThread, replyToThread, setComment } from "../src/comments";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -188,4 +188,49 @@ test("a note added to a drawing that names its namespaces ns0, ns1, ns2 (openpyx
 	data = await setComment(data, "Budget", "A2", null, parseXml, serialize);
 	const after = new DOMParser().parseFromString((await parts(data)).get("xl/drawings/commentsDrawing1.vml")!, "text/xml") as unknown as Document;
 	assert.equal(after.getElementsByTagNameNS(VML, "shape").length, 1, "deleting the openpyxl note removes its box");
+});
+
+test("starts a threaded comment as Excel 365 does: the thread, its person, and the note copy with its box", async () => {
+	const before = fixture("ironcalc-budget.xlsx");
+	const at = new Date("2026-12-20T10:11:12.345Z");
+	const data = await newThread(before, "Budget", "c4", "Is this the final rent?", "Sam", parseXml, serialize, at);
+	const c = (await comments(data))?.get("C4");
+	assert.equal(c?.thread?.length, 1);
+	assert.deepEqual({ author: c!.thread![0]!.author, text: c!.thread![0]!.text }, { author: "Sam", text: "Is this the final rent?" });
+	const p = await parts(data);
+	const tc = p.get("xl/threadedComments/threadedComment1.xml")!;
+	const m = /<threadedComment ref="C4" dT="2026-12-20T10:11:12.34" personId="(\{[0-9A-F-]{36}\})" id="(\{[0-9A-F-]{36}\})"><text>Is this the final rent\?<\/text><\/threadedComment>/.exec(tc);
+	assert.ok(m, tc);
+	assert.match(p.get("xl/persons/person.xml")!, new RegExp(`<person displayName="Sam" id="${m[1]!.replace(/[{}]/g, "\\$&")}" userId="Sam" providerId="None"/>`));
+	const notes = p.get("xl/comments1.xml")!;
+	assert.match(notes, new RegExp(`<authors><author>tc=${m[2]!.replace(/[{}]/g, "\\$&")}</author></authors>`), "the blank author goes when nothing uses it");
+	assert.match(notes, /<comment ref="C4" authorId="0" shapeId="0"><text><t xml:space="preserve">\[Threaded comment\]\n\nYour version of Excel[^<]*\n\nComment:\n {4}Is this the final rent\?<\/t><\/text><\/comment>/);
+	assert.match(p.get("xl/drawings/vmlDrawing1.vml")!, /<x:Row>3<\/x:Row><x:Column>2<\/x:Column>/);
+	const types = p.get("[Content_Types].xml")!;
+	assert.match(types, /PartName="\/xl\/threadedComments\/threadedComment1.xml" ContentType="application\/vnd.ms-excel.threadedcomments\+xml"/);
+	assert.match(types, /PartName="\/xl\/persons\/person.xml" ContentType="application\/vnd.ms-excel.person\+xml"/);
+	assert.match(p.get("xl/worksheets/_rels/sheet1.xml.rels")!, /Type="http:\/\/schemas.microsoft.com\/office\/2017\/10\/relationships\/threadedComment" Target="..\/threadedComments\/threadedComment1.xml"/);
+	assert.match(p.get("xl/_rels/workbook.xml.rels")!, /relationships\/person" Target="persons\/person.xml"/);
+
+	// A second thread goes in the same parts, by the same person; a reply rewrites its note as Excel does.
+	const two = await newThread(data, "Budget", "D5", "Ask Alex", "Sam", parseXml, serialize, at);
+	const p2 = await parts(two);
+	assert.equal((p2.get("xl/threadedComments/threadedComment1.xml")!.match(/<threadedComment /g) ?? []).length, 2);
+	assert.equal((p2.get("xl/persons/person.xml")!.match(/<person /g) ?? []).length, 1);
+	assert.equal((p2.get("xl/comments1.xml")!.match(/<author>tc=/g) ?? []).length, 2);
+	const replied = await replyToThread(two, "Budget", "C4", "Yes", "Alex", parseXml, serialize, at);
+	assert.match((await parts(replied)).get("xl/comments1.xml")!, /Comment:\n {4}Is this the final rent\?\nReply:\n {4}Yes<\/t>/);
+	assert.deepEqual((await comments(replied))?.get("C4")?.thread?.map((t) => t.author), ["Sam", "Alex"]);
+
+	// Not on a cell with a note, or one that has a thread already.
+	await assert.rejects(newThread(two, "Budget", "C4", "Again", "Sam", parseXml, serialize), /already has a comment/);
+	const noted = await setComment(before, "Budget", "B2", "A note", parseXml, serialize);
+	await assert.rejects(newThread(noted, "Budget", "B2", "Hi", "Sam", parseXml, serialize), /has a note/);
+	await assert.rejects(newThread(before, "Budget", "B2", " ", "Sam", parseXml, serialize), /needs some text/);
+	// Beside a note, the note keeps its blank author.
+	const beside = await newThread(noted, "Budget", "C3", "Hi", "Sam", parseXml, serialize);
+	const bn = (await parts(beside)).get("xl/comments1.xml")!;
+	assert.match(bn, /<authors><author\/><author>tc=\{[^}]+\}<\/author><\/authors>/);
+	assert.match(bn, /<comment ref="C3" authorId="1" shapeId="0">/);
+	assert.equal(findSheet(await readWorkbook(beside, parseXml), "Budget")!.comments?.get("B2")?.text, "A note");
 });

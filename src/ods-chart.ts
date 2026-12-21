@@ -4,6 +4,8 @@
 import JSZip from "jszip";
 import type { ParseXml } from "./xlsx";
 import { indexToCol, relsPath, resolveTarget } from "./xlsx";
+import { chartFacts, isNewerKind } from "./chart-edit";
+import type { ChartKind, LegendPlace } from "./chart-edit";
 
 const C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -69,7 +71,7 @@ export async function newCharts(base: Uint8Array, edited: Uint8Array, parseXml: 
 }
 
 /** An Excel reference ("Budget!$B$2:$B$4") as OpenDocument's ("Budget.$B$2:.$B$4"), with the file's own sheet name. */
-function odfRange(f: string, sheetName: ReadonlyMap<string, string>): string {
+export function odfRange(f: string, sheetName: ReadonlyMap<string, string>): string {
 	const m = /^(?:'((?:[^']|'')+)'|([^!']+))!(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?$/i.exec(f.trim());
 	if (!m) throw new OdsChartError(`The chart's cells (${f}) can't be saved in an .ods file.`);
 	const excel = m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2]!;
@@ -114,7 +116,7 @@ export function odfChart(chartXml: string, sheetName: ReadonlyMap<string, string
 	const PALETTE = ["#4472c4", "#ed7d31", "#a5a5a5", "#ffc000", "#5b9bd5", "#70ad47"];
 	const line = kind.localName === "lineChart";
 	const seriesStyles = round ? "" : series.map((_, i) => `<style:style style:name="s${i}" style:family="chart"><style:graphic-properties ${line ? `svg:stroke-width="0.07cm" svg:stroke-color="${PALETTE[i % 6]}"` : `draw:stroke="none" draw:fill="solid" draw:fill-color="${PALETTE[i % 6]}"`}/></style:style>`).join("");
-	const seriesXml = series.map((s, i) => `<chart:series${round ? "" : ` chart:style-name="s${i}"`} chart:values-cell-range-address="${esc(s.values)}"${s.label ? ` chart:label-cell-address="${esc(odfRange(s.label, sheetName))}"` : ""} chart:class="${cls}">${round && cats ? `<chart:domain table:cell-range-address="${esc(cats)}"/>` : ""}</chart:series>`).join("");
+	const seriesXml = series.map((s, i) => `<chart:series${round ? "" : ` chart:style-name="s${i}"`} chart:values-cell-range-address="${esc(s.values)}"${s.label ? ` chart:label-cell-address="${esc(odfRange(s.label, sheetName))}"` : ""} chart:class="${cls === "chart:ring" ? "chart:circle" : cls}">${round && cats ? `<chart:domain table:cell-range-address="${esc(cats)}"/>` : ""}</chart:series>`).join("");
 	const content = `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${ns} office:version="1.3"><office:automatic-styles><style:style style:name="ch1" style:family="chart"><style:chart-properties ${props}/></style:style>`
 		+ '<style:style style:name="ax" style:family="chart"><style:chart-properties chart:display-label="true" chart:tick-marks-major-outer="false"/><style:graphic-properties svg:stroke-color="#d9d9d9"/><style:text-properties fo:font-size="9pt"/></style:style>'
 		+ '<style:style style:name="gd" style:family="chart"><style:graphic-properties svg:stroke-color="#d9d9d9"/></style:style>'
@@ -134,4 +136,223 @@ export const ODS_COL_CM = 2.258, ODS_ROW_CM = 0.452;
 export function endCell(sheet: string, to: { row: number; col: number }): string {
 	const q = /^[A-Za-z_][A-Za-z0-9_]*$/.test(sheet) ? sheet : `'${sheet.replace(/'/g, "''")}'`;
 	return `${q}.${indexToCol(to.col)}${to.row}`;
+}
+
+// ---------- changing a chart the file has ----------
+
+const CH = "urn:oasis:names:tc:opendocument:xmlns:chart:1.0";
+const OTABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const OTEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+const OSTYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+const OOFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
+const DRAW_NS = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+
+/** What changed about a chart, as an .ods chart object holds it. Only what's given changes. */
+export interface OdsChartChange {
+	/** "" for no title. */
+	title?: string;
+	kind?: ChartKind;
+	grouping?: "standard" | "stacked" | "percentStacked";
+	legend?: LegendPlace;
+	/** Each series' cells in OpenDocument's form, and the categories all of them share. */
+	series?: { values: string; label: string | null }[];
+	cats?: string | null;
+}
+
+/** The series of an Excel chart part: each one's cells (Excel's form), and the first one's categories. */
+function seriesOf(doc: Document): { values: string; label: string | null; cats: string | null }[] {
+	const f = (el: Element | undefined) => el?.getElementsByTagNameNS(C, "f")[0]?.textContent?.trim() || null;
+	const plot = doc.getElementsByTagNameNS(C, "plotArea")[0];
+	return Array.from(plot?.childNodes ?? []).filter((n): n is Element => n.nodeType === 1 && /Chart$/.test((n as Element).localName))
+		.flatMap((g) => kids(g, "ser")).map((ser) => ({ values: f(kid(ser, "val")) ?? f(kid(ser, "yVal")) ?? "", label: f(kid(ser, "tx")), cats: f(kid(ser, "cat")) ?? f(kid(ser, "xVal")) }));
+}
+
+/**
+ * How an .ods file's chart was changed in Ingot, from its Excel part in the copy before (`was`) and after (`now`): null
+ * when nothing an .ods chart object keeps changed. Throws OdsChartError for a change it can't keep.
+ */
+export function odsChartChange(was: string, now: string, sheetName: ReadonlyMap<string, string>, parseXml: ParseXml): OdsChartChange | null {
+	if (was === now) return null;
+	const a = chartFacts(was, parseXml), b = chartFacts(now, parseXml);
+	const out: OdsChartChange = {};
+	if (a.title !== b.title) out.title = b.title;
+	if ((a.look?.legend ?? "none") !== (b.look?.legend ?? "none")) out.legend = b.look?.legend ?? "none";
+	const da = parseXml(was), db = parseXml(now);
+	const grouping = (d: Document) => {
+		const g = d.getElementsByTagNameNS(C, "grouping")[0]?.getAttribute("val") ?? "standard";
+		return g === "stacked" || g === "percentStacked" ? g : "standard";
+	};
+	// A kind Ingot doesn't list (scatter, bubble, radar) keeps its kind and cells: only its title and legend are offered.
+	if (!a.kind) return Object.keys(out).length ? out : null;
+	if (a.kind !== b.kind || grouping(da) !== grouping(db)) {
+		if (!b.kind || isNewerKind(b.kind)) throw new OdsChartError("Ingot can save column, bar, line, area, pie and doughnut charts in .ods files. Pick one of those, or convert the file to .xlsx (in the file's menu).");
+		out.kind = b.kind;
+		out.grouping = grouping(db);
+	}
+	const sa = seriesOf(da), sb = seriesOf(db);
+	if (JSON.stringify(sa) !== JSON.stringify(sb)) {
+		if (!sb.length || sb.some((x) => !x.values)) throw new OdsChartError("A series of the chart has no cells to read, which an .ods file can't hold.");
+		out.series = sb.map((x) => ({ values: odfRange(x.values, sheetName), label: x.label ? odfRange(x.label, sheetName) : null }));
+		out.cats = sb[0]!.cats ? odfRange(sb[0]!.cats, sheetName) : null;
+	}
+	// Colours, data labels and axes aren't offered for an .ods chart; a change to them alone isn't kept.
+	return Object.keys(out).length ? out : null;
+}
+
+const CLASSES: Record<ChartKind, string> = { column: "chart:bar", bar: "chart:bar", line: "chart:line", area: "chart:area", pie: "chart:circle", doughnut: "chart:ring" };
+
+/**
+ * Changes a chart object's content.xml in place, keeping LibreOffice's own styling: the title, the kind, the legend and
+ * the cells it reads. Returns the cells it reads now, for the frame's list, when they changed.
+ */
+export function changeOdsChart(doc: Document, change: OdsChartChange): string[] | null {
+	const chart = doc.getElementsByTagNameNS(CH, "chart")[0];
+	const plot = chart ? doc.getElementsByTagNameNS(CH, "plot-area")[0] : undefined;
+	if (!chart || !plot) throw new OdsChartError("The chart's object in the file is damaged, so it can't be changed.");
+	const root = doc.documentElement;
+	const make = (ns: string, local: string, fallback: string) => {
+		let prefix = root.lookupPrefix(ns);
+		if (!prefix) {
+			prefix = fallback;
+			root.setAttributeNS("http://www.w3.org/2000/xmlns/", `xmlns:${prefix}`, ns);
+		}
+		return doc.createElementNS(ns, `${prefix}:${local}`);
+	};
+	const set = (el: Element, ns: string, local: string, value: string, fallback: string) => {
+		const prefix = root.lookupPrefix(ns) ?? el.lookupPrefix(ns) ?? fallback;
+		el.setAttributeNS(ns, `${prefix}:${local}`, value);
+	};
+	const own = (el: Element, local: string) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).namespaceURI === CH && (n as Element).localName === local);
+	if (change.title !== undefined) {
+		const title = own(chart, "title")[0];
+		if (!change.title) title?.parentNode?.removeChild(title);
+		else {
+			const t = title ?? chart.insertBefore(make(CH, "title", "chart"), chart.firstChild);
+			// The text changes; its look and place stay.
+			const p = Array.from(t.childNodes).find((n) => n.nodeType === 1 && (n as Element).localName === "p") as Element | undefined;
+			while (t.firstChild) t.removeChild(t.firstChild);
+			const para = p ? (p.cloneNode(false) as Element) : make(OTEXT, "p", "text");
+			change.title.split("\n").forEach((line, i) => {
+				if (i) para.appendChild(make(OTEXT, "line-break", "text"));
+				para.appendChild(doc.createTextNode(line));
+			});
+			t.appendChild(para);
+		}
+	}
+	if (change.legend !== undefined) {
+		let legend = own(chart, "legend")[0];
+		if (change.legend === "none") legend?.parentNode?.removeChild(legend);
+		else {
+			if (!legend) {
+				legend = make(CH, "legend", "chart");
+				// After the title and subtitle, before the plot area, as the format orders them.
+				chart.insertBefore(legend, plot);
+			}
+			set(legend, CH, "legend-position", ({ right: "end", left: "start", top: "top", bottom: "bottom" } as const)[change.legend], "chart");
+			// LibreOffice places it on its side again.
+			legend.removeAttributeNS(SVG, "x");
+			legend.removeAttributeNS(SVG, "y");
+			legend.removeAttributeNS(CH, "legend-align");
+		}
+	}
+	const round = (cls: string | null) => cls === "chart:circle" || cls === "chart:ring";
+	const was = chart.getAttributeNS(CH, "class");
+	if (change.kind) {
+		const cls = CLASSES[change.kind];
+		set(chart, CH, "class", cls, "chart");
+		for (const s of own(plot, "series")) {
+			// A doughnut's rings are LibreOffice's circle series.
+			if (s.hasAttributeNS(CH, "class")) set(s, CH, "class", cls === "chart:ring" ? "chart:circle" : cls, "chart");
+			// A pie's slices have looks of their own, which would colour each column apart; they don't carry across.
+			if (round(was) !== round(cls)) for (const p of own(s, "data-point")) s.removeChild(p);
+		}
+		// The plot area's style says which way bars go and whether they're stacked.
+		const styles = doc.getElementsByTagNameNS(OOFFICE, "automatic-styles")[0] ?? root.insertBefore(make(OOFFICE, "automatic-styles", "office"), root.firstChild);
+		let name = plot.getAttributeNS(CH, "style-name");
+		let style = name ? Array.from(styles.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).getAttributeNS(OSTYLE, "name") === name) : undefined;
+		if (!style) {
+			for (let k = 1; !name || Array.from(doc.getElementsByTagNameNS(OSTYLE, "style")).some((st) => st.getAttributeNS(OSTYLE, "name") === name); k++) name = `ingot-plot${k}`;
+			style = make(OSTYLE, "style", "style");
+			set(style, OSTYLE, "name", name, "style");
+			set(style, OSTYLE, "family", "chart", "style");
+			styles.appendChild(style);
+			set(plot, CH, "style-name", name, "chart");
+		}
+		let props = Array.from(style.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).localName === "chart-properties");
+		if (!props) props = style.insertBefore(make(OSTYLE, "chart-properties", "style"), style.firstChild);
+		const flag = (local: string, on: boolean) => {
+			if (on) set(props, CH, local, "true", "chart");
+			else props.removeAttributeNS(CH, local);
+		};
+		flag("vertical", change.kind === "bar");
+		flag("stacked", change.grouping === "stacked");
+		flag("percentage", change.grouping === "percentStacked");
+		// A line's points as LibreOffice's own new line chart has them: none.
+		if (change.kind === "line" && !props.hasAttributeNS(CH, "symbol-type")) set(props, CH, "symbol-type", "none", "chart");
+		// Kinds with axes need them: a pie Ingot made has none.
+		if (!round(cls)) {
+			for (const dim of ["x", "y"]) {
+				if (own(plot, "axis").some((x) => x.getAttributeNS(CH, "dimension") === dim)) continue;
+				const axis = make(CH, "axis", "chart");
+				set(axis, CH, "dimension", dim, "chart");
+				set(axis, CH, "name", `primary-${dim}`, "chart");
+				plot.insertBefore(axis, own(plot, "series")[0] ?? null);
+			}
+		}
+	}
+	if (!change.series) return null;
+	// The series: each existing one reads its new cells, keeping its look; one more takes the last one's, without its colour.
+	const series = own(plot, "series");
+	if (!series.length) throw new OdsChartError("The chart's object in the file has no series to change.");
+	const last = series[series.length - 1]!;
+	const ranges: string[] = [];
+	if (change.cats) ranges.push(change.cats);
+	// LibreOffice's own colours for series, in order.
+	const PALETTE = ["#004586", "#ff420e", "#ffd320", "#579d1c", "#7e0021", "#83caff", "#314004", "#aecf00", "#4b1f6f", "#ff950e", "#c5000b", "#0084d1"];
+	const styleOf = (name: string | null) => (name ? Array.from(doc.getElementsByTagNameNS(OSTYLE, "style")).find((st) => st.getAttributeNS(OSTYLE, "name") === name) : undefined);
+	change.series.forEach((x, i) => {
+		let el = series[i];
+		if (!el) {
+			el = last.cloneNode(true) as Element;
+			for (const p of own(el, "data-point")) el.removeChild(p);
+			// The last one's look in a colour of its own.
+			const like = styleOf(el.getAttributeNS(CH, "style-name"));
+			if (like) {
+				const st = like.cloneNode(true) as Element;
+				let name = "";
+				for (let k = 1; !name || styleOf(name); k++) name = `ingot-series${k}`;
+				set(st, OSTYLE, "name", name, "style");
+				const g = Array.from(st.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).localName === "graphic-properties");
+				const color = PALETTE[i % PALETTE.length]!;
+				if (g?.hasAttributeNS(DRAW_NS, "fill-color")) set(g, DRAW_NS, "fill-color", color, "draw");
+				if (g?.hasAttributeNS(SVG, "stroke-color") && change.kind === "line") set(g, SVG, "stroke-color", color, "svg");
+				else if (g?.hasAttributeNS(SVG, "stroke-color") && !g.hasAttributeNS(DRAW_NS, "fill-color")) set(g, SVG, "stroke-color", color, "svg");
+				like.parentNode!.insertBefore(st, like.nextSibling);
+				set(el, CH, "style-name", name, "chart");
+			} else el.removeAttributeNS(CH, "style-name");
+			// After the series before it, so added series keep their order.
+			const prev = series[series.length - 1]!;
+			plot.insertBefore(el, prev.nextSibling);
+			series.push(el);
+		}
+		set(el, CH, "values-cell-range-address", x.values, "chart");
+		if (x.label) set(el, CH, "label-cell-address", x.label, "chart");
+		else el.removeAttributeNS(CH, "label-cell-address");
+		for (const d of own(el, "domain")) {
+			if (change.cats) set(d, OTABLE, "cell-range-address", change.cats, "table");
+			else el.removeChild(d);
+		}
+		ranges.push(x.values, ...(x.label ? [x.label] : []));
+	});
+	for (const el of series.slice(change.series.length)) plot.removeChild(el);
+	// The categories, on the x axis.
+	const xAxis = own(plot, "axis").find((a) => a.getAttributeNS(CH, "dimension") === "x");
+	const cats = xAxis ? own(xAxis, "categories")[0] : undefined;
+	if (change.cats && xAxis) {
+		const c = cats ?? xAxis.appendChild(make(CH, "categories", "chart"));
+		set(c, OTABLE, "cell-range-address", change.cats, "table");
+	} else if (cats) cats.parentNode!.removeChild(cats);
+	if (plot.hasAttributeNS(OTABLE, "cell-range-address")) set(plot, OTABLE, "cell-range-address", ranges.join(" "), "table");
+	return ranges;
 }

@@ -1,9 +1,12 @@
 // A sheet's filter in an .ods file (LibreOffice's Data › AutoFilter): a database range with filter buttons, its
 // conditions saved with it. Read as Excel's <autoFilter>, and a change made in Ingot saved back.
-import type { AutoFilter, ColumnFilter, FilterOp } from "./filter";
+import type { AutoFilter, ColumnFilter, DateGroupItem, FilterOp } from "./filter";
+import { dateParts, inGroup } from "./filter";
+import type { Cell, Sheet } from "./xlsx";
 import { indexToCol } from "./xlsx";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
 const kids = (el: Element, local?: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (!local || (n as Element).localName === local));
 const attr = (el: Element, name: string): string | null => el.getAttributeNS(TABLE, name) || null;
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -40,14 +43,29 @@ function toOds(op: FilterOp, val: string): [string, string] {
 	return [({ equal: "=", notEqual: "!=", lessThan: "<", greaterThan: ">", lessThanOrEqual: "<=", greaterThanOrEqual: ">=" } as const)[op], val];
 }
 
-interface Cond { field: number; op: string; value: string; set: string[]; numeric: boolean }
+interface Cond { field: number; op: string; value: string; set: string[]; numeric: boolean; color?: string }
+
+/** A day as LibreOffice saves one it filters by ("2024-01-15"), which it compares with dates' values. */
+const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 /** A column's filter from its conditions; null when Ingot can't follow them (they're kept as they are). */
 function columnFilter(conds: Cond[], or: boolean): ColumnFilter | null {
-	// Ticked values: one "=" condition with its set of items (LibreOffice 7), or "=" conditions joined by OR.
+	// A cell or font colour (LibreOffice 7.2's Filter by Color), one per column as in Excel. LibreOffice's "transparent"
+	// is no fill and "window-font-color" its automatic font colour.
+	if (conds.some((c) => c.color)) {
+		const c = conds[0]!;
+		if (conds.length > 1 || c.op !== "=" || (c.color !== "background-color" && c.color !== "text-color")) return null;
+		const css = /^#[0-9a-f]{6}$/i.test(c.value) ? c.value.toLowerCase() : c.value === "transparent" || c.value === "window-font-color" ? null : undefined;
+		return css === undefined ? null : { color: { cell: c.color === "background-color", css } };
+	}
+	// Ticked values: one "=" condition with its set of items (LibreOffice 7), or "=" conditions joined by OR. A day
+	// LibreOffice saves as "2024-01-15" is that day's date group, as Excel keeps one.
 	if (conds.every((c) => c.op === "=") && (or || conds.length === 1)) {
 		const values = conds.flatMap((c) => (c.set.length ? c.set : [c.value]));
-		return { values: values.filter((v) => v !== ""), blank: values.includes("") };
+		const dates: DateGroupItem[] = values.map((v) => ISO_DAY.exec(v)).filter((m): m is RegExpExecArray => !!m)
+			.map((m) => ({ grouping: "day", year: Number(m[1]), month: Number(m[2]), day: Number(m[3]) }));
+		// Kept as a value too: a text cell can read "2024-01-15" (an id, a date typed as text).
+		return { values: values.filter((v) => v !== ""), blank: values.includes(""), ...dates.length ? { dates } : {} };
 	}
 	if (conds.length === 1 && conds[0]!.op === "empty") return { values: [], blank: true };
 	// Top or bottom: the N largest or smallest values, or N percent of them.
@@ -84,7 +102,8 @@ export function readOdsFilters(spreadsheet: Element): Map<string, AutoFilter> {
 						const field = Number(attr(k, "field-number") ?? 0);
 						const g = byField.get(field) ?? { conds: [], or };
 						g.or = or;
-						g.conds.push({ field, op: attr(k, "operator") ?? "=", value: attr(k, "value") ?? "", set: kids(k, "filter-set-item").map((s) => attr(s, "value") ?? ""), numeric: attr(k, "data-type") === "number" });
+						const color = k.getAttributeNS(LOEXT, "data-type") || undefined;
+						g.conds.push({ field, op: attr(k, "operator") ?? "=", value: attr(k, "value") ?? "", set: kids(k, "filter-set-item").map((s) => attr(s, "value") ?? ""), numeric: attr(k, "data-type") === "number", ...color ? { color } : {} });
 						byField.set(field, g);
 					}
 				}
@@ -108,7 +127,12 @@ export function autoFilterXml(af: AutoFilter): string {
 	const ref = `${indexToCol(af.range.c1)}${af.range.r1}:${indexToCol(af.range.c2)}${af.range.r2}`;
 	const cols = [...af.columns].sort(([a], [b]) => a - b).map(([c, f]) => {
 		const id = c - af.range.c1;
-		if ("values" in f) return `<filterColumn colId="${id}"><filters${f.blank ? ' blank="1"' : ""}>${f.values.map((v) => `<filter val="${esc(v)}"/>`).join("")}</filters></filterColumn>`;
+		if ("values" in f) {
+			const days = (f.dates ?? []).map((d) => `<dateGroupItem year="${d.year}"${d.month ? ` month="${d.month}"` : ""}${d.day ? ` day="${d.day}"` : ""} dateTimeGrouping="${d.grouping}"/>`).join("");
+			return `<filterColumn colId="${id}"><filters${f.blank ? ' blank="1"' : ""}>${f.values.map((v) => `<filter val="${esc(v)}"/>`).join("")}${days}</filters></filterColumn>`;
+		}
+		// A colour, by the format the copy's styles have for it (odsFilterDxf).
+		if ("color" in f && f.color.dxf !== undefined) return `<filterColumn colId="${id}"><colorFilter dxfId="${f.color.dxf}"${f.color.cell ? "" : ' cellColor="0"'}/></filterColumn>`;
 		if ("top10" in f) return `<filterColumn colId="${id}"><top10${f.top10.top ? "" : ' top="0"'}${f.top10.percent ? ' percent="1"' : ""} val="${f.top10.val}"/></filterColumn>`;
 		if ("custom" in f) return `<filterColumn colId="${id}"><customFilters${f.and ? ' and="1"' : ""}>${f.custom.map((c) => `<customFilter${c.op === "equal" ? "" : ` operator="${c.op}"`} val="${esc(c.val)}"/>`).join("")}</customFilters></filterColumn>`;
 		// Kept as LibreOffice has it; Excel's colour filter stands in, which Ingot leaves alone.
@@ -117,22 +141,68 @@ export function autoFilterXml(af: AutoFilter): string {
 	return `<autoFilter ref="${ref}">${cols.join("")}</autoFilter>`;
 }
 
-/** Why a filter can't be saved in an .ods file, or null. */
+/** A filter by colour's format, as Excel saves one (a solid fill, or a font colour) and Ingot reads it: its <dxf>. */
+export function odsFilterDxf(css: string | null, cell: boolean): string {
+	const color = (name: string) => (css ? `<${name} rgb="FF${css.replace(/^#/, "").toUpperCase()}"/>` : `<${name} auto="1"/>`);
+	return `<dxf><fill>${css || !cell ? `<patternFill patternType="solid">${color("fgColor")}${color("bgColor")}</patternFill>` : "<patternFill/>"}</fill></dxf>`;
+}
+
+/** Why a filter can't be saved in an .ods file, or null. OpenDocument has no form for these. */
 export function odsFilterProblem(af: AutoFilter): string | null {
 	for (const f of af.columns.values()) {
 		if ("dynamic" in f) return "an above or below average filter";
 		if ("period" in f) return "a filter by date period";
-		if ("color" in f || "icon" in f) return "a filter by colour or icon";
-		if ("values" in f && f.dates?.length) return "a filter by date groups";
+		if ("icon" in f) return "a filter by icon";
 	}
 	return null;
+}
+
+/** What writeOdsFilter needs for filters by colour and by date. */
+export interface OdsFilterContext {
+	/** The colour (or null for none) a filter by colour's format in the copy's styles stands for. */
+	color: (dxf: number, cell: boolean) => string | null;
+	/** The sheet's cells, to save ticked dates and date groups as the days LibreOffice compares with. */
+	sheet?: Sheet;
+	date1904?: boolean;
+	isDate?: (c: Cell) => boolean;
+}
+
+/** A whole day's date as LibreOffice saves one it filters by. */
+const isoDay = (parts: number[]) => `${String(parts[0]).padStart(4, "0")}-${String(parts[1]).padStart(2, "0")}-${String(parts[2]).padStart(2, "0")}`;
+
+/**
+ * The items a values filter saves: the values ticked, except that dates (ticked as shown, or in a date group) are saved
+ * as their days ("2024-01-15"), which LibreOffice compares with the cells' dates; it doesn't match a date by how it shows.
+ */
+function valueItems(f: { values: string[]; blank: boolean; dates?: DateGroupItem[] }, col: number, af: AutoFilter, ctx?: OdsFilterContext): string[] {
+	const out = [...f.values];
+	const sheet = ctx?.sheet;
+	if (sheet) {
+		const want = new Set(f.values.map((v) => v.toLowerCase()));
+		const days = new Set<string>();
+		// Each value shown, and whether every cell showing it is a whole day's date.
+		const onlyDays = new Map<string, boolean>();
+		for (let row = af.range.r1 + 1; row <= af.range.r2; row++) {
+			const c = sheet.cells.get(`${indexToCol(col)}${row}`);
+			const text = (c?.text ?? "").trim().toLowerCase();
+			if (!c || !text) continue;
+			const day = typeof c.value === "number" && !c.error && Number.isInteger(c.value) && c.value >= 1 && (ctx.isDate ?? (() => false))(c);
+			onlyDays.set(text, (onlyDays.get(text) ?? true) && day);
+			if (!day) continue;
+			const parts = dateParts(c.value as number, !!ctx.date1904);
+			if (want.has(text) || f.dates?.some((g) => inGroup(parts, g))) days.add(isoDay(parts));
+		}
+		out.splice(0, out.length, ...f.values.filter((v) => !onlyDays.get(v.toLowerCase())), ...days);
+	}
+	const seen = new Set<string>();
+	return [...out.filter((v) => !seen.has(v.toLowerCase()) && !!seen.add(v.toLowerCase())), ...(f.blank ? [""] : [])];
 }
 
 /**
  * Puts the sheet's filter into the file: its database range with buttons replaced, or removed with `af` null.
  * `other` columns (kinds Ingot doesn't follow) keep the file's own conditions.
  */
-export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: string, index: number, af: AutoFilter | null): void {
+export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: string, index: number, af: AutoFilter | null, ctx?: OdsFilterContext): void {
 	const ns = TABLE;
 	const make = (local: string) => doc.createElementNS(ns, `table:${local}`);
 	let ranges = kids(spreadsheet, "database-ranges")[0];
@@ -199,8 +269,15 @@ export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: strin
 				for (const c of own) group.appendChild(c.cloneNode(true));
 				columns.push(group);
 			}
+		} else if ("color" in f) {
+			const css = f.color.dxf !== undefined && ctx ? ctx.color(f.color.dxf, f.color.cell) : f.color.css ?? null;
+			// LibreOffice's own form: the colour, or "transparent" (no fill) or "window-font-color" (automatic).
+			const c = cond("=", css ?? (f.color.cell ? "transparent" : "window-font-color"));
+			const prefix = doc.documentElement.lookupPrefix(LOEXT) ?? "loext";
+			c.setAttributeNS(LOEXT, `${prefix}:data-type`, f.color.cell ? "background-color" : "text-color");
+			columns.push(c);
 		} else if ("values" in f) {
-			const all = [...f.values, ...(f.blank ? [""] : [])];
+			const all = valueItems(f, col, af, ctx);
 			if (!all.length) continue;
 			// LibreOffice 7's form: one condition with each ticked value as an item.
 			const c = cond("=", all[0]!);

@@ -900,8 +900,8 @@
 	pointer-events: none;
 }
 
-/* Over the cells, under the row and column headers and frozen cells, as in Excel. Ingot only draws charts, so taps and
-   clicks go through to the cells beneath. */
+/* Over the cells, under the row and column headers and frozen cells, as in Excel. Taps and clicks go through to the
+   cells beneath, except on one Ingot can move (below). */
 .ingot-chart,
 .ingot-chart-pane {
 	grid-area: 1 / 1;
@@ -946,6 +946,60 @@
 .ingot-chart-missing .ingot-chart-title {
 	font-weight: bold;
 }
+
+/* A chart, picture or shape on a sheet Ingot can change: it takes clicks and taps, to pick, drag and resize it as in
+   Excel; what's drawn in it doesn't, so a chart's own drawing never holds on to a swipe. */
+.ingot-chart.is-movable {
+	pointer-events: auto;
+	user-select: none;
+	-webkit-user-select: none;
+}
+.ingot-chart.is-movable * { pointer-events: none; }
+.ingot-chart.is-movable .ingot-chart-edit,
+.ingot-chart.is-movable .ingot-slicer-item,
+.ingot-chart.is-movable .ingot-object-handle,
+.ingot-chart.is-movable .ingot-object-more { pointer-events: auto; }
+
+/* The picked one: a frame, handles to resize it by, and a button for its menu. Once picked a finger drags it. */
+.ingot-chart.is-picked {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: 0;
+	touch-action: none;
+	cursor: move;
+	z-index: 1;
+}
+.ingot-object-frame {
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	pointer-events: none;
+}
+.ingot-object-handle {
+	position: absolute;
+	width: 9px;
+	height: 9px;
+	box-sizing: border-box;
+	background: var(--background-primary);
+	border: 1px solid var(--interactive-accent);
+	touch-action: none;
+}
+.is-mobile .ingot-object-handle { width: 18px; height: 18px; border-radius: 50%; }
+.ingot-object-handle.is-nw { left: 0; top: 0; cursor: nwse-resize; }
+.ingot-object-handle.is-n { left: 50%; top: 0; transform: translateX(-50%); cursor: ns-resize; }
+.ingot-object-handle.is-ne { right: 0; top: 0; cursor: nesw-resize; }
+.ingot-object-handle.is-e { right: 0; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+.ingot-object-handle.is-se { right: 0; bottom: 0; cursor: nwse-resize; }
+.ingot-object-handle.is-s { left: 50%; bottom: 0; transform: translateX(-50%); cursor: ns-resize; }
+.ingot-object-handle.is-sw { left: 0; bottom: 0; cursor: nesw-resize; }
+.ingot-object-handle.is-w { left: 0; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+.ingot-object-more {
+	position: absolute;
+	top: 14px;
+	left: 14px;
+	background: var(--background-primary);
+	--icon-size: var(--icon-s);
+}
+.is-mobile .ingot-object-more { top: 22px; left: 22px; }
 
 .ingot-chart.is-hidden {
 	display: none;
@@ -1004,7 +1058,7 @@
 	color: var(--text-error);
 }
 
-/* A chart's Edit chart button, at its top right. The chart lets clicks through to the cells; the button takes them. */
+/* A chart's Edit chart button, at its top right. */
 .ingot-chart-edit {
 	position: absolute;
 	top: 4px;
@@ -1268,4 +1322,35 @@
 .ingot-grid th .ingot-outline-btn:hover {
 	color: var(--text-normal);
 	border-color: var(--text-muted);
+}
+
+/* The Rules Manager's preview of a rule's format, as Excel's "Format" column. */
+.ingot-rule-preview {
+	min-width: 5.5em;
+	height: 1.6em;
+	padding: 0 var(--size-4-2);
+	line-height: 1.6em;
+	text-align: center;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background-color: var(--background-primary);
+	color: var(--text-normal);
+}
+
+/* The table style picker's swatches: a style's header colour over its banded rows. */
+.ingot-table-style {
+	display: grid;
+	grid-template-columns: repeat(7, 1fr);
+	gap: var(--size-4-2);
+}
+.ingot-table-style button {
+	height: auto;
+	padding: 2px;
+	display: block;
+}
+.ingot-table-style button.is-active {
+	outline: 2px solid var(--interactive-accent);
+}
+.ingot-table-style .ingot-swatch-row {
+	height: 6px;
 }

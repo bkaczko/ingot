@@ -10,7 +10,7 @@ export interface FilterChoice {
 	sort: (descending: boolean) => void;
 	/** The column's new filter, or null to clear it. */
 	apply: (filter: ColumnFilter | null) => void;
-	/** Values and conditions only (an .ods file has no top or bottom or average filter). */
+	/** No average, date period or icon filters (an .ods file has no form for them). */
 	basic?: boolean;
 	/** The column has dates, so it can be filtered by a date period. */
 	dates?: boolean;
@@ -88,7 +88,7 @@ export class FilterModal extends Modal {
 			.addOption("top10", "Top or bottom")
 			.then((d) => { if (!c.basic || by === "aboveAverage" || by === "belowAverage") d.addOption("aboveAverage", "Above average").addOption("belowAverage", "Below average"); })
 			.then((d) => { if (!c.basic && (c.dates || by === "period")) d.addOption("period", "Date period"); })
-			.then((d) => { if (!c.basic && (colors.length || by === "color")) d.addOption("color", "Colour"); })
+			.then((d) => { if (colors.length || by === "color") d.addOption("color", "Colour"); })
 			.then((d) => { if (!c.basic && (icons.length || by === "icon")) d.addOption("icon", "Icon"); })
 			.setValue(by).onChange((v) => {
 				by = v;

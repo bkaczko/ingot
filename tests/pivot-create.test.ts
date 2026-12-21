@@ -47,7 +47,11 @@ test("what a new pivot table can't be", async () => {
 	const h = ["Region", "Kind", "Amt"];
 	assert.match(badPivot({ sheet: "S", rect, rows: [], cols: [], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /rows/);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [] }, h) ?? "", /summarise/);
-	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [1], values: [{ field: 2, fn: "sum" }, { field: 2, fn: "max" }] }, h) ?? "", /one value/);
+	assert.equal(badPivot({ sheet: "S", rect, rows: [0], cols: [1], values: [{ field: 2, fn: "sum" }, { field: 2, fn: "max" }] }, h), null);
+	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [1, 2], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /one column field/);
+	assert.match(badPivot({ sheet: "S", rect, rows: [0, 1], cols: [1], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /Kind is picked twice/);
+	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }], pages: [0] }, h) ?? "", /Region is picked twice/);
+	assert.match(badPivot({ sheet: "S", rect, rows: [], cols: [1], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /rows/);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }] }, ["Region", "", "Amt"]) ?? "", /no heading/);
 	await assert.rejects(createPivot(await source(), { sheet: "Nope", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }] }, parseXml, serialize), PivotError);
 });
@@ -69,4 +73,86 @@ test("dates a pivot table's rows come from show as dates", async () => {
 	const { bytes, sheet } = await createPivot(data, { sheet: "Net Worth", rect: { r1: 1, c1: 10, r2: 4, c2: 11 }, rows: [0], cols: [], values: [{ field: 1, fn: "sum" }] }, parseXml, serialize);
 	const s = (await readWorkbook(bytes, parseXml)).sheets.find((x) => x.name === sheet)!;
 	assert.deepEqual([s.cells.get("A4")?.text, s.cells.get("A5")?.text, s.cells.get("B4")?.value], ["2026-01-01", "2026-01-02", 6]);
+});
+
+/** Region, Kind, Year, Amt, Qty: six records. */
+async function wide(): Promise<Uint8Array> {
+	const rows: (string | number | null)[][] = [["Region", "Kind", "Year", "Amt", "Qty"], ["North", "A", 2024, 5, 1], ["South", "B", 2024, 12, 2], ["North", "B", 2025, 8, 3], ["East", "A", 2025, 3, 4], ["South", "A", 2024, 1, 5], ["North", "A", 2025, 2, 6]];
+	return applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Net Worth", ref: `${"JKLMN"[j]}${i + 1}`, value }))), parseXml, serialize);
+}
+const wideRect = { r1: 1, c1: 10, r2: 7, c2: 14 };
+const table = (sheet: { cells: Map<string, { value: unknown }> }, from: number, rows: number, cols: number) =>
+	Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) => sheet.cells.get(`${"ABCDEFGH"[c]}${r + from}`)?.value ?? null));
+
+test("two row fields, a column field, two values and a filter: laid out as Excel's compact form", async () => {
+	const { bytes, sheet } = await createPivot(await wide(), { sheet: "Net Worth", rect: wideRect, rows: [0, 1], cols: [2], values: [{ field: 3, fn: "sum" }, { field: 4, fn: "count" }], pages: [4] }, parseXml, serialize);
+	const wb = await readWorkbook(bytes, parseXml);
+	const s = wb.sheets.find((x) => x.name === sheet)!;
+	assert.deepEqual(table(s, 1, 14, 7), [
+		["Qty", "(All)", null, null, null, null, null],
+		[null, null, null, null, null, null, null],
+		[null, "Column Labels", null, null, null, null, null],
+		[null, 2024, null, 2025, null, "Total Sum of Amt", "Total Count of Qty"],
+		["Row Labels", "Sum of Amt", "Count of Qty", "Sum of Amt", "Count of Qty", null, null],
+		["East", null, null, 3, 1, 3, 1],
+		["A", null, null, 3, 1, 3, 1],
+		["North", 5, 1, 10, 2, 15, 3],
+		["A", 5, 1, 2, 1, 7, 2],
+		["B", null, null, 8, 1, 8, 1],
+		["South", 13, 2, null, null, 13, 2],
+		["A", 1, 1, null, null, 1, 1],
+		["B", 12, 1, null, null, 12, 1],
+		["Grand Total", 18, 3, 13, 3, 31, 6],
+	]);
+	// Outer items to the left, inner ones a step in.
+	const look = (ref: string) => wb.styles?.[(s.cells.get(ref) as { style?: number }).style ?? 0];
+	assert.deepEqual([look("A8")?.align, look("A8")?.indent, look("A9")?.align, look("A9")?.indent, look("A14")?.align], ["left", undefined, "left", 1, "left"]);
+	const xml = await (await import("jszip")).default.loadAsync(bytes).then((z) => z.file("xl/pivotTables/pivotTable1.xml")!.async("string"));
+	assert.match(xml, /<location ref="A3:G14" firstHeaderRow="1" firstDataRow="3" firstDataCol="1" rowPageCount="1" colPageCount="1"\/>/);
+	assert.match(xml, /<rowFields count="2"><field x="0"\/><field x="1"\/><\/rowFields><rowItems count="9"><i><x\/><\/i><i r="1"><x\/><\/i><i><x v="1"\/><\/i><i r="1"><x\/><\/i><i r="1"><x v="1"\/><\/i><i><x v="2"\/><\/i><i r="1"><x\/><\/i><i r="1"><x v="1"\/><\/i><i t="grand"><x\/><\/i><\/rowItems>/);
+	assert.match(xml, /<colFields count="2"><field x="2"\/><field x="-2"\/><\/colFields><colItems count="6"><i><x\/><x\/><\/i><i r="1" i="1"><x v="1"\/><\/i><i><x v="1"\/><x\/><\/i><i r="1" i="1"><x v="1"\/><\/i><i t="grand"><x\/><\/i><i t="grand" i="1"><x\/><\/i><\/colItems>/);
+	assert.match(xml, /<pageFields count="1"><pageField fld="4" hier="-1"\/><\/pageFields><dataFields count="2">/);
+	assert.match(xml, /<pivotField axis="axisPage" dataField="1" showAll="0"><items count="7">/);
+	// Refresh works out the same values.
+	assert.equal((await refreshPivots(bytes, parseXml, serialize)).report.changed, 0);
+});
+
+test("three row fields nest a step in each; two filters push the table down a row", async () => {
+	const { bytes, sheet } = await createPivot(await wide(), { sheet: "Net Worth", rect: wideRect, rows: [2, 0, 1], cols: [], values: [{ field: 3, fn: "sum" }], pages: [4, 3] }, parseXml, serialize);
+	const wb = await readWorkbook(bytes, parseXml);
+	const s = wb.sheets.find((x) => x.name === sheet)!;
+	assert.deepEqual(table(s, 1, 4, 2), [["Qty", "(All)"], ["Amt", "(All)"], [null, null], ["Row Labels", "Sum of Amt"]]);
+	assert.deepEqual(table(s, 5, 4, 2), [[2024, 18], ["North", 5], ["A", 5], ["South", 13]]);
+	const indent = (ref: string) => wb.styles?.[(s.cells.get(ref) as { style?: number }).style ?? 0]?.indent ?? 0;
+	assert.deepEqual(["A5", "A6", "A7"].map(indent), [0, 1, 2]);
+	assert.equal(s.cells.get("A17")?.value, "Grand Total");
+	assert.equal(s.cells.get("B17")?.value, 31);
+	assert.equal((await refreshPivots(bytes, parseXml, serialize)).report.changed, 0);
+});
+
+test("each value of a nested pivot table is the sum of its records", async () => {
+	const rows: (string | number)[][] = [["A", "B", "C", "V"]];
+	// A fixed spread of records over three fields.
+	for (let i = 0; i < 40; i++) rows.push([`a${i % 3}`, `b${(i * 7) % 4}`, `c${(i * 5) % 3}`, (i * 13) % 17]);
+	const data = await applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Net Worth", ref: `${"JKLM"[j]}${i + 1}`, value }))), parseXml, serialize);
+	const { bytes, sheet } = await createPivot(data, { sheet: "Net Worth", rect: { r1: 1, c1: 10, r2: 41, c2: 13 }, rows: [0, 1], cols: [2], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
+	const s = (await readWorkbook(bytes, parseXml)).sheets.find((x) => x.name === sheet)!;
+	const recs = rows.slice(1);
+	const cols = ["c0", "c1", "c2"];
+	let a = "";
+	for (let r = 5; s.cells.get(`A${r}`)?.value !== "Grand Total"; r++) {
+		const label = String(s.cells.get(`A${r}`)!.value);
+		if (label.startsWith("a")) a = label;
+		cols.forEach((c, k) => {
+			const want = recs.filter((x) => x[0] === a && (label.startsWith("a") || x[1] === label) && x[2] === c).reduce((t, x) => t + Number(x[3]), 0);
+			const has = recs.some((x) => x[0] === a && (label.startsWith("a") || x[1] === label) && x[2] === c);
+			assert.equal(s.cells.get(`${"BCD"[k]}${r}`)?.value ?? null, has ? want : null, `${label} ${c}`);
+		});
+	}
+});
+
+test("two values of the same name are told apart, as in Excel", async () => {
+	const { bytes, sheet } = await createPivot(await source(), { sheet: "Net Worth", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }, { field: 2, fn: "sum" }] }, parseXml, serialize);
+	const s = (await readWorkbook(bytes, parseXml)).sheets.find((x) => x.name === sheet)!;
+	assert.deepEqual([s.cells.get("B4")?.value, s.cells.get("C4")?.value], ["Sum of Amt", "Sum of Amt2"]);
 });

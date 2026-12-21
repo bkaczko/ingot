@@ -6,7 +6,8 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { CHART_KINDS, ChartEditError, ChartKind, chartFacts, chartFactsIn, editChart, editChartXml, seriesFrom } from "../src/chart-edit";
 import { readCharts } from "../src/chart-read";
 import { readWorkbook } from "../src/xlsx";
-import { chartKindsBook } from "./chart-kinds";
+import { chartKindsBook, mapCache, mapChartEx, treeChartEx, withChartEx } from "./chart-kinds";
+import { chartShapes } from "../src/charts";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -505,4 +506,96 @@ test("newer kinds: their colours, labels, legend and value axis change, as Excel
 	assert.match(await (await JSZip.loadAsync(labelled)).file(tree)!.async("string"), /<cx:dataLabels pos="inEnd"><cx:visibility seriesName="0" categoryName="1" value="1"\/>/);
 	const noAxis = await editChart(book, tree, { axes: { min: "1" } }, wb, parseXml, serialize).catch((e: Error) => e);
 	assert.ok(noAxis instanceof ChartEditError);
+});
+
+/** The children of a newer chart's first series, by name. */
+const seriesKids = (xml: string) => Array.from(parseXml(xml).getElementsByTagNameNS(CXNS, "series")[0]!.childNodes).filter((n) => n.nodeType === 1).map((n) => (n as Element).localName);
+const CXNS = "http://schemas.microsoft.com/office/drawing/2014/chartex";
+const CX_SERIES = ["tx", "spPr", "valueColors", "valueColorPositions", "dataPt", "dataLabels", "dataId", "layoutPr", "axisId", "extLst"];
+const inSchemaOrder = (names: string[], order: string[]) => names.every((n, i) => i === 0 || order.indexOf(names[i - 1]!) <= order.indexOf(n));
+
+test("a treemap's and sunburst's shapes take colours of their own, numbered as Excel numbers them", async () => {
+	const cx = "xl/charts/chartEx1.xml";
+	for (const layout of ["treemap", "sunburst"] as const) {
+		const book = await withChartEx(await chartKindsBook(fixture("openpyxl-budget.xlsx")), treeChartEx(layout, '<cx:dataPt idx="3"><cx:spPr><a:solidFill><a:srgbClr val="00B050"/></a:solidFill></cx:spPr></cx:dataPt>'));
+		const wb = await readWorkbook(book, parseXml);
+		const shapes = chartShapes((await readCharts(book)).find((c) => c.part === cx)!)!;
+		const facts = await chartFactsIn(book, cx, parseXml, shapes);
+		assert.equal(facts.look?.shapes, true);
+		assert.equal(facts.look?.colors.length, 15);
+		assert.deepEqual(facts.look?.colors[3], { name: "HR / Salary / Managers", color: "#00b050", auto: "#00b050" });
+		assert.deepEqual(facts.look?.colors[1]!.color, "");
+		// Without the drawn shapes, no colours to offer (as before).
+		assert.deepEqual((await chartFactsIn(book, cx, parseXml)).look?.colors, []);
+		// HR's whole branch red, and IT (the 7th shape) blue; Managers keeps its green.
+		const colors: (string | null)[] = Array(15).fill(null);
+		colors[0] = "#ff0000";
+		colors[6] = "#0070C0";
+		const out = await editChart(book, cx, { colors }, wb, parseXml, serialize);
+		const xml = await (await JSZip.loadAsync(out)).file(cx)!.async("string");
+		// In idx order, after the name and before the labels, as the schema orders a series.
+		assert.ok(inSchemaOrder(seriesKids(xml), CX_SERIES), seriesKids(xml).join());
+		assert.deepEqual(Array.from(xml.matchAll(/<cx:dataPt idx="(\d+)"><cx:spPr><a:solidFill><a:srgbClr val="(\w+)"\/><\/a:solidFill><\/cx:spPr><\/cx:dataPt>/g), (m) => [m[1], m[2]]), [["0", "FF0000"], ["3", "00B050"], ["6", "0070C0"]]);
+		const drawn = Object.fromEntries(chartShapes((await readCharts(out)).find((c) => c.part === cx)!)!.map((x) => [x.name, x.color]));
+		assert.equal(drawn["HR / Training / Workshops"], "#ff0000");
+		assert.equal(drawn["HR / Salary / Managers"], "#00b050");
+		assert.equal(drawn["IT / Software / Licenses"], "#0070c0");
+		// A shape coloured again keeps one dataPt.
+		const again = await editChart(out, cx, { colors: [null, null, null, "#123456"] }, wb, parseXml, serialize);
+		const xml2 = await (await JSZip.loadAsync(again)).file(cx)!.async("string");
+		assert.equal(xml2.match(/<cx:dataPt idx="3">/g)?.length, 1);
+		assert.match(xml2, /<cx:dataPt idx="3"><cx:spPr><a:solidFill><a:srgbClr val="123456"\/>/);
+		assert.ok(inSchemaOrder(seriesKids(xml2), CX_SERIES));
+	}
+});
+
+test("a map's legend, labels and colour scale change; its cells don't", async () => {
+	const cx = "xl/charts/chartEx1.xml";
+	const book = await withChartEx(await chartKindsBook(fixture("openpyxl-budget.xlsx")), mapChartEx({ cache: mapCache(), legend: '<cx:legend pos="r" align="min" overlay="0"/>',
+		series: '<cx:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></cx:spPr><cx:valueColors><cx:minColor><a:srgbClr val="D9E1F2"/></cx:minColor><cx:maxColor><a:srgbClr val="1F4E79"/></cx:maxColor></cx:valueColors><cx:valueColorPositions count="2"><cx:min><cx:extremeValue/></cx:min><cx:max><cx:extremeValue/></cx:max></cx:valueColorPositions>' }));
+	const wb = await readWorkbook(book, parseXml);
+	const facts = await chartFactsIn(book, cx, parseXml);
+	assert.match(facts.why ?? "", /Bing/);
+	assert.deepEqual(facts.look, {
+		colors: [{ name: "Lowest values", color: "#d9e1f2" }, { name: "Midpoint", color: "" }, { name: "Highest values", color: "#1f4e79" }],
+		slices: false, labels: false, legend: "right", axes: null, map: { labels: "bestFitOnly", scale: 2, min: "", mid: "", max: "" },
+	});
+	const cells = await editChart(book, cx, { data: "Budget!A1:B4" }, wb, parseXml, serialize).catch((e: Error) => e);
+	assert.ok(cells instanceof ChartEditError && /Bing/.test(cells.message));
+	const out = await editChart(book, cx, { legend: "bottom", labels: true, colors: [null, null, "#C00000"], map: { labels: "showAll", scale: 3, min: "5", mid: "40%", max: "" } }, wb, parseXml, serialize);
+	const xml = await (await JSZip.loadAsync(out)).file(cx)!.async("string");
+	assert.ok(inSchemaOrder(seriesKids(xml), CX_SERIES), seriesKids(xml).join());
+	// The midpoint takes a colour between the ends, so three colours are there for Excel to use.
+	assert.match(xml, /<cx:valueColors><cx:minColor><a:srgbClr val="D9E1F2"\/><\/cx:minColor><cx:midColor><a:srgbClr val="CD7179"\/><\/cx:midColor><cx:maxColor><a:srgbClr val="C00000"\/><\/cx:maxColor><\/cx:valueColors>/);
+	assert.match(xml, /<cx:valueColorPositions count="3"><cx:min><cx:number val="5"\/><\/cx:min><cx:mid><cx:percent val="40"\/><\/cx:mid><cx:max><cx:extremeValue\/><\/cx:max><\/cx:valueColorPositions>/);
+	assert.match(xml, /<cx:dataLabels><cx:visibility seriesName="0" categoryName="0" value="1"\/><\/cx:dataLabels><cx:dataId val="0"\/><cx:layoutPr><cx:regionLabelLayout val="showAll"\/><cx:geography /);
+	assert.match(xml, /<cx:legend pos="b" align="min" overlay="0"\/>/);
+	const after = await chartFactsIn(out, cx, parseXml);
+	assert.deepEqual(after.look?.map, { labels: "showAll", scale: 3, min: "5", mid: "40%", max: "" });
+	assert.deepEqual([after.look?.labels, after.look?.legend, after.look?.colors.map((c) => c.color)], [true, "bottom", ["#d9e1f2", "#cd7179", "#c00000"]]);
+	// Drawn as changed: values on the regions, the scale at the bottom.
+	const drawn = (await readCharts(out)).find((c) => c.part === cx)!;
+	assert.equal((drawn.option!.visualMap as { bottom: number }).bottom, 8);
+	assert.deepEqual((drawn.option!.series as { data: { label: { formatter: string } }[] }[])[0]!.data.map((d) => d.label.formatter), ["France\n10", "Germany\n30", "Spain\n20"]);
+	// Back to two colours at the ends, no legend, no names.
+	const back = await editChart(out, cx, { legend: "none", map: { labels: "none", scale: 2, min: "", mid: "" } }, wb, parseXml, serialize);
+	const xml2 = await (await JSZip.loadAsync(back)).file(cx)!.async("string");
+	assert.match(xml2, /<cx:valueColorPositions count="2"><cx:min><cx:extremeValue\/><\/cx:min><cx:max><cx:extremeValue\/><\/cx:max><\/cx:valueColorPositions>/);
+	assert.doesNotMatch(xml2, /<cx:legend/);
+	assert.equal((await chartFactsIn(back, cx, parseXml)).look?.map?.labels, "none");
+	// A map with nothing set gets its labels' place and scale made.
+	const bare = await withChartEx(await chartKindsBook(fixture("openpyxl-budget.xlsx")), mapChartEx({ cache: mapCache() }).replace(/<cx:layoutPr>.*<\/cx:layoutPr>/, ""));
+	const made = await editChart(bare, cx, { colors: ["#ffffff", null, "#000000"], map: { labels: "none", max: "90%" } }, wb, parseXml, serialize);
+	const xml3 = await (await JSZip.loadAsync(made)).file(cx)!.async("string");
+	assert.ok(inSchemaOrder(seriesKids(xml3), CX_SERIES), seriesKids(xml3).join());
+	assert.match(xml3, /<cx:valueColors><cx:minColor><a:srgbClr val="FFFFFF"\/><\/cx:minColor><cx:maxColor><a:srgbClr val="000000"\/><\/cx:maxColor><\/cx:valueColors><cx:valueColorPositions count="2"><cx:min><cx:extremeValue\/><\/cx:min><cx:max><cx:percent val="90"\/><\/cx:max><\/cx:valueColorPositions>/);
+	assert.match(xml3, /<cx:dataId val="0"\/><cx:layoutPr><cx:regionLabelLayout val="none"\/><\/cx:layoutPr><\/cx:series>/);
+	// Wrong places are refused with a reason.
+	for (const [bad, why] of [[{ min: "low" }, /number or a percent/], [{ max: "120%" }, /0% to 100%/]] as const) {
+		const e = await editChart(book, cx, { map: bad }, wb, parseXml, serialize).catch((x: Error) => x);
+		assert.ok(e instanceof ChartEditError && why.test(e.message), String(e));
+	}
+	// Only a map has these.
+	const notMap = await editChart(await chartKindsBook(fixture("openpyxl-budget.xlsx")), cx, { map: { labels: "none" } }, wb, parseXml, serialize).catch((x: Error) => x);
+	assert.ok(notMap instanceof ChartEditError);
 });

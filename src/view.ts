@@ -1,6 +1,9 @@
-import { Events, FileView, Menu, Notice, Platform, Scope, TFile, WorkspaceLeaf, normalizePath, setIcon } from "obsidian";
+import { Events, FileView, Menu, Notice, Platform, Scope, TAbstractFile, TFile, WorkspaceLeaf, normalizePath, setIcon } from "obsidian";
 import { SheetChange, SheetError, badSheetName, changeSheets, newSheetName, sheetPrefix } from "./sheets";
-import { ConfirmModal, SheetNameModal } from "./sheet-modal";
+import { copyName, duplicateSheet } from "./sheet-copy";
+import { ConfirmModal, SheetNameModal, pickLinkedFile } from "./sheet-modal";
+import { linkFileName, resolveLink, updateLinks } from "./link-update";
+import type { LinkReport } from "./link-update";
 import { ColorModal, NumberFormatModal } from "./format-modal";
 import { MergeError, setMerge } from "./merge";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy } from "./sort";
@@ -11,7 +14,7 @@ import { fillValues } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
 import { SparklineGroup, groupScale, sparklineSvg, sparklineValues } from "./sparklines";
 import { Cell, CellComment, CellValue, Hyperlink, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
-import { CondLook, conditionalLooks, formulaJobs, listItems, onSheet, validationAt } from "./cond";
+import { CondLook, conditionalLooks, formulaJobs, listItems, onSheet, sqrefRects, validationAt } from "./cond";
 import { formatNumber, isDateFormat } from "./format";
 import { Picture, readPictures } from "./pictures";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
@@ -22,9 +25,9 @@ import { FindBar, FindOptions, Match, replaceAll, replaceRuns } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
-import { Locked, SHEET_EXTENSIONS, UNLOCKED, isCsv, isOdsFile, isReadOnly, readSheetFile, unlockSheetFile } from "./files";
+import { Locked, SHEET_EXTENSIONS, UNLOCKED, isCsv, isOdsFile, isReadOnly, isSheetFile, readSheetFile, unlockSheetFile } from "./files";
 import { WrongPassword } from "./crypt/office";
-import { changeThread, replyToThread, setComment } from "./comments";
+import { changeThread, newThread, replyToThread, setComment } from "./comments";
 import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
 import { Allowance, checkablePassword, emptyCellStyle, sheetPasswordMatches, wholeLineUnlocked } from "./protection";
@@ -36,7 +39,7 @@ import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun,
 import { MAX_OUTLINE, OutlineGroup, groupBySummary, outlineGroups, summaryButton, toggleGroup } from "./outline";
 import { parseXml, serializeXml as serialize } from "./xml";
 import { TypedContext, editText, typedValue } from "./typed";
-import { drawChart } from "./charts";
+import { chartShapes, drawChart } from "./charts";
 import type { ChartResult } from "./chart-read";
 import { readChartsInWorker } from "./chart-client";
 import { hasCharts } from "./chart-detect";
@@ -45,10 +48,15 @@ import { insertChart } from "./chart-insert";
 import { pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
-import { RuleError, addCondition, addTable, badName, changeName, clearConditions, convertTable, listSource, renameTable, setValidation, tableHeadings } from "./rules";
+import { DrawingError, deleteDrawing, insertPicture, orderDrawing, placeDrawing } from "./drawings";
+import type { DrawingTarget, Placement } from "./drawings";
+import { PicturePickModal } from "./picture-modal";
+import { RuleError, addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, listSource, rectText, renameTable, setValidation, tableHeadings } from "./rules";
 import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
-import { ConditionModal, NameModal, NamesModal, PivotModal, TextModal, ValidationModal } from "./rules-modal";
-import type { NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
+import { ConditionModal, NameModal, NamesModal, PivotModal, RulesModal, TableStyleModal, TextModal, ValidationModal, conditionDraft, describeRule } from "./rules-modal";
+import { TABLE_STYLES, changeTable, styleSwatch, typedRange } from "./table-design";
+import type { TableChange, TableOption } from "./table-design";
+import type { ManagedRule, NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
 import { PivotError, badPivot, createPivot } from "./pivot-create";
 import { fromFileFormula, toFileFormula } from "./file-formula";
 import { applyEdits } from "./xlsx-write";
@@ -192,6 +200,10 @@ class RowOffsets {
 
 export class XlsxView extends FileView {
 	private workbook: Workbook | null = null;
+	/** Files picked for links to other workbooks when several have the name, by workbook and the link's target. */
+	private linkPicks = new Map<string, string>();
+	/** The offer to update links shown after a linked workbook changed. */
+	private linkNotice: Notice | null = null;
 	private sheetIndex = 0;
 	/** The sheet to show once the file is read again after a sheet was added, renamed, moved, hidden or deleted. */
 	private pendingSheet: string | null = null;
@@ -258,7 +270,9 @@ export class XlsxView extends FileView {
 	/** Frees the charts on screen. */
 	/** Pictures over the cells of each sheet, read with the charts. */
 	private pictures: Picture[] = [];
-	private chartsShown: { el: HTMLElement; chart: ChartResult; free: () => void; panes: HTMLElement[] }[] = [];
+	private chartsShown: Shown[] = [];
+	/** The chart, picture or shape picked on the sheet, as Excel selects one: its key (see `objectKey`). */
+	private pickedKey: string | null = null;
 	/** Charts read while a cell was being typed in, to draw when the edit ends. */
 	private chartsWaiting = false;
 
@@ -332,6 +346,7 @@ export class XlsxView extends FileView {
 		});
 		this.registerEvent(this.app.vault.on("modify", (f) => {
 			if (this.file && f.path === this.file.path) this.reloading = this.reload(this.file);
+			else void this.offerLinkUpdate(f);
 		}));
 		this.registerEvent((this.app.workspace as Events).on(UNLOCKED, (f: unknown) => {
 			if (this.file && this.file === f) this.reloading = this.reload(this.file);
@@ -369,6 +384,8 @@ export class XlsxView extends FileView {
 		this.workbook = null;
 		this.sheetIndex = 0;
 		this.highlight = null;
+		// A picked chart or picture was this file's: another file's of the same name mustn't come up picked.
+		this.pickedKey = null;
 		this.linked = null;
 		this.chartSheet = null;
 		this.chartSheetWidth = 0;
@@ -777,6 +794,8 @@ export class XlsxView extends FileView {
 				void this.changeSheet({ kind: "add", name: n, after: name }, n);
 			}));
 			menu.addItem((i) => i.setTitle("Rename…").setIcon("pencil").onClick(rename));
+			// Excel's Move or Copy › Create a copy, for a worksheet in an Excel workbook.
+			if (sheet && this.file && !isOdsFile(this.file)) menu.addItem((i) => i.setTitle("Duplicate").setIcon("copy").onClick(() => void this.duplicateSheet(name)));
 			if (at > 0) menu.addItem((i) => i.setTitle("Move left").setIcon("arrow-left").onClick(() => void this.changeSheet({ kind: "move", sheet: name, to: at - 1 }, name)));
 			if (at < order.length - 1) menu.addItem((i) => i.setTitle("Move right").setIcon("arrow-right").onClick(() => void this.changeSheet({ kind: "move", sheet: name, to: at + 1 }, name)));
 			if (sheet && !sheet.hidden && visible > 1) {
@@ -831,6 +850,19 @@ export class XlsxView extends FileView {
 		}
 	}
 
+	/** Copies a worksheet, as Excel's Move or Copy › Create a copy, and shows the copy. */
+	private async duplicateSheet(name: string): Promise<void> {
+		if (!this.file || this.cantChange("sheet copies")) return;
+		const file = this.file;
+		try {
+			this.pendingSheet = copyName(name, this.workbook ? this.sheetOrder(this.workbook) : []);
+			await this.plugin.editor.replace(file, async (before) => (await duplicateSheet(before, name, parseXml, serialize)).bytes);
+		} catch (e) {
+			this.pendingSheet = null;
+			new Notice(e instanceof SheetError ? e.message : `Couldn't copy the sheet: ${(e as Error).message}`);
+		}
+	}
+
 	/** A chart sheet: its one chart, as wide as the view allows and in the shape Excel gives it. */
 	private renderChartSheet(name: string): void {
 		const page = this.contentEl.createDiv({ cls: "ingot-chartsheet" });
@@ -848,10 +880,10 @@ export class XlsxView extends FileView {
 		this.chartEditButton(el, chart, null);
 	}
 
-	/** The button that opens a chart's Edit chart window. The chart itself lets clicks through to the cells beneath. */
+	/** The button that opens a chart's Edit chart window. */
 	private chartEditButton(el: HTMLElement, chart: ChartResult, sheet: Sheet | null): void {
-		// An .ods file's charts are LibreOffice's, shown through a copy that saving doesn't keep: edited in LibreOffice.
-		if (!chart.part || (this.file && (isOdsFile(this.file) || isReadOnly(this.file)))) return;
+		// An .ods file's charts are LibreOffice's, shown through a copy: what Ingot can change is put back into them on saving.
+		if (!chart.part || (this.file && isReadOnly(this.file))) return;
 		const button = el.createEl("button", { cls: "ingot-chart-edit clickable-icon", attr: { type: "button", "aria-label": "Edit chart" } });
 		setIcon(button, "pencil");
 		button.addEventListener("click", (evt) => {
@@ -863,14 +895,19 @@ export class XlsxView extends FileView {
 	/** Opens the Edit chart window for a chart, and saves what's changed there. */
 	private async editChart(chart: ChartResult, sheet: Sheet | null): Promise<void> {
 		const file = this.file;
-		if (!file || this.cantChange("chart changes")) return;
+		if (!file || this.cantChange()) return;
 		if (sheet && this.refuseProtected(sheet, "objects", "change charts")) return;
 		let facts;
 		try {
-			facts = await chartFactsIn(await readSheetFile(this.app.vault, file), chart.part, parseXml);
+			facts = await chartFactsIn(await readSheetFile(this.app.vault, file), chart.part, parseXml, chartShapes(chart));
 		} catch (e) {
 			new Notice(`Couldn't read the chart: ${(e as Error).message}`);
 			return;
+		}
+		// An .ods file's chart keeps LibreOffice's look: its title, kind, cells and legend change, as one of the classic kinds.
+		if (isOdsFile(file)) {
+			facts = { ...facts, classicOnly: true, legendOnly: true };
+			if (!facts.kind) facts = { ...facts, current: undefined, data: "", dataOnly: false, why: "Only this chart's title and legend can be changed in Ingot. Change the rest in LibreOffice." };
 		}
 		new ChartModal(this.app, facts, async (change) => {
 			if (this.file !== file) return "The workbook isn't open here anymore.";
@@ -903,6 +940,204 @@ export class XlsxView extends FileView {
 		}, true).open();
 	}
 
+	/** Insert picture: a picture from the vault, placed with its top left at the selected cell. */
+	private newPicture(sheet: Sheet, sel: Rect): void {
+		const file = this.file;
+		if (!file || !this.canFormat() || this.cantChange("pictures")) return;
+		if (this.refuseProtected(sheet, "objects", "insert pictures")) return;
+		new PicturePickModal(this.app, (picture) => {
+			void (async () => {
+				if (this.file !== file) return;
+				const image = new Uint8Array(await this.app.vault.readBinary(picture));
+				await this.plugin.editor.replace(file, (before) => insertPicture(before, sheet.name, { row: sel.r1, col: sel.c1 }, image, picture.name, parseXml, serialize));
+			})().catch((e: Error) => new Notice(e instanceof DrawingError ? e.message : `Couldn't insert the picture: ${e.message}`));
+		}).open();
+	}
+
+	/** Lets a drawn chart, picture or shape be picked, dragged and resized, and given its menu, by mouse or finger. */
+	private objectEvents(shown: Shown): void {
+		const el = shown.el;
+		el.addClass("is-movable");
+		let tap: { x: number; y: number; t: number } | null = null;
+		el.addEventListener("pointerdown", (evt) => {
+			if ((evt.target as HTMLElement).closest(".ingot-chart-edit, .ingot-slicer-item, .ingot-object-handle, .ingot-object-more")) return;
+			tap = null;
+			if (evt.pointerType === "mouse" && evt.button !== 0) return;
+			this.editing?.finish();
+			// A finger taps one to pick it, and a swipe over it scrolls the sheet; once picked, it drags.
+			if (evt.pointerType !== "mouse" && this.pickedKey !== objectKey(shown.target!)) {
+				tap = { x: evt.clientX, y: evt.clientY, t: evt.timeStamp };
+				return;
+			}
+			this.pickObject(shown);
+			this.gridEl?.focus({ preventScroll: true });
+			this.dragObject(shown, evt, null);
+		});
+		el.addEventListener("pointerup", (evt) => {
+			const t = tap;
+			tap = null;
+			if (!t || Math.hypot(evt.clientX - t.x, evt.clientY - t.y) > 10 || evt.timeStamp - t.t > 600) return;
+			this.pickObject(shown);
+			this.gridEl?.focus({ preventScroll: true });
+		});
+		el.addEventListener("pointercancel", () => { tap = null; });
+		el.addEventListener("contextmenu", (evt) => {
+			if ((evt.target as HTMLElement).closest(".ingot-slicer-item")) return;
+			evt.preventDefault();
+			evt.stopPropagation();
+			this.pickObject(shown);
+			this.objectMenu(shown, evt);
+		});
+	}
+
+	/** Picks a drawn object (or none): a frame round it with handles to resize it by, and a button for its menu. */
+	private pickObject(shown: Shown | null): void {
+		for (const x of this.chartsShown) {
+			x.el.removeClass("is-picked");
+			x.el.querySelector(".ingot-object-frame")?.remove();
+		}
+		this.pickedKey = shown?.target ? objectKey(shown.target) : null;
+		if (!shown?.target) return;
+		shown.el.addClass("is-picked");
+		const frame = shown.el.createDiv({ cls: "ingot-object-frame" });
+		for (const h of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
+			const handle = frame.createDiv({ cls: `ingot-object-handle is-${h}`, attr: { "aria-hidden": "true" } });
+			handle.addEventListener("pointerdown", (evt) => {
+				if (evt.pointerType === "mouse" && evt.button !== 0) return;
+				this.dragObject(shown, evt, h);
+			});
+		}
+		const what = shown.kind === "chart" ? "Chart" : shown.kind === "picture" ? "Picture" : "Shape";
+		const more = frame.createEl("button", { cls: "ingot-object-more clickable-icon", attr: { type: "button", "aria-label": `${what} options` } });
+		setIcon(more, "more-horizontal");
+		more.addEventListener("pointerdown", (evt) => evt.stopPropagation());
+		more.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			this.objectMenu(shown, evt);
+		});
+	}
+
+	/** A picked object's menu: delete it, or bring it in front of the others or send it behind them. */
+	private objectMenu(shown: Shown, evt: MouseEvent): void {
+		const target = shown.target;
+		if (!target) return;
+		const menu = new Menu();
+		menu.addItem((i) => i.setTitle("Delete").setIcon("trash-2").onClick(() => this.deleteObject(shown)));
+		menu.addItem((i) => i.setTitle("Bring to front").setIcon("bring-to-front").onClick(() => {
+			this.changeObject(shown, "move it", (b) => orderDrawing(b, target, "front", parseXml, serialize), "chart" in target);
+		}));
+		menu.addItem((i) => i.setTitle("Send to back").setIcon("send-to-back").onClick(() => {
+			this.changeObject(shown, "move it", (b) => orderDrawing(b, target, "back", parseXml, serialize), "chart" in target);
+		}));
+		menu.showAtMouseEvent(evt);
+	}
+
+	private deleteObject(shown: Shown): void {
+		const target = shown.target;
+		if (target) this.changeObject(shown, "delete it", (b) => deleteDrawing(b, target, parseXml, serialize), false);
+	}
+
+	/**
+	 * Drags a picked object to move it, or one of its handles (`handle`: "nw", "e"…) to resize it; dropped, it's saved
+	 * there. A corner keeps a picture's shape, and with Shift any object's, as in Excel.
+	 */
+	private dragObject(shown: Shown, evt: PointerEvent, handle: string | null): void {
+		evt.preventDefault();
+		evt.stopPropagation();
+		const el = shown.el, grip = evt.currentTarget as HTMLElement;
+		try {
+			grip.setPointerCapture(evt.pointerId);
+		} catch {
+			// a pointer the browser no longer tracks: the moves still reach it
+		}
+		const x0 = evt.clientX, y0 = evt.clientY;
+		const left0 = parseFloat(el.style.marginLeft) || 0, top0 = parseFloat(el.style.marginTop) || 0;
+		const w0 = shown.chart.width, h0 = shown.chart.height;
+		const MIN = 8;
+		let moved = false;
+		let place: Placement = { dx: 0, dy: 0, dw: 0, dh: 0 };
+		const move = (e: PointerEvent) => {
+			const dx = e.clientX - x0, dy = e.clientY - y0;
+			if (!moved && Math.hypot(dx, dy) < 3) return;
+			if (!moved) {
+				moved = true;
+				shown.held = true;
+				shown.panes.forEach((p) => p.remove());
+				shown.panes = [];
+			}
+			let l = left0, t = top0, w = w0, h = h0;
+			if (!handle) {
+				l += dx;
+				t += dy;
+			} else {
+				if (handle.includes("e")) w = w0 + dx;
+				if (handle.includes("w")) w = w0 - dx;
+				if (handle.includes("s")) h = h0 + dy;
+				if (handle.includes("n")) h = h0 - dy;
+				w = Math.max(MIN, w);
+				h = Math.max(MIN, h);
+				if (handle.length === 2 && (e.shiftKey || shown.kind === "picture") && w0 > 0 && h0 > 0) {
+					const k = Math.max(w / w0, h / h0);
+					w = Math.max(MIN, w0 * k);
+					h = Math.max(MIN, h0 * k);
+				}
+				if (handle.includes("w")) l = left0 + w0 - w;
+				if (handle.includes("n")) t = top0 + h0 - h;
+			}
+			place = { dx: Math.round(l - left0), dy: Math.round(t - top0), dw: Math.round(w - w0), dh: Math.round(h - h0) };
+			el.setCssStyles({ marginLeft: `${left0 + place.dx}px`, marginTop: `${top0 + place.dy}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
+		};
+		const end = () => {
+			grip.removeEventListener("pointermove", move);
+			grip.removeEventListener("pointerup", end);
+			grip.removeEventListener("pointercancel", cancel);
+			if (!moved) return;
+			const p = place;
+			if (!p.dx && !p.dy && !p.dw && !p.dh) {
+				this.putBack(shown);
+				return;
+			}
+			const target = shown.target!;
+			this.changeObject(shown, handle ? "resize it" : "move it", (b) => placeDrawing(b, target, p, parseXml, serialize), true);
+		};
+		const cancel = () => {
+			grip.removeEventListener("pointermove", move);
+			grip.removeEventListener("pointerup", end);
+			grip.removeEventListener("pointercancel", cancel);
+			if (moved) this.putBack(shown);
+		};
+		grip.addEventListener("pointermove", move);
+		grip.addEventListener("pointerup", end);
+		grip.addEventListener("pointercancel", cancel);
+	}
+
+	/** Puts a dragged object back where the file has it. */
+	private putBack(shown: Shown): void {
+		shown.held = false;
+		shown.el.setCssStyles({ width: `${shown.chart.width}px`, height: `${shown.chart.height}px` });
+		this.placeCharts();
+	}
+
+	/**
+	 * Saves a change to a drawn object, as one undo step, unless the file or a protected sheet can't take it; then it's
+	 * put back. `keep`: it stays picked after (a moved one is the same object; a deleted or reordered picture isn't).
+	 */
+	private changeObject(shown: Shown, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, keep: boolean): void {
+		const file = this.file, sheet = this.currentSheet();
+		if (!file || !sheet || !shown.target) return;
+		if (this.cantChange("changes to pictures and charts") || this.refuseProtected(sheet, "objects", "change its pictures and charts")) {
+			this.putBack(shown);
+			return;
+		}
+		if (!keep) this.pickObject(null);
+		this.whenFresh(sheet, () => {
+			this.plugin.editor.replace(file, make).catch((e: Error) => {
+				new Notice(e instanceof DrawingError ? e.message : `Couldn't ${doing}: ${e.message}`);
+				this.putBack(shown);
+			});
+		});
+	}
+
 	/** Excel's Refresh All for pivot tables: each one's values worked out again from the cells it summarises. */
 	private refreshPivotTables(): void {
 		const file = this.file;
@@ -920,9 +1155,102 @@ export class XlsxView extends FileView {
 			if (!r) return;
 			const parts = [r.changed ? `Refreshed: ${r.changed} ${r.changed === 1 ? "value" : "values"} changed.` : "Refreshed: the pivot tables were up to date."];
 			if (r.newItems.length) parts.push(`New items need rows or columns of their own, which Excel adds when it refreshes: ${r.newItems.slice(0, 3).join(", ")}${r.newItems.length > 3 ? "…" : ""}`);
+			if (r.refiltered.length) parts.push(`Value filters now pick other items, which Excel lays out when it refreshes: ${r.refiltered.slice(0, 3).join(", ")}${r.refiltered.length > 3 ? "…" : ""}`);
 			if (r.skipped.length) parts.push(`Left as they were: ${r.skipped.slice(0, 3).join("; ")}${r.skipped.length > 3 ? "…" : ""}`);
-			new Notice(parts.join("\n"), r.newItems.length || r.skipped.length ? 10000 : undefined);
+			new Notice(parts.join("\n"), r.newItems.length || r.skipped.length || r.refiltered.length ? 10000 : undefined);
 		}, (e: Error) => new Notice(`Couldn't refresh the pivot tables: ${e.message}`));
+	}
+
+	/** Whether the workbook links to other workbooks ([1]Sheet1!A1) whose values Update links can read again. */
+	canUpdateLinks(): boolean {
+		return !!this.file && !isCsv(this.file) && !isOdsFile(this.file) && !isReadOnly(this.file) && !!this.workbook?.links?.some((l) => l);
+	}
+
+	/**
+	 * The vault file a link means: its path, null when it isn't in the vault, undefined when several files have its name
+	 * and none was picked. With `ask`, the user picks one, which is remembered while the workbook is open.
+	 */
+	private async linkedFile(target: string, from: string, paths: string[], ask: boolean): Promise<string | null | undefined> {
+		const key = `${from}|${target}`;
+		const picked = this.linkPicks.get(key);
+		if (picked && paths.includes(picked)) return picked;
+		const found = resolveLink(target, from, paths);
+		if (found.length < 2) return found[0] ?? null;
+		if (!ask) return undefined;
+		const path = await pickLinkedFile(this.app, linkFileName(target), found);
+		if (path) this.linkPicks.set(key, path);
+		return path ?? undefined;
+	}
+
+	/**
+	 * Excel's Data › Edit Links › Update Values: the values the workbook keeps of the workbooks it links to, read again from
+	 * those in the vault (as they were last saved, as Excel reads a closed workbook), and its formulas worked out again.
+	 * One undo step. Links to workbooks that aren't in the vault keep the values Excel last saved.
+	 */
+	async updateLinks(): Promise<void> {
+		const file = this.file, links = this.workbook?.links;
+		if (!file || !links?.some((l) => l) || this.cantChange()) return;
+		const { vault } = this.app;
+		const paths = vault.getFiles().filter((f) => isSheetFile(f) && f.path !== file.path).map((f) => f.path);
+		const sources: (Workbook | null)[] = [];
+		const names: string[] = [];
+		const problems: string[] = [];
+		for (const link of links) {
+			const name = link?.target ? linkFileName(link.target) : "";
+			names.push(name);
+			sources.push(null);
+			if (!link) continue;
+			const path = link.target ? await this.linkedFile(link.target, file.path, paths, true) : null;
+			if (path === undefined) {
+				problems.push(`Didn't update the links to ${name}: no file was picked.`);
+				continue;
+			}
+			const linked = path ? vault.getFileByPath(path) : null;
+			if (!linked) {
+				problems.push(`Couldn't find ${name || "a linked workbook"} in the vault. Its values stay as Excel last saved them.`);
+				continue;
+			}
+			try {
+				sources[sources.length - 1] = await readWorkbook(await readSheetFile(vault, linked), parseXml);
+			} catch (e) {
+				problems.push(e instanceof Locked ? `${linked.name} has a password. Open it in Ingot to unlock it, then update links again.` : `Couldn't read ${linked.name}: ${(e as Error).message}`);
+			}
+		}
+		if (!sources.some((s) => s)) {
+			new Notice(problems.join("\n"), 10000);
+			return;
+		}
+		let report: LinkReport | null = null;
+		this.plugin.editor.replace(file, async (before) => {
+			const r = await updateLinks(before, sources, parseXml, serialize);
+			report = r.report;
+			// Formulas that use the linked cells follow.
+			return r.bytes === before ? before : this.plugin.editor.recalculated(before, r.bytes);
+		}).then(() => {
+			const r = report;
+			if (!r) return;
+			const parts = [r.changed ? `Updated links: ${r.changed} ${r.changed === 1 ? "value" : "values"} changed.` : "Updated links: the values were up to date."];
+			for (const m of r.missingSheets) parts.push(`${names[m.link - 1] || "A linked workbook"} has no sheet named ${m.sheet}. Its values stay as Excel last saved them.`);
+			parts.push(...problems);
+			new Notice(parts.join("\n"), parts.length > 1 ? 10000 : undefined);
+		}, (e: Error) => new Notice(`Couldn't update links: ${e.message}`));
+	}
+
+	/** A workbook this one links to changed in the vault: offers to update links, once while the offer shows. */
+	private async offerLinkUpdate(changed: TAbstractFile): Promise<void> {
+		const file = this.file, links = this.workbook?.links;
+		if (!file || !links || !isSheetFile(changed) || changed.path === file.path || !this.canUpdateLinks()) return;
+		if (this.linkNotice?.containerEl.isConnected) return;
+		const paths = this.app.vault.getFiles().filter((f) => isSheetFile(f) && f.path !== file.path).map((f) => f.path);
+		for (const link of links) {
+			if (!link?.target || await this.linkedFile(link.target, file.path, paths, false) !== changed.path) continue;
+			const message = createFragment((d) => {
+				d.appendText(`${changed.name} changed. ${file.basename} links to it. `);
+				d.createEl("button", { text: "Update links" }).onclick = () => void this.updateLinks();
+			});
+			this.linkNotice = new Notice(message, 15000);
+			return;
+		}
 	}
 
 	/** The grid's scroll box, made once; its handlers act on the sheet shown at the time. */
@@ -956,6 +1284,10 @@ export class XlsxView extends FileView {
 			});
 		}, { passive: true });
 		this.registerDomEvent(window, "pointerup", () => { this.dragging = false; });
+		// A press anywhere else on the grid lets a picked chart or picture go.
+		wrap.addEventListener("pointerdown", (evt) => {
+			if (this.pickedKey && !(evt.target as HTMLElement | null)?.closest?.(".ingot-chart.is-movable")) this.pickObject(null);
+		}, { capture: true });
 		return wrap;
 	}
 
@@ -1052,14 +1384,19 @@ export class XlsxView extends FileView {
 			el.createEl("img", { attr: { src: url, alt: p.name ?? "Picture", draggable: "false" } });
 			if (p.slicer) this.slicerButtons(el, p.slicer);
 			const stand: ChartResult = { part: "", sheet: p.sheet, anchor: null, from: p.from, name: p.name ?? null, title: null, width: p.width, height: p.height, types: [], warnings: [], option: null };
-			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [] });
+			const target: DrawingTarget | undefined = p.drawing !== undefined && p.index !== undefined ? { sheet: p.sheet, drawing: p.drawing, index: p.index, ...(p.key !== undefined ? { key: p.key } : {}) } : undefined;
+			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture" });
 		}
 		for (const chart of charts) {
 			const el = layer.createDiv({ cls: "ingot-chart", attr: { "aria-label": chart.title ?? chart.name ?? "Chart" } });
 			el.setCssStyles({ width: `${chart.width}px`, height: `${chart.height}px` });
-			this.chartsShown.push({ el, chart, free: drawChart(el, chart), panes: [] });
+			this.chartsShown.push({ el, chart, free: drawChart(el, chart), panes: [], target: chart.part ? { sheet: sheet.name, chart: chart.part } : undefined, kind: "chart" });
 			this.chartEditButton(el, chart, sheet);
 		}
+		for (const shown of this.chartsShown) if (shown.target) this.objectEvents(shown);
+		const picked = this.chartsShown.find((x) => x.target && objectKey(x.target) === this.pickedKey);
+		if (picked) this.pickObject(picked);
+		else this.pickedKey = null;
 		this.placeCharts();
 	}
 
@@ -1166,6 +1503,8 @@ export class XlsxView extends FileView {
 			const { el, chart } = shown;
 			shown.panes.forEach((p) => p.remove());
 			shown.panes = [];
+			// Being dragged, or saved where it was dropped: stays where it is until it's drawn again.
+			if (shown.held) continue;
 			const from = chart.from ?? (() => {
 				const at = parseA1(chart.anchor!.split(":")[0]!);
 				return at ? { col: at.col, row: at.row, x: 0, y: 0 } : null;
@@ -1186,7 +1525,9 @@ export class XlsxView extends FileView {
 			const pane = (rows: boolean, cols: boolean) => {
 				const p = el.cloneNode(true) as HTMLElement;
 				p.removeClass("ingot-chart");
+				p.removeClass("is-picked");
 				p.addClass("ingot-chart-pane");
+				p.querySelector(".ingot-object-frame")?.remove();
 				p.setAttr("aria-hidden", "true");
 				// Frozen cells cover the chart's own Edit chart button, so the copy's stands in for it.
 				const button = p.querySelector<HTMLElement>(".ingot-chart-edit");
@@ -1445,11 +1786,12 @@ export class XlsxView extends FileView {
 		const looks = this.filterLooks(sheet);
 		const fills = new Map<string, string | null>(), fonts = new Map<string, string | null>(), icons = new Map<string, { set: string; id: number | null; glyph?: string; color?: string }>();
 		let dates = false;
-		for (let r = f.range.r1 + 1; r <= f.range.r2 && !ods; r++) {
+		for (let r = f.range.r1 + 1; r <= f.range.r2; r++) {
 			const l = looks.at(r, col);
 			fills.set((l.fill ?? "").toLowerCase(), l.fill?.toLowerCase() ?? null);
 			fonts.set((l.color ?? "").toLowerCase(), l.color?.toLowerCase() ?? null);
-			const icon = this.condLook(sheet, `${indexToCol(col)}${r}`)?.icon;
+			// An .ods file keeps filters by colour, but not by icon.
+			const icon = ods ? undefined : this.condLook(sheet, `${indexToCol(col)}${r}`)?.icon;
 			if (icon?.set !== undefined) icons.set(`${icon.set}|${icon.id}`, { set: icon.set, id: icon.id!, glyph: icon.glyph, color: icon.color });
 			const c = sheet.cells.get(`${indexToCol(col)}${r}`);
 			dates ||= typeof c?.value === "number" && this.isDateCell(c);
@@ -1506,14 +1848,15 @@ export class XlsxView extends FileView {
 		const meets = (t: { r1: number; c1: number; r2: number; c2: number }) => t.r1 <= range.r2 && range.r1 <= t.r2 && t.c1 <= range.c2 && range.c1 <= t.c2;
 		const table = (this.workbook?.tables ?? []).find((t) => t.sheet === sheet.name && (() => { const r = parseTarget(t.ref); return !!r && meets({ r1: r.start.row, c1: r.start.col, r2: r.end.row, c2: r.end.col }); })());
 		if (table) {
-			new Notice(`These cells are in table ${table.name}, whose filter buttons are turned on and off in Excel.`);
+			// Data › Filter in a table turns its filter buttons on and off, as in Excel.
+			void this.saveRules(sheet, "change the table's filter buttons", (b) => changeTable(b, table.name, { option: "filter", on: !table.filterButtons }, parseXml, serialize));
 			return;
 		}
 		void this.changeFilter(sheet, { range, columns: new Map() }, { add: true });
 	}
 
 	/** Data validation, conditional formatting, tables and names: Excel's Data and Formulas tabs, in the cell menu. */
-	private ruleItems(menu: Menu, sheet: Sheet, sel: Rect): void {
+	private ruleItems(menu: Menu, sheet: Sheet, sel: Rect, evt: MouseEvent): void {
 		const item = (title: string, icon: string, run: (s: Sheet) => void) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => this.whenFresh(sheet, run)));
 		// An .ods file keeps names; the rest is for .xlsx.
 		if (this.file && isOdsFile(this.file)) {
@@ -1524,10 +1867,12 @@ export class XlsxView extends FileView {
 		item("Data validation…", "list-checks", (s) => this.editValidation(s, sel));
 		item("Conditional formatting…", "palette", (s) => this.newCondition(s, sel));
 		const rules = (sheet.conditions ?? []).some((b) => b.ranges.some((r) => r.r1 <= sel.r2 && sel.r1 <= r.r2 && r.c1 <= sel.c2 && sel.c1 <= r.c2));
+		if (sheet.conditions?.length) item("Manage rules…", "list-ordered", (s) => this.manageRules(s, sel));
 		if (rules) item("Clear formatting rules", "eraser", (s) => void this.saveRules(s, "clear the rules", (b) => clearConditions(b, s.name, [this.ruleRect(sel)], parseXml, serialize)));
 		const table = this.tableAt(sheet, sel);
 		if (table) {
 			item(`Rename table ${table.name}…`, "pencil", () => this.renameTableAsk(table.name));
+			item(`Design ${table.name}…`, "layout-template", (s) => this.tableDesign(s, table.name, evt));
 			item(`Convert ${table.name} to range`, "table-2", (s) => void this.saveRules(s, "convert the table", (b) => convertTable(b, table.name, parseXml, serialize), true));
 		} else item("Format as table", "table", (s) => this.formatAsTable(s, sel));
 		item("Insert pivot table…", "table-properties", (s) => this.newPivot(s, sel));
@@ -1676,6 +2021,53 @@ export class XlsxView extends FileView {
 		}, (typed) => { const v = typedValue(typed, { date1904: !!this.workbook?.date1904 }).value; return typeof v === "number" ? v : null; }).open();
 	}
 
+	/** Excel's Conditional Formatting Rules Manager: the rules on the selection or the sheet, to edit, move or delete. */
+	private manageRules(sheet: Sheet, sel: Rect): void {
+		if (this.cantChange("names, rules and tables")) return;
+		const at = this.ruleRect(sel);
+		const dxfs = this.workbook?.dxfs ?? [];
+		const toFormula = (typed: string) => this.storedFormula(typed);
+		const asNumber = (typed: string) => { const v = typedValue(typed, { date1904: !!this.workbook?.date1904 }).value; return typeof v === "number" ? v : null; };
+		// A stored formula as the rule window takes it: a number or text as typed, anything else after "=".
+		const typed = (f: string) => /^-?[\d.]+(?:E[+-]?\d+)?$/i.test(f) ? f : /^"(?:[^"]|"")*"$/.test(f) ? f.slice(1, -1).replace(/""/g, '"') : `=${f}`;
+		const list = (showing: "selection" | "sheet"): ManagedRule[] => {
+			const out: (ManagedRule & { priority: number })[] = [];
+			for (const block of sheet.conditions ?? []) {
+				if (showing === "selection" && !block.ranges.some((r) => r.r1 <= at.r2 && at.r1 <= r.r2 && r.c1 <= at.c2 && at.c1 <= r.c2)) continue;
+				const ranges = block.ranges.map(rectText).join(" ");
+				for (const rule of block.rules) {
+					// Excel 2010's half of a data bar has no place in the order; its rule in the sheet's main list does.
+					if (rule.priority >= 1e9) continue;
+					const p = rule.priority;
+					const d = rule.dxf !== undefined ? dxfs[rule.dxf] : undefined;
+					const look: ConditionLook | undefined = d ? { ...(d.fill ? { fill: d.fill } : {}), ...(d.color ? { color: d.color } : {}), ...(d.bold ? { bold: true } : {}), ...(d.italic ? { italic: true } : {}) } : undefined;
+					const found = conditionDraft(rule, look, typed);
+					const draft = found && d && (d.border || d.underline || d.strike || (d.fmt && d.fmt !== "General")) ? { ...found, keepsFormat: true } : found;
+					const save = (doing: string, change: Parameters<typeof changeCondition>[3]) => void this.saveRules(sheet, doing, (b) => changeCondition(b, sheet.name, p, change, parseXml, serialize));
+					out.push({
+						priority: p,
+						text: describeRule(rule),
+						ranges,
+						look,
+						scale: rule.scale?.colors ?? (rule.bar ? [rule.bar.color] : undefined),
+						edit: draft ? () => new ConditionModal(this.app, toFormula, (spec, l) => save("change the rule", { spec, look: l }), asNumber, draft).open() : undefined,
+						range: () => new TextModal(this.app, "Applies to", "Cells", ranges, (v) => (this.ruleRanges(v) ? null : "Type the cells on this sheet, like B2:C9 or B2:C9 E2."), (v) => save("change the rule's cells", { ranges: this.ruleRanges(v)! })).open(),
+						remove: () => save("delete the rule", { delete: true }),
+					});
+				}
+			}
+			return out.sort((a, b) => a.priority - b.priority);
+		};
+		new RulesModal(this.app, list, () => this.newCondition(sheet, sel)).open();
+	}
+
+	/** Cells typed for a rule to apply to ("=$B$2:$C$9, E2"), or null when they aren't cells on one sheet. */
+	private ruleRanges(typed: string): Rect[] | null {
+		const parts = typed.trim().replace(/^=/, "").split(/[\s,;]+/).filter(Boolean);
+		if (!parts.length || parts.some((p) => p.includes("!") || !sqrefRects(p).length)) return null;
+		return parts.flatMap((p) => sqrefRects(p));
+	}
+
 	/** Excel's Format as Table: the selection (or the block around the cell), its first row the headings. */
 	private formatAsTable(sheet: Sheet, sel: Rect): void {
 		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "format a table")) return;
@@ -1702,6 +2094,29 @@ export class XlsxView extends FileView {
 		}, edits.length > 0);
 	}
 
+	/** Excel's Table Design tab: the style options, Resize Table and the table's style. */
+	private tableDesign(sheet: Sheet, name: string, evt: MouseEvent): void {
+		const t = this.workbook?.tables?.find((x) => x.name === name);
+		if (!t || this.cantChange("names, rules and tables")) return;
+		const save = (doing: string, change: TableChange) => void this.saveRules(sheet, doing, (b) => changeTable(b, name, change, parseXml, serialize), true);
+		const option = (title: string, option: TableOption, on: boolean) => ({ title, checked: on, run: () => save(`change ${name}`, { option, on: !on }) });
+		const st = t.style;
+		this.openPicker(evt, [
+			option("Header row", "header", t.headerRows > 0),
+			option("Totals row", "totals", t.totalsRows > 0),
+			option("Banded rows", "rowStripes", !!st?.rowStripes),
+			option("Banded columns", "columnStripes", !!st?.columnStripes),
+			option("First column", "firstColumn", !!st?.firstColumn),
+			option("Last column", "lastColumn", !!st?.lastColumn),
+			option("Filter buttons", "filter", !!t.filterButtons),
+			{ title: "Resize table…", checked: false, run: () => new TextModal(this.app, `Resize ${name}`, "New range", t.ref, (v) => (typedRange(v) ? null : "Type the table's new range, like A1:D20, its header row where it is."), (v) => {
+				const r = typedRange(v);
+				if (r) save(`resize ${name}`, { resize: r });
+			}).open() },
+			{ title: "Table style…", checked: false, run: () => new TableStyleModal(this.app, st?.name, TABLE_STYLES, (n) => styleSwatch(n), (n) => save(`change ${name}'s style`, { style: n })).open() },
+		]);
+	}
+
 	private renameTableAsk(name: string): void {
 		const taken = [...(this.workbook?.tables ?? []).filter((t) => t.name !== name).map((t) => t.name), ...(this.workbook?.names ?? []).map((n) => n.name)];
 		new TextModal(this.app, "Rename table", "Table name", name, (v) => badName(v, taken), (to) => {
@@ -1726,8 +2141,8 @@ export class XlsxView extends FileView {
 		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
-		const draft: PivotDraft = { row: Math.max(0, firstText), col: -1, values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }] };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, rows: [d.row], cols: d.col >= 0 ? [d.col] : [], values: d.values });
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], col: -1, values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [] };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, rows: d.rows, cols: d.col >= 0 ? [d.col] : [], values: d.values, pages: d.filters });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2204,6 +2619,21 @@ export class XlsxView extends FileView {
 			this.refocus = true;
 			this.undoRedo(key === "y" || evt.shiftKey);
 			return;
+		}
+		// A picked chart or picture: Delete or Backspace deletes it, Escape (or any other key) lets it go.
+		if (this.pickedKey) {
+			const shown = this.chartsShown.find((x) => x.target && objectKey(x.target) === this.pickedKey);
+			if (shown && (evt.key === "Delete" || evt.key === "Backspace")) {
+				evt.preventDefault();
+				this.deleteObject(shown);
+				return;
+			}
+			if (["Shift", "Control", "Alt", "Meta"].includes(evt.key)) return;
+			this.pickObject(null);
+			if (evt.key === "Escape") {
+				evt.preventDefault();
+				return;
+			}
 		}
 		if (!this.highlight) return;
 		const moves: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
@@ -3157,14 +3587,19 @@ export class XlsxView extends FileView {
 		if (this.canFormat()) {
 			// Data › Filter: the sheet has one filter, over the block of cells around the active cell.
 			const own = sheet.autoFilters?.find((f) => !f.table);
-			if (own) item("Remove filters", "filter-x", () => this.whenFresh(sheet, (s) => {
+			const inTable = this.workbook?.tables?.find((t) => t.name === this.tableAt(sheet, sel)?.name);
+			// In a table, its own filter buttons go on and off.
+			if (inTable) item(inTable.filterButtons ? "Remove filters" : "Add filters", inTable.filterButtons ? "filter-x" : "filter", () => this.whenFresh(sheet, (s) => this.addFilter(s, sel)));
+			else if (own) item("Remove filters", "filter-x", () => this.whenFresh(sheet, (s) => {
 				const f = s.autoFilters?.find((x) => !x.table);
 				if (f) void this.changeFilter(s, f, { remove: true });
 			}));
 			else item("Add filters", "filter", () => this.whenFresh(sheet, (s) => this.addFilter(s, sel)));
 			if (this.file) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
+			if (this.file) item("Insert picture", "image-plus", () => this.whenFresh(sheet, (s) => this.newPicture(s, sel)));
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
-			if (this.file) this.ruleItems(menu, sheet, sel);
+			if (this.canUpdateLinks()) item("Update links", "link", () => void this.updateLinks());
+			if (this.file) this.ruleItems(menu, sheet, sel, evt);
 		}
 		if (this.canFormat()) {
 			const merged = (sheet.merges ?? []).some((m) => m.r1 <= sel.r2 && sel.r1 <= m.r2 && m.c1 <= sel.c2 && sel.c1 <= m.c2);
@@ -3195,10 +3630,21 @@ export class XlsxView extends FileView {
 			if (first) item("Delete thread", "message-square-x", () => void this.changeThread(sheet, ref, { delete: first }));
 		}
 		if (ref && this.canFormat() && !comment?.thread) {
-			item(comment ? "Edit comment" : "Add comment", "message-square", () => {
-				if (!this.refuseProtected(sheet, "objects", "change comments")) new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null)).open();
+			// Excel calls them notes beside its threaded comments; an .ods file has only the one kind, called comments.
+			const ods = !!this.file && isOdsFile(this.file);
+			const kind = ods ? "comment" : "note";
+			if (!comment && !ods && this.file) item("New comment", "message-square-plus", () => {
+				if (this.refuseProtected(sheet, "objects", "change comments")) return;
+				void this.plugin.replyAuthor().then((author) => new ReplyModal(this.app, ref, [], author, {
+					reply: (text, name) => void this.startThread(sheet, ref, text, name),
+					edit: () => undefined,
+					remove: () => undefined,
+				}).open());
 			});
-			if (comment) item("Delete comment", "message-square-x", () => void this.comment(sheet, ref, null));
+			item(comment ? `Edit ${kind}` : ods ? "Add comment" : "New note", "message-square", () => {
+				if (!this.refuseProtected(sheet, "objects", "change comments")) new CommentModal(this.app, ref, comment?.text ?? "", (text) => void this.comment(sheet, ref, text.trim() ? text : null), kind).open();
+			});
+			if (comment) item(`Delete ${kind}`, "message-square-x", () => void this.comment(sheet, ref, null));
 		}
 		this.structureItems(menu, sheet, sel);
 		if (this.canFormat()) {
@@ -3683,6 +4129,19 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => replyToThread(before, sheet.name, ref, text, author, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't add the reply: ${(e as Error).message}`);
+		}
+	}
+
+	/** Starts a threaded comment on a cell, and remembers the name it was signed with. */
+	private async startThread(sheet: Sheet, ref: string, text: string, author: string): Promise<void> {
+		if (!this.file || this.cantChange("comments")) return;
+		if (this.refuseProtected(sheet, "objects", "change comments")) return;
+		this.refocus = true;
+		try {
+			await this.plugin.saveSettings({ replyAuthor: author });
+			await this.plugin.editor.replace(this.file, (before) => newThread(before, sheet.name, ref, text, author, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't add the comment: ${(e as Error).message}`);
 		}
 	}
 
@@ -4242,4 +4701,23 @@ function hiddenKey(sheet: Sheet): string {
 	const o = sheet.outline;
 	const outline = o ? `|${[...o.rows].join(",")}|${[...o.cols].join(",")}|${[...o.collapsedRows].join(",")}|${[...o.collapsedCols].join(",")}` : "";
 	return `${[...(sheet.hiddenRows ?? [])].join(",")}|${[...(sheet.hiddenCols ?? [])].join(",")}${outline}`;
+}
+
+/** A chart, picture or shape drawn over the grid. */
+interface Shown {
+	el: HTMLElement;
+	chart: ChartResult;
+	free: () => void;
+	/** Copies of it pinned with the frozen rows or columns. */
+	panes: HTMLElement[];
+	/** Where it is in the file, for moving, resizing and deleting it; none for one Ingot can't change. */
+	target?: DrawingTarget;
+	kind?: "chart" | "picture" | "shape";
+	/** Dragged, or dropped and being saved: placeCharts leaves it where it is. */
+	held?: boolean;
+}
+
+/** What a drawn object is known by while the sheet is drawn again: its chart part, or its drawing and anchor. */
+function objectKey(t: DrawingTarget): string {
+	return "chart" in t ? `chart:${t.chart}` : `${t.drawing}#${t.key ?? t.index}`;
 }

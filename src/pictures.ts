@@ -19,6 +19,11 @@ export interface Picture {
 	mime: string;
 	data: Uint8Array;
 	name?: string;
+	/** Where it is in the file: its drawing part, and which of that drawing's anchors (by place among its children). */
+	drawing?: string;
+	index?: number;
+	/** The ids and names of what that anchor draws, to find it again if the anchors moved since. */
+	key?: string;
 	/** A slicer: what it filters (a table's column, or the pivot tables of a slicer cache), and where each of its buttons
 	 *  is in the picture (`item` is a pivot slicer's item in its pivot cache). */
 	slicer?: { table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
@@ -31,8 +36,33 @@ const MAX_BYTES = 40_000_000;
 
 const EMU_PER_PX = 9525;
 
+/** A sheet's column widths and row heights in pixels, by number from 1, as the file sets them. */
+export interface Grid { col: (c: number) => number; row: (r: number) => number }
+
+/** Where a sheet's columns and rows end, from its XML: drawings are placed by these. */
+export function sheetGrid(xml: string): Grid {
+	const sx = xml.replace(/<(?:\w+:)?sheetData[\s>][\s\S]*?<\/(?:\w+:)?sheetData>/, (m) => m.replace(/<(?:\w+:)?c\b[\s\S]*?(?:\/>|<\/(?:\w+:)?c>)/g, ""));
+	const cols = sheetColumns(sx);
+	const defW = cols.defaultWidth ?? 64;
+	const pr = /<(?:\w+:)?sheetFormatPr\b([^>]*)>/.exec(sx)?.[1] ?? "";
+	const defH = ptToPx(Number(/\bdefaultRowHeight\s*=\s*"([\d.]+)"/.exec(pr)?.[1] ?? 15));
+	const heights = new Map<number, number>();
+	for (const m of sx.matchAll(/<(?:\w+:)?row\b([^>]*)>/g)) {
+		const r = Number(/\br\s*=\s*"(\d+)"/.exec(m[1]!)?.[1]);
+		const ht = /\bht\s*=\s*"([\d.]+)"/.exec(m[1]!)?.[1];
+		if (r) heights.set(r, /\bhidden\s*=\s*"(1|true)"/.test(m[1]!) ? 0 : ht ? ptToPx(Number(ht)) : defH);
+	}
+	return {
+		col: (c) => (cols.hidden.has(c) ? 0 : cols.widths.get(c) ?? defW),
+		row: (r) => heights.get(r) ?? defH,
+	};
+}
+
 const kids = (el: Element, name: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === name);
 const all = (el: Document | Element, name: string): Element[] => Array.from(el.getElementsByTagNameNS("*", name));
+
+/** What a drawing's anchor (or mc:AlternateContent) draws, by its shapes' ids and names: it stays as other anchors move. */
+export const drawingKey = (top: Element): string => all(top, "cNvPr").map((c) => `${c.getAttribute("id") ?? ""}:${c.getAttribute("name") ?? ""}`).join("|");
 
 async function rels(zip: JSZip, part: string, parseXml: ParseXml): Promise<Map<string, { type: string; target: string; external: boolean }>> {
 	const out = new Map<string, { type: string; target: string; external: boolean }>();
@@ -73,26 +103,8 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 		const part = wbRels.get(id)?.target;
 		if (!part || !zip.file(part)) continue;
 		// Where columns and rows end, for a shape the file sizes only by the cells its corners are in.
-		let grid: { col: (c: number) => number; row: (r: number) => number } | null = null;
-		const gridOf = async () => {
-			if (grid) return grid;
-			const sx = (await zip.file(part)!.async("string")).replace(/<(?:\w+:)?sheetData[\s>][\s\S]*?<\/(?:\w+:)?sheetData>/, (m) => m.replace(/<(?:\w+:)?c\b[\s\S]*?(?:\/>|<\/(?:\w+:)?c>)/g, ""));
-			const cols = sheetColumns(sx);
-			const defW = cols.defaultWidth ?? 64;
-			const pr = /<(?:\w+:)?sheetFormatPr\b([^>]*)>/.exec(sx)?.[1] ?? "";
-			const defH = ptToPx(Number(/\bdefaultRowHeight\s*=\s*"([\d.]+)"/.exec(pr)?.[1] ?? 15));
-			const heights = new Map<number, number>();
-			for (const m of sx.matchAll(/<(?:\w+:)?row\b([^>]*)>/g)) {
-				const r = Number(/\br\s*=\s*"(\d+)"/.exec(m[1]!)?.[1]);
-				const ht = /\bht\s*=\s*"([\d.]+)"/.exec(m[1]!)?.[1];
-				if (r) heights.set(r, /\bhidden\s*=\s*"(1|true)"/.test(m[1]!) ? 0 : ht ? ptToPx(Number(ht)) : defH);
-			}
-			grid = {
-				col: (c) => (cols.hidden.has(c) ? 0 : cols.widths.get(c) ?? defW),
-				row: (r) => heights.get(r) ?? defH,
-			};
-			return grid;
-		};
+		let grid: Grid | null = null;
+		const gridOf = async () => (grid ??= sheetGrid(await zip.file(part)!.async("string")));
 		for (const d of (await rels(zip, part, parseXml)).values()) {
 			if (!d.type.endsWith("/drawing") || d.external) continue;
 			const xml = await zip.file(d.target)?.async("string");
@@ -125,6 +137,9 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 				};
 				// An absolute anchor gives a position in the sheet, not a cell: placed at the top left.
 				const from = corner(kids(anchor, "from")[0]) ?? { col: 1, row: 1, x: 0, y: 0 };
+				let top: Element = anchor;
+				while (top.parentNode && top.parentNode !== doc.documentElement && top.parentNode.nodeType === 1) top = top.parentNode as Element;
+				const at = { drawing: d.target, index: Array.from(doc.documentElement.childNodes).filter((n) => n.nodeType === 1).indexOf(top), key: drawingKey(top) };
 				for (const el of drawn(anchor)) {
 					const label = all(el, "cNvPr")[0];
 					// Hidden: a form control's stand-in, or a shape hidden in Excel's Selection pane.
@@ -144,7 +159,7 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 					if (el.localName === "pic") {
 						const img = await image(el);
 						if (!img) { if (bytes > MAX_BYTES) return out; continue; }
-						out.push({ sheet: sheetName, from, width: w, height: h, ...img, ...(name ? { name } : {}) });
+						out.push({ sheet: sheetName, from, width: w, height: h, ...img, ...(name ? { name } : {}), ...at });
 						continue;
 					}
 					if (el.localName === "graphicFrame" && all(el, "timeslicer").length) {
@@ -155,7 +170,7 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						const day = (d: Date) => d.toISOString().slice(0, 10);
 						// Each period's bar is a button: a click picks that period.
 						const buttons = timelineLayout(timeline, w, h).map((b) => ({ text: b.period.label, picked: !timeline.picked || (b.period.end >= timeline.picked.start && b.period.start <= timeline.picked.end), x: b.x, y: b.y, w: b.w, h: b.h, start: day(b.period.start), end: day(b.period.end) }));
-						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: timeline.caption,
+						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: timeline.caption, ...at,
 							...(timeline.cache ? { slicer: { timeline: timeline.cache, buttons } } : {}) });
 						continue;
 					}
@@ -165,14 +180,14 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						if (!slicer) continue;
 						const svg = slicerSvg(slicer, w, h, (await themeOf()).accent1);
 						const buttons = slicerLayout(slicer, w, h).map((b) => ({ text: b.item.text, picked: b.item.picked, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.item.x !== undefined ? { item: b.item.x } : {}) }));
-						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: slicer.caption,
+						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: slicer.caption, ...at,
 							...(slicer.table ? { slicer: { table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons } } : slicer.pivot ? { slicer: { pivot: slicer.pivot, buttons } } : {}) });
 						continue;
 					}
 					// A shape, line or group, drawn as SVG.
 					const svg = el.localName === "grpSp" ? await groupSvg(el, w, h, await themeOf(), image) : shapeSvg(el, w, h, { theme: await themeOf(), inner: ext });
 					if (!svg) continue;
-					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}) });
+					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}), ...at });
 				}
 			}
 		}

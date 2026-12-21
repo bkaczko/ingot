@@ -8,7 +8,7 @@ import { isCompoundFile, readCompound } from "./crypt/cfb";
 import { DEFAULT_PASSWORD, UnsupportedEncryption, WorkbookKey, WrongPassword, decryptWorkbook, encryptWorkbook, isEncryptedWorkbook, newKey } from "./crypt/office";
 import { readWorkbook } from "./xlsx";
 import { OdsError, fodsToOds, isFods, isOds, odsToFods, odsToXlsx } from "./ods";
-import { OdsKey, decryptOds, encryptOds, isEncryptedOds, unlockOds } from "./crypt/odf";
+import { OdsKey, decryptOds, encryptOds, isEncryptedOds, lockOds, newOdsKey, unlockOds } from "./crypt/odf";
 import type { Shift } from "./refs";
 import { XlsError, defaultXlsKey, isLockedXls, unlockXls, xlsToXlsx, xlsbToXlsx } from "./xls";
 import type { XlsKey } from "./crypt/biff";
@@ -71,6 +71,11 @@ const keys = new WeakMap<TFile, WorkbookKey>();
 /** The keys for the password-protected .ods files unlocked this session, which their changes are saved with. */
 const odsKeys = new WeakMap<TFile, OdsKey>();
 
+/** .ods files last read or saved with a password. */
+const odsLocked = new WeakSet<TFile>();
+/** .ods files given a new password (or with "" none) that hasn't been saved yet. */
+const odsPassword = new WeakMap<TFile, string>();
+
 /** A password-protected .ods file's bytes as a plain .ods file, if it's been unlocked; as they are if it has no password. */
 async function plainOds(file: TFile, bytes: Uint8Array): Promise<Uint8Array> {
 	if (!await isEncryptedOds(bytes)) return bytes;
@@ -132,6 +137,7 @@ const unasked = new WeakSet<WorkbookKey>();
 
 /** Whether opening the workbook asks for a password (not one that's only protected from changes). */
 export const hasPassword = (file: TFile): boolean => {
+	if (isOdsFile(file)) return odsLocked.has(file);
 	const key = keys.get(file);
 	return !!key && !unasked.has(key);
 };
@@ -146,6 +152,11 @@ const settingPassword = new WeakSet<TFile>();
  * workbook must be readable (unlocked) first. Returns what puts the old password back, should that save fail.
  */
 export function setSavePassword(file: TFile, password: string): () => void {
+	if (isOdsFile(file)) {
+		// The key is made when the file is saved: it takes a moment.
+		odsPassword.set(file, password);
+		return () => odsPassword.delete(file);
+	}
 	const was = keys.get(file);
 	const undo = () => {
 		if (was) keys.set(file, was);
@@ -214,6 +225,10 @@ export async function readSheetFile(vault: Vault, file: TFile, marks = true): Pr
 			if (XLS_EXTENSIONS.includes(ext)) return isLockedXls(bytes) ? lockedXls(file, bytes) : xlsToXlsx(bytes);
 			// A password-protected .xlsb is encrypted as an .xlsx is, and unlocked the same way.
 			if (ext === "xlsb") return xlsbToXlsx(isCompoundFile(bytes) ? await readWorkbookFile(vault, file) : bytes);
+			if (ext !== "fods") {
+				if (await isEncryptedOds(bytes)) odsLocked.add(file);
+				else odsLocked.delete(file);
+			}
 			return await odsToXlsx(ext === "fods" ? await fodsToOds(bytes) : await plainOds(file, bytes), parseXml);
 		} catch (e) {
 			throw e instanceof OdsError || e instanceof XlsError || e instanceof Locked || e instanceof UnsupportedEncryption ? e : new Error(e instanceof Error && e.message ? `The file is damaged: ${e.message}` : "The file is damaged.");
@@ -239,20 +254,45 @@ export async function writeSheetFile(vault: Vault, file: TFile, bytes: Uint8Arra
 	if (isOdsFile(file)) {
 		// Undo puts back an .ods file as it was; anything else is its .xlsx copy, with the changes to save into it.
 		const was = new Uint8Array(await vault.readBinary(file));
-		const key = odsKeys.get(file);
+		let key = odsKeys.get(file);
+		const password = odsPassword.get(file);
+		const locked = await isEncryptedOds(was);
 		let ods: Uint8Array;
-		if (await isOds(bytes) || isFods(bytes)) ods = bytes;
-		else if (isFods(was)) {
-			// A flat file: saved as an .ods package would be, then flat again.
-			ods = await odsToFods(await saveOds(await fodsToOds(was), bytes, parseXml, serializeXml, shift), parseXml, serializeXml);
+		if (isFods(bytes) || isFods(was)) {
+			// A flat file (which has no password): saved as an .ods package would be, then flat again.
+			ods = isFods(bytes) ? bytes : await odsToFods(await saveOds(await fodsToOds(was), bytes, parseXml, serializeXml, shift), parseXml, serializeXml);
+		} else {
+			// The file as it's to be, without a password: a version put back by undo, or the changes saved into it.
+			const plain = await isOds(bytes) ? await plainOds(file, bytes) : await saveOds(await plainOds(file, was), bytes, parseXml, serializeXml, shift);
+			if (password !== undefined) {
+				// A new password, saved as LibreOffice saves one; or none.
+				if (password) key = await newOdsKey(password, key);
+				ods = password ? await lockOds(plain, key!) : plain;
+			} else if (locked) {
+				// Saved with the password it has, encrypted as it was; undo keeps the password the file has now.
+				if (!key) throw new Locked();
+				ods = key.fresh ? await lockOds(plain, key) : await encryptOds(plain, was, key);
+			} else ods = plain;
 		}
-		else if (await isEncryptedOds(was)) {
-			// Saved with the password it was unlocked with, encrypted as it was.
-			if (!key) throw new Locked();
-			ods = await encryptOds(await saveOds(await plainOds(file, was), bytes, parseXml, serializeXml, shift), was, key);
-		} else ods = await saveOds(was, bytes, parseXml, serializeXml, shift);
+		// The new key is in place before the file changes, so the read that follows opens it.
+		const hadKey = odsKeys.get(file), hadLock = odsLocked.has(file);
+		if (password !== undefined) {
+			if (password) {
+				odsKeys.set(file, key!);
+				odsLocked.add(file);
+			} else odsLocked.delete(file);
+		}
 		saves.set(file, (saves.get(file) ?? 0) + 1);
-		await vault.modifyBinary(file, toArrayBuffer(ods));
+		try {
+			await vault.modifyBinary(file, toArrayBuffer(ods));
+		} catch (e) {
+			if (hadKey) odsKeys.set(file, hadKey);
+			else odsKeys.delete(file);
+			if (hadLock) odsLocked.add(file);
+			else odsLocked.delete(file);
+			throw e;
+		}
+		odsPassword.delete(file);
 		return;
 	}
 	if (!isCsv(file)) {

@@ -31,6 +31,25 @@ export interface CxHelper {
   autoColor(i: number): string; font(txPr: El | null, defPt: number, bold?: boolean): Obj; fmtHook(path: string, code: string, date?: boolean): void;
 }
 
+/** The colour a fraction of the way from one "#rrggbb" colour to another. */
+function mixHex(a: string, b: string, t: number): string {
+  const ch = (h: string, i: number) => parseInt(h.slice(1 + i * 2, 3 + i * 2), 16);
+  return "#" + [0, 1, 2].map((i) => Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).toUpperCase().padStart(2, "0")).join("");
+}
+/** A scale's colours, evenly spread from the lowest value to the highest, for colours placed at values of their own. */
+function scaleColors(stops: [number, string][], mn: number, mx: number): string[] {
+  const even = stops.length === 2 ? stops[0][0] === mn && stops[1][0] === mx : stops[0][0] === mn && stops[2][0] === mx && Math.abs(stops[1][0] - (mn + mx) / 2) < 1e-9 * Math.max(1, Math.abs(mx - mn));
+  if (even) return stops.map((x) => x[1]);
+  const ok = (h: string) => /^#[0-9A-Fa-f]{6}$/.test(h);
+  if (!stops.every((x) => ok(x[1]))) return stops.map((x) => x[1]);
+  return Array.from({ length: 21 }, (_, k) => {
+    const v = mn + ((mx - mn) * k) / 20;
+    if (v <= stops[0][0]) return stops[0][1];
+    for (let j = 1; j < stops.length; j++) if (v <= stops[j][0]) { const [a, ca] = stops[j - 1], [b, cb] = stops[j]; return b > a ? mixHex(ca, cb, (v - a) / (b - a)) : cb; }
+    return stops[stops.length - 1][1];
+  });
+}
+
 export class ChartEx {
   wb: Workbook; root: El; theme: Record<string, string>; warnings: string[];
   data = new Map<string | undefined, Dim[]>(); axes = new Map<string | undefined, El>(); option: Obj = {}; legendData: string[] | null = null;
@@ -174,36 +193,52 @@ export class ChartEx {
     const data: Obj[] = [], unmatched: string[] = [];
     const rl = lp ? lp.find(CX + "regionLabelLayout") : null;
     const showLab = (rl ? rl.get("val") : "bestFitOnly") !== "none";
+    const lab = this.labelsVis(s);
     names.forEach((nm, k) => {
       const f = res[k], v = vals[k];
       if (f === null) { if (nm !== null && nm !== undefined) unmatched.push(jstr(nm)); return; }
       const d: Obj = { name: f, value: v };
       // Excel's shapes are named by entity id: the label shows the sheet's name for the region instead.
-      if (showLab) d.label = src === "Excel's" ? { show: true, formatter: String(nm ?? "").replace(/[{}]/g, "") } : { show: true };
+      // Values shown on the map (its data labels) go under the region's name, or alone.
+      const shown = lab && lab.value && typeof v === "number" ? formatNumber(v, lab.fmt || (val ? val.fmt : null)) : "";
+      const nmText = src === "Excel's" ? String(nm ?? "").replace(/[{}]/g, "") : "{b}";
+      const text = [showLab ? nmText : "", shown.replace(/[{}]/g, "")].filter(Boolean).join("\n");
+      if (text) d.label = src === "Excel's" || shown ? { show: true, formatter: text } : { show: true };
       data.push(d);
     });
     if (unmatched.length) this.warnings.push(`regionMap: ${unmatched.length} region name(s) not found on the ${src} map: ` + unmatched.slice(0, 10).join(", ") + (unmatched.length > 10 ? " …" : ""));
     const c = this.color(s, 0);
-    let colors: string[] | null = null;
-    const vc = lp ? lp.find(CX + "valueColors") : null;
-    if (vc) {
-      const cs: string[] = [];
-      for (const t of ["minColor", "midColor", "maxColor"]) { const el = vc.find(CX + t); const col = el && el.length ? resolveColor(el.children[0], this.theme) : null; if (col) cs.push(col); }
-      if (cs.length >= 2) colors = cs;
-    }
-    if (colors === null) {
-      const rgb = c.startsWith("#") && c.length === 7 ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : [68, 114, 196];
-      colors = ["#" + rgb.map((x) => (x + Math.floor(((255 - x) * 85 + 50) / 100)).toString(16).toUpperCase().padStart(2, "0")).join(""), c];
-    }
+    // The colour scale is the series' own (older files may keep it in layoutPr): two colours, or three with a midpoint.
+    const vc = s.find(CX + "valueColors") ?? (lp ? lp.find(CX + "valueColors") : null);
+    const vp = s.find(CX + "valueColorPositions");
+    const pick = (t: string) => { const el = vc ? vc.find(CX + t) : null; return el && el.length ? resolveColor(el.children[0], this.theme) : null; };
+    const three = vp ? vp.get("count") === "3" : !!pick("midColor");
+    const rgb = c.startsWith("#") && c.length === 7 ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : [68, 114, 196];
+    const light = "#" + rgb.map((x) => (x + Math.floor(((255 - x) * 85 + 50) / 100)).toString(16).toUpperCase().padStart(2, "0")).join("");
+    const lo = pick("minColor") ?? light, hi = pick("maxColor") ?? c, mid = three ? pick("midColor") ?? mixHex(lo, hi, 0.5) : null;
     const nums = data.map((d) => d.value).filter((v) => typeof v === "number");
     let mn = nums.length ? minOf(nums) : 0, mx = nums.length ? maxOf(nums) : 1;
     if (mx === mn) mx = mn + 1;
+    // Where each colour sits: the lowest or highest value, a number, or a percent of the way between them.
+    const at = (t: string, def: number): number => {
+      const el = vp ? vp.find(CX + t) : null;
+      const num = el ? el.find(CX + "number") : null, pct = el ? el.find(CX + "percent") : null;
+      if (num) return toF(num.get("val"), def)!;
+      if (pct) return mn + (toF(pct.get("val"), 0)! / 100) * (mx - mn);
+      return def;
+    };
+    const pLo = at("min", mn), pHi = at("max", mx);
+    const stops: [number, string][] = [[pLo, lo], ...(mid !== null ? [[at("mid", (pLo + pHi) / 2), mid] as [number, string]] : []), [pHi, hi]];
+    const colors = scaleColors(stops, mn, mx);
     const e: Obj = { name: this.name(s, 0), type: "map", map: key };
     if (prop && prop !== "name") e.nameProperty = prop;
-    const lab = this.labelsVis(s);
     Object.assign(e, { roam: true, showLegendSymbol: false, data, label: { show: false, fontSize: 10, color: "#404040" }, itemStyle: { areaColor: "#F2F2F2", borderColor: "#A6A6A6", borderWidth: 0.5 }, emphasis: { label: { show: true }, itemStyle: { areaColor: "#FFE699" } } });
     this.option.series.push(e);
-    this.option.visualMap = { type: "continuous", min: mn, max: mx, calculable: false, left: 10, bottom: 10, inRange: { color: colors }, textStyle: { color: "#595959" } };
+    // The map's legend is its colour scale, where the legend is put, or none.
+    const lg = this.root.find(CX + "chart")?.find(CX + "legend") ?? null;
+    const pos = lg ? lg.get("pos", "r")! : null;
+    const place: Obj = pos === null ? { show: false } : pos === "l" ? { left: 10, top: "middle" } : pos === "t" ? { orient: "horizontal", left: "center", top: "title" in this.option ? 36 : 8 } : pos === "b" ? { orient: "horizontal", left: "center", bottom: 8 } : { right: 10, top: "middle" };
+    this.option.visualMap = { type: "continuous", min: mn, max: mx, calculable: false, ...place, inRange: { color: colors }, textStyle: { color: "#595959" } };
     const fmt = (lab && lab.fmt) || (val ? val.fmt : null);
     if (fmt && fmt !== "General") this.h.formats.push({ path: "series.0.tooltip", formatCode: fmt, tooltip: true });
     this.option["x-geo"] = { map: key, source: src };
@@ -399,10 +434,12 @@ export class ChartEx {
     });
     return [roots, val];
   }
-  finishTree(nodes: Obj[], color: string | null = null, depth = 0): Obj[] {
+  /** The tree's shapes, coloured by branch. A shape coloured on its own (a dataPt, numbered through the tree in order:
+   *  a branch, then its shapes) passes its colour on to the shapes inside it that have none of their own. */
+  finishTree(nodes: Obj[], dpts: Map<number, string> = new Map(), color: string | null = null, at = { idx: 0 }): Obj[] {
     return nodes.map((nd, i) => {
-      const c = color || this.h.autoColor(i);
-      const kids = this.finishTree(nd.children, c, depth + 1);
+      const c = dpts.get(at.idx++) || color || this.h.autoColor(i);
+      const kids = this.finishTree(nd.children, dpts, c, at);
       let tot = nd.own; for (const k of kids) tot += k.value;
       const e: Obj = { name: nd.name, value: sig(tot), itemStyle: { color: c } };
       if (kids.length) e.children = kids;
@@ -412,7 +449,7 @@ export class ChartEx {
   treemap(sers: El[]) {
     const s = sers[0];
     const [roots, val] = this.tree(s);
-    const data = this.finishTree(roots);
+    const data = this.finishTree(roots, this.dpts(s));
     const lp = s.find(CX + "layoutPr");
     const pll = lp ? lp.find(CX + "parentLabelLayout") : null;
     const mode = pll ? pll.get("val") : "overlapping";
@@ -431,7 +468,7 @@ export class ChartEx {
   sunburst(sers: El[]) {
     const s = sers[0];
     const [roots, val] = this.tree(s);
-    const data = this.finishTree(roots);
+    const data = this.finishTree(roots, this.dpts(s));
     const lab = this.labelsVis(s) || { value: false, categoryName: true, seriesName: false, fmt: null, font: { fontSize: 12, color: "#FFFFFF" } };
     const parts = [...(lab.categoryName || !lab.value ? ["{b}"] : []), ...(lab.value ? ["{c}"] : [])];
     const e: Obj = { name: this.name(s, 0), type: "sunburst", data, radius: ["0%", "78%"], center: ["50%", "title" in this.option ? "55%" : "50%"], sort: null, nodeClick: false,

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Pictures and charts can be moved, resized and deleted by dragging them or with Delete, and **Insert picture** in the cell menu puts a picture from the vault at the selected cell, as Excel keeps them.
+- **Update links** in the cell menu and the command palette reads linked workbooks again from the vault, and Ingot says when a linked file has changed.
+- **Insert pivot table** takes several row fields, a column field, several values and filter fields. Refreshing works out pivot tables with calculated fields and value or top 10 filters too.
+- Sheets with tables or pivot tables can be deleted; formulas that read them show #REF!, as in Excel.
+- **Duplicate** in a tab's menu copies a sheet of an `.xlsx` file with its tables, charts, pivot tables, notes, comments, rules and names, as Excel's Move or Copy does (not yet a sheet with slicers or timelines).
+- **Manage rules** in the cell menu lists a sheet's conditional formatting rules, each to edit, delete or apply to other cells. **Design** (a table's name) in the cell menu resizes the table and changes its totals row, banding and style.
+- **New comment** starts a threaded comment Excel shows in its Comments pane; **New note** is the old kind.
+- Each shape of a treemap or sunburst can have its own colour. On a map chart, the legend, data labels, map labels and colour scale can change.
+- In `.ods` files: a password can be set, changed or removed, kept as LibreOffice 24.2 and later keep it; existing charts can change; filters by colour and by date groups save; and rows and columns can be inserted or deleted in files with scenarios, consolidation, label ranges, sparklines, detective arrows or links to other files.
 - Filters by a date period (today, this week, last month, a quarter and the rest), by cell or font colour, and by icon, as in Excel; a column Excel filtered one of these ways no longer stops the others from changing.
 - TODAY() and NOW() are saved as of the save, with the file's save time, so the next opening shows the right day; RAND() and RANDBETWEEN() draw new numbers when a file opens, as in Excel.
 - Replace keeps the looks of text with several looks in one cell.
