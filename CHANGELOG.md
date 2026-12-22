@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Fixed: sorting with a filter on moved rows the filter hid into view; hidden rows now stay where they are, as in Excel.
 - Fixed: deleting the first row or column of a conditional format's or data validation's cells broke its formula (#REF!); it now follows the cells, as in Excel.
