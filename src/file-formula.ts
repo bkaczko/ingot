@@ -4,6 +4,8 @@
 // LET or LAMBDA defines with "_xlpm.", "@A1:A3" as "_xlfn.SINGLE(A1:A3)" and "A1#" as "_xlfn.ANCHORARRAY(A1)". A file
 // formula missing a prefix shows #NAME? in Excel, so typed formulas get them back when saved.
 
+import { formatReads } from "./format";
+
 /** Functions stored with "_xlfn.": IronCalc's list plus the few it doesn't calculate, checked against files Excel saved (which store
  *  ISO.CEILING, NETWORKDAYS.INTL and WORKDAY.INTL without it, despite IronCalc). */
 const FUTURE = new Set([
@@ -553,6 +555,55 @@ function maskedCall(fn: number, skipErrors: boolean, refs: string[], keep: ({ ma
 }
 
 /**
+ * A formula with each name in it (Rate, Data!Rate, 'My Sheet'!Twice(3)) put in as `find` gives it, in brackets, where it
+ * gives one. `sheet` is the sheet the formula is on, if any; `qualified` is whether the name came with its sheet.
+ */
+export function inlineNames(formula: string, sheet: string | undefined, find: (sheet: string | undefined, name: string, qualified: boolean) => string | null): string {
+	const t = lex(formula);
+	const prev = (i: number) => { let j = i - 1; while (at(t, j).k === "ws") j--; return j; };
+	const next = (i: number) => { let j = i + 1; while (at(t, j).k === "ws") j++; return j; };
+	// What a LET or LAMBDA in it names (LET(Rate,5,Rate*2) as typed, without "_xlpm.") isn't the workbook's name.
+	const bound = new Set<string>();
+	for (let i = 0; i < t.length; i++) {
+		const fn = at(t, i).k === "name" ? at(t, i).v.replace(/^_xlfn\./i, "").toUpperCase() : "";
+		if ((fn !== "LET" && fn !== "LAMBDA") || at(t, next(i)).k !== "(") continue;
+		const parts = args(t, next(i));
+		parts.slice(0, -1).forEach(([a, b], n) => {
+			const words = t.slice(a, b).filter((x) => x.k !== "ws");
+			if ((fn === "LAMBDA" || n % 2 === 0) && words.length === 1 && words[0]!.k === "name") bound.add(words[0]!.v.toLowerCase());
+		});
+	}
+	let out = "";
+	let changed = false;
+	for (let i = 0; i < t.length; i++) {
+		const tok = at(t, i);
+		if (tok.k !== "name" || bound.has(tok.v.toLowerCase())) { out += tok.v; continue; }
+		const after = at(t, next(i));
+		// A cell or range (Data!A1, A:C), a table (Tbl[Col]) or a sheet's name before its "!".
+		if (after.k === "!" || after.k === ":" || after.k === "bracket" || at(t, prev(i)).k === ":") { out += tok.v; continue; }
+		const bang = prev(i);
+		let to: string | null = null;
+		if (at(t, bang).k === "!") {
+			const s = at(t, prev(bang));
+			// Not another workbook's ([1]Data!Rate, '[1]Data'!Rate).
+			if ((s.k === "sheet" && !s.v.includes("[")) || (s.k === "name" && at(t, prev(prev(bang))).k !== "bracket")) {
+				to = find(s.k === "sheet" ? s.v.slice(1, -1).replace(/''/g, "'") : s.v, tok.v, true);
+			}
+			// This workbook's own name, [0]!Rate.
+			else if (s.k === "bracket" && s.v === "[0]") to = find(undefined, tok.v, false);
+			// Drop the sheet and "!" already written.
+			if (to !== null) out = out.slice(0, out.length - t.slice(prev(bang), i).map((x) => x.v).join("").length);
+		} else to = find(sheet, tok.v, false);
+		if (to === null) { out += tok.v; continue; }
+		// IronCalc calls LAMBDA(x,x*2)(3) but not (LAMBDA(x,x*2))(3), so one function call goes in as it is.
+		const u = lex(to.trim());
+		out += u[0]?.k === "name" && u[1]?.k === "(" && closing(u, 1) === u.length - 1 && u.at(-1)?.k === ")" ? to.trim() : `(${to})`;
+		changed = true;
+	}
+	return changed ? out : formula;
+}
+
+/**
  * A formula with its links to other workbooks ([1]Sheet1!A1, '[1]My sheet'!A1:B2, [1]!Rate) pointed elsewhere: `sheet`
  * gives what to write for a linked workbook's sheet and `name` for one of its names, or null to leave a link as it is.
  */
@@ -853,4 +904,102 @@ export function renameNames(formula: string, rename: (name: string, sheet: strin
 		}
 	});
 	return changed ? t.map((x) => x.v).join("") : formula;
+}
+
+/** Days from 1900's count to 1904's: 1 January 1904 is day 1462 counting from 1900, and day 0 counting from 1904. */
+const SHIFT_1904 = 1462;
+
+/** Which arguments (from 1) of each function are dates, and whether it gives a date. */
+const DATE_ARGS: Record<string, { reads: number[]; gives?: boolean }> = {
+	DATE: { reads: [], gives: true }, DATEVALUE: { reads: [], gives: true }, TODAY: { reads: [], gives: true }, NOW: { reads: [], gives: true },
+	DAY: { reads: [1] }, MONTH: { reads: [1] }, YEAR: { reads: [1] }, WEEKDAY: { reads: [1] }, WEEKNUM: { reads: [1] }, ISOWEEKNUM: { reads: [1] },
+	DAYS: { reads: [1, 2] }, DAYS360: { reads: [1, 2] }, DATEDIF: { reads: [1, 2] }, YEARFRAC: { reads: [1, 2] },
+	EDATE: { reads: [1], gives: true }, EOMONTH: { reads: [1], gives: true },
+	WORKDAY: { reads: [1, 3], gives: true }, "WORKDAY.INTL": { reads: [1, 4], gives: true },
+	NETWORKDAYS: { reads: [1, 2, 3] }, "NETWORKDAYS.INTL": { reads: [1, 2, 4] },
+	XNPV: { reads: [3] }, XIRR: { reads: [2] },
+	ACCRINT: { reads: [1, 2, 3] }, ACCRINTM: { reads: [1, 2] }, AMORDEGRC: { reads: [2, 3] }, AMORLINC: { reads: [2, 3] },
+	COUPDAYBS: { reads: [1, 2] }, COUPDAYS: { reads: [1, 2] }, COUPDAYSNC: { reads: [1, 2] }, COUPNUM: { reads: [1, 2] },
+	COUPNCD: { reads: [1, 2], gives: true }, COUPPCD: { reads: [1, 2], gives: true },
+	DISC: { reads: [1, 2] }, DURATION: { reads: [1, 2] }, INTRATE: { reads: [1, 2] }, MDURATION: { reads: [1, 2] },
+	PRICE: { reads: [1, 2] }, PRICEDISC: { reads: [1, 2] }, RECEIVED: { reads: [1, 2] }, TBILLEQ: { reads: [1, 2] },
+	TBILLPRICE: { reads: [1, 2] }, TBILLYIELD: { reads: [1, 2] }, YIELD: { reads: [1, 2] }, YIELDDISC: { reads: [1, 2] },
+	PRICEMAT: { reads: [1, 2, 3] }, YIELDMAT: { reads: [1, 2, 3] },
+	ODDFPRICE: { reads: [1, 2, 3, 4] }, ODDFYIELD: { reads: [1, 2, 3, 4] }, ODDLPRICE: { reads: [1, 2, 3] }, ODDLYIELD: { reads: [1, 2, 3] },
+};
+
+/** Which arguments (from 1) are criteria (">=1/1/2024"). */
+const CRITERIA: Record<string, (n: number) => boolean> = {
+	COUNTIF: (n) => n === 2, SUMIF: (n) => n === 2, AVERAGEIF: (n) => n === 2,
+	COUNTIFS: (n) => n % 2 === 0,
+	SUMIFS: (n) => n >= 3 && n % 2 === 1, AVERAGEIFS: (n) => n >= 3 && n % 2 === 1, MAXIFS: (n) => n >= 3 && n % 2 === 1, MINIFS: (n) => n >= 3 && n % 2 === 1,
+};
+
+/** A date counted from 1904 as IronCalc, which counts from 1900, takes it; text of a date it reads itself, and text of a
+ *  number ("43831") is a number counted from 1904. */
+const read1904 = (x: string) => `_xlfn.LET(_xlpm.ingot_d,${x},IF(ISTEXT(_xlpm.ingot_d)*ISNUMBER(DATEVALUE(_xlpm.ingot_d)),_xlpm.ingot_d,IF(_xlpm.ingot_d<0,#NUM!,_xlpm.ingot_d+${SHIFT_1904})))`;
+
+/** What Ingot gives when it can't tell, so the value Excel saved stays (an error Ingot reads as IronCalc's gap). */
+const GIVE_UP = "#NAME?";
+
+/**
+ * A formula from a workbook that counts days from 1904 (some made on a Mac), for IronCalc, which counts from 1900:
+ * dates going into date functions are moved on to 1900's count, and dates coming out moved back, as are text read as a
+ * date (VALUE, criteria like ">=1/1/2024") and TEXT showing a date. Everything else works the same either way.
+ */
+export function dates1904(formula: string): string {
+	if (!/[A-Za-z]\s*\(/.test(formula)) return formula;
+	const t = lex(formula);
+	const split = (open: number, close: number): [number, number][] => {
+		const out: [number, number][] = [];
+		let depth = 0, start = open + 1;
+		for (let i = open + 1; i < close; i++) {
+			const k = at(t, i);
+			if (k.k === "(" || k.v === "{") depth++;
+			else if (k.k === ")" || k.v === "}") depth--;
+			else if (k.k === "," && depth === 0) { out.push([start, i]); start = i + 1; }
+		}
+		out.push([start, close]);
+		return out;
+	};
+	const write = (a: number, b: number): string => {
+		let out = "";
+		for (let i = a; i < b; i++) {
+			const tok = at(t, i);
+			const open = tok.k === "name" ? next(t, i + 1) : -1;
+			if (open < 0 || at(t, open).k !== "(" || at(t, i - 1).k === "!") { out += tok.v; continue; }
+			const fn = tok.v.replace(/^_xlfn\.(?:_xlws\.)?/i, "").toUpperCase();
+			const dates = DATE_ARGS[fn], criteria = CRITERIA[fn];
+			if (!dates && !criteria && fn !== "TEXT" && fn !== "VALUE") { out += tok.v; continue; }
+			const close = closing(t, open);
+			const parts = split(open, close).map(([x, y]) => write(x, y));
+			const ins = new Set(dates?.reads ?? []);
+			const args = parts.map((p, n) => {
+				if (p.trim() === "") return p;
+				if (ins.has(n + 1)) return read1904(p);
+				// Sums of TRUEs rather than OR, which would make one answer of a list of criteria.
+				if (criteria?.(n + 1)) return `_xlfn.LET(_xlpm.ingot_c,${p},IF(ISTEXT(_xlpm.ingot_c),_xlfn.LET(_xlpm.ingot_n,IF((LEFT(_xlpm.ingot_c,2)=">=")+(LEFT(_xlpm.ingot_c,2)="<=")+(LEFT(_xlpm.ingot_c,2)="<>"),2,IF((LEFT(_xlpm.ingot_c,1)=">")+(LEFT(_xlpm.ingot_c,1)="<")+(LEFT(_xlpm.ingot_c,1)="="),1,0)),_xlpm.ingot_r,MID(_xlpm.ingot_c,_xlpm.ingot_n+1,LEN(_xlpm.ingot_c)),IF(ISNUMBER(DATEVALUE(_xlpm.ingot_r)),LEFT(_xlpm.ingot_c,_xlpm.ingot_n)&(VALUE(_xlpm.ingot_r)-${SHIFT_1904}),_xlpm.ingot_c)),_xlpm.ingot_c))`;
+				return p;
+			});
+			let call = `${tok.v}(${args.join(",")})`;
+			if (fn === "TEXT" && args.length === 2) {
+				const f = lex(args[1]!.trim());
+				const literal = f.length === 1 && f[0]!.k === "str" ? formatReads(f[0]!.v.slice(1, -1).replace(/""/g, '"')) : undefined;
+				// The format goes in as written: through LET, an empty cell would be 0 rather than "".
+				const shifted = `${tok.v}(IF(ISTEXT(_xlpm.ingot_v),_xlpm.ingot_v,_xlpm.ingot_v+${SHIFT_1904}),${args[1]})`;
+				if (literal === "number") call = `${tok.v}(${args.join(",")})`;
+				else if (literal === "date") call = `_xlfn.LET(_xlpm.ingot_v,${args[0]},${shifted})`;
+				else if (literal === null) call = GIVE_UP;
+				// A format from a cell: one with no words, colours, sections or padding Ingot can tell apart, or it gives up. FIND,
+				// as SEARCH takes * as any text.
+				else call = `_xlfn.LET(_xlpm.ingot_v,${args[0]},_xlpm.ingot_f,${args[1]},IF(OR(ISNUMBER(FIND("""",_xlpm.ingot_f)),ISNUMBER(FIND("\\",_xlpm.ingot_f)),ISNUMBER(FIND("[",_xlpm.ingot_f)),ISNUMBER(FIND(";",_xlpm.ingot_f)),ISNUMBER(FIND("*",_xlpm.ingot_f)),ISNUMBER(FIND("_",_xlpm.ingot_f))),${GIVE_UP},IF(OR(LOWER(_xlpm.ingot_f)="general",AND(ISERROR(SEARCH("y",_xlpm.ingot_f)),ISERROR(SEARCH("m",_xlpm.ingot_f)),ISERROR(SEARCH("d",_xlpm.ingot_f)),ISERROR(SEARCH("h",_xlpm.ingot_f)),ISERROR(SEARCH("s",_xlpm.ingot_f)))),${tok.v}(_xlpm.ingot_v,${args[1]}),${shifted})))`;
+			} else if (fn === "VALUE" && args.length === 1) {
+				call = `_xlfn.LET(_xlpm.ingot_v,${args[0]},IF(AND(ISTEXT(_xlpm.ingot_v),ISNUMBER(DATEVALUE(_xlpm.ingot_v))),${tok.v}(_xlpm.ingot_v)-${SHIFT_1904},${tok.v}(_xlpm.ingot_v)))`;
+			} else if (dates?.gives) call = `(${call}-${SHIFT_1904})`;
+			out += call;
+			i = close;
+		}
+		return out;
+	};
+	return write(0, t.length);
 }

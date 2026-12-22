@@ -27,7 +27,7 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 			reply({ ok: true });
 		} else if (req.type === "evaluate") {
 			if (!calc) throw new Error("No workbook loaded.");
-			reply({ ok: true, results: calc.evaluate(req.formulas) });
+			reply({ ok: true, results: calc.evaluate(req.formulas, req.sheet) });
 		} else if (req.type === "thaw") {
 			if (!calc) throw new Error("No workbook loaded.");
 			reply({ ok: true, changed: calc.thaw() });

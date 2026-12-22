@@ -111,11 +111,15 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 	const bookView = wb.getElementsByTagNameNS("*", "workbookView")[0];
 	const activeIndex = Math.min(Number(bookView?.getAttribute("activeTab") ?? 0) || 0, list.length - 1);
 
-	/** Every formula in the workbook, put through `fn` (on the sheet named `own`, or "" outside sheets). */
-	const eachFormula = async (fn: (formula: string, own: string) => string) => {
-		const set = (el: Element, own: string) => {
+	/**
+	 * Every formula in the workbook, put through `fn` (on the sheet named `own`, or "" outside sheets): `where` says what
+	 * holds it, with a chart's part.
+	 */
+	type Where = { kind: "cell" | "link" | "name" } | { kind: "chart"; part: string };
+	const eachFormula = async (fn: (formula: string, own: string, where: Where) => string) => {
+		const set = (el: Element, own: string, where: Where = { kind: "cell" }) => {
 			if (!el.textContent || Array.from(el.childNodes).some((n) => n.nodeType === 1)) return;
-			const out = fn(el.textContent, own);
+			const out = fn(el.textContent, own, where);
 			if (out !== el.textContent) el.textContent = out;
 		};
 		for (const s of list) {
@@ -126,7 +130,7 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			for (const h of Array.from(doc.getElementsByTagNameNS("*", "hyperlink"))) {
 				const loc = h.getAttribute("location");
 				if (loc) {
-					const out = fn(loc, s.name);
+					const out = fn(loc, s.name, { kind: "link" });
 					if (out !== loc) h.setAttribute("location", out);
 				}
 			}
@@ -135,11 +139,11 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 				for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of t ? Array.from(t.getElementsByTagNameNS("*", n)) : []) set(el, s.name);
 			}
 		}
-		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) set(el, "");
+		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) set(el, "", { kind: "name" });
 		for (const [path, name] of names) {
 			if (!/^xl\/(charts\/chart(ex)?\d*|chartsheets\/[^/]*)\.xml$/.test(path)) continue;
 			const doc = await load(name);
-			for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", "f")) : []) set(el, "");
+			for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", "f")) : []) set(el, "", { kind: "chart", part: path });
 		}
 	};
 	/** Pivot caches' sources on a sheet, by name. */
@@ -267,9 +271,10 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		}
 		const pivotCaches: string[] = [];
 		for (const r of own.filter((x) => x.type.endsWith("/pivotTable"))) for (const c of (await rels(r.target)).filter((x) => x.type.endsWith("/pivotCacheDefinition"))) pivotCaches.push(c.target);
-		// References into it become #REF!; a 3-D run that ends on it ends on the sheet next to it, as in Excel.
+		// References into it become #REF!; a 3-D run that ends on it ends on the sheet next to it, as in Excel. Excel leaves
+		// a hyperlink to it as it was.
 		const names2 = list.map((s) => s.name.toLowerCase());
-		await eachFormula((f) => mapRefs(f, (t) => {
+		await eachFormula((f, _, where) => where.kind === "link" ? f : mapRefs(f, (t) => {
 			if (t.sheet === undefined || t.prefix.startsWith("[")) return t.prefix + t.body;
 			const ends = t.sheet.split(":");
 			if (ends.length === 1) return same(ends[0]!) ? "#REF!" : t.prefix + t.body;
@@ -283,7 +288,37 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			if (!same(ends[0]!) && !same(ends[1]!)) return t.prefix + t.body;
 			return runPrefix(list[lo]!.name, list[hi]!.name) + t.body;
 		}));
-		await eachFormula((f) => mapSheetNames(f, (s) => (same(s) ? "#REF!" : null)));
+		// A name kept on it (Data!Rate) becomes the workbook's name, as Excel saves it ([0]!Rate). Excel keeps the name for
+		// the whole workbook if a formula left after the delete still uses it (or a name it keeps does) and the workbook has
+		// none of that name; else the formula finds the workbook's own, and the sheet's goes.
+		const scoped = Array.from(wb.getElementsByTagNameNS("*", "definedName")).filter((el) => el.getAttribute("localSheetId") !== null && Number(el.getAttribute("localSheetId")) === i);
+		const key = (el: Element) => (el.getAttribute("name") ?? "").toLowerCase();
+		const uses = (f: string) => {
+			const out: string[] = [];
+			mapSheetNames(f, (s, n) => { if (same(s)) out.push(n.toLowerCase()); return null; });
+			return out;
+		};
+		const refers = new Map(scoped.map((el) => [key(el), uses(el.textContent ?? "")]));
+		// Charts on it go with it.
+		const goneCharts = new Set<string>();
+		for (const d of own.filter((x) => x.type.endsWith("/drawing"))) for (const c of await rels(d.target)) goneCharts.add(c.target.toLowerCase());
+		// Uses left after the delete: other names', other sheets' cells', and charts' that aren't on it.
+		const used = new Set<string>();
+		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) if (!scoped.includes(el)) for (const n of uses(el.textContent ?? "")) used.add(n);
+		await eachFormula((f, at, where) => {
+			if (where.kind === "cell" ? !same(at) : where.kind === "chart" && !goneCharts.has(where.part)) for (const n of uses(f)) used.add(n);
+			return where.kind === "link" ? f : mapSheetNames(f, (s, n) => (same(s) ? `[0]!${n}` : null));
+		});
+		const bookNames = new Set(Array.from(wb.getElementsByTagNameNS("*", "definedName")).filter((el) => el.getAttribute("localSheetId") === null).map(key));
+		// A name it keeps keeps the names it uses.
+		const kept = new Set<string>();
+		const keep = (n: string) => {
+			if (kept.has(n) || bookNames.has(n) || !refers.has(n)) return;
+			kept.add(n);
+			for (const m of refers.get(n)!) keep(m);
+		};
+		for (const n of used) keep(n);
+		for (const el of scoped) if (kept.has(key(el))) el.removeAttribute("localSheetId");
 		// The cells that showed a result now show #REF!, until something recalculates them.
 		for (const s of list) {
 			if (s === gone || !s.path) continue;
@@ -443,7 +478,7 @@ interface OrphanCtx {
 const LISTS = new Set(["pivotCaches", "slicerCaches", "timelineCacheRefs", "slicerList", "timelineRefs", "ext", "extLst"]);
 
 /** Removes the elements of `doc` that name relationship `id`, and the lists and extensions left empty. */
-function unlinkRid(doc: Document, id: string): void {
+export function unlinkRid(doc: Document, id: string): void {
 	for (const el of Array.from(doc.getElementsByTagNameNS("*", "*"))) {
 		if ((el.getAttributeNS(NS_REL, "id") ?? el.getAttribute("r:id")) !== id) continue;
 		let parent = el.parentNode as Element | null;

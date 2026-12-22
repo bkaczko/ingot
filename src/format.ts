@@ -103,6 +103,19 @@ function stripLiterals(s: string): string {
 	return s.replace(/"[^"]*"/g, "").replace(/\\./g, "").replace(/[_*]./g, "");
 }
 
+/**
+ * Whether TEXT with this format shows a date (or time) of its number, so that in a workbook counting days from 1904 the
+ * number is a date four years on from 1900's: "date"; a plain number, or a time that runs on past a day ([h]:mm), which
+ * read the number as it is: "number"; null when its sections mix the two.
+ */
+export function formatReads(code: string): "date" | "number" | null {
+	if (!code || /^general$/i.test(code) || code === "@") return "number";
+	// A section with @ is for text; one of only words ("zero") or nothing doesn't show the number.
+	const kinds = new Set(splitSections(code).map(clean).filter((s) => { const bare = stripLiterals(s); return !bare.includes("@") && bare.replace(/\[[^\]]*\]/g, "").trim() !== ""; })
+		.map((s) => (!isDateFormat(s) || /\[(h+|m+|s+)\]/i.test(stripLiterals(s)) ? "number" : "date")));
+	return kinds.size === 1 ? [...kinds][0]! : kinds.size === 0 ? "number" : null;
+}
+
 export function isDateFormat(s: string): boolean {
 	const bare = stripLiterals(s);
 	if (/\[(h+|m+|s+)\]/i.test(bare)) return true;

@@ -11,6 +11,7 @@ import { SHEET_ORDER, addContentType, addRel, relativeTarget } from "./comments"
 import { drawingKey, sheetGrid } from "./pictures";
 import type { Grid } from "./pictures";
 import { transitionally } from "./strict";
+import { unlinkRid } from "./sheets";
 
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -309,15 +310,83 @@ async function dropIfUnused(pkg: Pkg, path: string, parseXml: ParseXml, serializ
 }
 
 /**
- * Deletes a chart, picture or shape from its sheet. Its chart part (with its colours, style and other parts) or its
- * picture goes too once nothing else uses it, and the drawing itself once it's empty. Slicers and timelines are
- * refused: they're tied to their caches.
+ * After a slicer's shape is deleted, as Excel does: it goes from its sheet's slicers (the part too, once empty), and its
+ * cache, with the workbook's name for it, once no other slicer uses it. What it filtered stays filtered.
+ */
+async function dropSlicers(o: Opened, names: Set<string>, parseXml: ParseXml, serialize: SerializeXml): Promise<void> {
+	const { pkg } = o;
+	const caches = new Set<string>();
+	const gone: string[] = [];
+	for (const r of all(o.sheetRels, "Relationship")) {
+		if (!/\/slicer$/.test(r.getAttribute("Type") ?? "")) continue;
+		const path = resolveTarget(o.sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+		const xml = await pkg.read(path);
+		if (!xml) continue;
+		const doc = parseXml(xml);
+		for (const el of elements(doc.documentElement)) {
+			if (!names.has(el.getAttribute("name") ?? "")) continue;
+			caches.add(el.getAttribute("cache") ?? "");
+			doc.documentElement.removeChild(el);
+		}
+		pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
+		if (elements(doc.documentElement).length) continue;
+		// No slicers left in the part: the sheet stops listing it.
+		const id = r.getAttribute("Id") ?? "";
+		r.parentNode?.removeChild(r);
+		unlinkRid(o.sheetDoc, id);
+		gone.push(path);
+	}
+	pkg.zip.file(o.sheetZip, serialize(o.sheetDoc));
+	const sheetRels = pkg.find(o.sheetRelsName);
+	if (all(o.sheetRels, "Relationship").length) pkg.zip.file(sheetRels ?? o.sheetRelsName, serialize(o.sheetRels));
+	else if (sheetRels) pkg.zip.remove(sheetRels);
+	for (const path of gone) await dropIfUnused(pkg, path, parseXml, serialize);
+	// Caches another slicer or timeline still shows stay.
+	for (const n of Object.keys(pkg.zip.files)) {
+		if (!/^xl\/(?:slicers|timelines)\/[^/]+\.xml$/i.test(n)) continue;
+		for (const el of elements(parseXml((await pkg.zip.file(n)!.async("string"))).documentElement)) caches.delete(el.getAttribute("cache") ?? "");
+	}
+	caches.delete("");
+	if (!caches.size) return;
+	const wbRelsName = relsPath(pkg.wbPath);
+	const wbRels = parseXml((await pkg.read(wbRelsName)) ?? EMPTY_RELS);
+	const wb = parseXml((await pkg.read(pkg.wbPath))!);
+	const drop: string[] = [];
+	for (const r of all(wbRels, "Relationship")) {
+		if (!/\/slicerCache$/.test(r.getAttribute("Type") ?? "")) continue;
+		const path = resolveTarget(pkg.wbPath, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
+		const xml = await pkg.read(path);
+		const name = xml ? parseXml(xml).documentElement.getAttribute("name") ?? "" : "";
+		if (!caches.has(name)) continue;
+		const id = r.getAttribute("Id") ?? "";
+		r.parentNode?.removeChild(r);
+		unlinkRid(wb, id);
+		// Excel names each slicer cache in the workbook's names.
+		for (const d of all(wb, "definedName")) {
+			// A name of the same spelling kept on a sheet is someone's own.
+			if (d.getAttribute("name") !== name || d.hasAttribute("localSheetId")) continue;
+			const list = d.parentNode as Element;
+			list.removeChild(d);
+			if (!elements(list).length) list.parentNode?.removeChild(list);
+		}
+		drop.push(path);
+	}
+	pkg.zip.file(pkg.find(pkg.wbPath) ?? pkg.wbPath, serialize(wb));
+	pkg.zip.file(pkg.find(wbRelsName) ?? wbRelsName, serialize(wbRels));
+	for (const path of drop) await dropIfUnused(pkg, path, parseXml, serialize);
+}
+
+/**
+ * Deletes a chart, picture, shape or slicer from its sheet. Its chart part (with its colours, style and other parts) or
+ * its picture goes too once nothing else uses it, and the drawing itself once it's empty; a slicer's own parts go as
+ * dropSlicers says. Timelines are refused.
  */
 export function deleteDrawing(data: Uint8Array, target: DrawingTarget, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, target.sheet, parseXml, false);
 		const top = locate(o, target), root = o.drawingDoc.documentElement;
-		if (all(top, "slicer").length || all(top, "timeslicer").length) throw new DrawingError("Ingot can't delete slicers or timelines. Delete it in Excel.");
+		if (all(top, "timeslicer").length) throw new DrawingError("Ingot can't delete timelines. Delete it in Excel.");
+		const slicers = new Set(all(top, "slicer").map((e) => e.getAttribute("name") ?? ""));
 		const rids = new Set(ridsIn(top));
 		root.removeChild(top);
 		const still = new Set(ridsIn(root));
@@ -345,6 +414,7 @@ export function deleteDrawing(data: Uint8Array, target: DrawingTarget, parseXml:
 			await dropIfUnused(pkg, o.drawingPath, parseXml, serialize);
 		} else await write(o, parseXml, serialize);
 		for (const part of gone) await dropIfUnused(pkg, part, parseXml, serialize);
+		if (slicers.size) await dropSlicers(o, slicers, parseXml, serialize);
 		return save(pkg.zip);
 	});
 }

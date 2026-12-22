@@ -6,7 +6,7 @@ import type { CellValue, DataTable, DefinedName, LinkedBook, TableDef, Workbook 
 type Request =
 	| { type: "load"; frozen?: number; timeZone: string; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
 	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
-	| { type: "evaluate"; formulas: string[] }
+	| { type: "evaluate"; formulas: string[]; sheet?: string }
 	| { type: "thaw" };
 
 export type CalcRequest = Request & { id: number };
@@ -75,8 +75,8 @@ export class CalcClient {
 		return this.send({ type: "set", sheet, inputs });
 	}
 
-	evaluate(formulas: string[]): Promise<CalcResponse> {
-		return this.send({ type: "evaluate", formulas });
+	evaluate(formulas: string[], sheet?: string): Promise<CalcResponse> {
+		return this.send({ type: "evaluate", formulas, sheet });
 	}
 
 	thaw(): Promise<CalcResponse> {

@@ -87,8 +87,10 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			// An outer item's own line, with inner fields under it, is empty when its subtotal is at the bottom or off.
 			// (A collapsed item has no lines under it, and shows its total on its own line.)
 			const deeper = num(lineEls[n + 1]?.getAttribute("r") ?? null) >= now.length;
-			const outer = t === "data" && now.length < fields.length && deeper ? pivotFields[fields[now.length - 1]!] : undefined;
-			const emptyHeading = !!outer && (outer.getAttribute("subtotalTop") === "0" || outer.getAttribute("defaultSubtotal") === "0");
+			const heading = t === "data" && now.length < fields.length && deeper;
+			const outer = heading ? pivotFields[fields[now.length - 1]!] : undefined;
+			// The values themselves (-2) as an outer row or column have no subtotals: their heading line is always empty.
+			const emptyHeading = heading && (fields[now.length - 1] === -2 || (!!outer && (outer.getAttribute("subtotalTop") === "0" || outer.getAttribute("defaultSubtotal") === "0")));
 			if (upto < 0 || emptyHeading) { lines.push({ pairs: [], data: -1 }); continue; }
 			let data = num(i.getAttribute("i"));
 			const pairs: [string, string][] = [];

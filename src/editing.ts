@@ -59,7 +59,7 @@ export class WorkbookEditor {
 	 * Works out formulas (conditional formatting's) in the workbook's calculator, starting it if need be. Null when it
 	 * can't: the workbook is too slow to calculate, or the engine failed.
 	 */
-	async evaluate(file: TFile, wb: Workbook, formulas: string[]): Promise<CellValue[] | null> {
+	async evaluate(file: TFile, wb: Workbook, formulas: string[], sheet?: string): Promise<CellValue[] | null> {
 		if (this.tooSlow.has(file.path) || !formulas.length) return null;
 		try {
 			let entry = this.calcs.get(file.path);
@@ -69,7 +69,7 @@ export class WorkbookEditor {
 				this.calcs.set(file.path, entry);
 				await (entry.ready = loadCalc(entry, wb));
 			}
-			return (await entry.client.evaluate(formulas)).results ?? null;
+			return (await entry.client.evaluate(formulas, sheet)).results ?? null;
 		} catch {
 			this.forget(file.path);
 			return null;

@@ -115,12 +115,13 @@ export function mapRefs(formula: string, fn: (t: RefToken) => string): string {
 }
 
 const NAME_TOKEN = new RegExp(
-	String.raw`("(?:[^"]|"")*")|(\[)|(?:'((?:[^']|'')+)'|([${LETTER}\p{So}][${WORD}\p{So}]*))!([${LETTER}\\][${WORD}]*)(?![${WORD}(!\[:])`,
+	String.raw`("(?:[^"]|"")*")|(\[)|(?:'((?:[^']|'')+)'|([${LETTER}\p{So}][${WORD}\p{So}]*))!([${LETTER}\\][${WORD}]*)(?![${WORD}!\[:])`,
 	"gu",
 );
 
 /**
- * Calls `fn` for each sheet-scoped name in a formula (Data!Rate, 'My Sheet'!Total), which mapRefs leaves out, and puts
+ * Calls `fn` for each sheet-scoped name in a formula (Data!Rate, 'My Sheet'!Total, or a LAMBDA called as Data!Twice(3)),
+ * which mapRefs leaves out, and puts
  * back what it returns, or leaves it when it returns null. References to other workbooks' names are left alone.
  */
 export function mapSheetNames(formula: string, fn: (sheet: string, name: string) => string | null): string {

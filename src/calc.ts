@@ -24,7 +24,7 @@ const STALE = "\u0000stale";
 /** Shows numbers with 17 significant digits so they can be read back without rounding. */
 const EXACT = "0.0000000000000000E+00";
 
-import { engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, legacyIntersect, relink, rewritePivotCalls, tableRefs, toFileFormula, trimRefsForEngine } from "./file-formula";
+import { dates1904, engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, inlineNames, legacyIntersect, relink, rewritePivotCalls, tableRefs, toFileFormula, trimRefsForEngine } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 import type { PivotData } from "./pivot-data";
 import { groupBy, groupCall, groupFunction, pivotBy } from "./groupby";
@@ -51,6 +51,17 @@ export function freezeTime(formula: string, now: number): string {
 	return formula.split('"').map((part, i) => (i % 2 ? part : part.replace(/\bTODAY\s*\(\s*\)/gi, String(Math.floor(now))).replace(/\bNOW\s*\(\s*\)/gi, String(now)))).join('"');
 }
 
+/** Whether a name's formula has a reference that moves with the cell using it (A1 rather than $A$1). */
+function relative(formula: string): boolean {
+	let moves = false;
+	mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		if (p && ((p.r1 !== undefined && !(p.abs.r1 && p.abs.r2)) || (p.c1 !== undefined && !(p.abs.c1 && p.abs.c2)))) moves = true;
+		return t.prefix + t.body;
+	});
+	return moves;
+}
+
 export class Calculator {
 	private model: Model;
 	/** While set, the moment TODAY() and NOW() in cells stand for: when the file was last calculated. */
@@ -65,6 +76,11 @@ export class Calculator {
 	/** A linked workbook's sheets ("1|sheet1" for [1]Sheet1) and names ("1|rate" for [1]!Rate), as IronCalc has them. */
 	private linkSheets = new Map<string, string>();
 	private linkNames = new Map<string, string>();
+	/**
+	 * Names Ingot writes out in the formulas that use them, by "sheet!name" in lower case ("!name" for the workbook's):
+	 * IronCalc mixes up names kept on a sheet, and takes only names that are references.
+	 */
+	private ownNames = new Map<string, { formula: string; sheet?: string }>();
 	/** Sheets IronCalc has past the workbook's own (linked workbooks', pivot tables' answers). */
 	private extra = 0;
 	/** Sheets (lowercase) whose hidden rows were all hidden by a filter, so SUBTOTAL(1-11) skips them as SUBTOTAL(101-111) does. */
@@ -116,10 +132,17 @@ export class Calculator {
 			this.filtered.add(s.name.toLowerCase());
 		}
 		for (const n of wb.names) {
+			const at = n.scope === undefined || n.scope === null ? undefined : wb.sheets[n.scope]?.name;
+			if (at !== undefined && !relative(n.formula)) this.ownNames.set(`${at.toLowerCase()}!${n.name.toLowerCase()}`, { formula: n.formula, sheet: at });
+		}
+		for (const n of wb.names) {
+			const at = n.scope === undefined || n.scope === null ? undefined : wb.sheets[n.scope]?.name;
+			// Kept on a sheet, it's written out where it's used, but a range between two (Start:End) still needs IronCalc's.
 			try {
-				this.model.newDefinedName(n.name, n.scope ?? null, this.engine(n.formula));
+				this.model.newDefinedName(n.name, n.scope ?? null, this.engine(n.formula, undefined, undefined, at));
 			} catch {
-				// Names IronCalc rejects only matter to formulas that use them, which then show #NAME?.
+				// A number, text or sum (Rate = 0.07) rather than a reference; one kept on a sheet is already written out.
+				if (at === undefined && !relative(n.formula)) this.ownNames.set(`!${n.name.toLowerCase()}`, { formula: n.formula });
 			}
 		}
 		// Hidden rows, which SUBTOTAL(101-111) and AGGREGATE's options that skip them leave out.
@@ -251,14 +274,28 @@ export class Calculator {
 	}
 
 	/** A formula from the file, as IronCalc takes it. */
-	private engine(formula: string, sheet?: string, row?: number): string {
+	private engine(formula: string, sheet?: string, row?: number, scope?: string): string {
+		if (this.ownNames.size) formula = this.writeNames(formula, sheet ?? scope, 0);
+		if (this.wb.date1904) formula = dates1904(formula);
 		let f = fromFileFormula(trimRefsForEngine(tableRefs(formula, this.tables, row)));
 		if (this.frozen !== null && sheet !== undefined) f = freezeTime(f, this.frozen);
 		if (f.includes(":")) f = expandSheetRuns(f, this.wb.sheets.map((s) => s.name));
-		if (this.linkSheets.size) f = relink(f, (b, s) => this.linkSheets.get(`${b}|${s.toLowerCase()}`) ?? null, (b, n, at) => this.linkNames.get(`${b}|${at ? `${at.toLowerCase()}!` : ""}${n.toLowerCase()}`) ?? null);
+		// [0]!Rate is this workbook's own name, as Excel saves one after the sheet it was kept on is deleted.
+		if (this.linkSheets.size || f.includes("[0]")) f = relink(f, (b, s) => this.linkSheets.get(`${b}|${s.toLowerCase()}`) ?? null, (b, n, at) => (b === 0 && !at ? n : this.linkNames.get(`${b}|${at ? `${at.toLowerCase()}!` : ""}${n.toLowerCase()}`) ?? null));
 		if (this.pivots.length && sheet !== undefined) f = rewritePivotCalls(f, (a) => this.pivotLookup(a, sheet));
 		if (sheet !== undefined && /SUBTOTAL/i.test(f)) f = filteredSubtotals(f, (x) => this.filtered.has(x || sheet.toLowerCase()));
 		return engineFormula(f, sheet === undefined ? undefined : (ref, nested, hidden) => this.keepCells(ref, sheet, nested, hidden));
+	}
+
+	/** A formula with the names IronCalc can't work out written out in it. */
+	private writeNames(formula: string, sheet: string | undefined, depth: number): string {
+		return inlineNames(formula, sheet, (s, n, qualified) => {
+			const key = n.toLowerCase();
+			const named = (s !== undefined ? this.ownNames.get(`${s.toLowerCase()}!${key}`) : undefined) ?? (qualified ? undefined : this.ownNames.get(`!${key}`));
+			if (!named) return null;
+			// Past 20 deep, the names go round in a circle.
+			return depth > 20 ? "#NAME?" : this.writeNames(named.formula, named.sheet, depth + 1);
+		});
 	}
 
 	/**
@@ -444,14 +481,18 @@ export class Calculator {
 	 * Works out formulas without changing the workbook, as conditional formatting does: each on a sheet of its own, so
 	 * every reference in them must name its sheet. One recalculation for all of them.
 	 */
-	evaluate(formulas: string[]): CellValue[] {
+	/** Works out formulas (conditional formatting's) away from the sheets; `sheet` is the one their names belong to. */
+	evaluate(formulas: string[], sheet?: string): CellValue[] {
 		if (this.scratch < 0) {
 			this.model.newSheet();
 			this.scratch = this.wb.sheets.length + this.extra++;
 		}
 		const rows = formulas.map((f, k) => {
 			try {
-				this.model.setUserInput(this.scratch, k + 1, 1, `=${engineFormula(fromFileFormula(f))}`);
+				let g = f;
+				if (this.ownNames.size) g = this.writeNames(g, sheet, 0);
+				if (this.wb.date1904) g = dates1904(g);
+				this.model.setUserInput(this.scratch, k + 1, 1, `=${engineFormula(fromFileFormula(g))}`);
 				return true;
 			} catch {
 				return false;

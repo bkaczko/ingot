@@ -189,13 +189,42 @@ test("picture kinds and sizes are read from their first bytes; others are refuse
 	await assert.rejects(insertPicture(await plain(), "Data", { row: 1, col: 1 }, new TextEncoder().encode("<svg/>"), "x.svg", parseXml, serialize), DrawingError);
 });
 
-test("slicers move but aren't deleted", async () => {
+test("deleting a slicer takes its cache and name once no other slicer uses them, and keeps its filter, as Excel does", async () => {
+	const book = fixture("pivot-slicer.xlsx");
+	const wb = await readWorkbook(book, parseXml);
+	// Both show the caption "Team"; the slicer named Team is the top one.
+	const slicers = async (bytes: Uint8Array) => (await readPictures(bytes, parseXml, wb)).filter((p) => p.slicer).sort((a, b) => a.from.row - b.from.row);
+	const [team, team1] = await slicers(book);
+	assert.ok(team && team1);
+	const filter = (await text(book, "xl/pivotTables/pivotTable2.xml"))!.match(/<pivotField multipleItemSelectionAllowed.*?<\/items>/)![0];
+	const one = await deleteDrawing(book, { sheet: team.sheet, drawing: team.drawing!, index: team.index! }, parseXml, serialize);
+	// What Excel for the web saved after deleting it.
+	assert.equal(await text(one, "xl/slicerCaches/slicerCache1.xml"), null);
+	assert.match((await text(one, "xl/slicers/slicer1.xml"))!, /<slicers[^>]*><slicer name="Team 1"[^>]*\/><\/slicers>/);
+	const wbXml = (await text(one, "xl/workbook.xml"))!;
+	assert.match(wbXml, /<definedNames><definedName name="Slicer_Team1">#N\/A<\/definedName><\/definedNames>/);
+	assert.equal(wbXml.match(/<x14:slicerCache /g)?.length, 1);
+	assert.doesNotMatch((await text(one, "xl/_rels/workbook.xml.rels"))!, /slicerCache1\.xml/);
+	assert.doesNotMatch((await text(one, "[Content_Types].xml"))!, /slicerCache1\.xml/);
+	assert.ok((await text(one, "xl/pivotTables/pivotTable2.xml"))!.includes(filter));
+	const left = await slicers(one);
+	assert.deepEqual(left.map((p) => p.from), [team1.from]);
+	const last = left[0]!;
+	const none = await deleteDrawing(one, { sheet: last.sheet, drawing: last.drawing!, index: last.index! }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(none);
+	assert.deepEqual(Object.keys(zip.files).filter((n) => !zip.files[n]!.dir && /slicer/i.test(n)), []);
+	assert.doesNotMatch((await text(none, "xl/workbook.xml"))!, /slicer|definedName/i);
+	assert.doesNotMatch((await text(none, "xl/worksheets/sheet1.xml"))! + (await text(none, "xl/worksheets/_rels/sheet1.xml.rels"))!, /slicer/i);
+	assert.equal((await readWorkbook(none, parseXml)).sheets.length, 3);
+});
+
+test("slicers move and delete", async () => {
 	const book = await tableSlicerBook();
 	const wb = await readWorkbook(book, parseXml);
 	const slicer = (await readPictures(book, parseXml, wb)).find((p) => p.slicer);
 	assert.ok(slicer);
 	const target = { sheet: slicer.sheet, drawing: slicer.drawing!, index: slicer.index! };
-	await assert.rejects(deleteDrawing(book, target, parseXml, serialize), /slicers/);
+	assert.equal((await readPictures(await deleteDrawing(book, target, parseXml, serialize), parseXml, wb)).filter((p) => p.slicer).length, 0);
 	const moved = await placeDrawing(book, target, { dx: 64, dy: 0, dw: 0, dh: 0 }, parseXml, serialize);
 	const [after] = (await readPictures(moved, parseXml, wb)).filter((p) => p.slicer);
 	assert.equal(after!.from.col, slicer.from.col + 1);

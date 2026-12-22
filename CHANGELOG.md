@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: GETPIVOTDATA found an empty heading instead of a total when the pivot table shows its values as the outer row field.
+- Renaming a sheet now updates calls to a LAMBDA name kept on it ('My Sheet'!Twice(3)).
+- Deleting a sheet keeps its names that formulas still use for the whole workbook, as Excel does, instead of turning them into #REF!, and Ingot works out formulas that use them. Hyperlinks to the deleted sheet stay as they were, as in Excel.
+- Ingot now works out formulas that use a name kept on a sheet (Data!Rate, or Rate on Data's own cells), a name that's a number or a sum rather than cells (Tax = 0.07), or a name kept on one sheet that shares its name with the workbook's, instead of showing the value Excel last saved.
+- In a workbook that counts dates from 1904 (some made on a Mac), formulas with dates now give what Excel gives, instead of dates four years off: date functions, TEXT, VALUE and criteria like ">=1/1/2024".
+- Conditional formatting's formulas now use names kept on their sheet, and 1904 dates, as cell formulas do.
+- Slicers can be deleted: like Excel, Ingot also removes the slicer's settings once no other slicer uses them, and the pivot table stays filtered as the slicer left it.
+
 ## 0.3.1
 
 - Fixed: sorting with a filter on moved rows the filter hid into view; hidden rows now stay where they are, as in Excel.

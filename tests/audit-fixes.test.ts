@@ -15,6 +15,7 @@ import { remakeChart } from "../src/chart-kind";
 import { readAutoFilter, saveFilter } from "../src/filter";
 import { addLooks } from "../src/xls-styles";
 import { readWorkbook } from "../src/xlsx";
+import { Calculator } from "../src/calc";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -65,14 +66,55 @@ test("a validation's titles and messages are kept to Excel's 32 and 255 characte
 });
 
 test("renaming or deleting a sheet follows names kept on it (Data!Rate), not other workbooks' or text", async () => {
-	const names = `<definedNames><definedName name="Rate" localSheetId="0">Data!$A$1</definedName></definedNames>`;
-	const bytes = await book([["Data", `<sheetData><row r="1"><c r="A1"><v>3</v></c></row></sheetData>`], ["Report", `<sheetData><row r="1"><c r="A1"><f>Data!Rate*2+'Data'!Rate+Data!A1+[1]Data!Rate+LEN("Data!Rate")</f><v>9</v></c></row></sheetData>`]], names);
+	const names = (extra = "") => `<definedNames>${extra}<definedName name="Rate" localSheetId="0">Data!$A$1</definedName><definedName name="Spare" localSheetId="0">1</definedName><definedName name="Twice" localSheetId="0">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName></definedNames>`;
+	const sheets = (): [string, string][] => [["Data", `<sheetData><row r="1"><c r="A1"><v>3</v></c></row></sheetData>`], ["Report", `<sheetData><row r="1"><c r="A1"><f>Data!Rate*2+'Data'!Rate+Data!A1+[1]Data!Rate+LEN("Data!Rate")+Data!Twice(3)</f><v>9</v></c></row></sheetData>`]];
+	const bytes = await book(sheets(), names());
 	const renamed = await part(await changeSheets(bytes, { kind: "rename", sheet: "Data", name: "My Inputs" }, parseXml, serialize), "xl/worksheets/sheet2.xml");
-	assert.match(renamed, /<f>'My Inputs'!Rate\*2\+'My Inputs'!Rate\+'My Inputs'!A1\+\[1\]Data!Rate\+LEN\("Data!Rate"\)<\/f>/);
-	const deleted = await part(await changeSheets(bytes, { kind: "delete", sheet: "Data" }, parseXml, serialize), "xl/worksheets/sheet2.xml");
-	assert.match(deleted, /<f>#REF!\*2\+#REF!\+#REF!\+\[1\]Data!Rate\+LEN\("Data!Rate"\)<\/f>/);
-	// Cell references and functions aren't names.
-	assert.equal(mapSheetNames("Data!A1+Data!A:C+Data!SUM(1)+Data!Tbl[Col]", () => "X"), "Data!A1+Data!A:C+Data!SUM(1)+Data!Tbl[Col]");
+	assert.match(renamed, /<f>'My Inputs'!Rate\*2\+'My Inputs'!Rate\+'My Inputs'!A1\+\[1\]Data!Rate\+LEN\("Data!Rate"\)\+'My Inputs'!Twice\(3\)<\/f>/);
+	// As Excel deletes it: the names still used become the workbook's ([0]!Rate), the unused one goes.
+	const deleted = await changeSheets(bytes, { kind: "delete", sheet: "Data" }, parseXml, serialize);
+	assert.match(await part(deleted, "xl/worksheets/sheet2.xml"), /<f>\[0\]!Rate\*2\+\[0\]!Rate\+#REF!\+\[1\]Data!Rate\+LEN\("Data!Rate"\)\+\[0\]!Twice\(3\)<\/f>/);
+	assert.match(await part(deleted, "xl/workbook.xml"), /<definedNames><definedName name="Rate">#REF!<\/definedName><definedName name="Twice">_xlfn.LAMBDA\(_xlpm.x,_xlpm.x\*2\)<\/definedName><\/definedNames>/);
+	// The workbook has a Rate already: the formula finds that one, and the sheet's goes.
+	const clash = await changeSheets(await book(sheets(), names(`<definedName name="Rate">Report!$B$1</definedName>`)), { kind: "delete", sheet: "Data" }, parseXml, serialize);
+	assert.match(await part(clash, "xl/workbook.xml"), /<definedNames><definedName name="Rate">Report!\$B\$1<\/definedName><definedName name="Twice">/);
+	// Cell references and tables aren't names; a sheet's name can be called, as a LAMBDA.
+	assert.equal(mapSheetNames("Data!A1+Data!A:C+Data!Twice(1)+Data!Tbl[Col]+[0]!Rate", () => "X"), "Data!A1+Data!A:C+X(1)+Data!Tbl[Col]+[0]!Rate");
+});
+
+test("deleting a sheet keeps only the names Excel keeps, and Ingot works out [0]!Name", async () => {
+	const C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+	const names = `<definedNames><definedName name="A" localSheetId="0">Data!B*2</definedName><definedName name="B" localSheetId="0">Data!$A$1</definedName><definedName name="OnChart" localSheetId="0">Data!$A$1:$A$2</definedName><definedName name="Linked" localSheetId="0">Data!$A$1</definedName></definedNames>`;
+	const zip = await JSZip.loadAsync(await book([["Data", `<sheetData><row r="1"><c r="A1"><v>3</v></c></row></sheetData><drawing r:id="d1"/>`], ["Report", `<sheetData><row r="1"><c r="A1"><f>Data!A+1</f><v>7</v></c></row></sheetData><hyperlinks><hyperlink ref="B1" location="Data!Linked"/></hyperlinks>`]], names));
+	zip.file("xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="d1" Type="${REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>`);
+	zip.file("xl/drawings/drawing1.xml", `<?xml version="1.0"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>`);
+	zip.file("xl/drawings/_rels/drawing1.xml.rels", `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="c1" Type="${REL}/chart" Target="../charts/chart1.xml"/></Relationships>`);
+	zip.file("xl/charts/chart1.xml", `<?xml version="1.0"?><c:chartSpace xmlns:c="${C}"><c:chart><c:plotArea><c:barChart><c:ser><c:val><c:numRef><c:f>Data!OnChart</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`);
+	const out = await changeSheets(await zip.generateAsync({ type: "uint8array" }), { kind: "delete", sheet: "Data" }, parseXml, serialize);
+	// As Excel does: A is used on Report, and keeps B, which it uses. The chart went with the sheet, and a link isn't a use.
+	assert.match(await part(out, "xl/workbook.xml"), /<definedNames><definedName name="A">\[0\]!B\*2<\/definedName><definedName name="B">#REF!<\/definedName><\/definedNames>/);
+	const report = await part(out, "xl/worksheets/sheet2.xml");
+	assert.match(report, /<f>\[0\]!A\+1<\/f>/);
+	// Excel leaves a link to it as it was.
+	assert.match(report, /location="Data!Linked"/);
+
+	const calc = new Calculator(await readWorkbook(await book([["Report", `<sheetData><row r="1"><c r="A1"><v>7</v></c><c r="B1"><f>[0]!Rate*2</f><v>0</v></c><c r="C1"><f>[0]!Twice(3)+LEN("[0]!x")</f><v>0</v></c></row></sheetData>`]], `<definedNames><definedName name="Rate">Report!$A$1</definedName><definedName name="Twice">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName></definedNames>`), parseXml));
+	assert.equal(calc.value("Report", "B1"), 14);
+	assert.equal(calc.value("Report", "C1"), 11);
+	calc.free();
+});
+
+test("Ingot works out names kept on a sheet, named with their sheet, and names that aren't references", async () => {
+	const names = `<definedNames><definedName name="Amt">100</definedName><definedName name="Amt" localSheetId="1">'My Data'!$A$1</definedName><definedName name="Dbl" localSheetId="1">Amt*2</definedName><definedName name="Twice" localSheetId="1">_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)</definedName><definedName name="Tax">0.5</definedName><definedName name="Taxed">Tax*Report!$A$1</definedName></definedNames>`;
+	const cells = (fs: string[]) => `<sheetData><row r="1"><c r="A1"><v>7</v></c>${fs.map((f, i) => `<c r="${String.fromCharCode(66 + i)}1"><f>${f}</f><v>0</v></c>`).join("")}</row></sheetData>`;
+	const calc = new Calculator(await readWorkbook(await book([
+		["Report", cells(["Amt", "'My Data'!Amt", "'My Data'!Twice(3)", "'My Data'!Dbl", "Taxed+[0]!Amt", "SUM('My Data'!A1:A2)+LEN(\"'My Data'!Amt\")"])],
+		["My Data", cells(["Amt", "Dbl", "Twice(4)", "[0]!Amt"])],
+	], names), parseXml));
+	// "My Data"!A1 is 7; the workbook's Amt is 100.
+	assert.deepEqual(["B1", "C1", "D1", "E1", "F1", "G1"].map((r) => calc.value("Report", r)), [100, 7, 6, 14, 103.5, 20]);
+	assert.deepEqual(["B1", "C1", "D1", "E1"].map((r) => calc.value("My Data", r)), [7, 14, 8, 100]);
+	calc.free();
 });
 
 test("a UTF-16 CSV (Excel's Unicode Text) is read and saved as UTF-16", () => {
@@ -93,6 +135,13 @@ test("GETPIVOTDATA finds an item's subtotal when the pivot table shows subtotals
 	// East collapsed: its own line shows its total, with nothing under it.
 	const collapsed = p(serialize(def(` subtotalTop="0"`)).replace(`<rowItems count="8"><i><x/></i><i r="1"><x/></i><i r="1"><x v="1"/></i><i t="default"><x/></i>`, `<rowItems count="5"><i><x/></i>`).replace(`<location ref="A3:B11"`, `<location ref="A3:B8"`));
 	assert.equal(east(pivotData("S", collapsed, cache)), "B4");
+	// Values as the outer row field, as Excel saves it: each value's heading line is empty, its total is at the bottom.
+	const valuesOuter = p(`<pivotTableDefinition ${NS} name="P" outline="1"><location ref="A3:B11" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><pivotFields count="3"><pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField showAll="0"/><pivotField dataField="1" showAll="0"/></pivotFields><rowFields count="2"><field x="-2"/><field x="0"/></rowFields><rowItems count="8"><i><x/></i><i r="1"><x/></i><i r="1"><x v="1"/></i><i i="1"><x v="1"/></i><i r="1" i="1"><x/></i><i r="1" i="1"><x v="1"/></i><i t="grand"><x/></i><i t="grand" i="1"><x/></i></rowItems><colItems count="1"><i/></colItems><dataFields count="2"><dataField name="Sum of Amt" fld="2" baseField="0" baseItem="0"/><dataField name="Count of Amt" fld="2" subtotal="count" baseField="0" baseItem="0"/></dataFields></pivotTableDefinition>`);
+	const got = new Map(pivotData("S", valuesOuter, cache)!.cells);
+	assert.equal(got.get("sum of amt"), "B10");
+	assert.equal(got.get("count of amt"), "B11");
+	assert.equal(got.get("sum of amt|region=east"), "B5");
+	assert.equal(got.get("count of amt|region=west"), "B9");
 });
 
 test("a chart's title is read from its text, not the words its formatting repeats", () => {
@@ -132,4 +181,49 @@ test("converting an .xls adds empty bordered cells without breaking the rows aro
 	const out = addLooks(looks as never, styles, [sheet])!.sheets[0]!;
 	assert.match(out, /<row r="1"><c r="A1" s="1" t="s"><v>0<\/v><\/c><c r="B1" s="1"\/><c r="C1" s="1" t="s"><v>1<\/v><\/c><\/row><row r="2"><c r="A2" s="1"\/><\/row>/);
 	parseXml(out);
+});
+
+test("in a workbook counting days from 1904, date formulas give what Excel gave", async () => {
+	const s = (r: string, v: string) => `<c r="${r}" t="inlineStr"><is><t>${v}</t></is></c>`;
+	// Each with what Excel for the web worked out in such a workbook.
+	const cases: [string, number | string][] = [
+		["YEAR(A1)", 2024], ["WEEKDAY(A1)", 2], ["YEAR(A4)", 1904], ["YEAR(A5)", "#NUM!"], ["DATE(2024,1,1)", 43830], ["DATEVALUE(A3)", 43834],
+		["VALUE(&quot;2024-01-05&quot;)", 43834], ["VALUE(&quot;5&quot;)", 5], ["EOMONTH(A3,1)", 43889], ["WORKDAY(A1,5,B1:B2)", 43839],
+		["NETWORKDAYS(A1,A2,B1:B2)", 5], ["_xlfn.DAYS(A3,A1)", 4], ["YEARFRAC(A1,A2+400,1)", 1.1162790697674418], ["COUNTIF(A1:A2,C1)", 1],
+		["SUMIF(A1:A2,&quot;&lt;1/3/2024&quot;,A1:A2)", 43830], ["COUNTIF(A1:A2,&quot;&lt;&gt;1/1/2024&quot;)", 1], ["TEXT(A1,C2)", "2024-01-01"],
+		["TEXT(A1,&quot;0.00&quot;)", "43830.00"], ["TEXT(A1,&quot;[h]&quot;)", "1051920"], ["TEXT(A1,&quot;mmm d, yyyy;@&quot;)", "Jan 1, 2024"],
+		["COUPNCD(A1,A2+400,2)", 43872], ["PRICE(A1,A2+800,0.05,0.06,100,2)", 97.943907246666555], ["SUMPRODUCT(--(YEAR(A1:A2)=2024))", 2],
+		["DATE(1904,1,1)", 0], ["DATEDIF(&quot;2024-01-01&quot;,A2,&quot;d&quot;)", 8], ["TEXT(A1,C3)", "43830"],
+	];
+	const fixed = [`<c r="A1"><v>43830</v></c><c r="B1"><v>43831</v></c>${s("C1", "&gt;=1/3/2024")}`, `<c r="A2"><v>43838</v></c><c r="B2"><v>43832</v></c>${s("C2", "yyyy-mm-dd")}`, `${s("A3", "2024-01-05")}${s("C3", "General")}`, "", `<c r="A5"><v>-1</v></c>`];
+	const rows = cases.map(([f], i) => `<row r="${i + 1}">${fixed[i] ?? ""}<c r="E${i + 1}"><f>${f}</f></c></row>`).join("");
+	const zip = await JSZip.loadAsync(await book([["T", `<sheetData>${rows}</sheetData>`]]));
+	zip.file("xl/workbook.xml", (await zip.file("xl/workbook.xml")!.async("string")).replace("<sheets>", `<workbookPr date1904="1"/><sheets>`));
+	const wb = await readWorkbook(await zip.generateAsync({ type: "uint8array" }), parseXml);
+	assert.equal(wb.date1904, true);
+	const calc = new Calculator(wb);
+	const got = cases.map((_, i) => calc.value("T", `E${i + 1}`));
+	cases.forEach(([f, want], i) => {
+		const v = got[i];
+		if (typeof want === "number" && typeof v === "number") assert.ok(Math.abs(v - want) < 1e-9 * Math.max(1, Math.abs(want)), `${f}: ${v}`);
+		else assert.equal(v, want, f);
+	});
+	calc.free();
+});
+
+test("a range between two names kept on a sheet, and a LET naming its own Rate, still work", async () => {
+	const names = `<definedNames><definedName name="Start" localSheetId="0">T!$A$1</definedName><definedName name="End" localSheetId="0">T!$A$2</definedName><definedName name="Rate" localSheetId="0">0.07</definedName><definedName name="Tax">0.5</definedName></definedNames>`;
+	const calc = new Calculator(await readWorkbook(await book([["T", `<sheetData><row r="1"><c r="A1"><v>3</v></c><c r="B1"><f>SUM(Start:End)</f><v>0</v></c></row><row r="2"><c r="A2"><v>4</v></c></row></sheetData>`]], names), parseXml));
+	assert.equal(calc.value("T", "B1"), 7);
+	calc.setMany("T", [{ ref: "C1", input: "=LET(Rate,5,Rate*2)" }, { ref: "C2", input: "=LAMBDA(Tax,Tax*2)(3)" }, { ref: "C3", input: "=Rate+Tax" }]);
+	assert.deepEqual(["C1", "C2", "C3"].map((r) => calc.value("T", r)), [10, 6, 0.57]);
+	calc.free();
+});
+
+test("conditional formatting's formulas get a sheet's own names and 1904's dates too", async () => {
+	const zip = await JSZip.loadAsync(await book([["T", `<sheetData><row r="1"><c r="A1"><v>43830</v></c></row></sheetData>`]], `<definedNames><definedName name="Rate" localSheetId="0">0.07</definedName></definedNames>`));
+	zip.file("xl/workbook.xml", (await zip.file("xl/workbook.xml")!.async("string")).replace("<sheets>", `<workbookPr date1904="1"/><sheets>`));
+	const calc = new Calculator(await readWorkbook(await zip.generateAsync({ type: "uint8array" }), parseXml));
+	assert.deepEqual(calc.evaluate(["YEAR('T'!A1)=2024", "Rate*2", "'T'!A1=DATE(2024,1,1)"], "T"), [true, 0.14, true]);
+	calc.free();
 });

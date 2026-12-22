@@ -2257,7 +2257,7 @@ export class XlsxView extends FileView {
 		const jobs = formulaJobs(sheet);
 		const file = this.file;
 		if (!jobs.length || !file || !wb) return;
-		now.done = this.plugin.editor.evaluate(file, wb, jobs.map((j) => onSheet(j.formula, j.sheet))).then((results) => {
+		now.done = this.plugin.editor.evaluate(file, wb, jobs.map((j) => onSheet(j.formula, j.sheet)), sheet.name).then((results) => {
 			if (!results || this.cond !== now) return;
 			this.cond = { sheet, looks: conditionalLooks(sheet, dxfs, date1904, new Map(jobs.map((j, k) => [j.key, results[k] ?? null]))) };
 			this.gridEl?.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => {
