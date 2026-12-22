@@ -187,6 +187,10 @@ function kindOf(group: Element): ChartKind | null {
 /** The text of a title (rich text or the cached text of a cell it shows). */
 function titleText(title: Element | undefined): string {
 	if (!title) return "";
+	// The words are in its tx; a txPr beside it formats them, and in a newer chart may repeat older words. A title
+	// without a tx (as Ingot 0.3.0 and earlier made newer charts) has its words only there.
+	const tx = kids(title).find((k) => k.localName === "tx");
+	if (tx) title = tx;
 	const ts = Array.from(title.getElementsByTagNameNS(A, "p")).map((p) => Array.from(p.getElementsByTagNameNS(A, "t")).map((t) => t.textContent ?? "").join(""));
 	if (ts.length) return ts.join("\n");
 	return Array.from(title.getElementsByTagNameNS(C, "v")).concat(Array.from(title.getElementsByTagNameNS(CX, "v"))).map((v) => v.textContent ?? "").join("");
@@ -336,7 +340,21 @@ function setChartExTitle(doc: Document, text: string): void {
 	const title = make(doc, CX, "title", { pos: "t", align: "ctr", overlay: "0" }, make(doc, CX, "tx", {}, make(doc, CX, "txData", {}, make(doc, CX, "v", {}, text))));
 	if (old) {
 		for (const a of Array.from(old.attributes)) title.setAttribute(a.name, a.value);
-		for (const k of kids(old)) if (k.localName !== "tx") title.appendChild(k.cloneNode(true));
+		for (const k of kids(old)) {
+			if (k.localName === "tx") continue;
+			const copy = k.cloneNode(true) as Element;
+			// Excel repeats the words in the title's formatting; they follow the new title.
+			if (k.localName === "txPr") {
+				let put = false;
+				for (const p of Array.from(copy.getElementsByTagNameNS(A, "p"))) {
+					const runs = Array.from(p.getElementsByTagNameNS(A, "r"));
+					const t = runs[0] && !put ? Array.from(runs[0].getElementsByTagNameNS(A, "t"))[0] : undefined;
+					runs.slice(t ? 1 : 0).forEach((r) => r.parentNode!.removeChild(r));
+					if (t) { t.textContent = text; put = true; }
+				}
+			}
+			title.appendChild(copy);
+		}
 		chart.replaceChild(title, old);
 	} else chart.insertBefore(title, chart.firstChild);
 }

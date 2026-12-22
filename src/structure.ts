@@ -104,16 +104,18 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 				if (hasRefError(moved) && f.parentNode) setError(f.parentNode as Element, "#REF!");
 			}
 		}
-		// Conditional formats and validations elsewhere may refer to this sheet too.
+		// Conditional formats and validations elsewhere may refer to this sheet too. On this sheet a rule's formula is
+		// written for the top-left cell of its cells, which moves on when that cell is deleted.
+		const rule = (el: Element, text: string) => (isTarget ? reanchor(text, ruleSqref(el), shift, own) : shiftFormula(text, own, shift));
 		for (const name of ["formula", "formula1", "formula2"]) {
 			for (const el of Array.from(doc.getElementsByTagNameNS("*", name))) {
 				// A newer (x14) validation keeps its formula in an <f> inside, which the next loop moves.
-				if (el.textContent && !children(el).length) el.textContent = shiftFormula(el.textContent, own, shift);
+				if (el.textContent && !children(el).length) el.textContent = rule(el, el.textContent);
 			}
 		}
 		for (const el of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
 			// Formulas in extension lists (x14 conditional formats and validations) name their sheet.
-			if (el.parentNode && (el.parentNode as Element).localName !== "c" && el.textContent) el.textContent = shiftFormula(el.textContent, own, shift);
+			if (el.parentNode && (el.parentNode as Element).localName !== "c" && el.textContent) el.textContent = rule(el, el.textContent);
 		}
 		if (isTarget) shiftSheet(doc, shift, what, max);
 		// Its tables' column and total formulas, which Excel fills new rows from.
@@ -955,4 +957,39 @@ export async function setFrozen(data: ArrayBuffer | Uint8Array, sheetName: strin
 	}
 	zip.file(names.get(path.toLowerCase()) ?? path, serialize(doc));
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+/** The cells a conditional format's or validation's formula belongs to: the sqref of the element around it. */
+function ruleSqref(el: Element): string {
+	for (let n: Node | null = el.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+		const e = n as Element;
+		const attr = e.getAttribute("sqref");
+		if (attr) return attr;
+		const child = children(e).find((c) => c.localName === "sqref");
+		if (child?.textContent) return child.textContent;
+	}
+	return "";
+}
+
+/** A rule's formula, written for the top-left cell of `sqref`, rewritten for the cell that is its top left after
+ *  `s` (the same cell unless the shift deletes it), still in the sheet's cells before the shift. */
+export function reanchor(formula: string, sqref: string, s: Shift, own: string): string {
+	const ranges = sqref.split(/\s+/).filter(Boolean);
+	const was = ranges[0] ? parseRefBody(ranges[0]) : null;
+	const after = shiftSqref(sqref, s).split(/\s+/).filter(Boolean)[0];
+	const now = after ? parseRefBody(after) : null;
+	if (!was || !now) return shiftFormula(formula, own, s);
+	// Whole columns (A:C) start at row 1, and whole rows (2:4) at column A.
+	const wasR = was.r1 ?? 1, wasC = was.c1 ?? 1, nowR = now.r1 ?? 1, nowC = now.c1 ?? 1;
+	if (s.count > 0) {
+		// Inserting keeps the old top-left: shift, then move from where it went to the new top-left.
+		const moved = (v: number, axis: Shift["axis"]) => (axis === s.axis && v >= s.at ? v + s.count : v);
+		const shifted = shiftFormula(formula, own, s);
+		const dRow = nowR - moved(wasR, "row"), dCol = nowC - moved(wasC, "col");
+		return dRow || dCol ? moveFormula(shifted, dRow, dCol) : shifted;
+	}
+	// Deleting may remove it: move to the cell that becomes the new top-left, then shift.
+	const back = (v: number) => (v >= s.at ? v - s.count : v);
+	const dRow = (s.axis === "row" ? back(nowR) : nowR) - wasR, dCol = (s.axis === "col" ? back(nowC) : nowC) - wasC;
+	return shiftFormula(dRow || dCol ? moveFormula(formula, dRow, dCol) : formula, own, s);
 }

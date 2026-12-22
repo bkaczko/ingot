@@ -143,7 +143,7 @@ export async function remakeChart(bytes: Uint8Array, part: string, kind: AnyKind
 		}
 		const set = setChartExData(doc, data, wb, names, shared);
 		// A series without a name keeps none.
-		for (const tx of Array.from(doc.getElementsByTagNameNS(CX, "tx"))) if (!tx.getElementsByTagNameNS(CX, "f")[0]?.textContent) tx.parentNode?.removeChild(tx);
+		for (const tx of Array.from(doc.getElementsByTagNameNS(CX, "tx"))) if ((tx.parentNode as Element | null)?.localName === "series" && !tx.getElementsByTagNameNS(CX, "f")[0]?.textContent) tx.parentNode?.removeChild(tx);
 		if (!wbName) throw new ChartEditError("The workbook's part is missing.");
 		zip.file(wbName, setNames(await zip.file(wbName)!.async("string"), set, parseXml, serialize));
 		newPath = free(zip, "xl/charts/chartEx", ".xml");
@@ -222,6 +222,8 @@ function placeAs(xml: string, rid: string, newer: boolean, parseXml: ParseXml, s
 	const choice = frame.parentNode as Element;
 	const holder = choice.localName === "Choice" ? choice.parentNode as Element : frame;
 	const anchor = holder.parentNode as Element;
+	// In a group, a frame's own xfrm places it, which a new frame doesn't know.
+	if (anchor.localName === "grpSp") throw new ChartEditError("This chart is grouped with other shapes. Change its kind in Excel.");
 	const frameXml = (ns: string, tag: string) => `<xdr:graphicFrame xmlns:xdr="${XDR}" xmlns:a="${NS_A}" macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${id}" name="${esc(name)}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="${ns}"><${tag}:chart xmlns:${tag}="${ns}" xmlns:r="${NS_REL}" r:id="${rid}"/></a:graphicData></a:graphic></xdr:graphicFrame>`;
 	const made = newer
 		? `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:cx1="http://schemas.microsoft.com/office/drawing/2015/9/8/chartex" Requires="cx1">${frameXml(CX, "cx")}</mc:Choice><mc:Fallback><xdr:sp xmlns:xdr="${XDR}" xmlns:a="${NS_A}" macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="${id}" name="${esc(name)}"/><xdr:cNvSpPr><a:spLocks noTextEdit="1"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="2743200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1100"/><a:t>This chart isn't available in your version of Excel.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>`

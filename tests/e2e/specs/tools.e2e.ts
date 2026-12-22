@@ -84,6 +84,97 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 		await obsidianPage.resetVault();
 	});
 
+	it("sorts only rows a filter shows, types with AltGr, keeps pasted Text, fills one row from above, and undoes a move to another sheet at once", async function () {
+		// Budget's rows 2-4 are Rent, Food, Fun; the filter shows Rent and Fun, hiding Food in row 3.
+		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/openpyxl-budget.xlsx"));
+		const sheet1 = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+		zip.file("xl/worksheets/sheet1.xml", sheet1.replace('<row r="3">', '<row r="3" hidden="1">').replace("</sheetData>", '</sheetData><autoFilter ref="A1:E4"><filterColumn colId="0"><filters><filter val="Rent"/><filter val="Fun"/></filters></filterColumn></autoFilter>'));
+		const book = Buffer.from(await zip.generateAsync({ type: "uint8array" })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Fixes.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Fixes.xlsx#Budget!A2", "", false);
+			const p = (plugins as any).ingot;
+			await (window as any).__ingotSettle(800);
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`)!;
+			const key = (k: string, o: KeyboardEventInit = {}) => grid().dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...o }));
+			const settle = async () => {
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(500);
+			};
+			const sheet = async (n = 0) => (await p.workbooks.get(file)).sheets[n];
+			const out: Record<string, unknown> = {};
+			try {
+				// Sort A to Z on Category: Fun and Rent swap; Food stays hidden in row 3.
+				if (!td("A2").hasClass("is-highlighted")) td("A2").click();
+				td("A2").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+				await (window as any).__ingotSettle(300);
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Sort A to Z")!.click();
+				await settle();
+				let s = await sheet();
+				out.sorted = [2, 3, 4].map((row) => s.cells.get(`A${row}`)?.value);
+				out.hidden = [...(s.hiddenRows ?? [])];
+				// AltGr+Q is @ on a German keyboard: it starts editing, as typing does.
+				td("G2").click();
+				grid().focus();
+				key("@", { ctrlKey: true, altKey: true, modifierAltGraph: true } as KeyboardEventInit);
+				const input = grid().querySelector<HTMLInputElement>("td.is-editing input, td.is-editing textarea");
+				out.altGr = input?.value ?? null;
+				input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				await (window as any).__ingotSettle(200);
+				// A cell copied from Excel formatted as Text stays text.
+				td("G3").click();
+				const paste = new DataTransfer();
+				paste.setData("text/plain", "007");
+				paste.setData("text/html", `<table><tr><td style='mso-number-format:"\\@"'>007</td></tr></table>`);
+				grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: paste, bubbles: true }));
+				await settle();
+				out.text = (await sheet()).cells.get("G3")?.value;
+				// Mod+D on one cell copies the one above.
+				td("G4").click();
+				grid().focus();
+				key("d", { ...(window as any).__ingotMod });
+				await settle();
+				// Saves take longer on a slow machine: wait for it to land.
+				for (let t = 0; t < 40 && (await sheet()).cells.get("G4")?.value === undefined; t++) await (window as any).__ingotSettle(250);
+				out.filled = (await sheet()).cells.get("G4")?.value;
+				// Cut G4, paste it on the other sheet, and one undo puts it back where it was.
+				// (On a phone a tap on the selected cell edits it.)
+				if (!td("G4").hasClass("is-highlighted")) td("G4").click();
+				const cut = new ClipboardEvent("cut", { clipboardData: new DataTransfer(), bubbles: true });
+				grid().dispatchEvent(cut);
+				const tabs = [...document.querySelectorAll<HTMLElement>(".workspace-leaf.mod-active .ingot-tab")];
+				tabs.find((t) => t.innerText.trim() === "Net Worth")!.click();
+				await (window as any).__ingotSettle(500);
+				td("H9").click();
+				const moved = new DataTransfer();
+				moved.setData("text/plain", cut.clipboardData!.getData("text/plain"));
+				grid().dispatchEvent(new ClipboardEvent("paste", { clipboardData: moved, bubbles: true }));
+				await settle();
+				out.moved = [(await sheet(0)).cells.get("G4")?.value ?? null, (await sheet(1)).cells.get("H9")?.value ?? null];
+				grid().focus();
+				key("z", { ...(window as any).__ingotMod });
+				await settle();
+				out.undone = [(await sheet(0)).cells.get("G4")?.value ?? null, (await sheet(1)).cells.get("H9")?.value ?? null];
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.sorted).toEqual(["Fun", "Food", "Rent"]);
+		expect(r.hidden).toEqual([3]);
+		expect(r.altGr).toBe("@");
+		expect(r.text).toBe("007");
+		expect(r.filled).toBe("007");
+		expect(r.moved).toEqual([null, "007"]);
+		expect(r.undone).toEqual(["007", null]);
+		expect(r.errors).toEqual([]);
+	});
+
 	it("shows each run of rich text in its own font, shared and inline strings alike", async function () {
 		const book = await richBook();
 		const r = await browser.executeObsidian(async ({ app }, book) => {

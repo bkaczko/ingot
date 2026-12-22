@@ -447,7 +447,8 @@ export class XlsxView extends FileView {
 			if (this.editing) return;
 			if (!this.patch()) this.render();
 		} catch (e) {
-			if (this.file !== file) return;
+			// A newer read already showed the file: this older one failing (a half-written copy) changes nothing.
+			if (this.file !== file || now.reading < this.shown.reading) return;
 			// Still locked, and already asking: the box keeps what's being typed in it.
 			if (e instanceof Locked && this.contentEl.querySelector("form.ingot-unlock")) return;
 			this.editing?.finish();
@@ -2612,7 +2613,9 @@ export class XlsxView extends FileView {
 	private onKey(evt: KeyboardEvent, sheet: Sheet): void {
 		// Already handled through the view's scope.
 		if (evt.defaultPrevented || this.editing || !this.file) return;
-		const mod = evt.metaKey || evt.ctrlKey;
+		// AltGr (Ctrl+Alt on Windows) and the Mac's Option key type characters such as @, €, [ on many keyboards.
+		const altGr = evt.getModifierState?.("AltGraph") ?? false;
+		const mod = (evt.metaKey || evt.ctrlKey) && !altGr;
 		const key = evt.key.toLowerCase();
 		if (mod && (key === "z" || key === "y")) {
 			evt.preventDefault();
@@ -2666,7 +2669,7 @@ export class XlsxView extends FileView {
 			evt.preventDefault();
 			if (this.extent) this.clearSelection(sheet);
 			else this.save(this.file, sheet, this.highlight, "");
-		} else if (evt.key.length === 1 && !mod && !evt.altKey) {
+		} else if (evt.key.length === 1 && !mod && (!evt.altKey || altGr || Platform.isMacOS)) {
 			// Typing on a selected cell replaces its content, as in Excel.
 			evt.preventDefault();
 			this.startEdit(sheet, this.highlight, evt.key);
@@ -3361,7 +3364,8 @@ export class XlsxView extends FileView {
 			throw new Error("The cells you cut have changed since. Cut them again to move them.");
 		};
 		const grid: Omit<CellInput, "ref">[][] = own ? own.cells
-			: table ? table.map((r) => r.map((c) => (!c ? { input: "" } : c.num !== undefined ? { input: "", value: c.num } : { input: c.text })))
+			// A cell formatted as Text in the app it came from stays text ("007", "1/2"), as in Excel.
+			: table ? table.map((r) => r.map((c) => (!c ? { input: "" } : c.num !== undefined ? { input: "", value: c.num } : c.format?.change.numFmt === "@" ? { input: "", value: c.text } : { input: c.text })))
 			: parseTsv(text).map((r) => r.map((input) => ({ input })));
 		// Each cell to paste and where in what was copied it came from; Transpose turns rows into columns.
 		const width = grid.reduce((m, r) => Math.max(m, r.length), 0);
@@ -3451,8 +3455,15 @@ export class XlsxView extends FileView {
 			return true;
 		}
 		if (!pasted.size) return false;
+		const before = this.plugin.editor.lastStep(file.path);
 		if (!(await this.saveMany(sheet, [...(sameSheet ? left : []), ...pasted.values()], check, also))) return changed;
-		if (!sameSheet && own) await this.plugin.editor.editMany(file, own.sheet, left, check).catch((e: Error) => new Notice(`Couldn't empty the cut cells: ${e.message}`));
+		if (!sameSheet && own) {
+			// Moving cells to another sheet is two saves, and one step to undo, as in Excel.
+			const pasteStep = this.plugin.editor.lastStep(file.path);
+			const emptied = await this.plugin.editor.editMany(file, own.sheet, left, check).then(() => true, (e: Error) => { new Notice(`Couldn't empty the cut cells: ${e.message}`); return false; });
+			// Only if the paste made a step of its own.
+			if (emptied && pasteStep !== before) this.plugin.editor.joinSteps(file.path, pasteStep);
+		}
 		return true;
 	}
 
@@ -3498,11 +3509,14 @@ export class XlsxView extends FileView {
 	}
 
 	private fillCells(sheet: Sheet, sel: Rect, down: boolean): void {
+		// One row (or column) selected fills from the one above (or to the left), as in Excel.
+		const above = down ? sel.r1 === sel.r2 && sel.r1 > 1 : sel.c1 === sel.c2 && sel.c1 > 1;
 		const r = this.usedPart(sheet, sel);
+		const fromR = above && down ? sel.r1 - 1 : sel.r1, fromC = above && !down ? sel.c1 - 1 : sel.c1;
 		const inputs: CellInput[] = [];
-		for (let row = r.r1; row <= sel.r2; row++) {
-			for (let col = r.c1; col <= sel.c2; col++) {
-				const fromRow = down ? sel.r1 : row, fromCol = down ? col : sel.c1;
+		for (let row = r.r1; row <= (above ? r.r2 : sel.r2); row++) {
+			for (let col = r.c1; col <= (above ? r.c2 : sel.c2); col++) {
+				const fromRow = down ? fromR : row, fromCol = down ? col : fromC;
 				if (fromRow === row && fromCol === col) continue;
 				const source = `${indexToCol(fromCol)}${fromRow}`;
 				const from = sheet.cells.get(source);
@@ -4069,7 +4083,8 @@ export class XlsxView extends FileView {
 			const p = parseA1(ref);
 			return !!p && p.row >= r.r1 && p.row <= r.r2 && p.col >= r.c1 && p.col <= r.c2;
 		};
-		const rows = Array.from({ length: r.r2 - r.r1 + 1 }, (_, i) => r.r1 + i);
+		// Hidden rows stay where they are, as in Excel: with a filter on, only the rows it shows are sorted.
+		const rows = Array.from({ length: r.r2 - r.r1 + 1 }, (_, i) => r.r1 + i).filter((row) => !sheet.hiddenRows?.has(row));
 		const levels = custom?.levels ?? [{ col: keyCol, descending }];
 		const order = sortOrderBy(rows.map((row) => levels.map((l) => sheet.cells.get(`${indexToCol(l.col)}${row}`))), levels.map((l) => l.descending));
 		if (order.every((from, i) => from === i)) return;
@@ -4569,7 +4584,7 @@ function mergeEdges(td: HTMLElement, m: Merge, ref: string): void {
  */
 function paintRuns(td: HTMLElement, runs: RichRun[], cell: CellStyle | undefined, cellPt: number): void {
 	// Underlines carry down to every span in CSS, so each run draws its own.
-	td.style.textDecoration = "";
+	td.setCssStyles({ textDecoration: "" });
 	const filled = td.hasClass("ingot-filled");
 	const auto = cell?.fill ? (luminance(cell.fill) > 0.4 ? "#000000" : "#ffffff") : "var(--text-normal)";
 	for (const run of runs) {

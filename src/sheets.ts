@@ -7,7 +7,7 @@
 import JSZip from "jszip";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
 import { colToIndex, newElement, relsPath, resolveTarget } from "./xlsx";
-import { mapRefs } from "./refs";
+import { mapRefs, mapSheetNames } from "./refs";
 import { tableRefs } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 
@@ -196,6 +196,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			const run = ends.map((e) => (same(e) ? name : e));
 			return (run.length === 2 ? runPrefix(run[0]!, run[1]!) : sheetPrefix(name)) + t.body;
 		}));
+		// A name kept on the sheet (Data!Rate) follows it too.
+		await eachFormula((f) => mapSheetNames(f, (s, n) => (same(s) ? sheetPrefix(name) + n : null)));
 		await pivotSources((s) => (same(s) ? name : null));
 		for (const t of titles(await load("docProps/app.xml"))) if (t.textContent === old) t.textContent = name;
 	} else if (change.kind === "add") {
@@ -281,6 +283,7 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			if (!same(ends[0]!) && !same(ends[1]!)) return t.prefix + t.body;
 			return runPrefix(list[lo]!.name, list[hi]!.name) + t.body;
 		}));
+		await eachFormula((f) => mapSheetNames(f, (s) => (same(s) ? "#REF!" : null)));
 		// The cells that showed a result now show #REF!, until something recalculates them.
 		for (const s of list) {
 			if (s === gone || !s.path) continue;

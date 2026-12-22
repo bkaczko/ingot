@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: sorting with a filter on moved rows the filter hid into view; hidden rows now stay where they are, as in Excel.
+- Fixed: deleting the first row or column of a conditional format's or data validation's cells broke its formula (#REF!); it now follows the cells, as in Excel.
+- Fixed: a data validation's title over 32 characters or message over 255 made Excel repair the file; they're now kept to Excel's limits.
+- Fixed: renaming or deleting a sheet now updates formulas that use a name kept on that sheet (Data!Rate).
+- UTF-16 `.csv` and `.tsv` files (Excel's "Unicode Text") open and save in UTF-16.
+- Fixed: GETPIVOTDATA found an empty cell instead of an item's subtotal when the pivot table shows subtotals at the bottom.
+- Fixed: a newer chart's title could show its old text after an edit, and a classic chart's title taken from a cell showed blank in Edit chart.
+- Changing the kind of a chart grouped with shapes is refused (it lost its size); change it in Excel.
+- Typing with AltGr (Windows) or Option (Mac), such as @, € or [, now starts editing a cell.
+- Cells pasted from Excel as Text stay text ("007" stays 007).
+- Moving cells to another sheet undoes in one step, and Mod+D or Mod+R on one row or column fills it from the one above or to the left, as in Excel.
+- Saving a filter keeps the buttons Excel hid on other columns.
+- Fixed: a failed read of a file still being written could replace a sheet that had already loaded with an error.
+- THIRD-PARTY-NOTICES.md now includes ECharts-GL and ClayGL, which draw 3-D charts.
+
 ## 0.3.0
 
 - Pictures and charts can be moved, resized and deleted by dragging them or with Delete, and **Insert picture** in the cell menu puts a picture from the vault at the selected cell, as Excel keeps them.
@@ -40,7 +57,7 @@
 - Pasting cells from Excel, Google Sheets, LibreOffice or a web page keeps their bold, italics, underline, fonts, sizes, colours, fills, alignment, borders, number formats and merged cells.
 - The fill handle: drag the square on a selection's corner to fill down, up, left or right, with Excel's series, dates, numbered text, day and month names, and formulas.
 - Undo goes back up to 100 steps, as in Excel (fewer for very large workbooks).
-- main.js is 3.7 MB instead of 5.5 MB (the formula engine is stored compressed), so Obsidian Sync's Standard plan syncs it.
+- main.js is 4.1 MB instead of 5.4 MB (the formula engine is stored compressed), so Obsidian Sync's Standard plan syncs it.
 - Filter buttons: Add filters and Remove filters in the cell menu, and the buttons on a filter's or table's headings sort by that column or pick the values to show, saved so Excel shows the same filter.
 - Fixed: rows hidden or shown by a change elsewhere (a filter, Hide) now redraw at once.
 - Merge cells, Merge and center, and Unmerge cells in the cell menu. As in Excel, merging keeps the top-left cell's contents (it asks first when others have some) and refuses tables and array formulas.

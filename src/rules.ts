@@ -321,7 +321,10 @@ export async function setValidation(data: ArrayBuffer | Uint8Array, sheetName: s
 		if (spec.type === "list" && !spec.arrow) dv.setAttribute("showDropDown", "1");
 		dv.setAttribute("showInputMessage", "1");
 		dv.setAttribute("showErrorMessage", "1");
-		for (const [k, v] of [["errorTitle", spec.errorTitle], ["error", spec.error], ["promptTitle", spec.promptTitle ?? prompt.promptTitle], ["prompt", spec.prompt ?? prompt.prompt]] as const) if (v) dv.setAttribute(k, v);
+		for (const [k, v] of [["errorTitle", spec.errorTitle], ["error", spec.error], ["promptTitle", spec.promptTitle ?? prompt.promptTitle], ["prompt", spec.prompt ?? prompt.prompt]] as const) {
+			// Excel repairs a file whose titles pass 32 characters or messages 255, dropping the check.
+			if (v) dv.setAttribute(k, v.slice(0, k.endsWith("Title") ? 32 : 255).replace(/[\uD800-\uDBFF]$/, ""));
+		}
 		dv.setAttribute("sqref", rects.map(rectText).join(" "));
 		const two = spec.type !== "list" && spec.type !== "custom" && (!spec.operator || spec.operator === "between" || spec.operator === "notBetween");
 		for (const [k, v] of [["formula1", spec.formula1], ["formula2", two ? spec.formula2 : undefined]] as const) {

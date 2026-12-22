@@ -6,7 +6,8 @@ import type { CondRule } from "./cond";
 function buttons(el: HTMLElement, close: () => void, save: () => void, extra?: { text: string; run: () => void }): void {
 	const s = new Setting(el);
 	if (extra) s.addButton((b) => {
-		b.setButtonText(extra.text).setWarning().onClick(extra.run);
+		b.buttonEl.addClass("mod-warning");
+		b.setButtonText(extra.text).onClick(extra.run);
 		b.buttonEl.type = "button";
 	});
 	s.addButton((b) => {
@@ -198,8 +199,8 @@ export class ValidationModal extends Modal {
 			new Setting(el).setName("Ignore blank").addToggle((t) => t.setValue(d.allowBlank).onChange((v) => { d.allowBlank = v; }));
 			new Setting(el).setName("On a wrong entry").addDropdown((dd) => dd.addOption("stop", "Stop").addOption("warning", "Warn").addOption("information", "Tell")
 				.setValue(d.errorStyle).onChange((v) => { d.errorStyle = v as ValidationDraft["errorStyle"]; }));
-			textInput(new Setting(el).setName("Error title"), d.errorTitle, "Error title", (v) => { d.errorTitle = v; });
-			textInput(new Setting(el).setName("Error message"), d.error, "Error message", (v) => { d.error = v; });
+			textInput(new Setting(el).setName("Error title"), d.errorTitle, "Error title", (v) => { d.errorTitle = v; }).maxLength = 32;
+			textInput(new Setting(el).setName("Error message"), d.error, "Error message", (v) => { d.error = v; }).maxLength = 255;
 		}
 		el.createDiv({ cls: "ingot-sheet-error mod-warning" });
 		const save = () => {
@@ -343,7 +344,7 @@ export class ConditionModal extends Modal {
 		});
 		if (this.kind === "colorScale2" || this.kind === "colorScale3") {
 			const names = this.kind === "colorScale3" ? ["Lowest", "Middle", "Highest"] : ["Lowest", "Highest"];
-			names.forEach((n, i) => color(new Setting(el).setName(n), this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i]!, `${n} colour`, (v) => { this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i] = v; }));
+			names.forEach((n, i) => { color(new Setting(el).setName(n), this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i]!, `${n} colour`, (v) => { this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i] = v; }); });
 		} else if (this.kind === "dataBar") {
 			color(new Setting(el).setName("Bar colour"), this.bar, "Bar colour", (v) => { this.bar = v; });
 		} else {
@@ -445,7 +446,7 @@ export class PivotModal extends Modal {
 		el.createEl("p", { text: `From ${this.source}, on a new sheet.`, cls: "setting-item-description" });
 		const pick = (s: Setting, value: number, none: string | null, set: (v: number) => void) => s.addDropdown((dd) => {
 			if (none) dd.addOption("-1", none);
-			this.fields.forEach((f, i) => dd.addOption(String(i), f));
+			this.fields.forEach((f, i) => { dd.addOption(String(i), f); });
 			dd.setValue(String(value)).onChange((v) => { set(Number(v)); this.draw(); });
 		});
 		const remove = (s: Setting, what: string, list: unknown[], i: number) => s.addExtraButton((b) => b.setIcon("x").setTooltip(`Remove this ${what}`).onClick(() => { list.splice(i, 1); this.draw(); }));

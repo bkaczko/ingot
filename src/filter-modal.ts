@@ -197,7 +197,7 @@ export class FilterModal extends Modal {
 		for (const b of boxes) b.box.addEventListener("change", sync);
 		search.addEventListener("input", () => {
 			const q = lower(search.value.trim());
-			for (const b of boxes) b.row.style.display = !q || lower(b.value ?? "(blanks)").includes(q) ? "" : "none";
+			for (const b of boxes) b.row.setCssStyles({ display: !q || lower(b.value ?? "(blanks)").includes(q) ? "" : "none" });
 			sync();
 		});
 		const ok = () => {

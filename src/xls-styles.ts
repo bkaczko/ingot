@@ -312,7 +312,7 @@ export function addLooks(looks: XlsLooks, stylesXml: string, sheetXml: string[])
 		if (rest.length) {
 			body = body.replace(/<sheetData\/>/, "<sheetData></sheetData>");
 			body = body.replace(/<sheetData>([\s\S]*?)<\/sheetData>/, (_m, inner: string) => {
-				const rows = [...inner.matchAll(/<row r="(\d+)"[\s\S]*?(?:<\/row>|\/>)/g)].map((x) => ({ row: Number(x[1]), xml: x[0] }));
+				const rows = [...inner.matchAll(/<row r="(\d+)"[^>]*?(?:\/>|>[\s\S]*?<\/row>)/g)].map((x) => ({ row: Number(x[1]), xml: x[0] }));
 				for (const [row, cols] of rest) rows.push({ row, xml: `<row r="${row}">${cols.sort((a, b) => a - b).map((c) => blank(row, c)).join("")}</row>` });
 				rows.sort((a, b) => a.row - b.row);
 				return `<sheetData>${rows.map((x) => x.xml).join("")}</sheetData>`;

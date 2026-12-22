@@ -75,7 +75,8 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 		const fields = kids(kid(root, fieldsName), "field").map((f) => num(f.getAttribute("x")));
 		const lines: { pairs: [string, string][]; data: number }[] = [];
 		const prev: number[] = [];
-		for (const i of kids(kid(root, itemsName), "i")) {
+		const lineEls = kids(kid(root, itemsName), "i");
+		for (const [n, i] of lineEls.entries()) {
 			const t = i.getAttribute("t") ?? "data";
 			const r = num(i.getAttribute("r"));
 			const xs = kids(i, "x").map((x) => num(x.getAttribute("v")));
@@ -83,7 +84,12 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			prev.splice(0, prev.length, ...now);
 			// A subtotal line covers the fields it names; a grand total none; a blank line nothing.
 			const upto = t === "grand" ? 0 : t === "blank" ? -1 : now.length;
-			if (upto < 0) { lines.push({ pairs: [], data: -1 }); continue; }
+			// An outer item's own line, with inner fields under it, is empty when its subtotal is at the bottom or off.
+			// (A collapsed item has no lines under it, and shows its total on its own line.)
+			const deeper = num(lineEls[n + 1]?.getAttribute("r") ?? null) >= now.length;
+			const outer = t === "data" && now.length < fields.length && deeper ? pivotFields[fields[now.length - 1]!] : undefined;
+			const emptyHeading = !!outer && (outer.getAttribute("subtotalTop") === "0" || outer.getAttribute("defaultSubtotal") === "0");
+			if (upto < 0 || emptyHeading) { lines.push({ pairs: [], data: -1 }); continue; }
 			let data = num(i.getAttribute("i"));
 			const pairs: [string, string][] = [];
 			for (let k = 0; k < upto; k++) {

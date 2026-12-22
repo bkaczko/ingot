@@ -16,7 +16,7 @@ export interface Dialect {
 /** How a CSV file is written, and in which encoding. */
 export interface CsvStyle {
 	dialect: Dialect;
-	encoding: "utf-8" | "windows-1252";
+	encoding: CsvEncoding;
 }
 
 const DELIMITERS = [",", ";", "\t", "|"];
@@ -297,7 +297,12 @@ const CP1252 = "\u20AC\u0081\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u01
  * A CSV file's text, keeping its byte order mark. Most are UTF-8; one that isn't is read as Windows-1252, the usual
  * encoding of CSV files saved by Excel on Windows, and saved the same way.
  */
-export function decodeCsv(bytes: Uint8Array): { text: string; encoding: "utf-8" | "windows-1252" } {
+export type CsvEncoding = "utf-8" | "windows-1252" | "utf-16le" | "utf-16be";
+
+export function decodeCsv(bytes: Uint8Array): { text: string; encoding: CsvEncoding } {
+	// Excel's "Unicode Text" and many database tools save UTF-16, always with its byte order mark.
+	const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+	if (utf16) return { text: new TextDecoder(utf16, { ignoreBOM: true }).decode(bytes), encoding: utf16 };
 	try {
 		return { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes), encoding: "utf-8" };
 	} catch {
@@ -307,8 +312,14 @@ export function decodeCsv(bytes: Uint8Array): { text: string; encoding: "utf-8" 
 	}
 }
 
-export function encodeCsv(text: string, encoding: "utf-8" | "windows-1252"): Uint8Array {
+export function encodeCsv(text: string, encoding: CsvEncoding): Uint8Array {
 	if (encoding === "utf-8") return new TextEncoder().encode(text);
+	if (encoding === "utf-16le" || encoding === "utf-16be") {
+		const out = new Uint8Array(text.length * 2);
+		const view = new DataView(out.buffer);
+		for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), encoding === "utf-16le");
+		return out;
+	}
 	const out = new Uint8Array(text.length);
 	for (let i = 0; i < text.length; i++) {
 		const code = text.charCodeAt(i);

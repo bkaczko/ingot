@@ -424,11 +424,26 @@ export async function saveFilter(data: Uint8Array, sheet: Sheet, f: AutoFilter, 
 				root.insertBefore(af, after);
 			} else insertInOrder(root, af, SHEET_ORDER);
 		}
-		for (const el of kids(af, "filterColumn")) af.removeChild(el);
+		// A column's button settings (hiddenButton, showButton) stay, filtered or not.
+		const buttons = new Map<number, [string, string][]>();
+		for (const el of kids(af, "filterColumn")) {
+			const extra = Array.from(el.attributes).filter((a) => a.name !== "colId").map((a): [string, string] => [a.name, a.value]);
+			if (extra.length) buttons.set(Number(el.getAttribute("colId")), extra);
+			af.removeChild(el);
+		}
 		const first = af.firstChild;
+		const width = f.range.c2 - f.range.c1 + 1;
+		for (const [id, extra] of buttons) {
+			if (columns.has(f.range.c1 + id) || !(id >= 0 && id < width)) continue;
+			const fc = newElement(doc, "filterColumn");
+			fc.setAttribute("colId", String(id));
+			for (const [k, v] of extra) fc.setAttribute(k, v);
+			af.insertBefore(fc, first);
+		}
 		for (const [col, cf] of [...columns].sort((a, b) => a[0] - b[0])) {
 			const fc = newElement(doc, "filterColumn");
 			fc.setAttribute("colId", String(col - f.range.c1));
+			for (const [k, v] of buttons.get(col - f.range.c1) ?? []) fc.setAttribute(k, v);
 			if ("other" in cf) continue; // refused above
 			const add = (parent: Element, name: string, attrs: Record<string, string>) => {
 				const el = newElement(doc, name);
@@ -461,6 +476,9 @@ export async function saveFilter(data: Uint8Array, sheet: Sheet, f: AutoFilter, 
 			}
 			af.insertBefore(fc, first);
 		}
+		// In column order, as Excel writes them.
+		const all = kids(af, "filterColumn").sort((a, b) => Number(a.getAttribute("colId")) - Number(b.getAttribute("colId")));
+		for (const fc of all) af.insertBefore(fc, first);
 	}
 	pkg.zip.file(part, serialize(doc));
 	if (!f.table) await filterName(pkg, sheet.name, how.remove ? null : f.range, parseXml, serialize);

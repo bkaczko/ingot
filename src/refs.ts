@@ -114,6 +114,33 @@ export function mapRefs(formula: string, fn: (t: RefToken) => string): string {
 	return out + formula.slice(last);
 }
 
+const NAME_TOKEN = new RegExp(
+	String.raw`("(?:[^"]|"")*")|(\[)|(?:'((?:[^']|'')+)'|([${LETTER}\p{So}][${WORD}\p{So}]*))!([${LETTER}\\][${WORD}]*)(?![${WORD}(!\[:])`,
+	"gu",
+);
+
+/**
+ * Calls `fn` for each sheet-scoped name in a formula (Data!Rate, 'My Sheet'!Total), which mapRefs leaves out, and puts
+ * back what it returns, or leaves it when it returns null. References to other workbooks' names are left alone.
+ */
+export function mapSheetNames(formula: string, fn: (sheet: string, name: string) => string | null): string {
+	let out = "";
+	let last = 0;
+	const tokens = new RegExp(NAME_TOKEN.source, NAME_TOKEN.flags);
+	for (let m; (m = tokens.exec(formula));) {
+		const [whole, str, bracket, quoted, bare, name] = m;
+		if (str !== undefined) continue;
+		if (bracket !== undefined) { tokens.lastIndex = pastBracket(formula, m.index); continue; }
+		if (formula[m.index - 1] === "]" || parseRefBody(name!)) continue;
+		const sheet = quoted !== undefined ? quoted.replace(/''/g, "'") : bare!;
+		const next = fn(sheet, name!);
+		if (next === null) continue;
+		out += formula.slice(last, m.index) + next;
+		last = m.index + whole.length;
+	}
+	return out + formula.slice(last);
+}
+
 /** A formula with its references in capitals, as Excel saves them: "=sum(a1:a3)" is "=sum(A1:A3)". */
 export function upperRefs(formula: string): string {
 	return mapRefs(formula, (t) => t.prefix + (parseRefBody(t.body) ? t.body.toUpperCase() : t.body));

@@ -132,6 +132,20 @@ export class WorkbookEditor {
 		return this.enqueue(() => this.apply(file, sheet, inputs, check, also));
 	}
 
+	/** The newest undo step of a file, to join later steps to with joinSteps. */
+	lastStep(path: string): object | undefined {
+		const stack = this.undoStack.get(path);
+		return stack?.[stack.length - 1];
+	}
+
+	/** Makes the steps saved after `step` part of it, so that one undo takes them all back. */
+	joinSteps(path: string, step: object | undefined): void {
+		const stack = this.undoStack.get(path);
+		// Only the one step just after it: a save from elsewhere in between stays a step of its own.
+		const i = step && stack ? stack.indexOf(step as Step) : -1;
+		if (i >= 0 && i === stack!.length - 2) stack!.pop();
+	}
+
 	undo(file: TFile): Promise<boolean> {
 		return this.restoring(file, this.undoStack, this.redoStack);
 	}
@@ -348,6 +362,7 @@ export class WorkbookEditor {
 		this.written.delete(path);
 		this.csvSizes.delete(path);
 		this.csvStyles.delete(path);
+		this.tooSlow.delete(path);
 	}
 
 	/** Carries a renamed file's undo steps over to its new path. */
@@ -372,6 +387,8 @@ export class WorkbookEditor {
 		const last = this.written.get(oldPath);
 		this.written.delete(oldPath);
 		if (last !== undefined) this.written.set(path, last);
+		// Still too slow under its new name; a new file under the old name is another workbook.
+		if (this.tooSlow.delete(oldPath)) this.tooSlow.add(path);
 	}
 
 	clear(): void {
