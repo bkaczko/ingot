@@ -1,0 +1,73 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "fs";
+import { DOMParser } from "@xmldom/xmldom";
+import JSZip from "jszip";
+import { readWorkbook } from "../src/xlsx";
+import { headerFor, headerParts, partRuns } from "../src/print-page";
+
+const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+const names = { sheet: "Pages", file: "Book.xlsx", folder: "Work/", date: "12/22/2026", time: "9:05 AM" };
+
+test("a sheet's page breaks, page order, fit to pages tall and headers and footers are read", async () => {
+	const wb = await readWorkbook(new Uint8Array(readFileSync("tests/fixtures/print-pages.xlsx")), parseXml);
+	const s = wb.sheets[0]!;
+	assert.equal(s.printArea, "Pages!$A$1:$D$4,Pages!$A$6:$B$6");
+	assert.equal(s.printTitles, "Pages!$A:$A,Pages!$1:$1");
+	assert.deepEqual(s.page?.rowBreaks, [2]);
+	assert.deepEqual(s.page?.colBreaks, [2]);
+	assert.equal(s.page?.fitHeight, undefined);
+	const hf = s.page!.headerFooter!;
+	assert.deepEqual({ ...hf, pictures: undefined }, {
+		odd: { header: '&L&A&C&"Arial,Bold"&14Sales && costs&RPage &P of &N', footer: "&L&G&C&F" },
+		first: { header: "&CFirst page" },
+		header: 0.3,
+		footer: 0.25,
+		pictures: undefined,
+	});
+	// The footer's picture, 36 by 18 points.
+	assert.deepEqual(Object.keys(hf.pictures ?? {}), ["LF"]);
+	assert.equal(hf.pictures!.LF!.type, "image/png");
+	assert.deepEqual([hf.pictures!.LF!.width, hf.pictures!.LF!.height], [48, 24]);
+	assert.deepEqual([...hf.pictures!.LF!.data.slice(1, 4)], [80, 78, 71]);
+	// Fitting reads both ways; across then down is kept.
+	const fit = await readWorkbook(new Uint8Array(readFileSync("tests/fixtures/print.xlsx")), parseXml);
+	assert.equal(fit.sheets[0]!.page?.fitWidth, 1);
+	assert.equal(fit.sheets[0]!.page?.fitHeight, 0);
+});
+
+test("header and footer codes become the page's text, styled from each code on, with its number, the count and pictures", () => {
+	const p = headerParts('&L&A&C&"Arial,Bold"&14Sales && costs&RPage &P of &N &K00FF00&Z&F &D', names);
+	assert.deepEqual(p.left?.runs, [{ text: "Pages", style: {} }]);
+	assert.deepEqual(p.center?.runs, [{ text: "Sales & costs", style: { font: "Arial", bold: true, size: 14 } }]);
+	assert.deepEqual(partRuns(p.right!, 3, 7), [{ text: "Page 3 of 7 ", style: {} }, { text: "Work/Book.xlsx 12/22/2026", style: { color: "#00FF00" } }]);
+	// Bold from &B to the next &B only; a colour from &K on; a theme colour (6 characters) prints in the usual colour.
+	assert.deepEqual(partRuns(headerParts("&BTitle&B Page &P+1&KFF0000 red&K01+033 plain", names).center!, 4, 9), [
+		{ text: "Title", style: { bold: true } },
+		{ text: " Page 5", style: { bold: false } },
+		{ text: " red", style: { bold: false, color: "#FF0000" } },
+		{ text: " plain", style: { bold: false, color: undefined } },
+	]);
+	// No section code: the centre. A picture is a run of its own.
+	assert.deepEqual(headerParts("&Gtop\nline", names), { center: { runs: [{ picture: true, style: {} }, { text: "top\nline", style: {} }] } });
+	// The first page's own, then even pages' own (by the number printed on them), else the odd pages'.
+	const hf = { odd: { header: "odd" }, even: { header: "even" }, first: { footer: "first" }, header: 0.3, footer: 0.3 };
+	assert.deepEqual([1, 2, 3, 4].map((n) => headerFor(hf, n)), [{ footer: "first", suffix: "FIRST" }, { header: "even", suffix: "EVEN" }, { header: "odd", suffix: "" }, { header: "even", suffix: "EVEN" }]);
+	assert.deepEqual(headerFor(hf, 2, 5), { header: "odd", suffix: "" });
+});
+
+test("a Custom View's page setup is skipped, and the first page number and fixed-size headers are read", async () => {
+	const z = await JSZip.loadAsync(readFileSync("tests/fixtures/print-pages.xlsx"));
+	const p = "xl/worksheets/sheet1.xml";
+	const x = await z.file(p)!.async("string");
+	z.file(p, x
+		.replace("<sheetData>", '<customSheetViews><customSheetView guid="{00000000-0000-0000-0000-000000000001}"><pageMargins left="2" right="2" top="2" bottom="2" header="1" footer="1"/><pageSetup orientation="landscape" paperSize="5"/></customSheetView></customSheetViews><sheetData>')
+		.replace('<pageSetup orientation="portrait"/>', '<pageSetup orientation="portrait" firstPageNumber="5" useFirstPageNumber="1"/>')
+		.replace('<headerFooter differentFirst="1">', '<headerFooter differentFirst="1" scaleWithDoc="0">'));
+	const page = (await readWorkbook(await z.generateAsync({ type: "uint8array" }), parseXml)).sheets[0]!.page!;
+	assert.equal(page.landscape, undefined);
+	assert.equal(page.paper, undefined);
+	assert.equal(page.margins?.left, 0.7);
+	assert.equal(page.firstNumber, 5);
+	assert.equal(page.headerFooter?.fixedSize, true);
+});

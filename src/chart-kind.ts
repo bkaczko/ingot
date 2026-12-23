@@ -9,7 +9,7 @@ import {
 	AnyKind, CX, ChartEditError, NewerKind, WORKBOOK_PART, blockOf, chartExRefs, chartFacts, chartNames, editChartXml, isNewerKind,
 	setChartExData, setNames, setTitle,
 } from "./chart-edit";
-import { blankChart } from "./chart-insert";
+import { blankChart, scatterXml } from "./chart-insert";
 
 const NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -156,7 +156,7 @@ export async function remakeChart(bytes: Uint8Array, part: string, kind: AnyKind
 		await contentTypes(zip, parseXml, serialize, [[newPath, CT_CHARTEX], [stylePath, CT_STYLE], [colorsPath, CT_COLORS]], []);
 	} else {
 		// A classic chart made again keeps its series running the way they did.
-		const doc = editChartXml(blankChart(title), { data, kind: kind }, wb, parseXml, serialize, wasNewer ? undefined : oldXml);
+		const doc = scatterXml(editChartXml(blankChart(title, kind === "scatter"), kind === "scatter" ? { data } : { data, kind }, wb, parseXml, serialize, wasNewer ? undefined : oldXml), kind, parseXml, serialize);
 		newPath = free(zip, "xl/charts/chart", ".xml");
 		const fixed = parseXml(doc);
 		if (title) setTitle(fixed, title);

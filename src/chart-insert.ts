@@ -5,7 +5,7 @@ import { parseA1, relsPath, resolveTarget } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { insertInOrder, openPackage, save } from "./styles";
 import { SHEET_ORDER, addContentType, addRel, freePath, relativeTarget } from "./comments";
-import { ChartEditError, editChartXml } from "./chart-edit";
+import { ChartEditError, editChartXml, markersOnly } from "./chart-edit";
 import type { AnyKind } from "./chart-edit";
 import { isNewerKind } from "./chart-edit";
 import { remakeChart } from "./chart-kind";
@@ -24,11 +24,15 @@ const CT_CHART = "application/vnd.openxmlformats-officedocument.drawingml.chart+
 /** Excel's new chart: 8 columns by 15 rows of the default size (5 by 3 inches). */
 const SPAN = { cols: 8, rows: 15 };
 
-/** A column chart with no series yet, as Excel starts one; the data and kind are then set as Edit chart sets them. */
-export function blankChart(title: string): string {
+/** A scatter chart's plot and its two value axes, X along the bottom, as Excel's Insert › Scatter makes them. */
+const SCATTER_PLOT = `<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/><c:axId val="500000001"/><c:axId val="500000002"/></c:scatterChart><c:valAx><c:axId val="500000001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000002"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx><c:valAx><c:axId val="500000002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000001"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>`;
+
+/** A column chart (or a scatter chart) with no series yet, as Excel starts one; the data and kind are then set as Edit
+ *  chart sets them. */
+export function blankChart(title: string, scatter = false): string {
 	const tx = title ? `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:t>${title.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>` : `<c:autoTitleDeleted val="1"/>`;
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<c:chartSpace xmlns:c="${NS_C}" xmlns:a="${NS_A}" xmlns:r="${NS_REL}"><c:roundedCorners val="0"/><c:chart>${tx}<c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/><c:gapWidth val="219"/><c:overlap val="-27"/><c:axId val="500000001"/><c:axId val="500000002"/></c:barChart><c:catAx><c:axId val="500000001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000002"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx><c:valAx><c:axId val="500000002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000001"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart><c:printSettings><c:headerFooter/><c:pageMargins b="0.75" l="0.7" r="0.7" t="0.75" header="0.3" footer="0.3"/><c:pageSetup/></c:printSettings></c:chartSpace>`;
+<c:chartSpace xmlns:c="${NS_C}" xmlns:a="${NS_A}" xmlns:r="${NS_REL}"><c:roundedCorners val="0"/><c:chart>${tx}<c:plotArea><c:layout/>${scatter ? SCATTER_PLOT : `<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/><c:gapWidth val="219"/><c:overlap val="-27"/><c:axId val="500000001"/><c:axId val="500000002"/></c:barChart><c:catAx><c:axId val="500000001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000002"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx><c:valAx><c:axId val="500000002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:majorGridlines/><c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="500000001"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>`}</c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart><c:printSettings><c:headerFooter/><c:pageMargins b="0.75" l="0.7" r="0.7" t="0.75" header="0.3" footer="0.3"/><c:pageSetup/></c:printSettings></c:chartSpace>`;
 }
 
 /** The anchor that places a chart over the cells from (col, row), 0-based, SPAN in size. */
@@ -37,6 +41,14 @@ function anchorXml(id: number, name: string, rid: string, col: number, row: numb
 }
 
 export interface InsertedChart { bytes: Uint8Array; part: string }
+
+/** A new scatter chart's series drawn as Excel draws them: markers, no lines. Other kinds as they are. */
+export function scatterXml(xml: string, kind: AnyKind, parseXml: ParseXml, serialize: SerializeXml): string {
+	if (kind !== "scatter") return xml;
+	const doc = parseXml(xml);
+	markersOnly(doc);
+	return serialize(doc);
+}
 
 /**
  * The file with a new chart of `range` ("Sheet1!A1:C5", headings included) on `sheetName`, of `kind`, placed two
@@ -60,7 +72,7 @@ export async function insertChart(data: Uint8Array, sheetName: string, range: st
 		const made = await insertChart(data, sheetName, range, "column", title, wb, parseXml, serialize);
 		return remakeChart(made.bytes, made.part, kind, wb, parseXml, serialize, { data: range, title });
 	}
-	const chartXml = editChartXml(blankChart(title), { data: range, kind: kind }, wb, parseXml, serialize);
+	const chartXml = scatterXml(editChartXml(blankChart(title, kind === "scatter"), kind === "scatter" ? { data: range } : { data: range, kind }, wb, parseXml, serialize), kind, parseXml, serialize);
 	if (!/<(?:\w+:)?ser\b/.test(chartXml)) throw new ChartEditError("Pick cells with numbers to chart.");
 	const chartPath = freePath(pkg, "xl/charts/chart", ".xml");
 

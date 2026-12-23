@@ -8,6 +8,14 @@
 - Ingot now works out formulas that use a name kept on a sheet (Data!Rate, or Rate on Data's own cells), a name that's a number or a sum rather than cells (Tax = 0.07), or a name kept on one sheet that shares its name with the workbook's, instead of showing the value Excel last saved.
 - In a workbook that counts dates from 1904 (some made on a Mac), formulas with dates now give what Excel gives, instead of dates four years off: date functions, TEXT, VALUE and criteria like ">=1/1/2024".
 - Conditional formatting's formulas now use names kept on their sheet, and 1904 dates, as cell formulas do.
+- Typing reads more as Excel does: dates with a month's name or without a year (`Jan 5`, `5-Jan-26`, `January 5, 2026`, `1/2`), fractions (`1 1/2`) and negatives in brackets (`(100)`).
+- Conditional formatting can add and edit icon sets, "a date occurring" rules (like last week), and colour scales and data bars that start or end at a number, percent, percentile or formula of your own.
+- Charts: scatter charts can be made and changed, column, bar, line and area charts can be stacked or stacked to 100%, and straight trendlines can be added, as in Excel.
+- Pivot tables: a pivot table's fields can be changed (**Change pivot table fields** in the cell menu), a new one can have more than one column field, and values can be summarised by all of Excel's functions (product, count numbers, standard deviation and variance too).
+- Cells can be inserted or deleted with the rest shifting down, right, up or left, as in Excel (in `.xlsx` files): formulas, formatting rules, notes and pictures move with them as Excel moves them. Cells across a whole table add or delete table rows or columns.
+- Changing a pivot table's fields keeps its values' number formats, renamed fields, its own headings, banded rows and columns and Excel 2010's options for it.
+- **Print…** (in the file's menu or the command palette, on a computer) prints the selection, the print area or the sheet with its formatting, charts and pictures, using the sheet's page setup (paper, orientation, margins, scale, fit to pages, gridlines, headings, centring, title rows and columns, page breaks and page order, headers and footers with their pictures), each range of a print area on its own pages, and the print window can save it as a PDF.
+- Formulas, numbers and dates can be typed and shown as Excel does in the UK, Germany, France, Italy or Spain (`=SUMME(1,5;2)`, `25.12.2026`): choose in Ingot's settings. The rules, validation and names dialogs follow it too. Files are saved the same way whichever you choose.
 - Slicers can be deleted: like Excel, Ingot also removes the slicer's settings once no other slicer uses them, and the pivot table stays filtered as the slicer left it.
 
 ## 0.3.1

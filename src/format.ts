@@ -1,6 +1,41 @@
 // How a number looks in a cell, from its Excel number format: digits and literal text, thousands, percent, fractions,
 // scientific, conditions and sections, dates and times. "General" for the rest.
 
+/** How numbers, dates and TRUE and FALSE look in the locale chosen in Ingot's settings; null for English (US). */
+export interface NumberStyle {
+	decimal: string;
+	group: string;
+	months: string[];
+	shortMonths: string[];
+	days: string[];
+	shortDays: string[];
+	/** TRUE, FALSE and error values in the locale's language. */
+	words: Record<string, string>;
+}
+
+let style: NumberStyle | null = null;
+
+export function setNumberStyle(s: NumberStyle | null): void {
+	style = s;
+}
+
+/** As formatNumber, the US English way whatever the locale: for a CSV file's cells, which are edited as the file has them. */
+export function formatNumberPlain(n: number, code: string, date1904 = false): string {
+	const was = style;
+	style = null;
+	try {
+		return formatNumber(n, code, date1904);
+	} finally {
+		style = was;
+	}
+}
+
+/** TRUE or FALSE, as a cell shows it. */
+export function boolText(v: boolean): string {
+	const en = v ? "TRUE" : "FALSE";
+	return style?.words[en] ?? en;
+}
+
 export function formatNumber(n: number, code: string, date1904 = false): string {
 	if (!code || /^general$/i.test(code) || code === "@") return general(n);
 	const chosen = chooseSection(splitSections(code), n);
@@ -45,7 +80,8 @@ export function formatCodeError(code: string): string | null {
 function general(n: number): string {
 	if (Number.isInteger(n) && Math.abs(n) < 1e21) return String(n);
 	const s = Number(n.toPrecision(11)).toString();
-	return s.length > 11 && Math.abs(n) >= 1e11 ? n.toExponential(5).toUpperCase() : s;
+	const out = s.length > 11 && Math.abs(n) >= 1e11 ? n.toExponential(5).toUpperCase() : s;
+	return style ? out.replace(".", style.decimal) : out;
 }
 
 function splitSections(code: string): string[] {
@@ -183,7 +219,7 @@ function place(ts: Token[], digits: string, thousands: boolean): string {
 	let left = digits === "0" ? "" : digits;
 	let placed = 0;
 	const first = ts.findIndex((t) => t.kind === "digit");
-	const comma = () => (thousands && placed && placed % 3 === 0 ? "," : "");
+	const comma = () => (thousands && placed && placed % 3 === 0 ? style?.group ?? "," : "");
 	for (let i = ts.length - 1; i >= 0; i--) {
 		const t = ts[i]!;
 		if (t.kind === "text") out.unshift(t.text);
@@ -219,7 +255,7 @@ function decimals(value: number, ts: Token[]): [string, boolean] {
 	if (digitCount(whole)) out = place(whole, int, thousands);
 	else out = whole.map((t) => t.text).join("") + (int === "0" ? "" : int);
 	if (point >= 0) {
-		out += ".";
+		out += style?.decimal ?? ".";
 		let at = 0;
 		const keep = decimalsText.replace(/0+$/, "").length;
 		for (const t of frac) {
@@ -346,12 +382,12 @@ function formatDate(serial: number, section: string, date1904: boolean): string 
 			const before = field(parts.slice(0, i).reverse().find(field)), after = field(parts.slice(i + 1).find(field));
 			if (t.length <= 2 && (before === "h" || after === "s")) out += pad(d.getUTCMinutes(), t.length);
 			else if (t.length <= 2) out += pad(month + 1, t.length);
-			else if (t.length === 3) out += MONTHS[month]!.slice(0, 3);
-			else out += t.length === 5 ? MONTHS[month]![0] : MONTHS[month];
-		} else if (t.startsWith("d")) out += t.length <= 2 ? pad(day, t.length) : t.length === 3 ? DAYS[weekday]!.slice(0, 3) : DAYS[weekday];
+			else if (t.length === 3) out += style ? style.shortMonths[month] : MONTHS[month]!.slice(0, 3);
+			else out += t.length === 5 ? (style?.months ?? MONTHS)[month]![0] : (style?.months ?? MONTHS)[month];
+		} else if (t.startsWith("d")) out += t.length <= 2 ? pad(day, t.length) : t.length === 3 ? (style ? style.shortDays[weekday] : DAYS[weekday]!.slice(0, 3)) : (style?.days ?? DAYS)[weekday];
 		else if (t.startsWith("h")) out += pad(ampm ? d.getUTCHours() % 12 || 12 : d.getUTCHours(), Math.min(2, t.length));
 		else if (t.startsWith("s")) out += pad(d.getUTCSeconds(), Math.min(2, t.length));
-		else if (/^\.0/.test(tok)) out += `.${pad(d.getUTCMilliseconds(), 3).slice(0, tok.length - 1)}`;
+		else if (/^\.0/.test(tok)) out += `${style?.decimal ?? "."}${pad(d.getUTCMilliseconds(), 3).slice(0, tok.length - 1)}`;
 		else out += tok;
 	});
 	return out.trim();

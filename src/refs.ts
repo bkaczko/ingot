@@ -210,6 +210,18 @@ export interface Shift {
 	at: number;
 	/** Positive inserts, negative deletes. */
 	count: number;
+	/** Cells inserted or deleted, not whole rows or columns: only these columns (when rows shift) or rows (when columns
+	 *  shift) move, as Excel's Insert › Shift cells down or right, and Delete › Shift cells up or left. */
+	band?: [number, number];
+}
+
+/** Where a reference's cells sit against a shift's band: all inside it, all outside, or some of each. */
+export function bandSide(p: RefParts, s: Pick<Shift, "axis" | "band">): "in" | "out" | "split" {
+	if (!s.band) return "in";
+	const [lo, hi] = s.axis === "row" ? [p.c1 ?? 1, p.c2 ?? MAX_COL] : [p.r1 ?? 1, p.r2 ?? MAX_ROW];
+	const [a, b] = [Math.min(lo, hi), Math.max(lo, hi)];
+	if (b < s.band[0] || a > s.band[1]) return "out";
+	return a >= s.band[0] && b <= s.band[1] ? "in" : "split";
 }
 
 /**
@@ -226,10 +238,12 @@ export function shiftSpan(lo: number, hi: number, at: number, count: number): [n
 	return [nlo, nhi];
 }
 
-/** A reference body ("A1:B4", "C:C") after a shift on its own sheet, or "#REF!" when what it pointed at is gone. */
-export function shiftRefBody(body: string, axis: "row" | "col", at: number, count: number): string {
+/** A reference body ("A1:B4", "C:C") after a shift on its own sheet, or "#REF!" when what it pointed at is gone. With
+ *  a band, as Excel, a reference reaching both inside and outside it stays as it is. */
+export function shiftRefBody(body: string, axis: "row" | "col", at: number, count: number, band?: [number, number]): string {
 	const p = parseRefBody(body);
 	if (!p) return body;
+	if (band && bandSide(p, { axis, band }) !== "in") return body;
 	const [lo, hi] = axis === "row" ? [p.r1, p.r2] : [p.c1, p.c2];
 	if (lo === undefined || hi === undefined) return body; // whole columns don't move when rows do, and the other way round
 	const moved = shiftSpan(Math.min(lo, hi), Math.max(lo, hi), at, count);
@@ -250,16 +264,20 @@ export function shiftFormula(formula: string, own: string, s: Shift): string {
 		if (t.prefix.startsWith("[") || t.sheet?.includes(":")) return t.prefix + t.body;
 		const sheet = t.sheet ?? own;
 		if (sheet.toLowerCase() !== target) return t.prefix + t.body;
-		const body = shiftRefBody(t.body, s.axis, s.at, s.count);
+		const body = shiftRefBody(t.body, s.axis, s.at, s.count, s.band);
 		return t.prefix + body;
 	});
 }
 
 /** A cell address ("B7") after a shift, or null when its row or column was deleted. */
-export function shiftCell(ref: string, s: Pick<Shift, "axis" | "at" | "count">): string | null {
+export function shiftCell(ref: string, s: Pick<Shift, "axis" | "at" | "count" | "band">): string | null {
 	const m = /^([A-Z]+)(\d+)$/.exec(ref);
 	if (!m) return ref;
 	let c = colToIndex(m[1]!), r = Number(m[2]);
+	if (s.band) {
+		const across = s.axis === "row" ? c : r;
+		if (across < s.band[0] || across > s.band[1]) return ref;
+	}
 	const moved = shiftSpan(s.axis === "row" ? r : c, s.axis === "row" ? r : c, s.at, s.count);
 	if (!moved) return null;
 	if (s.axis === "row") r = moved[0];
@@ -269,9 +287,38 @@ export function shiftCell(ref: string, s: Pick<Shift, "axis" | "at" | "count">):
 }
 
 /** A range or list of ranges as in sqref="A1:B2 D4" after a shift; ranges entirely deleted drop out. */
-export function shiftSqref(sqref: string, s: Pick<Shift, "axis" | "at" | "count">): string {
-	return sqref.split(/\s+/).filter(Boolean).map((r) => {
-		const body = shiftRefBody(r, s.axis, s.at, s.count);
-		return body === "#REF!" ? null : body;
-	}).filter((r): r is string => r !== null).join(" ");
+export function shiftSqref(sqref: string, s: Pick<Shift, "axis" | "at" | "count" | "band">): string {
+	return sqref.split(/\s+/).filter(Boolean).flatMap((r) => {
+		const p = s.band ? parseRefBody(r) : null;
+		if (p && s.band && bandSide(p, s) === "split") return splitRange(p, s as Pick<Shift, "axis" | "at" | "count"> & { band: [number, number] });
+		const body = shiftRefBody(r, s.axis, s.at, s.count, s.band);
+		return body === "#REF!" ? [] : [body];
+	}).join(" ");
+}
+
+/** A range reaching both inside and outside a shift's band, in pieces as Excel splits it: what's before the shift, the
+ *  parts beside the band, then the band's part, moved (and grown or shrunk) with its cells. */
+function splitRange(p: RefParts, s: Pick<Shift, "axis" | "at" | "count"> & { band: [number, number] }): string[] {
+	const row = s.axis === "row";
+	const r1 = p.r1 ?? 1, r2 = p.r2 ?? MAX_ROW, c1 = p.c1 ?? 1, c2 = p.c2 ?? MAX_COL;
+	// Along the shift (lo..hi) and across it (alo..ahi).
+	const [lo, hi, alo, ahi] = row ? [Math.min(r1, r2), Math.max(r1, r2), Math.min(c1, c2), Math.max(c1, c2)] : [Math.min(c1, c2), Math.max(c1, c2), Math.min(r1, r2), Math.max(r1, r2)];
+	if (hi < s.at) return [refBodyText(p)];
+	const text = (a1: number, a2: number, b1: number, b2: number) => {
+		const [rr1, rr2, cc1, cc2] = row ? [a1, a2, b1, b2] : [b1, b2, a1, a2];
+		return refBodyText({ r1: rr1, r2: rr2, c1: cc1, c2: cc2, abs: p.abs, single: rr1 === rr2 && cc1 === cc2 });
+	};
+	const out: string[] = [];
+	const from = Math.max(lo, s.at);
+	if (lo < s.at) out.push(text(lo, s.at - 1, alo, ahi));
+	if (alo < s.band[0]) out.push(text(from, hi, alo, s.band[0] - 1));
+	if (ahi > s.band[1]) out.push(text(from, hi, s.band[1] + 1, ahi));
+	const moved = shiftSpan(lo, hi, s.at, s.count);
+	const max = row ? MAX_ROW : MAX_COL;
+	if (moved) {
+		// The part in the band starts where the shift does if the range began above it, else wherever its first cell went.
+		const a = lo < s.at ? s.at : moved[0], b = Math.min(moved[1], max);
+		if (a <= b) out.push(text(a, b, Math.max(alo, s.band[0]), Math.min(ahi, s.band[1])));
+	}
+	return out;
 }

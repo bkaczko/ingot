@@ -89,7 +89,7 @@ test("a chart's facts: its title, kind and the cells it charts", async () => {
 	const { bytes } = await budget();
 	assert.deepEqual(await chartFactsIn(bytes, PART, parseXml), {
 		title: "", kind: "column", data: "Budget!B1:B4",
-		look: { colors: [{ name: "Series 1", color: "" }], slices: false, labels: false, legend: "right", axes: { min: "", max: "", catTitle: "", valTitle: "" } },
+		look: { colors: [{ name: "Series 1", color: "" }], slices: false, labels: false, legend: "right", axes: { min: "", max: "", catTitle: "", valTitle: "" }, stacking: "clustered", trendline: false },
 	});
 	await assert.rejects(chartFactsIn(bytes, "xl/charts/chart9.xml", parseXml), ChartEditError);
 });
@@ -284,7 +284,7 @@ test("scatter, bubble and stock charts: X values first, sizes by turns, and pric
 	const base = await zip.file(PART)!.async("string");
 	const plot = (inner: string) => base.replace(/<barChart>[\s\S]*<\/barChart>/, inner);
 	const scatter = plot('<scatterChart><scatterStyle val="lineMarker"/><varyColors val="0"/><ser><idx val="0"/><order val="0"/><xVal><numRef><f>Budget!$B$2:$B$4</f></numRef></xVal><yVal><numRef><f>Budget!$C$2:$C$4</f></numRef></yVal><smooth val="0"/></ser><axId val="10"/><axId val="100"/></scatterChart>');
-	assert.equal(chartFacts(scatter, parseXml).current, "Scatter");
+	assert.equal(chartFacts(scatter, parseXml).kind, "scatter");
 	assert.equal(chartFacts(scatter, parseXml).data, "Budget!B2:C4");
 	const sx = editChartXml(scatter, { data: "Budget!B1:D4" }, wb, parseXml, serialize);
 	validOther(sx);
@@ -368,7 +368,7 @@ test("the look: series colours, data labels, legend and axes, kept to the schema
 	const styled = await edit(bytes, { colors: ["#00aa55"], labels: true, legend: "bottom", axes: { min: "100", max: "2000", catTitle: "Category", valTitle: "Amount" } });
 	valid(await chartXml(styled));
 	const look = (await chartFactsIn(styled, PART, parseXml)).look!;
-	assert.deepEqual(look, { colors: [{ name: "Series 1", color: "#00aa55" }], slices: false, labels: true, legend: "bottom", axes: { min: "100", max: "2000", catTitle: "Category", valTitle: "Amount" } });
+	assert.deepEqual(look, { colors: [{ name: "Series 1", color: "#00aa55" }], slices: false, labels: true, legend: "bottom", axes: { min: "100", max: "2000", catTitle: "Category", valTitle: "Amount" }, stacking: "clustered", trendline: false });
 	const chart = await drawn(styled);
 	const series = (chart.option!.series as { itemStyle: { color: string }; label?: { show: boolean } }[])[0]!;
 	assert.equal(series.itemStyle.color.toLowerCase(), "#00aa55");

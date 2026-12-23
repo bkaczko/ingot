@@ -340,11 +340,17 @@ export async function setValidation(data: ArrayBuffer | Uint8Array, sheetName: s
 	return save(pkg.zip);
 }
 
-/** A list's items as Excel stores them: "a,b,c" in quotes (255 characters at most), or a formula as typed. */
-export function listSource(text: string): string {
+/**
+ * A list's items as Excel stores them: "a,b,c" in quotes (255 characters at most), or a formula as typed. They're typed
+ * apart by the reader's list separator (";" in German, as Excel there takes them).
+ */
+export function listSource(text: string, sep: "," | ";" = ","): string {
 	const t = text.trim();
 	if (t.startsWith("=")) return t.slice(1);
-	const items = t.split(",").map((s) => s.trim()).filter(Boolean).join(",");
+	const parts = t.split(sep).map((s) => s.trim()).filter(Boolean);
+	// The file keeps the items apart by commas, so one can't have a comma of its own.
+	if (sep === ";" && parts.some((p) => p.includes(","))) throw new RuleError("A typed list's items can't have a comma in them. Put the items in cells and point to them (=$A$1:$A$20).");
+	const items = parts.join(",");
 	if (items.length > 255) throw new RuleError("A typed list can be 255 characters at most. Put the items in cells and point to them (=$A$1:$A$20).");
 	return `"${items.replace(/"/g, '""')}"`;
 }
@@ -358,8 +364,14 @@ export type ConditionSpec =
 	| { kind: "top10"; rank: number; percent: boolean; bottom: boolean }
 	| { kind: "average"; below: boolean }
 	| { kind: "duplicateValues" | "uniqueValues" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" }
-	| { kind: "colorScale"; colors: string[] }
-	| { kind: "dataBar"; color: string };
+	| { kind: "colorScale"; colors: string[]; stops?: Stop[] }
+	| { kind: "dataBar"; color: string; stops?: Stop[] }
+	| { kind: "timePeriod"; period: string }
+	| { kind: "iconSet"; set: string; reverse: boolean; showValue: boolean; stops: Stop[] };
+
+/** Where a scale's colour, a bar's end or an icon starts: Excel's cfvo, its type (min, max, num, percent, percentile,
+ *  formula) and value (a number, or a formula without its "="). */
+export interface Stop { type: string; val?: string }
 
 /** The format a rule applies: CSS colours "#rrggbb". */
 export interface ConditionLook { fill?: string; color?: string; bold?: boolean; italic?: boolean }
@@ -386,13 +398,19 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 	return save(pkg.zip);
 }
 
-const isScale = (spec: ConditionSpec) => spec.kind === "colorScale" || spec.kind === "dataBar";
+const isScale = (spec: ConditionSpec) => spec.kind === "colorScale" || spec.kind === "dataBar" || spec.kind === "iconSet";
 
 /** A rule's <cfRule> as Excel writes it, without its priority or format, its formulas for the cells from `first`'s top
  *  left. */
 function buildRule(doc: Document, spec: ConditionSpec, first: Rect): Element {
 	const cell = `${indexToCol(first.c1)}${first.r1}`;
 	const rule = newElement(doc, "cfRule");
+	const stop = (parent: Element, { type, val }: Stop) => {
+		const v = newElement(doc, "cfvo");
+		v.setAttribute("type", type);
+		if (val !== undefined) v.setAttribute("val", val.replace(/^=/, ""));
+		parent.appendChild(v);
+	};
 	const formula = (text: string) => {
 		const f = newElement(doc, "formula");
 		f.textContent = text.replace(/^=/, "");
@@ -434,13 +452,8 @@ function buildRule(doc: Document, spec: ConditionSpec, first: Rect): Element {
 		case "colorScale": {
 			rule.setAttribute("type", "colorScale");
 			const cs = newElement(doc, "colorScale");
-			const stops = spec.colors.length === 3 ? [["min"], ["percentile", "50"], ["max"]] : [["min"], ["max"]];
-			for (const [type, val] of stops) {
-				const v = newElement(doc, "cfvo");
-				v.setAttribute("type", type!);
-				if (val) v.setAttribute("val", val);
-				cs.appendChild(v);
-			}
+			const stops: Stop[] = spec.stops ?? (spec.colors.length === 3 ? [{ type: "min" }, { type: "percentile", val: "50" }, { type: "max" }] : [{ type: "min" }, { type: "max" }]);
+			for (const st of stops) stop(cs, st);
 			for (const c of spec.colors.slice(0, stops.length)) {
 				const el = newElement(doc, "color");
 				el.setAttribute("rgb", argb(c));
@@ -452,15 +465,26 @@ function buildRule(doc: Document, spec: ConditionSpec, first: Rect): Element {
 		case "dataBar": {
 			rule.setAttribute("type", "dataBar");
 			const bar = newElement(doc, "dataBar");
-			for (const type of ["min", "max"]) {
-				const v = newElement(doc, "cfvo");
-				v.setAttribute("type", type);
-				bar.appendChild(v);
-			}
+			for (const st of spec.stops ?? [{ type: "min" }, { type: "max" }]) stop(bar, st);
 			const el = newElement(doc, "color");
 			el.setAttribute("rgb", argb(spec.color));
 			bar.appendChild(el);
 			rule.appendChild(bar);
+			break;
+		}
+		case "timePeriod":
+			rule.setAttribute("type", "timePeriod");
+			rule.setAttribute("timePeriod", spec.period);
+			formula(ownFormula(spec.period, cell)!);
+			break;
+		case "iconSet": {
+			rule.setAttribute("type", "iconSet");
+			const set = newElement(doc, "iconSet");
+			set.setAttribute("iconSet", spec.set);
+			if (!spec.showValue) set.setAttribute("showValue", "0");
+			if (spec.reverse) set.setAttribute("reverse", "1");
+			for (const st of spec.stops) stop(set, st);
+			rule.appendChild(set);
 			break;
 		}
 	}
@@ -479,6 +503,17 @@ function ownFormula(type: string, cell: string, text = ""): string | null {
 		case "notContainsBlanks": return `LEN(TRIM(${cell}))>0`;
 		case "containsErrors": return `ISERROR(${cell})`;
 		case "notContainsErrors": return `NOT(ISERROR(${cell}))`;
+		// A date occurring: Excel works these out by their period, and writes these for older readers.
+		case "today": return `FLOOR(${cell},1)=TODAY()`;
+		case "yesterday": return `FLOOR(${cell},1)=TODAY()-1`;
+		case "tomorrow": return `FLOOR(${cell},1)=TODAY()+1`;
+		case "last7Days": return `AND(TODAY()-FLOOR(${cell},1)<=6,FLOOR(${cell},1)<=TODAY())`;
+		case "thisWeek": return `AND(TODAY()-ROUNDDOWN(${cell},0)<=WEEKDAY(TODAY())-1,ROUNDDOWN(${cell},0)-TODAY()<=7-WEEKDAY(TODAY()))`;
+		case "lastWeek": return `AND(TODAY()-ROUNDDOWN(${cell},0)>=(WEEKDAY(TODAY())),TODAY()-ROUNDDOWN(${cell},0)<(WEEKDAY(TODAY())+7))`;
+		case "nextWeek": return `AND(ROUNDDOWN(${cell},0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN(${cell},0)-TODAY()<(15-WEEKDAY(TODAY())))`;
+		case "thisMonth": return `AND(MONTH(${cell})=MONTH(TODAY()),YEAR(${cell})=YEAR(TODAY()))`;
+		case "lastMonth": return `AND(MONTH(${cell})=MONTH(EDATE(TODAY(),0-1)),YEAR(${cell})=YEAR(EDATE(TODAY(),0-1)))`;
+		case "nextMonth": return `AND(MONTH(${cell})=MONTH(EDATE(TODAY(),0+1)),YEAR(${cell})=YEAR(EDATE(TODAY(),0+1)))`;
 		default: return null;
 	}
 }
@@ -558,6 +593,29 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 				for (const a of ["theme", "tint", "indexed", "auto"]) c.removeAttribute(a);
 				c.setAttribute("rgb", rgb);
 			}
+			// Its ends, in both halves: Excel 2010's keeps its own lowest and highest (min or autoMin), its values as formulas.
+			const stops = change.spec.stops ?? [{ type: "min" }, { type: "max" }];
+			const mine = kids(kids(rule, "dataBar")[0] ?? rule, "cfvo");
+			const theirs = Array.from(partner.getElementsByTagNameNS("*", "cfvo"));
+			stops.forEach((st, i) => {
+				const a = mine[i], b = theirs[i];
+				if (a) {
+					a.setAttribute("type", st.type);
+					if (st.val === undefined) a.removeAttribute("val");
+					else a.setAttribute("val", st.val.replace(/^=/, ""));
+				}
+				if (b) {
+					const had = b.getAttribute("type") ?? "";
+					const end = st.type === "min" || st.type === "max";
+					if (!(end && had.toLowerCase().endsWith(st.type))) b.setAttribute("type", end ? `auto${st.type[0]!.toUpperCase()}${st.type.slice(1)}` : st.type);
+					for (const f of kids(b, "f")) b.removeChild(f);
+					if (st.val !== undefined) {
+						const f = doc.createElementNS("http://schemas.microsoft.com/office/excel/2006/main", "xm:f");
+						f.textContent = st.val.replace(/^=/, "");
+						b.appendChild(f);
+					}
+				}
+			});
 			pkg.zip.file(path, serialize(doc));
 			return save(pkg.zip);
 		}

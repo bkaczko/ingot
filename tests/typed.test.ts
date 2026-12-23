@@ -7,7 +7,7 @@ import type { Cell } from "../src/xlsx";
 const value = (s: string, ctx = {}) => typedValue(s, ctx).value;
 
 test("text that starts with + or - stays as typed", () => {
-	for (const s of ["+1 555 123 4567", "+1-555-123-4567", "- milk", "-", "+", "--5", "+-5", "1-2", "1/2", "12,34", "1.2.3", "Infinity", "0x10", "1e999", "$5€", "4:3", "2026-02-30", "13/45/2026", "  indented"]) assert.equal(value(s), s);
+	for (const s of ["+1 555 123 4567", "+1-555-123-4567", "- milk", "-", "+", "--5", "+-5", "12,34", "1.2.3", "Infinity", "0x10", "1e999", "$5€", "4:3", "2026-02-30", "13/45/2026", "  indented"]) assert.equal(value(s), s);
 });
 
 test("numbers, currency and percentages", () => {
@@ -60,4 +60,27 @@ test("leaving a cell's text box as it is means the same value", () => {
 	assert.equal(editText({ value: 46112, text: "31/03/2026" }, "dd/mm/yyyy"), "2026-03-31");
 	assert.equal(editText({ value: 5, text: "5 kg" }, "0 \"kg\""), "5");
 	assert.equal(editText({ value: 123456.789012345, text: "x" }, "General", { csv: true }), "123456.789012345");
+});
+
+test("dates with month names or no year, fractions and negatives in brackets read as Excel for the web reads them", () => {
+	const today = new Date(2026, 11, 22);
+	const cases: [string, number, string | undefined][] = [
+		["Jan 5", 46027, "d-mmm"], ["january 5", 46027, "d-mmm"], ["5-Jan", 46027, "d-mmm"], ["5/Jan", 46027, "d-mmm"], ["Sept 5", 46270, "d-mmm"],
+		["Janu 5", 46027, "d-mmm"], ["Jan 26", 46048, "d-mmm"], ["Jan 2026", 46023, "mmm-yy"], ["Jan 32", 11689, "mmm-yy"], ["Feb 29", 47150, "mmm-yy"],
+		["Jan 0", 36526, "mmm-yy"], ["Jan 1900", 1, "mmm-yy"], ["Jan 5, 2026", 46027, "d-mmm-yy"], ["5-Jan-26", 46027, "d-mmm-yy"], ["5/Jan/2026", 46027, "d-mmm-yy"],
+		["Jan 5 10:30", 46027.4375, "m/d/yyyy h:mm"], ["Jan 5, 2026 10:30 AM", 46027.4375, "m/d/yyyy h:mm"], ["1/2", 46024, "d-mmm"], ["1-2", 46024, "d-mmm"],
+		["2/30", 10990, "mmm-yy"], ["1/2026", 46023, "mmm-yy"], ["12/99", 36495, "mmm-yy"], ["1/2/3", 37623, "yyyy-mm-dd"],
+		["1 1/2", 1.5, "# ?/?"], ["-1 1/2", -1.5, "# ?/?"], ["0 1/2", 0.5, "# ?/?"], ["1 3/16", 1.1875, "# ??/??"], ["1 3/2", 2.5, "# ?/?"],
+		["(100)", -100, undefined], ["( 100 )", -100, undefined], ["(1,000.50)", -1000.5, undefined], ["($100)", -100, undefined], ["$(100)", -100, undefined],
+		["-(100)", -100, undefined], ["(100%)", -1, "0%"], ["(1e3)", -1000, undefined],
+	];
+	for (const [s, n, f] of cases) {
+		const t = typedValue(s, { today });
+		assert.deepEqual([t.value, t.numFmt], [n, f], s);
+	}
+	for (const s of ["Jan 5 2026", "Jan 5,2026", "Jan-5-2026", "5 January, 2026", "Ja 5", "Monday, January 5, 2026", "Jan. 5", "2026-Jan-05", "Feb 29, 2025", "13/1", "2026/1", "1 1/0", "1  1/2", "(-100)", "100-"]) {
+		assert.equal(typedValue(s, { today }).value, s, s);
+	}
+	assert.equal(typedValue("Jan 5", { today, date1904: true }).value, 46027 - 1462);
+	assert.equal(editText({ value: "Jan 5", text: "Jan 5" } as never), "'Jan 5", "text that would read as a date keeps its apostrophe");
 });

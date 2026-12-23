@@ -98,3 +98,40 @@ test("Insert chart makes one of the newer kinds", async () => {
 	const [chart] = await readCharts(bytes);
 	assert.ok(chart!.types.includes("treemap") || JSON.stringify(chart!.option).includes("treemap"));
 });
+
+test("a scatter chart takes its X values from the first column, as markers alone; stacking and trendlines change as Excel's do", async () => {
+	const { editChart, chartFactsIn } = await import("../src/chart-edit");
+	const before = await plain();
+	const wb = await readWorkbook(before, parseXml);
+	const made = await insertChart(before, "Sales", "Sales!B1:C3", "scatter", "", wb, parseXml, serialize);
+	const xml = await (await JSZip.loadAsync(made.bytes)).file(made.part)!.async("string");
+	assert.match(xml, /<c:scatterChart><c:scatterStyle val="lineMarker"\/><c:varyColors val="0"\/><c:ser><c:idx val="0"\/><c:order val="0"\/><c:tx>.*<c:spPr><a:ln w="25400" cap="rnd"><a:noFill\/><a:round\/><\/a:ln><\/c:spPr><c:marker><c:symbol val="circle"\/><c:size val="5"\/><\/c:marker><c:xVal><c:numRef><c:f>Sales!\$B\$2:\$B\$3<\/c:f>.*<c:yVal><c:numRef><c:f>Sales!\$C\$2:\$C\$3<\/c:f>.*<c:smooth val="0"\/><\/c:ser>/);
+	assert.equal((xml.match(/<c:valAx>/g) ?? []).length, 2);
+	let facts = await chartFactsIn(made.bytes, made.part, parseXml);
+	assert.equal(facts.kind, "scatter");
+	assert.equal(facts.look?.trendline, false);
+	let bytes = await editChart(made.bytes, made.part, { trendline: true }, wb, parseXml, serialize);
+	assert.match(await (await JSZip.loadAsync(bytes)).file(made.part)!.async("string"), /<c:dLbls>|<c:trendline><c:spPr><a:ln w="19050" cap="rnd"><a:prstDash val="sysDot"\/><\/a:ln><\/c:spPr><c:trendlineType val="linear"\/><c:dispRSqr val="0"\/><c:dispEq val="0"\/><\/c:trendline><c:xVal>/);
+	assert.equal((await chartFactsIn(bytes, made.part, parseXml)).look?.trendline, true);
+	// To a column chart and back: made again each time, in the same place.
+	bytes = await editChart(bytes, made.part, { kind: "column" }, wb, parseXml, serialize);
+	const [col] = await readCharts(bytes);
+	assert.equal(col!.option!.series && (col!.option!.series as { type: string }[])[0]!.type, "bar");
+	const colPart = Object.keys((await JSZip.loadAsync(bytes)).files).find((n) => /charts\/chart\d+\.xml$/.test(n))!;
+	facts = await chartFactsIn(bytes, colPart, parseXml);
+	assert.equal(facts.kind, "column");
+	assert.equal(facts.look?.stacking, "clustered");
+	bytes = await editChart(bytes, colPart, { stacking: "percentStacked" }, wb, parseXml, serialize);
+	const stacked = await (await JSZip.loadAsync(bytes)).file(colPart)!.async("string");
+	assert.match(stacked, /<c:grouping val="percentStacked"\/>/);
+	assert.match(stacked, /<c:overlap val="100"\/>/);
+	assert.match(stacked, /<c:valAx>.*<c:numFmt formatCode="0%" sourceLinked="1"\/>/);
+	facts = await chartFactsIn(bytes, colPart, parseXml);
+	assert.equal(facts.look?.stacking, "percentStacked");
+	assert.equal(facts.look?.trendline, undefined, "stacked charts have no trendlines");
+	await assert.rejects(editChart(bytes, colPart, { trendline: true }, wb, parseXml, serialize));
+	bytes = await editChart(bytes, colPart, { stacking: "clustered" }, wb, parseXml, serialize);
+	const back = await (await JSZip.loadAsync(bytes)).file(colPart)!.async("string");
+	assert.match(back, /<c:grouping val="clustered"\/>.*<c:overlap val="-27"\/>/);
+	assert.match(back, /<c:numFmt formatCode="General" sourceLinked="1"\/><c:majorTickMark/);
+});

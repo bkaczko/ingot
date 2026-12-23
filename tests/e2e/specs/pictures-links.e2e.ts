@@ -146,7 +146,8 @@ describe("pictures and hyperlinks", function () {
 			other.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true, metaKey: true }));
 			await (plugins as any).ingot.editor.idle();
 			out.totalAfter = await until(() => (text(view, "B11") !== out.totalBefore ? text(view, "B11") : null)) ?? text(view, "B11");
-			out.pressedAfter = pressed();
+			// The slicer is drawn again once the pivot table is; its buttons can lag its total.
+			out.pressedAfter = await until(() => (pressed().length > (out.pressedBefore as string[]).length ? pressed() : null)) ?? pressed();
 			out.errors = (window as any).__ingotErrors ?? [];
 			return out;
 		}, { stale: b64("pivot-stale.xlsx"), slicer: b64("pivot-slicer.xlsx") });

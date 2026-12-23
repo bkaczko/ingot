@@ -2,7 +2,7 @@
 // way round, what to put in the text box when a cell is edited, so that leaving it as it is means the same value.
 import { csvCell } from "./csv";
 import { fromFileFormula } from "./file-formula";
-import { isDateFormat } from "./format";
+import { formatNumberPlain, isDateFormat } from "./format";
 import type { Cell, CellValue } from "./xlsx";
 
 export interface TypedContext {
@@ -12,6 +12,8 @@ export interface TypedContext {
 	text?: boolean;
 	/** The workbook counts days from 1904. */
 	date1904?: boolean;
+	/** Today, for a date typed without its year ("Jan 5"); the clock's when not given. */
+	today?: Date;
 }
 
 export interface Typed {
@@ -38,7 +40,7 @@ export function typedValue(input: string, ctx: TypedContext = {}): Typed {
 	if (s.startsWith("'")) return { value: input.trimStart().slice(1) };
 	if (ctx.text) return { value: input };
 	if (/^(true|false)$/i.test(s)) return { value: s.toLowerCase() === "true" };
-	return number(s) ?? date(s, !!ctx.date1904) ?? { value: input };
+	return number(s) ?? negative(s) ?? fraction(s) ?? date(s, !!ctx.date1904) ?? worded(s, !!ctx.date1904, (ctx.today ?? new Date()).getFullYear()) ?? { value: input };
 }
 
 function number(s: string): Typed | null {
@@ -54,8 +56,80 @@ function number(s: string): Typed | null {
 	return { value: Number((n / 100).toPrecision(15)), numFmt: digits.includes(".") ? "0.00%" : "0%" };
 }
 
+/** A number in brackets is negative, as in accounts: "(100)", "($1,000)", "$(100)", "-(100)". */
+function negative(s: string): Typed | null {
+	const m = /^(-?)(\$?)\(\s*([^()]*?)\s*\)$/.exec(s);
+	if (!m || (m[1] && m[2]) || /^[+-]/.test(m[3]!)) return null;
+	const n = number(m[2] + m[3]!);
+	return n && typeof n.value === "number" ? { ...n, value: -n.value } : null;
+}
+
+/** A whole number and a fraction, "1 1/2" or "0 3/16", as Excel takes them; "1/2" on its own is a date. */
+function fraction(s: string): Typed | null {
+	const m = /^([+-]?)(\d+) (\d+)\/(\d{1,2})$/.exec(s);
+	if (!m || Number(m[4]) === 0) return null;
+	const n = Number(m[2]) + Number(m[3]) / Number(m[4]);
+	return { value: m[1] === "-" ? -n : n, numFmt: m[4]!.length > 1 ? "# ??/??" : "# ?/?" };
+}
+
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+/** A month by its name or the first three letters or more of it ("Jan", "Sept"), as Excel reads them; 0 if it isn't one. */
+function month(w: string): number {
+	const l = w.toLowerCase();
+	return l.length < 3 ? 0 : MONTHS.findIndex((m) => m.startsWith(l)) + 1;
+}
+
+/** Excel's day number for a date, or null if there's no such day or it's before the workbook's calendar starts. */
+function serialOf(y: number, mo: number, d: number, date1904: boolean): number | null {
+	const ms = Date.UTC(y, mo - 1, d);
+	const back = new Date(ms);
+	if (y < 1900 || y > 9999 || back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
+	let serial = (ms - Date.UTC(1899, 11, 30)) / 86400000;
+	if (serial < 61) serial -= 1; // Excel's calendar has a 29 February 1900
+	if (date1904) serial -= DAYS_1904;
+	return serial < (date1904 ? 0 : 1) ? null : serial;
+}
+
+/** A year as typed: two digits are 2000-2029 or 1930-1999, as in Excel. */
+const fullYear = (t: string) => (t.length <= 2 ? Number(t) + (Number(t) < 30 ? 2000 : 1900) : Number(t));
+
+/**
+ * A month and a number as Excel reads them ("Jan 5", "1/2", "Jan 2026", "2/30"): a day of this year when there's such a
+ * day, otherwise the first of the month in that year.
+ */
+function monthAnd(mo: number, n: string, date1904: boolean, year: number): Typed | null {
+	if (n.length === 3 || n.length > 4) return null;
+	const day = n.length <= 2 ? serialOf(year, mo, Number(n), date1904) : null;
+	if (day !== null) return { value: day, numFmt: "d-mmm" };
+	const first = serialOf(fullYear(n), mo, 1, date1904);
+	return first === null ? null : { value: first, numFmt: "mmm-yy" };
+}
+
+const WORD_DATE = new RegExp(String.raw`^(?:([A-Za-z]+)([ /-])(\d{1,4})|(\d{1,2})([ /-])([A-Za-z]+)|([A-Za-z]+) (\d{1,2}), (\d{4}|\d{2})|(\d{1,2})([ /-])([A-Za-z]+)\11(\d{4}|\d{2})|(\d{1,2})[/-](\d{1,4}))(?: (\d{1,4}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s*([AaPp])[Mm])?)?$`);
+
+/** Dates Excel reads that name the month ("Jan 5", "5-Jan-26", "January 5, 2026") or leave out the year ("1/2"). */
+function worded(s: string, date1904: boolean, year: number): Typed | null {
+	const m = WORD_DATE.exec(s);
+	if (!m) return null;
+	let d: Typed | null = null;
+	if (m[1] !== undefined) d = month(m[1]) ? monthAnd(month(m[1]), m[3]!, date1904, year) : null;
+	else if (m[4] !== undefined) d = month(m[6]!) ? withFmt(serialOf(year, month(m[6]!), Number(m[4]), date1904), "d-mmm") : null;
+	else if (m[7] !== undefined) d = month(m[7]) ? withFmt(serialOf(fullYear(m[9]!), month(m[7]), Number(m[8]), date1904), "d-mmm-yy") : null;
+	else if (m[10] !== undefined) d = month(m[12]!) ? withFmt(serialOf(fullYear(m[13]!), month(m[12]!), Number(m[10]), date1904), "d-mmm-yy") : null;
+	else {
+		const mo = Number(m[14]);
+		d = mo >= 1 && mo <= 12 ? monthAnd(mo, m[15]!, date1904, year) : null;
+	}
+	if (!d || m[16] === undefined) return d;
+	const t = time(m.slice(16, 20), true);
+	return t === null ? null : { value: (d.value as number) + t, numFmt: m[18] ? "m/d/yyyy h:mm:ss" : "m/d/yyyy h:mm" };
+}
+
+const withFmt = (v: number | null, numFmt: string): Typed | null => (v === null ? null : { value: v, numFmt });
+
 const TIME = String.raw`(\d{1,4}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s*([AaPp])[Mm])?`;
-const DATE_TIME = new RegExp(String.raw`^(?:(\d{4})([-/])(\d{1,2})\2(\d{1,2})|(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})|(\d{1,2})-(\d{1,2})-(\d{4}))(?:[ T]${TIME})?$`);
+const DATE_TIME = new RegExp(String.raw`^(?:(\d{4})([-/])(\d{1,2})\2(\d{1,2})|(\d{1,2})/(\d{1,2})/(\d{4}|\d{1,2})|(\d{1,2})-(\d{1,2})-(\d{4}))(?:[ T]${TIME})?$`);
 const ONLY_TIME = new RegExp(`^${TIME}$`);
 
 function date(s: string, date1904: boolean): Typed | null {
@@ -67,7 +141,7 @@ function date(s: string, date1904: boolean): Typed | null {
 	const m = DATE_TIME.exec(s);
 	if (!m) return null;
 	let [y, mo, d] = m[1] ? [Number(m[1]), Number(m[3]), Number(m[4])] : m[7] ? [Number(m[7]), Number(m[5]), Number(m[6])] : [Number(m[10]), Number(m[8]), Number(m[9])];
-	if (m[7]?.length === 2) y += y < 30 ? 2000 : 1900;
+	if (m[7] !== undefined && m[7].length <= 2) y += y < 30 ? 2000 : 1900;
 	const ms = Date.UTC(y, mo - 1, d);
 	const back = new Date(ms);
 	if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) return null;
@@ -100,7 +174,7 @@ export function editText(cell: Cell | undefined, fmt = "General", ctx: TypedCont
 	if (v === null) return "";
 	if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
 	if (typeof v === "number") {
-		if (ctx.csv) return fmt === "General" ? String(v) : cell.text;
+		if (ctx.csv) return fmt === "General" ? String(v) : formatNumberPlain(v, fmt, !!ctx.date1904);
 		const shown = isDateFormat(fmt) ? dateText(v, fmt, !!ctx.date1904) : null;
 		// Dates and times are numbers underneath; editing "2026-03-31" is friendlier than 46112.
 		return shown ?? String(v);

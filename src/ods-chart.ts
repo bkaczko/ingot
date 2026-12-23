@@ -184,9 +184,9 @@ export function odsChartChange(was: string, now: string, sheetName: ReadonlyMap<
 		return g === "stacked" || g === "percentStacked" ? g : "standard";
 	};
 	// A kind Ingot doesn't list (scatter, bubble, radar) keeps its kind and cells: only its title and legend are offered.
-	if (!a.kind) return Object.keys(out).length ? out : null;
+	if (!a.kind || a.kind === "scatter") return Object.keys(out).length ? out : null;
 	if (a.kind !== b.kind || grouping(da) !== grouping(db)) {
-		if (!b.kind || isNewerKind(b.kind)) throw new OdsChartError("Ingot can save column, bar, line, area, pie and doughnut charts in .ods files. Pick one of those, or convert the file to .xlsx (in the file's menu).");
+		if (!b.kind || isNewerKind(b.kind) || b.kind === "scatter") throw new OdsChartError("Ingot can save column, bar, line, area, pie and doughnut charts in .ods files. Pick one of those, or convert the file to .xlsx (in the file's menu).");
 		out.kind = b.kind;
 		out.grouping = grouping(db);
 	}

@@ -760,7 +760,7 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "None", "Sum", "Jan"]);
+		expect(r.picked).toEqual(["Category", "Sum", "Jan"]);
 		expect(r.sheets).toEqual(["Budget", "Sheet3", "Net Worth"]);
 		expect(r.cells).toEqual(["Row Labels", "Sum of Jan", "Food", 420.5, "Grand Total", 2120.5]);
 		expect(r.shown).toBe("Row Labels");
@@ -806,7 +806,7 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "Jan", "None", "Sum", "Jan", "Feb"]);
+		expect(r.picked).toEqual(["Category", "Jan", "Sum", "Jan", "Feb"]);
 		// Category, then Jan within it, compact as Excel lays it out; the filter above, showing (All).
 		expect(r.cells).toEqual(["Feb", "(All)", "Row Labels", "Sum of Jan", "Food", 420.5, 420.5, 420.5, "Grand Total", 2120.5]);
 		expect(r.errors).toEqual([]);

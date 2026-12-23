@@ -2,7 +2,7 @@
 import JSZip from "jszip";
 import { pivotData } from "./pivot-data";
 import type { PivotData } from "./pivot-data";
-import { formatNumber } from "./format";
+import { boolText, formatNumber } from "./format";
 import { Protection, readProtection } from "./protection";
 import { moveFormula } from "./refs";
 import { CellStyle, RichRun, ptToPx, readDxfs, readStyleSheet, readTabColor, richRuns, sheetColumns, themeColors } from "./styles";
@@ -56,6 +56,12 @@ export interface Sheet {
 	/** Rows and columns hidden in the file (Hide), which aren't drawn. */
 	hiddenRows?: Set<number>;
 	hiddenCols?: Set<number>;
+	/** The print area the file sets (Page Layout › Print Area), as its formula: Sheet1!$A$1:$E$20, maybe several ranges. */
+	printArea?: string;
+	/** Rows and columns printed on every page (Page Layout › Print Titles), as the name's formula: Sheet1!$1:$2. */
+	printTitles?: string;
+	/** How the sheet is laid out on paper (Page Layout), as far as the file says. */
+	page?: PageSetup;
 	/** The rows a filter covers (Data › Filter, or a table's), first and last: rows hidden in them were filtered out. */
 	filters?: [number, number][];
 	/** Sparklines drawn in cells (Insert › Sparklines). */
@@ -454,6 +460,12 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (validations.length) sheet.validations = validations;
 			const tab = /<(?:\w+:)?tabColor\b/.test(xml) ? readTabColor(xml, theme, parseXml) : undefined;
 			if (tab) sheet.tabColor = tab;
+			const page = pageSetup(xml);
+			if (page) sheet.page = page;
+			if (page?.headerFooter) {
+				const pictures = await headerPictures(zip, parseXml, target.target, xml);
+				if (pictures) page.headerFooter.pictures = pictures;
+			}
 		}
 		if (xml !== null && /<(?:\w+:)?hyperlink\b/.test(xml)) {
 			const links = await sheetHyperlinks(zip, parseXml, target.target, xml);
@@ -503,10 +515,12 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 	const names: DefinedName[] = [];
 	for (const d of all(wb, "definedName")) {
 		const name = d.getAttribute("name") ?? "";
-		// Built-in names (print areas, filters) and hidden helper names aren't used in formulas.
-		if (!name || name.startsWith("_xlnm.") || !d.textContent) continue;
 		const local = d.getAttribute("localSheetId");
 		const scope = local === null ? undefined : worksheetAt[Number(local)];
+		if (name === "_xlnm.Print_Area" && scope !== undefined && d.textContent) sheets[scope]!.printArea = d.textContent;
+		if (name === "_xlnm.Print_Titles" && scope !== undefined && d.textContent) sheets[scope]!.printTitles = d.textContent;
+		// Built-in names (print areas, filters) and hidden helper names aren't used in formulas.
+		if (!name || name.startsWith("_xlnm.") || !d.textContent) continue;
 		// A name for a chart sheet (or a sheet that isn't there) can't be used in a worksheet's formulas.
 		if (local !== null && scope === undefined) continue;
 		const comment = d.getAttribute("comment"), hidden = d.getAttribute("hidden");
@@ -1023,7 +1037,7 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	if (value === null && !formula) return null;
 	let display: string;
 	if (typeof value === "number") display = formatNumber(value, fmt, date1904);
-	else if (typeof value === "boolean") display = value ? "TRUE" : "FALSE";
+	else if (typeof value === "boolean") display = boolText(value);
 	else display = value ?? "";
 	const arrayRef = raw.f?.t === "array" ? raw.f.ref : null;
 	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
@@ -1136,4 +1150,147 @@ export function cellLabels(sheet: Sheet, ref: string): CellLabels {
 /** "Food · Feb", or "" when nothing fits. */
 export function labelText(l: CellLabels): string {
 	return [l.row, l.col].filter(Boolean).join(" · ");
+}
+
+/** Page Layout's settings for printing a sheet. Margins are in inches, as Excel keeps them. */
+export interface PageSetup {
+	landscape?: boolean;
+	/** Excel's paper size number: 1 is Letter, 9 is A4. */
+	paper?: number;
+	/** Percent to print at (Scale), when not fitting to pages. */
+	scale?: number;
+	/** Fit to so many pages wide (0: as many as it takes), when the sheet fits to pages. */
+	fitWidth?: number;
+	margins?: { left: number; right: number; top: number; bottom: number };
+	gridLines?: boolean;
+	headings?: boolean;
+	centerH?: boolean;
+	centerV?: boolean;
+	/** Fit to so many pages tall (0: as many as it takes), when the sheet fits to pages. */
+	fitHeight?: number;
+	/** Manual page breaks: a new page starts after each of these rows (or columns). Ignored when fitting to pages. */
+	rowBreaks?: number[];
+	colBreaks?: number[];
+	/** Pages go across, then down (Excel's usual order is down, then across). */
+	overThenDown?: boolean;
+	/** The number printed on the first page (&P), when the sheet sets one. */
+	firstNumber?: number;
+	/** Headers and footers in Excel's codes (`&L`, `&P`, …), with the inches from the paper's edge they print at. */
+	headerFooter?: HeaderFooter;
+}
+
+export interface HeaderFooter {
+	odd: { header?: string; footer?: string };
+	even?: { header?: string; footer?: string };
+	first?: { header?: string; footer?: string };
+	header: number;
+	footer: number;
+	/** Headers and footers keep their size when the sheet is printed smaller or larger (Excel scales them). */
+	fixedSize?: boolean;
+	/** Pictures (&G) by where they go: L, C or R, then H or F, then FIRST or EVEN for those pages' own. */
+	pictures?: Record<string, HeaderPicture>;
+}
+
+export interface HeaderPicture {
+	data: Uint8Array;
+	type: string;
+	/** Size in pixels. */
+	width: number;
+	height: number;
+}
+
+/** A sheet's header and footer pictures, from the VML drawing its <legacyDrawingHF> names. */
+async function headerPictures(zip: Parts, parseXml: ParseXml, part: string, xml: string): Promise<Record<string, HeaderPicture> | undefined> {
+	const id = /<(?:\w+:)?legacyDrawingHF\b[^>]*\b(?:\w+:)?id\s*=\s*["']([^"']+)["']/.exec(xml)?.[1];
+	const vmlPart = id ? (await readRels(zip, parseXml, part)).get(id)?.target : undefined;
+	const vml = vmlPart ? await readText(zip, vmlPart) : null;
+	if (!vmlPart || !vml) return undefined;
+	const rels = await readRels(zip, parseXml, vmlPart);
+	const out: Record<string, HeaderPicture> = {};
+	for (const m of vml.matchAll(/<v:shape\b([^>]*)>([\s\S]*?)<\/v:shape>/g)) {
+		const where = /\bid\s*=\s*["']([LCR][HF](?:FIRST|EVEN)?)["']/i.exec(m[1]!)?.[1]?.toUpperCase();
+		const rel = /<v:imagedata\b[^>]*\b(?:o:)?relid\s*=\s*["']([^"']+)["']/.exec(m[2]!)?.[1];
+		const target = rel ? rels.get(rel)?.target : undefined;
+		const file = target ? zip.get(target.toLowerCase()) : undefined;
+		if (!where || !target || !file) continue;
+		const style = /\bstyle\s*=\s*["']([^"']*)["']/.exec(m[1]!)?.[1] ?? "";
+		const size = (k: string) => {
+			const v = new RegExp(`(?:^|;)\\s*${k}\\s*:\\s*([\\d.]+)(pt|px|in|cm|mm)?`).exec(style);
+			if (!v) return 0;
+			const n = Number(v[1]);
+			return v[2] === "px" ? n : v[2] === "in" ? n * 96 : v[2] === "cm" ? (n * 96) / 2.54 : v[2] === "mm" ? (n * 96) / 25.4 : (n * 4) / 3;
+		};
+		const ext = target.split(".").pop()!.toLowerCase();
+		const type = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml" }[ext];
+		if (!type) continue;
+		out[where] = { data: await file.async("uint8array"), type, width: size("width"), height: size("height") };
+	}
+	return Object.keys(out).length ? out : undefined;
+}
+
+function pageSetup(sheetXml: string): PageSetup | undefined {
+	// A saved Custom View keeps its own copies of these, ahead of the sheet's.
+	const xml = sheetXml.replace(/<(?:\w+:)?customSheetViews\b[\s\S]*?<\/(?:\w+:)?customSheetViews>/g, "");
+	const attrs = (tag: string): Record<string, string> | null => {
+		const m = new RegExp(`<(?:\\w+:)?${tag}\\b([^>]*)/?>`).exec(xml);
+		if (!m) return null;
+		const out: Record<string, string> = {};
+		for (const a of m[1]!.matchAll(/([\w:]+)\s*=\s*["']([^"']*)["']/g)) out[a[1]!] = a[2]!;
+		return out;
+	};
+	const on = (v: string | undefined) => v === "1" || v === "true";
+	const page: PageSetup = {};
+	const setup = attrs("pageSetup"), margins = attrs("pageMargins"), options = attrs("printOptions"), fit = attrs("pageSetUpPr");
+	if (setup) {
+		if (setup.orientation === "landscape") page.landscape = true;
+		if (setup.paperSize) page.paper = Number(setup.paperSize);
+		if (on(fit?.fitToPage)) {
+			page.fitWidth = Number(setup.fitToWidth ?? 1);
+			page.fitHeight = Number(setup.fitToHeight ?? 1);
+		} else if (setup.scale && Number(setup.scale) !== 100) page.scale = Number(setup.scale);
+		if (setup.pageOrder === "overThenDown") page.overThenDown = true;
+		if (on(setup.useFirstPageNumber) && Number.isFinite(Number(setup.firstPageNumber))) page.firstNumber = Number(setup.firstPageNumber);
+	} else if (on(fit?.fitToPage)) {
+		page.fitWidth = 1;
+		page.fitHeight = 1;
+	}
+	for (const [tag, key] of [["rowBreaks", "rowBreaks"], ["colBreaks", "colBreaks"]] as const) {
+		const block = new RegExp(`<(?:\\w+:)?${tag}\\b[^>]*>([\\s\\S]*?)</(?:\\w+:)?${tag}>`).exec(xml)?.[1];
+		const ids = [...(block ?? "").matchAll(/<(?:\w+:)?brk\b([^>]*)\/?>/g)]
+			.filter((b) => /\bman\s*=\s*["'](?:1|true)["']/.test(b[1]!))
+			.map((b) => Number(/\bid\s*=\s*["'](\d+)["']/.exec(b[1]!)?.[1]))
+			.filter((n) => Number.isFinite(n) && n > 0);
+		if (ids.length) page[key] = ids.sort((a, b) => a - b);
+	}
+	const hf = /<(?:\w+:)?headerFooter\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?headerFooter>)/.exec(xml);
+	if (hf?.[2]) {
+		const text = (tag: string) => {
+			const m = new RegExp(`<(?:\\w+:)?${tag}\\b[^>]*>([\\s\\S]*?)</(?:\\w+:)?${tag}>`).exec(hf[2]!)?.[1];
+			return m ? m.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n))).replace(/&#x([0-9a-f]+);/gi, (_, n: string) => String.fromCodePoint(parseInt(n, 16))).replace(/&amp;/g, "&") || undefined : undefined;
+		};
+		const pair = (kind: string) => {
+			const header = text(`${kind}Header`), footer = text(`${kind}Footer`);
+			return header || footer ? { ...(header ? { header } : {}), ...(footer ? { footer } : {}) } : undefined;
+		};
+		const flag = (a: string) => new RegExp(`\\b${a}\\s*=\\s*["'](?:1|true)["']`).test(hf[1]!);
+		const odd = pair("odd");
+		const even = flag("differentOddEven") ? pair("even") ?? {} : undefined;
+		const first = flag("differentFirst") ? pair("first") ?? {} : undefined;
+		if (odd || even || first) {
+			const n = (k: string, d: number) => (margins?.[k] !== undefined && Number.isFinite(Number(margins[k])) ? Number(margins[k]) : d);
+			const fixed = new RegExp(`\\bscaleWithDoc\\s*=\\s*["'](?:0|false)["']`).test(hf[1]!);
+			page.headerFooter = { odd: odd ?? {}, ...(even ? { even } : {}), ...(first ? { first } : {}), header: n("header", 0.3), footer: n("footer", 0.3), ...(fixed ? { fixedSize: true } : {}) };
+		}
+	}
+	if (margins) {
+		const n = (k: string, d: number) => (Number.isFinite(Number(margins[k])) && margins[k] !== undefined ? Number(margins[k]) : d);
+		page.margins = { left: n("left", 0.7), right: n("right", 0.7), top: n("top", 0.75), bottom: n("bottom", 0.75) };
+	}
+	if (options) {
+		if (on(options.gridLines)) page.gridLines = true;
+		if (on(options.headings)) page.headings = true;
+		if (on(options.horizontalCentered)) page.centerH = true;
+		if (on(options.verticalCentered)) page.centerV = true;
+	}
+	return Object.keys(page).length ? page : undefined;
 }

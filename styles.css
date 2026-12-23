@@ -1354,3 +1354,13 @@
 .ingot-table-style .ingot-swatch-row {
 	height: 6px;
 }
+
+/* The frame a sheet is printed from (File › Print): out of sight. */
+.ingot-print-frame {
+	position: fixed;
+	right: 0;
+	bottom: 0;
+	width: 0;
+	height: 0;
+	border: 0;
+}

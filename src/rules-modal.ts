@@ -1,6 +1,9 @@
 // Windows for names, data validation, conditional formatting and table names.
 import { App, Modal, Setting } from "obsidian";
-import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
+import type { ConditionLook, ConditionSpec, Stop, ValidationSpec } from "./rules";
+import { ICON_SETS, PERIODS, STOP_KINDS, iconStops, type ConditionDraft, type RuleKind } from "./rules-draft";
+import { PIVOT_FNS, type PivotFn } from "./pivot-create";
+export { conditionDraft, type ConditionDraft } from "./rules-draft";
 import type { CondRule } from "./cond";
 
 function buttons(el: HTMLElement, close: () => void, save: () => void, extra?: { text: string; run: () => void }): void {
@@ -222,54 +225,6 @@ export class ValidationModal extends Modal {
 	}
 }
 
-type RuleKind = "cellIs" | "text" | "expression" | "top" | "bottom" | "above" | "below" | "duplicateValues" | "uniqueValues" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" | "colorScale2" | "colorScale3" | "dataBar";
-
-/** A rule as the rule window shows it, to edit. */
-export interface ConditionDraft {
-	kind: RuleKind;
-	operator?: string;
-	textOp?: "containsText" | "notContainsText" | "beginsWith" | "endsWith";
-	value1?: string;
-	value2?: string;
-	rank?: string;
-	percent?: boolean;
-	look?: ConditionLook;
-	colors?: string[];
-	bar?: string;
-	/** The rule's format has parts the window doesn't show (a border, a number format…), which it keeps. */
-	keepsFormat?: boolean;
-}
-
-/** A rule from the file as the rule window shows it, or null when the window can't show all of it (icon sets, dates,
- *  scales with thresholds of their own): those are edited in Excel. `value` writes a stored formula as typed. */
-export function conditionDraft(rule: CondRule, look: ConditionLook | undefined, value: (formula: string) => string): ConditionDraft | null {
-	const plain = (cfvo: { type: string; val?: string }[], want: string[][]) => cfvo.length === want.length && cfvo.every((c, i) => c.type === want[i]![0] && (want[i]![1] === undefined || Number(c.val) === Number(want[i]![1])));
-	switch (rule.type) {
-		case "cellIs":
-			if (!rule.operator || !rule.formulas.length) return null;
-			return { kind: "cellIs", operator: rule.operator, value1: value(rule.formulas[0]!), value2: rule.formulas[1] !== undefined ? value(rule.formulas[1]) : "", look };
-		case "containsText": case "notContainsText": case "beginsWith": case "endsWith":
-			return rule.text === undefined ? null : { kind: "text", textOp: rule.type, value1: rule.text, look };
-		case "expression":
-			return rule.formulas[0] === undefined ? null : { kind: "expression", value1: `=${rule.formulas[0]}`, look };
-		case "top10":
-			return { kind: rule.bottom ? "bottom" : "top", rank: String(rule.rank ?? 10), percent: !!rule.percent, look };
-		case "aboveAverage":
-			return rule.equalAverage || rule.stdDev ? null : { kind: rule.aboveAverage === false ? "below" : "above", look };
-		case "duplicateValues": case "uniqueValues": case "containsBlanks": case "notContainsBlanks": case "containsErrors": case "notContainsErrors":
-			return { kind: rule.type, look };
-		case "colorScale":
-			if (!rule.scale) return null;
-			if (rule.scale.colors.length === 2 && plain(rule.scale.cfvo, [["min"], ["max"]])) return { kind: "colorScale2", colors: [rule.scale.colors[0]!, "#ffeb84", rule.scale.colors[1]!] };
-			if (rule.scale.colors.length === 3 && plain(rule.scale.cfvo, [["min"], ["percentile", "50"], ["max"]])) return { kind: "colorScale3", colors: [...rule.scale.colors] };
-			return null;
-		case "dataBar":
-			return rule.bar && plain(rule.bar.cfvo, [["min"], ["max"]]) ? { kind: "dataBar", bar: rule.bar.color } : null;
-		default:
-			return null;
-	}
-}
-
 /** Excel's New Formatting Rule (and Edit Rule, given a draft), the common kinds: a condition and the format it applies. */
 export class ConditionModal extends Modal {
 	private saved = false;
@@ -283,6 +238,13 @@ export class ConditionModal extends Modal {
 	private look: Required<Pick<ConditionLook, "fill" | "color">> & { bold: boolean; italic: boolean; useFill: boolean; useColor: boolean } = { fill: "#ffc7ce", color: "#9c0006", bold: false, italic: false, useFill: true, useColor: true };
 	private colors = ["#f8696b", "#ffeb84", "#63be7b"];
 	private bar = "#638ec6";
+	private period = "today";
+	private iconSet = "3TrafficLights1";
+	private reverse = false;
+	private iconOnly = false;
+	private scaleStops: Stop[] = [{ type: "min" }, { type: "percentile", val: "50" }, { type: "max" }];
+	private barStops: Stop[] = [{ type: "min" }, { type: "max" }];
+	private iconStopsNow: Stop[] = iconStops("3TrafficLights1");
 
 	constructor(app: App, private toFormula: (typed: string) => string | null, private done: (spec: ConditionSpec, look: ConditionLook) => void, private asNumber: (typed: string) => number | null = () => null, private draft?: ConditionDraft) {
 		super(app);
@@ -296,6 +258,15 @@ export class ConditionModal extends Modal {
 		this.percent = !!draft.percent;
 		if (draft.colors) this.colors = [...draft.colors];
 		if (draft.bar) this.bar = draft.bar;
+		if (draft.period) this.period = draft.period;
+		if (draft.iconSet) this.iconSet = draft.iconSet;
+		this.reverse = !!draft.reverse;
+		this.iconOnly = !!draft.iconOnly;
+		if (draft.stops) {
+			if (draft.kind === "dataBar") this.barStops = draft.stops.map((x) => ({ ...x }));
+			else if (draft.kind === "iconSet") this.iconStopsNow = draft.stops.map((x) => ({ ...x }));
+			else this.scaleStops = draft.stops.map((x) => ({ ...x }));
+		}
 		const l = draft.look;
 		if (l) this.look = { fill: l.fill ?? this.look.fill, color: l.color ?? this.look.color, bold: !!l.bold, italic: !!l.italic, useFill: !!l.fill, useColor: !!l.color };
 	}
@@ -313,7 +284,7 @@ export class ConditionModal extends Modal {
 				["cellIs", "have a value"], ["text", "have text"], ["expression", "make a formula TRUE"], ["top", "are in the top"], ["bottom", "are in the bottom"],
 				["above", "are above average"], ["below", "are below average"], ["duplicateValues", "are repeated"], ["uniqueValues", "are unique"],
 				["containsBlanks", "are blank"], ["notContainsBlanks", "aren't blank"], ["containsErrors", "hold errors"], ["notContainsErrors", "hold no errors"],
-				["colorScale2", "all: 2-colour scale"], ["colorScale3", "all: 3-colour scale"], ["dataBar", "all: data bars"],
+				["timePeriod", "have a date occurring"], ["colorScale2", "all: 2-colour scale"], ["colorScale3", "all: 3-colour scale"], ["dataBar", "all: data bars"], ["iconSet", "all: icon set"],
 			];
 			for (const [k, v] of kinds) dd.addOption(k, v);
 			dd.setValue(this.kind).onChange((v) => { this.kind = v as RuleKind; this.draw(); });
@@ -334,6 +305,11 @@ export class ConditionModal extends Modal {
 			textInput(new Setting(el).setName("Words"), this.value1, "Words", (v) => { this.value1 = v; clear(); });
 		} else if (this.kind === "expression") {
 			textInput(new Setting(el).setName("Formula").setDesc("For the first selected cell; the others follow, like =$C2>100"), this.value1, "Formula", (v) => { this.value1 = v; clear(); }, "=$C2>100");
+		} else if (this.kind === "timePeriod") {
+			new Setting(el).setName("Date is").addDropdown((dd) => {
+				for (const [k, v] of PERIODS) dd.addOption(k, v);
+				dd.setValue(this.period).onChange((v) => { this.period = v; });
+			});
 		} else if (this.kind === "top" || this.kind === "bottom") {
 			textInput(new Setting(el).setName("How many"), this.rank, "How many", (v) => { this.rank = v; clear(); });
 			new Setting(el).setName("As a percentage").addToggle((t) => t.setValue(this.percent).onChange((v) => { this.percent = v; }));
@@ -342,11 +318,41 @@ export class ConditionModal extends Modal {
 			c.setValue(value).onChange(set);
 			(c as unknown as { colorPickerEl?: HTMLInputElement }).colorPickerEl?.setAttr("aria-label", label);
 		});
+		/** A stop: its kind, and its value when the kind has one. `ends` keeps the lowest or highest value on offer. */
+		const stopSetting = (name: string, st: Stop, ends: "min" | "max" | null, then?: (s: Setting) => void) => {
+			const s = new Setting(el).setName(name).addDropdown((dd) => {
+				for (const [k, v] of STOP_KINDS) if ((k !== "min" && k !== "max") || k === ends) dd.addOption(k, v);
+				dd.setValue(st.type).onChange((v) => {
+					st.type = v;
+					st.val = v === "min" || v === "max" ? undefined : v === "formula" ? "" : (st.val ?? "");
+					this.draw();
+				});
+			});
+			if (st.type !== "min" && st.type !== "max") textInput(s, st.val ?? "", `${name} value`, (v) => { st.val = v; clear(); }, st.type === "formula" ? "=$B$1" : "0");
+			then?.(s);
+		};
 		if (this.kind === "colorScale2" || this.kind === "colorScale3") {
-			const names = this.kind === "colorScale3" ? ["Lowest", "Middle", "Highest"] : ["Lowest", "Highest"];
-			names.forEach((n, i) => { color(new Setting(el).setName(n), this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i]!, `${n} colour`, (v) => { this.colors[this.kind === "colorScale2" && i === 1 ? 2 : i] = v; }); });
+			const three = this.kind === "colorScale3";
+			const at = three ? [0, 1, 2] : [0, 2];
+			const names = three ? ["Lowest", "Middle", "Highest"] : ["Lowest", "Highest"];
+			at.forEach((k, i) => stopSetting(names[i]!, this.scaleStops[k]!, k === 0 ? "min" : k === 2 ? "max" : null, (s) => color(s, this.colors[k]!, `${names[i]} colour`, (v) => { this.colors[k] = v; })));
 		} else if (this.kind === "dataBar") {
+			stopSetting("Shortest bar", this.barStops[0]!, "min");
+			stopSetting("Longest bar", this.barStops[1]!, "max");
 			color(new Setting(el).setName("Bar colour"), this.bar, "Bar colour", (v) => { this.bar = v; });
+		} else if (this.kind === "iconSet") {
+			new Setting(el).setName("Icons").addDropdown((dd) => {
+				for (const [k, v] of ICON_SETS) dd.addOption(k, v);
+				dd.setValue(this.iconSet).onChange((v) => {
+					if (v[0] !== this.iconSet[0]) this.iconStopsNow = iconStops(v);
+					this.iconSet = v;
+					this.draw();
+				});
+			});
+			new Setting(el).setName("Reverse the icons").addToggle((t) => t.setValue(this.reverse).onChange((v) => { this.reverse = v; }));
+			new Setting(el).setName("Show the icon only").addToggle((t) => t.setValue(this.iconOnly).onChange((v) => { this.iconOnly = v; }));
+			const n = this.iconStopsNow.length;
+			for (let k = n - 1; k >= 1; k--) stopSetting(`Icon ${n - k} (highest first) from`, this.iconStopsNow[k]!, null);
 		} else {
 			const fill = new Setting(el).setName("Fill").addToggle((t) => t.setValue(this.look.useFill).onChange((v) => { this.look.useFill = v; }));
 			color(fill, this.look.fill, "Fill colour", (v) => { this.look.fill = v; });
@@ -407,15 +413,45 @@ export class ConditionModal extends Modal {
 			}
 			case "above": case "below":
 				return { spec: { kind: "average", below: this.kind === "below" }, scale: false };
-			case "colorScale2":
-				return { spec: { kind: "colorScale", colors: [this.colors[0]!, this.colors[2]!] }, scale: true };
-			case "colorScale3":
-				return { spec: { kind: "colorScale", colors: [...this.colors] }, scale: true };
-			case "dataBar":
-				return { spec: { kind: "dataBar", color: this.bar }, scale: true };
+			case "colorScale2": case "colorScale3": {
+				const st = this.stops(this.kind === "colorScale3" ? this.scaleStops : [this.scaleStops[0]!, this.scaleStops[2]!]);
+				if (typeof st === "string") return st;
+				return { spec: { kind: "colorScale", colors: this.kind === "colorScale3" ? [...this.colors] : [this.colors[0]!, this.colors[2]!], stops: st }, scale: true };
+			}
+			case "dataBar": {
+				const st = this.stops(this.barStops);
+				return typeof st === "string" ? st : { spec: { kind: "dataBar", color: this.bar, stops: st }, scale: true };
+			}
+			case "timePeriod":
+				return { spec: { kind: "timePeriod", period: this.period }, scale: false };
+			case "iconSet": {
+				const st = this.stops(this.iconStopsNow);
+				return typeof st === "string" ? st : { spec: { kind: "iconSet", set: this.iconSet, reverse: this.reverse, showValue: !this.iconOnly, stops: st }, scale: true };
+			}
 			default:
 				return { spec: { kind: this.kind }, scale: false };
 		}
+	}
+
+	/** Stops as saved: a number for a number or percent, a formula as Excel keeps it; or why one can't be. */
+	private stops(list: Stop[]): Stop[] | string {
+		const out: Stop[] = [];
+		for (const st of list) {
+			if (st.type === "min" || st.type === "max") { out.push({ type: st.type }); continue; }
+			const typed = (st.val ?? "").trim();
+			if (!typed) return "Fill in a value for each stop.";
+			if (st.type === "formula") {
+				const f = this.toFormula(typed.startsWith("=") ? typed : `=${typed}`);
+				if (f === null) return `${typed} isn't a formula Ingot can read.`;
+				out.push({ type: "formula", val: f.replace(/^=/, "") });
+				continue;
+			}
+			const n = this.asNumber(typed);
+			if (n === null) return `${typed} isn't a number.`;
+			if ((st.type === "percent" || st.type === "percentile") && (n < 0 || n > 100)) return "Percents and percentiles go from 0 to 100.";
+			out.push({ type: st.type, val: String(n) });
+		}
+		return out;
 	}
 
 	onClose(): void {
@@ -423,19 +459,20 @@ export class ConditionModal extends Modal {
 	}
 }
 
-export interface PivotDraft { rows: number[]; col: number; values: { field: number; fn: "sum" | "count" | "average" | "max" | "min" }[]; filters: number[] }
+export interface PivotDraft { rows: number[]; cols: number[]; values: { field: number; fn: PivotFn }[]; filters: number[] }
 
-/** Insert › PivotTable: fields for the rows (nested, outer first), one for the columns if wanted, the values to
+/** Insert › PivotTable: fields for the rows (nested, outer first), for the columns if wanted, the values to
  *  summarise, and fields to filter by. */
 export class PivotModal extends Modal {
 	private saved = false;
 
-	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void) {
+	/** `changing`: the name of the pivot table whose fields these are, laid out again in its place. */
+	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private changing?: string) {
 		super(app);
 	}
 
 	onOpen(): void {
-		this.setTitle("New pivot table");
+		this.setTitle(this.changing ? `${this.changing} fields` : "New pivot table");
 		this.draw();
 	}
 
@@ -443,7 +480,7 @@ export class PivotModal extends Modal {
 		const el = this.contentEl;
 		el.empty();
 		const d = this.draft;
-		el.createEl("p", { text: `From ${this.source}, on a new sheet.`, cls: "setting-item-description" });
+		el.createEl("p", { text: this.changing ? `From ${this.source}, laid out again where it is.` : `From ${this.source}, on a new sheet.`, cls: "setting-item-description" });
 		const pick = (s: Setting, value: number, none: string | null, set: (v: number) => void) => s.addDropdown((dd) => {
 			if (none) dd.addOption("-1", none);
 			this.fields.forEach((f, i) => { dd.addOption(String(i), f); });
@@ -455,18 +492,25 @@ export class PivotModal extends Modal {
 			b.buttonEl.type = "button";
 		});
 		/** The first field not yet in the rows, columns or filters. */
-		const free = () => Math.max(0, this.fields.findIndex((_, i) => !d.rows.includes(i) && d.col !== i && !d.filters.includes(i)));
+		const free = () => Math.max(0, this.fields.findIndex((_, i) => !d.rows.includes(i) && !d.cols.includes(i) && !d.filters.includes(i)));
 		d.rows.forEach((r, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Rows" : "Then");
 			pick(s, r, null, (v) => { d.rows[i] = v; });
 			if (d.rows.length > 1) remove(s, "row field", d.rows, i);
 		});
 		add("Add row field", () => d.rows.push(free()));
-		pick(new Setting(el).setName("Columns"), d.col, "None", (v) => { d.col = v; });
+		d.cols.forEach((c, i) => {
+			const s = new Setting(el).setName(i === 0 ? "Columns" : "Then");
+			pick(s, c, null, (v) => { d.cols[i] = v; });
+			remove(s, "column field", d.cols, i);
+		});
+		add("Add column field", () => d.cols.push(free()));
 		d.values.forEach((v, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Values" : "And");
-			s.addDropdown((dd) => dd.addOption("sum", "Sum").addOption("count", "Count").addOption("average", "Average").addOption("max", "Max").addOption("min", "Min")
-				.setValue(v.fn).onChange((x) => { v.fn = x as typeof v.fn; }));
+			s.addDropdown((dd) => {
+				for (const f of PIVOT_FNS) dd.addOption(f.fn, f.label);
+				dd.setValue(v.fn).onChange((x) => { v.fn = x as PivotFn; });
+			});
 			pick(s, v.field, null, (x) => { v.field = x; });
 			if (d.values.length > 1) remove(s, "value", d.values, i);
 		});
@@ -563,8 +607,8 @@ export class RulesModal extends Modal {
 const OPERATOR_WORDS = new Map(OPERATORS);
 
 /** A rule in words, as Excel's Rules Manager lists it. */
-export function describeRule(rule: CondRule): string {
-	const f = (s: string | undefined) => s === undefined ? "" : /^"(?:[^"]|"")*"$/.test(s) ? s : /^-?[\d.]+(?:E[+-]?\d+)?$/i.test(s) ? s : `=${s}`;
+export function describeRule(rule: CondRule, shown: (formula: string) => string = (s) => `=${s}`): string {
+	const f = (s: string | undefined) => s === undefined ? "" : /^"(?:[^"]|"")*"$/.test(s) ? s : shown(s);
 	switch (rule.type) {
 		case "cellIs": {
 			const op = OPERATOR_WORDS.get(rule.operator ?? "") ?? rule.operator ?? "";
@@ -574,7 +618,7 @@ export function describeRule(rule: CondRule): string {
 		case "notContainsText": return `Cell value doesn't contain "${rule.text ?? ""}"`;
 		case "beginsWith": return `Cell value begins with "${rule.text ?? ""}"`;
 		case "endsWith": return `Cell value ends with "${rule.text ?? ""}"`;
-		case "expression": return `Formula: =${rule.formulas[0] ?? ""}`;
+		case "expression": return `Formula: ${shown(rule.formulas[0] ?? "")}`;
 		case "top10": return `${rule.bottom ? "Bottom" : "Top"} ${rule.rank ?? 10}${rule.percent ? "%" : ""}`;
 		case "aboveAverage": return rule.stdDev ? `${rule.stdDev} std dev ${rule.aboveAverage === false ? "below" : "above"} average` : `${rule.aboveAverage === false ? "Below" : "Above"}${rule.equalAverage ? " or equal to" : ""} average`;
 		case "duplicateValues": return "Duplicate values";

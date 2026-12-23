@@ -8,7 +8,7 @@ import { csvStyle, isCsv, isOdsFile, readSheetFile, setSavePassword, writeSheetF
 import { parseXml, serializeXml as serialize } from "./xml";
 import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
 import { Shift, parseRefBody, upperRefs } from "./refs";
-import { formatNumber } from "./format";
+import { boolText, formatNumber } from "./format";
 import { applyNumberFormats, textCells, type RichRun } from "./styles";
 import { Typed, typedValue } from "./typed";
 
@@ -115,7 +115,7 @@ export class WorkbookEditor {
 					const cell = c.trusted ? wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref) : undefined;
 					if (!cell) continue;
 					cell.value = c.value;
-					cell.text = typeof c.value === "number" ? formatNumber(c.value, wb.styles?.[cell.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof c.value === "boolean" ? (c.value ? "TRUE" : "FALSE") : c.value ?? "";
+					cell.text = typeof c.value === "number" ? formatNumber(c.value, wb.styles?.[cell.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof c.value === "boolean" ? boolText(c.value) : c.value ?? "";
 					any = true;
 				}
 				return any;

@@ -1,4 +1,4 @@
-import { MarkdownView, Notice, Platform, Plugin, TAbstractFile, TFile, TFolder, TextFileView, WorkspaceLeaf, addIcon, debounce } from "obsidian";
+import { App, MarkdownView, Notice, Platform, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TAbstractFile, TFile, TFolder, TextFileView, WorkspaceLeaf, addIcon, debounce } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
 import { CELL_PREFIX, LiveCell, fillCell } from "./live-cell";
@@ -8,6 +8,8 @@ import { WorkbookEditor } from "./editing";
 import { LOGO_ICON, LOGO_SVG } from "./logo";
 import { blankWorkbook } from "./new-workbook";
 import { VIEW_TYPE_XLSX, XlsxView } from "./view";
+import { LOCALES, LOCALE_LABELS, Locale, LocaleId, isLocaleId, numberStyle } from "./locale";
+import { setNumberStyle } from "./format";
 import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
@@ -29,6 +31,41 @@ interface EmbedRegistry {
 const MAX_CACHED_WORKBOOKS = 8;
 
 /** Parsed workbooks, reused until the file changes on disk. */
+const LOCALE_SETTING = {
+	name: "Formulas, numbers and dates",
+	desc: "Type and show them as Excel does in this language and country. Files are saved the same way whichever you choose, so they open in any Excel.",
+};
+
+class IngotSettingTab extends PluginSettingTab {
+	constructor(app: App, private plugin: IngotPlugin) {
+		super(app, plugin);
+	}
+
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		return [{ ...LOCALE_SETTING, control: { type: "dropdown", key: "locale", options: Object.fromEntries(LOCALE_LABELS), defaultValue: "en-US" } }];
+	}
+
+	getControlValue(key: string): unknown {
+		return key === "locale" ? this.plugin.locale.id : undefined;
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		if (key !== "locale" || !isLocaleId(value)) return;
+		this.plugin.setLocale(value);
+		await this.plugin.saveSettings({ locale: value });
+		this.plugin.relocalize();
+	}
+
+	/** For Obsidian before 1.13, which doesn't read getSettingDefinitions. */
+	display(): void {
+		this.containerEl.empty();
+		new Setting(this.containerEl).setName(LOCALE_SETTING.name).setDesc(LOCALE_SETTING.desc).addDropdown((d) => {
+			for (const [id, label] of LOCALE_LABELS) d.addOption(id, label);
+			d.setValue(this.plugin.locale.id).onChange((v) => void this.setControlValue("locale", v));
+		});
+	}
+}
+
 export class WorkbookCache {
 	private entries = new Map<string, { mtime: number; wb: Promise<Workbook> }>();
 
@@ -57,6 +94,10 @@ export class WorkbookCache {
 		return readSheetFile(this.plugin.app.vault, file).then((data) => readWorkbook(data, parseXml)).then((wb) => (isCsv(file) ? { ...wb, csv: true } : wb));
 	}
 
+	clear(): void {
+		this.entries.clear();
+	}
+
 	forget(path: string): void {
 		this.entries.delete(path);
 	}
@@ -67,6 +108,8 @@ export interface IngotSettings {
 	askedAboutGraph?: boolean;
 	/** The name replies to threaded comments are signed with. */
 	replyAuthor?: string;
+	/** How formulas, numbers and dates are typed and shown; English (US) when not set. */
+	locale?: LocaleId;
 }
 
 export default class IngotPlugin extends Plugin {
@@ -134,7 +177,25 @@ export default class IngotPlugin extends Plugin {
 		}).open();
 	}
 
+	/** How formulas, numbers and dates are typed and shown (Settings › Ingot). */
+	locale: Locale = LOCALES["en-US"];
+
+	setLocale(id: LocaleId | undefined): void {
+		this.locale = LOCALES[isLocaleId(id) ? id : "en-US"];
+		setNumberStyle(numberStyle(this.locale));
+	}
+
+	/** After the locale changes: open spreadsheets and cells shown in notes are read and drawn again. */
+	relocalize(): void {
+		this.workbooks.clear();
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX)) if (leaf.view instanceof XlsxView) leaf.view.redraw();
+		for (const cell of this.liveCells) void cell.update();
+		this.refreshEditors();
+	}
+
 	async onload(): Promise<void> {
+		this.setLocale((await this.loadSettings()).locale);
+		this.addSettingTab(new IngotSettingTab(this.app, this));
 		this.registerView(VIEW_TYPE_XLSX, (leaf) => new XlsxView(leaf, this));
 		this.registerView(VIEW_TYPE_LINKED_CELLS, (leaf) => new LinkedCellsView(leaf, this));
 		this.addCommand({ id: "show-linked-cells", name: "Show linked cells", callback: () => void this.showLinkedCells() });
@@ -175,6 +236,16 @@ export default class IngotPlugin extends Plugin {
 				},
 			});
 		}
+		this.addCommand({
+			id: "print-sheet",
+			name: "Print the sheet (or save it as a PDF)",
+			checkCallback: (checking) => {
+				const view = this.app.workspace.getActiveViewOfType(XlsxView);
+				if (!view?.file || Platform.isMobileApp) return false;
+				if (!checking) view.printSheet();
+				return true;
+			},
+		});
 		this.addCommand({
 			id: "update-links",
 			name: "Update links to other workbooks",

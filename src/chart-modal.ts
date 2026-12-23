@@ -1,5 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
-import { AnyKind, AxisChange, CHART_KINDS, ChartChange, ChartFacts, LEGEND_PLACES, LegendPlace, MAP_LABELS, MapLook, NEWER_KINDS_LIST } from "./chart-edit";
+import { AnyKind, AxisChange, CHART_KINDS, ChartChange, ChartFacts, LEGEND_PLACES, LegendPlace, MAP_LABELS, MapLook, NEWER_KINDS_LIST, SCATTER, STACKINGS, Stacking } from "./chart-edit";
 
 /** Changes a chart's title, kind, the cells it charts and its look. `save` gets only what was changed, and answers with
  *  why it couldn't be saved, or null once it was; the window stays open on a reason, so it can be fixed. */
@@ -25,7 +25,7 @@ export class ChartModal extends Modal {
 			new Setting(form).setName("Kind").addDropdown((d) => {
 				// A kind Ingot doesn't list stays as it is until another is picked.
 				if (!facts.kind) d.addOption("", facts.current!);
-				for (const k of facts.classicOnly ? CHART_KINDS : [...CHART_KINDS, ...NEWER_KINDS_LIST]) d.addOption(k.kind, k.label);
+				for (const k of facts.classicOnly ? CHART_KINDS : [...CHART_KINDS, SCATTER, ...NEWER_KINDS_LIST]) d.addOption(k.kind, k.label);
 				d.setValue(facts.kind ?? "").onChange((v) => (kind = (v || null) as AnyKind | null));
 				d.selectEl.addClass("ingot-chart-kind");
 			});
@@ -40,6 +40,24 @@ export class ChartModal extends Modal {
 			});
 		} else if (facts.why) {
 			form.createDiv({ cls: "setting-item-description ingot-chart-why", text: facts.why });
+		}
+		// Stacking, for a column, bar, line or area chart (the kind picked when it's saved): offered on a new chart and on
+		// one that has it, but not in an .ods file.
+		const stackable = (k: AnyKind | null) => k === "column" || k === "bar" || k === "line" || k === "area";
+		let stacking: Stacking = facts.look?.stacking ?? "clustered";
+		if (!facts.classicOnly && !facts.legendOnly && (this.inserting || facts.look?.stacking)) {
+			new Setting(form).setName("Stacking").setDesc("For column, bar, line and area charts.").addDropdown((d) => {
+				for (const st of STACKINGS) d.addOption(st.stacking, st.label);
+				d.setValue(stacking).onChange((v) => (stacking = v as Stacking));
+				d.selectEl.addClass("ingot-chart-stacking");
+			});
+		}
+		let trendline = facts.look?.trendline;
+		if (trendline !== undefined && !facts.classicOnly && !facts.legendOnly) {
+			new Setting(form).setName("Trendlines").setDesc("A straight line through each series, as Excel's linear trendline.").addToggle((t) => {
+				t.setValue(!!trendline).onChange((v) => (trendline = v));
+				t.toggleEl.addClass("ingot-chart-trendline");
+			});
 		}
 		const look = facts.look;
 		// Excel's own colours when the file leaves them to it, for the picker to start from.
@@ -118,7 +136,7 @@ export class ChartModal extends Modal {
 			if (this.inserting) {
 				this.busy = true;
 				saveButton?.setAttr("disabled", "true");
-				const why = await this.save({ title, kind: kind ?? "column", data: data.trim() }).catch((e: Error) => e.message);
+				const why = await this.save({ title, kind: kind ?? "column", data: data.trim(), ...(stackable(kind ?? "column") && stacking !== "clustered" ? { stacking } : {}) }).catch((e: Error) => e.message);
 				this.busy = false;
 				saveButton?.removeAttribute("disabled");
 				if (why) error.setText(why);
@@ -134,6 +152,12 @@ export class ChartModal extends Modal {
 				if (legend !== look.legend) change.legend = legend;
 				if (Object.keys(axes).length) change.axes = { ...axes };
 				if (Object.keys(map).length) change.map = { ...map };
+				const kindNow = change.kind ?? facts.kind;
+				if (look.stacking && stacking !== look.stacking) {
+					if (!stackable(kindNow)) { error.setText("Only column, bar, line and area charts stack."); return; }
+					change.stacking = stacking;
+				}
+				if (trendline !== undefined && trendline !== look.trendline) change.trendline = trendline;
 			}
 			if (!Object.keys(change).length) {
 				this.close();

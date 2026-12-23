@@ -81,9 +81,10 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 	// Parts belonging to the shifted sheet.
 	const sheetRels = await rels(target.path);
 	// Pivot tables on the sheet move with the cells; Excel refuses a change that would cut through one.
+	const cells = row ? "cells down or up" : "cells right or left";
 	for (const r of sheetRels.filter((x) => x.type.endsWith(REL.pivotTable))) {
 		const doc = await load(r.target);
-		if (doc) shiftPivot(doc, shift, what);
+		if (doc) shiftPivot(doc, shift, s.band ? cells : what);
 	}
 
 	// Every worksheet: formulas pointing into the shifted sheet move along.
@@ -158,7 +159,21 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		const doc = await load(r.target);
 		// A table filled by a query lists which of its columns the query fills.
 		const query = (await rels(r.target)).find((x) => x.type.endsWith("/queryTable"));
-		if (doc) shiftTable(doc, shift, uses, sheetDoc, query ? await load(query.target) : null);
+		if (!doc) continue;
+		if (s.band) {
+			// Cells shifting in a band move a table whole, or, when the band is the table's width (or height), add
+			// or delete table rows (or columns) as Excel does; any other cut through a table Excel refuses.
+			const ref = doc.documentElement.getAttribute("ref") ?? "";
+			const fate = bandFateOf(shift, ref);
+			if (fate === "untouched") continue;
+			const name = doc.documentElement.getAttribute("displayName") ?? doc.documentElement.getAttribute("name") ?? "a table";
+			const p = parseRefBody(ref);
+			const [alo, ahi] = shift.axis === "row" ? [p?.c1 ?? 1, p?.c2 ?? MAX_COL] : [p?.r1 ?? 1, p?.r2 ?? MAX_ROW];
+			// Just the table's width: Excel greys out shifting cells (and table rows) for cells that also reach past it.
+			const across = alo === s.band[0] && ahi === s.band[1];
+			if (fate !== "moves" && !(fate === "cut" && across)) throw new StructureError(`That would shift part of table ${name}. Insert or delete ${what} instead, or change it in Excel.`);
+		}
+		shiftTable(doc, shift, uses, sheetDoc, query ? await load(query.target) : null);
 	}
 	// Formulas that read a deleted table column by name now show #REF!, as in Excel: in cells, names, conditional formats,
 	// validations and other tables' column formulas. Anything else still naming one is left to Excel.
@@ -230,7 +245,7 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		const doc = await load(name);
 		for (const src of doc ? Array.from(doc.getElementsByTagNameNS("*", "worksheetSource")) : []) {
 			if ((src.getAttribute("sheet") ?? "").toLowerCase() !== sheetName.toLowerCase() || !src.getAttribute("ref")) continue;
-			const moved = shiftRefBody(src.getAttribute("ref")!, shift.axis, shift.at, shift.count);
+			const moved = shiftRefBody(src.getAttribute("ref")!, shift.axis, shift.at, shift.count, shift.band);
 			if (moved === "#REF!") throw new StructureError(`A pivot table reads the ${what} being deleted. Change it in Excel.`);
 			// As in Excel, the pivot table keeps the fields it last read until it's refreshed, which reads the columns afresh.
 			src.setAttribute("ref", moved);
@@ -256,6 +271,26 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 
 	for (const [key, doc] of docs) setText(zip, find(key) ?? key, serialize(doc));
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+/** How a block of cells (a merge, table, pivot table, filter or array formula, lo..hi along the shift and alo..ahi
+ *  across it) fares when cells shift in a band: untouched, moved whole, deleted whole, or cut (which Excel refuses). */
+function bandFate(s: Shift, lo: number, hi: number, alo: number, ahi: number): "untouched" | "moves" | "deleted" | "cut" {
+	const band = s.band!;
+	if (hi < s.at || ahi < band[0] || alo > band[1]) return "untouched";
+	if (alo < band[0] || ahi > band[1]) return "cut";
+	if (s.count > 0) return lo >= s.at ? "moves" : "cut";
+	const end = s.at - s.count - 1;
+	if (lo > end) return "moves";
+	return lo >= s.at && hi <= end ? "deleted" : "cut";
+}
+
+/** bandFate for a reference body ("B4:C9"), along and across the shift. */
+function bandFateOf(s: Shift, ref: string): ReturnType<typeof bandFate> | null {
+	const p = parseRefBody(ref);
+	if (!p) return null;
+	const r1 = p.r1 ?? 1, r2 = p.r2 ?? MAX_ROW, c1 = p.c1 ?? 1, c2 = p.c2 ?? MAX_COL;
+	return s.axis === "row" ? bandFate(s, r1, r2, c1, c2) : bandFate(s, c1, c2, r1, r2);
 }
 
 const hasRefError = (formula: string) => formula.split('"').some((part, i) => i % 2 === 0 && part.includes("#REF!"));
@@ -293,11 +328,16 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 			if (!p || p.r1 === undefined || p.c1 === undefined) continue;
 			if (t === "array" && (f.parentNode as Element | null)?.getAttribute("cm")) {
 				const anchor = rowAxis ? p.r1 : p.c1;
-				if (deleting && anchor >= s.at && anchor <= end) orphaned.push({ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! });
+				if (deleting && anchor >= s.at && anchor <= end && !shiftCell(`${indexToCol(p.c1)}${p.r1}`, s)) orphaned.push({ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! });
 				continue;
 			}
 			// A data table's block also takes in the row above and the column to its left: its inputs and formulas.
 			const table = t === "dataTable" ? 1 : 0;
+			if (s.band) {
+				const fate = rowAxis ? bandFate(s, p.r1 - table, p.r2!, p.c1 - table, p.c2!) : bandFate(s, p.c1 - table, p.c2!, p.r1 - table, p.r2!);
+				if (fate === "cut") throw new StructureError(`That would split ${table ? "a data table" : "an array formula"} at ${f.getAttribute("ref")}. Change it in Excel.`);
+				continue;
+			}
 			const [lo, hi] = rowAxis ? [p.r1 - table, p.r2!] : [p.c1 - table, p.c2!];
 			const split = deleting ? (lo < s.at && hi >= s.at) || (lo <= end && hi > end) : lo < s.at && hi >= s.at;
 			if (split) throw new StructureError(`That would split ${table ? "a data table" : "an array formula"} at ${f.getAttribute("ref")}. Change it in Excel.`);
@@ -309,11 +349,76 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		for (const c of Array.from(sheetData.getElementsByTagNameNS("*", "c"))) {
 			const p = parseA1(c.getAttribute("r") ?? "");
 			const empty = !first(c, "v") && !first(c, "f") && !first(c, "is");
-			if (p && !empty && (rowAxis ? p.row : p.col) > max - s.count) throw new StructureError(`There's no room to insert ${what}: the sheet's last ${what} have data.`);
+			const across = p ? (rowAxis ? p.col : p.row) : 0;
+			if (s.band && (across < s.band[0] || across > s.band[1])) continue;
+			if (p && !empty && (rowAxis ? p.row : p.col) > max - s.count) throw new StructureError(s.band ? "There's no room to shift these cells: the cells they'd push off the end of the sheet have data." : `There's no room to insert ${what}: the sheet's last ${what} have data.`);
 		}
 	}
 
-	if (sheetData) {
+	const clearOrphan = (c: Element, row: number, col: number) => {
+		if (!orphaned.some((o) => row >= o.r1 && row <= o.r2 && col >= o.c1 && col <= o.c2)) return;
+		// Keeps its formatting, as Excel does.
+		for (const k of Array.from(c.childNodes)) c.removeChild(k);
+		c.removeAttribute("t");
+		c.removeAttribute("vm");
+		c.removeAttribute("cm");
+	};
+	const shiftCellFormula = (c: Element) => {
+		const f = first(c, "f");
+		for (const attr of ["ref", "r1", "r2"]) {
+			const v = f?.getAttribute(attr);
+			if (!f || !v) continue;
+			// A data table's r1/r2 name input cells; an array formula's ref is its block.
+			const body = attr === "ref" ? shiftRefBody(v, s.axis, s.at, s.count, s.band) : shiftCell(v, s);
+			if (body && body !== "#REF!") f.setAttribute(attr, body);
+		}
+	};
+	if (sheetData && s.band && rowAxis) {
+		// Cells shifting down or up within some columns move between rows; the rows themselves (heights) stay.
+		const rows = new Map<number, Element>();
+		let lastRow = 0;
+		for (const r of children(sheetData, "row")) {
+			const n = Number(r.getAttribute("r") ?? lastRow + 1);
+			lastRow = n;
+			r.setAttribute("r", String(n));
+			rows.set(n, r);
+		}
+		const moving: { cell: Element; row: number; col: number }[] = [];
+		for (const [n, r] of rows) {
+			let lastCol = 0;
+			for (const c of children(r, "c")) {
+				const p = parseA1(c.getAttribute("r") ?? "") ?? { row: n, col: lastCol + 1 };
+				lastCol = p.col;
+				c.setAttribute("r", `${indexToCol(p.col)}${n}`);
+				shiftCellFormula(c);
+				if (p.col < s.band[0] || p.col > s.band[1] || n < s.at) {
+					// A spilled result whose formula went with the shifted cells empties, as in Excel.
+					clearOrphan(c, n, p.col);
+					continue;
+				}
+				r.removeChild(c);
+				r.removeAttribute("spans");
+				const moved = shiftSpan(n, n, s.at, s.count);
+				if (!moved || moved[0] > max) continue;
+				clearOrphan(c, n, p.col);
+				moving.push({ cell: c, row: moved[0], col: p.col });
+			}
+		}
+		for (const m of moving) {
+			let r = rows.get(m.row);
+			if (!r) {
+				r = newElement(doc, "row");
+				r.setAttribute("r", String(m.row));
+				const next = [...rows.keys()].filter((k) => k > m.row).sort((a, b) => a - b)[0];
+				sheetData.insertBefore(r, next === undefined ? null : rows.get(next)!);
+				rows.set(m.row, r);
+			}
+			m.cell.setAttribute("r", `${indexToCol(m.col)}${m.row}`);
+			const after = children(r, "c").find((c) => (parseA1(c.getAttribute("r") ?? "")?.col ?? 0) > m.col);
+			r.insertBefore(m.cell, after ?? null);
+			r.removeAttribute("spans");
+		}
+	} else if (sheetData) {
 		let lastRow = 0;
 		for (const r of children(sheetData, "row")) {
 			const n = Number(r.getAttribute("r") ?? lastRow + 1);
@@ -339,28 +444,14 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 					continue;
 				}
 				c.setAttribute("r", moved);
-				const row = rowAxis ? p.row : n;
-				if (orphaned.some((o) => row >= o.r1 && row <= o.r2 && p.col >= o.c1 && p.col <= o.c2)) {
-					// Keeps its formatting, as Excel does.
-					for (const k of Array.from(c.childNodes)) c.removeChild(k);
-					c.removeAttribute("t");
-					c.removeAttribute("vm");
-					c.removeAttribute("cm");
-				}
-				const f = first(c, "f");
-				for (const attr of ["ref", "r1", "r2"]) {
-					const v = f?.getAttribute(attr);
-					if (!f || !v) continue;
-					// A data table's r1/r2 name input cells; an array formula's ref is its block.
-					const body = attr === "ref" ? shiftRefBody(v, s.axis, s.at, s.count) : shiftCell(v, s);
-					if (body && body !== "#REF!") f.setAttribute(attr, body);
-				}
+				clearOrphan(c, rowAxis ? p.row : n, p.col);
+				shiftCellFormula(c);
 			}
 		}
 	}
 
-	// Column widths and formats.
-	if (!rowAxis) {
+	// Column widths and formats; cells shifting in a band leave them be.
+	if (!rowAxis && !s.band) {
 		const cols = first(ws, "cols");
 		for (const col of cols ? children(cols, "col") : []) {
 			const lo = Number(col.getAttribute("min")), hi = Number(col.getAttribute("max"));
@@ -378,7 +469,7 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	const shiftAttr = (el: Element, attr: string, list = false) => {
 		const v = el.getAttribute(attr);
 		if (!v) return true;
-		const moved = list ? shiftSqref(v, s) : shiftRefBody(v, s.axis, s.at, s.count);
+		const moved = list ? shiftSqref(v, s) : shiftRefBody(v, s.axis, s.at, s.count, s.band);
 		if (!moved || moved === "#REF!") return false;
 		el.setAttribute(attr, moved);
 		return true;
@@ -391,9 +482,27 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		}
 	};
 
+	if (s.band) {
+		// Merges, filters and the like move only whole with the cells, as in Excel.
+		for (const [parent, child, attr] of [["mergeCells", "mergeCell", "ref"], ["worksheet", "autoFilter", "ref"]] as const) {
+			for (const el of Array.from(ws.getElementsByTagNameNS("*", child))) {
+				if (parent === "worksheet" && el.parentNode !== ws) continue;
+				if (bandFateOf(s, el.getAttribute(attr) ?? "") === "cut") throw new StructureError(`That would split ${child === "mergeCell" ? "merged cells" : "the filter"} at ${el.getAttribute(attr)}. Change ${child === "mergeCell" ? "them" : "it"} in Excel, or insert or delete whole ${what}.`);
+			}
+		}
+	}
 	const dim = first(ws, "dimension");
-	if (dim) {
-		const moved = shiftRefBody(dim.getAttribute("ref") ?? "A1", s.axis, s.at, s.count);
+	if (dim && s.band && sheetData) {
+		// Worked out again from the cells, which may now reach further.
+		let r1 = Infinity, c1 = Infinity, r2 = 0, c2 = 0;
+		for (const c of Array.from(sheetData.getElementsByTagNameNS("*", "c"))) {
+			const p = parseA1(c.getAttribute("r") ?? "");
+			if (!p) continue;
+			r1 = Math.min(r1, p.row); r2 = Math.max(r2, p.row); c1 = Math.min(c1, p.col); c2 = Math.max(c2, p.col);
+		}
+		dim.setAttribute("ref", r2 ? `${indexToCol(c1)}${r1}:${indexToCol(c2)}${r2}` : "A1");
+	} else if (dim) {
+		const moved = shiftRefBody(dim.getAttribute("ref") ?? "A1", s.axis, s.at, s.count, s.band);
 		dim.setAttribute("ref", moved === "#REF!" ? "A1" : moved);
 	}
 	dropIfGone("mergeCells", "mergeCell", "ref");
@@ -439,7 +548,8 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		}
 		if (holder === ws) ws.removeChild(gone);
 	}
-	// Page breaks.
+	// Page breaks, and frozen rows or columns, belong to whole rows and columns.
+	if (s.band) return;
 	for (const name of [rowAxis ? "rowBreaks" : "colBreaks"]) {
 		const breaks = first(ws, name);
 		for (const brk of breaks ? children(breaks, "brk") : []) {
@@ -516,10 +626,13 @@ function shiftPivot(doc: Document, s: Shift, what: string): void {
 	const top = pageRows > 0 ? Math.max(1, p.r1 - pageRows - 1) : p.r1;
 	const right = pageCols > 0 ? Math.max(p.c2!, p.c1 + pageCols * 3 - 2) : p.c2!;
 	const [lo, hi] = s.axis === "row" ? [top, p.r2!] : [p.c1, right];
-	const crosses = s.count > 0 ? s.at > lo && s.at <= hi : !(s.at - s.count - 1 < lo || s.at > hi);
+	const [alo, ahi] = s.axis === "row" ? [p.c1, right] : [top, p.r2!];
+	const fate = s.band ? bandFate(s, lo, hi, alo, ahi) : null;
+	if (fate === "untouched") return;
+	const crosses = fate ? fate !== "moves" : s.count > 0 ? s.at > lo && s.at <= hi : !(s.at - s.count - 1 < lo || s.at > hi);
 	const name = doc.documentElement.getAttribute("name") ?? "a pivot table";
 	if (crosses) throw new StructureError(`That would change part of pivot table ${name}. Insert or delete these ${what} in Excel.`);
-	const moved = shiftRefBody(ref, s.axis, s.at, s.count);
+	const moved = shiftRefBody(ref, s.axis, s.at, s.count, s.band);
 	if (moved !== "#REF!") loc.setAttribute("ref", moved);
 }
 
@@ -564,10 +677,10 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 		if (noTotals) table.removeAttribute("totalsRowCount");
 		if (!left || left[1] - left[0] + 1 <= headers + (noTotals ? 0 : totals)) throw new StructureError(`That would delete every row of table ${name}.`);
 	}
-	table.setAttribute("ref", shiftRefBody(ref, s.axis, s.at, s.count));
+	table.setAttribute("ref", shiftRefBody(ref, s.axis, s.at, s.count, s.band));
 	for (const af of Array.from(doc.getElementsByTagNameNS("*", "autoFilter"))) {
 		const r = af.getAttribute("ref");
-		if (r) af.setAttribute("ref", shiftRefBody(r, s.axis, s.at, s.count));
+		if (r) af.setAttribute("ref", shiftRefBody(r, s.axis, s.at, s.count, s.band));
 	}
 	shiftSorts(doc, s);
 }
@@ -576,11 +689,11 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 function shiftSorts(doc: Document, s: Shift): void {
 	for (const ss of Array.from(doc.getElementsByTagNameNS("*", "sortState"))) {
 		for (const sc of Array.from(ss.getElementsByTagNameNS("*", "sortCondition"))) {
-			const m = shiftRefBody(sc.getAttribute("ref") ?? "", s.axis, s.at, s.count);
+			const m = shiftRefBody(sc.getAttribute("ref") ?? "", s.axis, s.at, s.count, s.band);
 			if (m === "#REF!") ss.removeChild(sc);
 			else if (sc.getAttribute("ref")) sc.setAttribute("ref", m);
 		}
-		const m = ss.getAttribute("ref") ? shiftRefBody(ss.getAttribute("ref")!, s.axis, s.at, s.count) : "#REF!";
+		const m = ss.getAttribute("ref") ? shiftRefBody(ss.getAttribute("ref")!, s.axis, s.at, s.count, s.band) : "#REF!";
 		if (m === "#REF!" || !ss.getElementsByTagNameNS("*", "sortCondition").length) ss.parentNode?.removeChild(ss);
 		else ss.setAttribute("ref", m);
 	}
@@ -860,6 +973,8 @@ function shiftVml(xml: string, s: Shift): string {
 	return xml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => {
 		const r = /<x:Row>(\d+)<\/x:Row>/.exec(shape), c = /<x:Column>(\d+)<\/x:Column>/.exec(shape);
 		if (!r || !c) return shape;
+		const across = Number(rowAxis ? c[1] : r[1]) + 1;
+		if (s.band && (across < s.band[0] || across > s.band[1])) return shape;
 		const moved = move0(Number(rowAxis ? r[1] : c[1]));
 		if (moved === null) return "";
 		let out = rowAxis ? shape.replace(/<x:Row>\d+<\/x:Row>/, `<x:Row>${moved}</x:Row>`) : shape.replace(/<x:Column>\d+<\/x:Column>/, `<x:Column>${moved}</x:Column>`);
@@ -877,8 +992,22 @@ function shiftVml(xml: string, s: Shift): string {
 /** Pictures and charts anchored to cells (0-based col and row in xdr:from and xdr:to). */
 function shiftAnchors(doc: Document, s: Shift): void {
 	const name = s.axis === "row" ? "row" : "col";
+	const across = s.axis === "row" ? "col" : "row";
+	// With a band, only what lies wholly within its columns (or rows) moves with the cells, as in Excel.
+	const outside = (corner: Element): boolean => {
+		if (!s.band) return false;
+		const anchor = corner.parentNode as Element | null;
+		const from = anchor ? children(anchor, "from")[0] : undefined, to = anchor ? children(anchor, "to")[0] : undefined;
+		const a = Number(from ? children(from, across)[0]?.textContent : NaN);
+		if (Number.isNaN(a)) return true;
+		let b = to ? Number(children(to, across)[0]?.textContent) : a;
+		// Ending at the very start of a column or row is ending at the one before it.
+		if (to && Number(children(to, `${across}Off`)[0]?.textContent ?? 0) === 0 && b > a) b--;
+		return a + 1 < s.band[0] || b + 1 > s.band[1];
+	};
 	for (const corner of ["from", "to"]) {
 		for (const el of Array.from(doc.getElementsByTagNameNS("*", corner))) {
+			if (outside(el)) continue;
 			const pos = children(el, name)[0];
 			if (!pos?.textContent) continue;
 			const n = Number(pos.textContent);
@@ -983,13 +1112,16 @@ export function reanchor(formula: string, sqref: string, s: Shift, own: string):
 	const wasR = was.r1 ?? 1, wasC = was.c1 ?? 1, nowR = now.r1 ?? 1, nowC = now.c1 ?? 1;
 	if (s.count > 0) {
 		// Inserting keeps the old top-left: shift, then move from where it went to the new top-left.
-		const moved = (v: number, axis: Shift["axis"]) => (axis === s.axis && v >= s.at ? v + s.count : v);
+		const went = shiftCell(`${indexToCol(wasC)}${wasR}`, s);
+		const wp = went ? parseA1(went) : null;
+		const moved = (v: number, axis: Shift["axis"]) => (wp ? (axis === "row" ? wp.row : wp.col) : axis === s.axis && v >= s.at ? v + s.count : v);
 		const shifted = shiftFormula(formula, own, s);
 		const dRow = nowR - moved(wasR, "row"), dCol = nowC - moved(wasC, "col");
 		return dRow || dCol ? moveFormula(shifted, dRow, dCol) : shifted;
 	}
 	// Deleting may remove it: move to the cell that becomes the new top-left, then shift.
-	const back = (v: number) => (v >= s.at ? v - s.count : v);
+	const inBand = !s.band || ((s.axis === "row" ? nowC : nowR) >= s.band[0] && (s.axis === "row" ? nowC : nowR) <= s.band[1]);
+	const back = (v: number) => (inBand && v >= s.at ? v - s.count : v);
 	const dRow = (s.axis === "row" ? back(nowR) : nowR) - wasR, dCol = (s.axis === "col" ? back(nowC) : nowC) - wasC;
 	return shiftFormula(dRow || dCol ? moveFormula(formula, dRow, dCol) : formula, own, s);
 }

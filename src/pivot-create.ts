@@ -8,15 +8,23 @@ import type { Rect } from "./styles";
 import { indexToCol, newElement, readWorkbook, relsPath } from "./xlsx";
 import type { CellValue, ParseXml } from "./xlsx";
 import { applyEdits } from "./xlsx-write";
-import { isDateFormat } from "./format";
+import { formatNumber, isDateFormat } from "./format";
 import { applyCellFormats, applyNumberFormats } from "./styles";
 import type { CellFormat } from "./styles";
 import type { CellEdit, SerializeXml } from "./xlsx-write";
 
 export class PivotError extends Error {}
 
-export type PivotFn = "sum" | "count" | "average" | "max" | "min";
-const FN_NAME: Record<PivotFn, string> = { sum: "Sum", count: "Count", average: "Average", max: "Max", min: "Min" };
+export type PivotFn = "sum" | "count" | "average" | "max" | "min" | "product" | "countNums" | "stdDev" | "stdDevp" | "var" | "varp";
+/** Excel's Summarize Values By list, in its order, with the word each value's name starts with ("Count Numbers" too
+ *  names a value "Count of …"). */
+export const PIVOT_FNS: { fn: PivotFn; label: string; name: string }[] = [
+	{ fn: "sum", label: "Sum", name: "Sum" }, { fn: "count", label: "Count", name: "Count" }, { fn: "average", label: "Average", name: "Average" },
+	{ fn: "max", label: "Max", name: "Max" }, { fn: "min", label: "Min", name: "Min" }, { fn: "product", label: "Product", name: "Product" },
+	{ fn: "countNums", label: "Count Numbers", name: "Count" }, { fn: "stdDev", label: "StdDev", name: "StdDev" }, { fn: "stdDevp", label: "StdDevp", name: "StdDevp" },
+	{ fn: "var", label: "Var", name: "Var" }, { fn: "varp", label: "Varp", name: "Varp" },
+];
+const FN_NAME = Object.fromEntries(PIVOT_FNS.map((f) => [f.fn, f.name])) as Record<PivotFn, string>;
 
 export interface PivotSpec {
 	/** The cells it summarises, headings in the first row. */
@@ -25,7 +33,7 @@ export interface PivotSpec {
 	/** Field numbers (columns of the source, from 0). */
 	/** Row fields, outermost first; nested in one column as Excel's compact form shows them. */
 	rows: number[];
-	/** At most one column field. */
+	/** Column fields, outermost first. */
 	cols: number[];
 	values: { field: number; fn: PivotFn }[];
 	/** Filter (page) fields, top first, each showing (All). */
@@ -64,18 +72,38 @@ export function badPivot(spec: PivotSpec, headings: string[]): string | null {
 	if (twice >= 0) return `Column ${indexToCol(spec.rect.c1 + twice)} has the same heading as another. Give each column its own heading.`;
 	if (!spec.rows.length) return "Pick a field for the rows.";
 	if (!spec.values.length) return "Pick a field to summarise.";
-	if (spec.cols.length > 1) return "Ingot makes pivot tables with at most one column field. Add more in Excel.";
 	const placed = [...spec.rows, ...spec.cols, ...(spec.pages ?? [])];
 	const again = placed.findIndex((f, i) => placed.indexOf(f) < i);
 	if (again >= 0) return `${headings[placed[again]!] ?? "A field"} is picked twice. A field can be in the rows, the columns or the filters once.`;
 	return null;
 }
 
+/** Where a pivot table goes when it isn't on a new sheet (its fields changed): the sheet, the top left of its area
+ *  (filters included, a blank row below them), its name, look, and its values' own names by "field:fn". */
+export interface PivotPlace {
+	sheet: string;
+	row: number;
+	col: number;
+	name: string;
+	style?: string;
+	valueNames?: Map<string, string>;
+	/** Values' own number formats by "field:fn": the file's format id and its code. */
+	valueFormats?: Map<string, { id: number; code: string }>;
+	/** Fields' own names, by their heading in lower case. */
+	fieldNames?: Map<string, string>;
+	/** Headings given their own words: Row Labels, Column Labels and Grand Total. */
+	captions?: { row?: string; col?: string; grand?: string };
+	/** Its style's options (banded rows or columns, row and column headers, last column), as they were. */
+	styleOptions?: Record<string, string>;
+	/** Excel 2010's options for it (its <extLst>), kept as they were. */
+	extLst?: string;
+}
+
 /**
- * Adds a sheet after the source's with a new pivot table at A3. Returns the file and the new sheet's name. The pivot
- * cache keeps no copy of the records; Excel reads the cells again when it opens the file.
+ * Adds a sheet after the source's with a new pivot table at A3 (or lays one out at `place`). Returns the file and the
+ * sheet's name. The pivot cache keeps no copy of the records; Excel reads the cells again when it opens the file.
  */
-export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; sheet: string }> {
+export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: ParseXml, serialize: SerializeXml, place?: PivotPlace): Promise<{ bytes: Uint8Array; sheet: string; ref: string }> {
 	const wb = await readWorkbook(data, parseXml);
 	const src = wb.sheets.find((s) => s.name.toLowerCase() === spec.sheet.toLowerCase());
 	if (!src) throw new PivotError(`No sheet named "${spec.sheet}".`);
@@ -130,8 +158,8 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const sorted = headings.map((_, f) => shared[f]!.map((v, x) => ({ v, x })).sort((a, b) => order(a.v, b.v)));
 
 	// The new sheet, after the source.
-	const sheetName = newSheetName(wb.sheets.map((s) => s.name));
-	let bytes = await changeSheets(data, { kind: "add", name: sheetName, after: src.name }, parseXml, serialize);
+	const sheetName = place?.sheet ?? newSheetName(wb.sheets.map((s) => s.name));
+	let bytes = place ? data : await changeSheets(data, { kind: "add", name: sheetName, after: src.name }, parseXml, serialize);
 
 	const pkg = await openPackage(bytes, parseXml);
 	const wbXml = await pkg.read(pkg.wbPath);
@@ -140,7 +168,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const cacheIds = Array.from(wbDoc.getElementsByTagNameNS("*", "pivotCache")).map((p) => Number(p.getAttribute("cacheId")) || 0);
 	const cacheId = Math.max(0, ...cacheIds) + 1;
 	// A pivot table's name need only be unique on its sheet, and the sheet is new.
-	const tableName = "PivotTable1";
+	const tableName = place?.name ?? "PivotTable1";
 
 	// The cache: where the records are, and each field's items.
 	const cachePath = freePath(pkg, "xl/pivotCache/pivotCacheDefinition", ".xml");
@@ -164,10 +192,13 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 
 	// The layout, as Excel's compact form: the row fields nested in column A, each a step further in, an outer item's
 	// line showing its subtotal; the filters above, a blank row between.
+	// Rows and columns below are counted from the area's top left: A1 on a new sheet.
+	const row0 = place?.row ?? 1, col0 = place?.col ?? 1;
+	const spot = (r: number, c: number) => `${indexToCol(c + col0 - 1)}${r + row0 - 1}`;
 	const top = Math.max(3, pages.length + 2);
 	const label = (v: V) => (v === null ? "(blank)" : v);
 	const edits: CellEdit[] = [];
-	const put = (r: number, c: number, value: V) => edits.push({ sheet: sheetName, ref: `${indexToCol(c)}${r}`, value });
+	const put = (r: number, c: number, value: V) => edits.push({ sheet: sheetName, ref: spot(r, c), value });
 	// Dates among a field's items show as the cells they come from do (Excel takes the field's format from its source).
 	const dateFormat = (f: number | undefined): string | null => {
 		if (f === undefined) return null;
@@ -183,15 +214,15 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const looks = new Map<string, CellFormat>();
 	const putItem = (r: number, c: number, v: V, fmt: string | null) => {
 		put(r, c, label(v));
-		if (fmt && typeof v === "number") formats.set(`${indexToCol(c)}${r}`, fmt);
+		if (fmt && typeof v === "number") formats.set(spot(r, c), fmt);
 	};
 	// Row labels go to the left, inner ones a step in for each level, as Excel formats them.
 	const rowLabel = (r: number, v: V, level: number, fmt: string | null) => {
 		putItem(r, 1, v, fmt);
-		looks.set(`A${r}`, { change: { align: "left", ...(level ? { indent: level } : {}) } });
+		looks.set(spot(r, 1), { change: { align: "left", ...(level ? { indent: level } : {}) } });
 	};
 	pages.forEach((f, i) => {
-		put(i + 1, 1, headings[f]!);
+		put(i + 1, 1, place?.fieldNames?.get(headings[f]!.trim().toLowerCase()) ?? headings[f]!);
 		put(i + 1, 2, "(All)");
 	});
 
@@ -214,49 +245,80 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		}
 	};
 	nest(records, 0, []);
-	const col = spec.cols[0];
-	const colItems = col === undefined ? [] : sorted[col]!;
+	const cols = spec.cols;
 	const valueNames: string[] = [];
 	for (const v of spec.values) {
 		// Two of the same get a number, as in Excel: Sum of Amt2.
-		const base = valueName(v.fn, headings[v.field]!);
+		const own = place?.valueNames?.get(`${v.field}:${v.fn}`);
+		const base = own && !valueNames.some((x) => x.toLowerCase() === own.toLowerCase()) ? own : valueName(v.fn, headings[v.field]!);
 		let nm = base;
 		for (let n = 2; valueNames.some((x) => x.toLowerCase() === nm.toLowerCase()); n++) nm = `${base}${n}`;
 		valueNames.push(nm);
 	}
 	const many = spec.values.length > 1;
-	const rowFmts = spec.rows.map((f) => dateFormat(f)), colFmt = dateFormat(col);
-	// Heading rows: one, plus one for the values' names when there are several, plus one for the column items.
-	const heads = 1 + (many ? 1 : 0) + (col === undefined ? 0 : 1);
+	const rowFmts = spec.rows.map((f) => dateFormat(f)), colFmts = cols.map((f) => dateFormat(f));
+	// The column lines, as the row lines but with each outer item's subtotal after its items (as Excel lays out columns),
+	// then the grand total; with several values, each line once for each value.
+	type ColLine = { path: number[]; t: "data" | "default" | "grand"; d: number };
+	const colLines: ColLine[] = [];
+	const each = (path: number[], t: ColLine["t"]) => spec.values.forEach((_, d) => { if (d === 0 || many) colLines.push({ path, t, d }); });
+	const nestCols = (recs: V[][], level: number, path: number[]) => {
+		const f = cols[level]!;
+		const by = new Map<number, V[][]>();
+		for (const rec of recs) {
+			const k = posOf[f]!.get(keyAt(rec, f))!;
+			if (!by.has(k)) by.set(k, []);
+			by.get(k)!.push(rec);
+		}
+		for (const k of [...by.keys()].sort((a, b) => a - b)) {
+			if (level + 1 < cols.length) {
+				nestCols(by.get(k)!, level + 1, [...path, k]);
+				each([...path, k], "default");
+			} else each([...path, k], "data");
+		}
+	};
+	if (cols.length) nestCols(records, 0, []);
+	else each([], "data");
+	if (cols.length) each([], "grand");
+	// Heading rows: one, one for each column field, and one for the values' names when there are several.
+	const heads = 1 + cols.length + (many && cols.length ? 1 : 0) + (many && !cols.length ? 1 : 0);
 	const body = top + heads;
-	if (col === undefined) {
+	const grand = place?.captions?.grand ?? "Grand Total";
+	put(body - 1, 1, place?.captions?.row ?? "Row Labels");
+	if (!cols.length) {
 		if (many) put(top, 2, "Values");
-		put(body - 1, 1, "Row Labels");
 		valueNames.forEach((nm, i) => put(body - 1, 2 + i, nm));
 	} else {
-		if (many) put(top, 2, "Column Labels");
-		else {
-			put(top, 1, valueNames[0]!);
-			put(top, 2, "Column Labels");
-		}
-		const itemRow = many ? top + 1 : top;
-		colItems.forEach((it, k) => {
-			putItem(itemRow + (many ? 0 : 1), 2 + k * spec.values.length, it.v, colFmt);
-			if (many) valueNames.forEach((nm, d) => put(body - 1, 2 + k * spec.values.length + d, nm));
+		if (!many) put(top, 1, valueNames[0]!);
+		put(top, 2, place?.captions?.col ?? "Column Labels");
+		let prevLeaf: number[] = [];
+		colLines.forEach((line, j) => {
+			const c = 2 + j;
+			if (line.t === "grand") put(top + 1, c, many ? `Total ${valueNames[line.d]}` : grand);
+			else if (line.t === "default") {
+				const level = line.path.length - 1, f = cols[level]!;
+				const it = sorted[f]![line.path[level]!]!.v;
+				const shown = typeof it === "number" && colFmts[level] ? formatNumber(it, colFmts[level], wb.date1904) : String(label(it));
+				put(top + 1 + level, c, `${shown}${many ? ` ${valueNames[line.d]}` : " Total"}`);
+			} else {
+				// An item's label over the first of its columns.
+				if (line.d === 0) {
+					const from = line.path.findIndex((k, L) => k !== prevLeaf[L]);
+					for (let L = from < 0 ? line.path.length : from; L < line.path.length; L++) putItem(top + 1 + L, c, sorted[cols[L]!]![line.path[L]!]!.v, colFmts[L]!);
+					prevLeaf = line.path;
+				}
+				if (many) put(body - 1, c, valueNames[line.d]!);
+			}
 		});
-		const after = 2 + colItems.length * spec.values.length;
-		if (many) valueNames.forEach((nm, d) => put(itemRow, after + d, `Total ${nm}`));
-		else put(itemRow + 1, after, "Grand Total");
-		put(body - 1, 1, "Row Labels");
 	}
 	lines.forEach((path, i) => {
 		const level = path.length - 1, f = spec.rows[level]!;
 		rowLabel(body + i, sorted[f]![path[level]!]!.v, level, rowFmts[level]!);
 	});
-	put(body + lines.length, 1, "Grand Total");
-	looks.set(`A${body + lines.length}`, { change: { align: "left" } });
+	put(body + lines.length, 1, grand);
+	looks.set(spot(body + lines.length, 1), { change: { align: "left" } });
 	const lastRow = body + lines.length;
-	const lastCol = 1 + (col === undefined ? spec.values.length : (colItems.length + 1) * spec.values.length);
+	const lastCol = 1 + colLines.length;
 
 	const xs = (ks: number[]) => ks.map((k) => (k ? `<x v="${k}"/>` : "<x/>")).join("");
 	const rowXml = lines.map((path, i) => {
@@ -268,31 +330,41 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	}).join("");
 	const pivotField = (f: number) => {
 		const axis = axisOf(f);
-		const data = spec.values.some((v) => v.field === f) ? ` dataField="1"` : "";
+		const data = `${place?.fieldNames?.has(headings[f]!.trim().toLowerCase()) ? ` name="${esc(place.fieldNames.get(headings[f]!.trim().toLowerCase())!)}"` : ""}${spec.values.some((v) => v.field === f) ? ` dataField="1"` : ""}`;
 		if (!axis) return `<pivotField${data} showAll="0"/>`;
 		return `<pivotField axis="${axis}"${data} showAll="0"><items count="${sorted[f]!.length + 1}">${sorted[f]!.map((it) => `<item x="${it.x}"/>`).join("")}<item t="default"/></items></pivotField>`;
 	};
 	const rowPart = `<rowFields count="${spec.rows.length}">${spec.rows.map((f) => `<field x="${f}"/>`).join("")}</rowFields><rowItems count="${lines.length + 1}">${rowXml}<i t="grand"><x/></i></rowItems>`;
 	const dataIs = (d: number) => (d ? ` i="${d}"` : "");
-	let colPart: string;
-	if (col === undefined) {
-		colPart = many
-			? `<colFields count="1"><field x="-2"/></colFields><colItems count="${spec.values.length}">${spec.values.map((_, d) => `<i${dataIs(d)}>${xs([d])}</i>`).join("")}</colItems>`
-			: `<colItems count="1"><i/></colItems>`;
-	} else if (!many) {
-		colPart = `<colFields count="1"><field x="${col}"/></colFields><colItems count="${colItems.length + 1}">${colItems.map((_, k) => `<i>${xs([k])}</i>`).join("")}<i t="grand"><x/></i></colItems>`;
-	} else {
-		// Each column item with each value under it, then each value's grand total.
-		const its = colItems.flatMap((_, k) => spec.values.map((__, d) => (d ? `<i r="1"${dataIs(d)}>${xs([d])}</i>` : `<i>${xs([k, 0])}</i>`)));
-		const grand = spec.values.map((_, d) => `<i t="grand"${dataIs(d)}><x/></i>`);
-		colPart = `<colFields count="2"><field x="${col}"/><field x="-2"/></colFields><colItems count="${its.length + grand.length}">${its.join("")}${grand.join("")}</colItems>`;
-	}
+	let prevVec: number[] = [];
+	const colXml = colLines.map((line) => {
+		if (line.t === "grand") return `<i t="grand"${dataIs(line.d)}><x/></i>`;
+		const vec = line.t === "data" && many ? [...line.path, line.d] : line.path;
+		let r = 0;
+		while (r < vec.length - 1 && prevVec[r] === vec[r]) r++;
+		prevVec = vec;
+		const open = `<i${line.t === "default" ? ` t="default"` : ""}${r ? ` r="${r}"` : ""}${dataIs(line.d)}`;
+		return vec.length ? `${open}>${xs(vec.slice(r))}</i>` : `${open}/>`;
+	}).join("");
+	const colOrder = [...cols, ...(many ? [-2] : [])];
+	const colPart = `${colOrder.length ? `<colFields count="${colOrder.length}">${colOrder.map((f) => `<field x="${f}"/>`).join("")}</colFields>` : ""}<colItems count="${colLines.length}">${colXml}</colItems>`;
 	const pagePart = pages.length ? `<pageFields count="${pages.length}">${pages.map((f) => `<pageField fld="${f}" hier="-1"/>`).join("")}</pageFields>` : "";
-	const dataFields = spec.values.map((v, k) => `<dataField name="${esc(valueNames[k]!)}" fld="${v.field}"${v.fn === "sum" ? "" : ` subtotal="${v.fn}"`} baseField="0" baseItem="0"/>`).join("");
+	const fmtOf = (k: number) => place?.valueFormats?.get(`${spec.values[k]!.field}:${spec.values[k]!.fn}`);
+	const dataFields = spec.values.map((v, k) => `<dataField name="${esc(valueNames[k]!)}" fld="${v.field}"${v.fn === "sum" ? "" : ` subtotal="${v.fn}"`} baseField="0" baseItem="0"${fmtOf(k) ? ` numFmtId="${fmtOf(k)!.id}"` : ""}/>`).join("");
+	const captions = place?.captions;
+	const captionAttrs = `${captions?.grand !== undefined ? ` grandTotalCaption="${esc(captions.grand)}"` : ""}${captions?.row !== undefined ? ` rowHeaderCaption="${esc(captions.row)}"` : ""}${captions?.col !== undefined ? ` colHeaderCaption="${esc(captions.col)}"` : ""}`;
+	// A value's own number format goes on its cells too, as Excel keeps it.
+	const valueFormats = new Map<string, string>();
+	colLines.forEach((line, j) => {
+		const fmt = fmtOf(line.d);
+		if (fmt) for (let r = body; r <= lastRow; r++) valueFormats.set(spot(r, 2 + j), fmt.code);
+	});
+	const options = { showRowHeaders: "1", showColHeaders: "1", showRowStripes: "0", showColStripes: "0", showLastColumn: "1", ...place?.styleOptions };
+	const styleOptions = Object.entries(options).map(([k, v]) => ` ${k}="${esc(v)}"`).join("");
 	const pageCounts = pages.length ? ` rowPageCount="${pages.length}" colPageCount="1"` : "";
-	const ref = `A${top}:${indexToCol(lastCol)}${lastRow}`;
+	const ref = `${spot(top, 1)}:${spot(lastRow, lastCol)}`;
 	const defPath = freePath(pkg, "xl/pivotTables/pivotTable", ".xml");
-	pkg.zip.file(defPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<pivotTableDefinition xmlns="${NS_MAIN}" name="${tableName}" cacheId="${cacheId}" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" dataCaption="Values" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" outline="1" outlineData="1" multipleFieldFilters="0"><location ref="${ref}" firstHeaderRow="1" firstDataRow="${heads}" firstDataCol="1"${pageCounts}/><pivotFields count="${headings.length}">${headings.map((_, f) => pivotField(f)).join("")}</pivotFields>${rowPart}${colPart}${pagePart}<dataFields count="${spec.values.length}">${dataFields}</dataFields><pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/></pivotTableDefinition>`);
+	pkg.zip.file(defPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<pivotTableDefinition xmlns="${NS_MAIN}" name="${tableName}" cacheId="${cacheId}" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" dataCaption="Values" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" outline="1" outlineData="1" multipleFieldFilters="0"${captionAttrs}><location ref="${ref}" firstHeaderRow="1" firstDataRow="${heads}" firstDataCol="1"${pageCounts}/><pivotFields count="${headings.length}">${headings.map((_, f) => pivotField(f)).join("")}</pivotFields>${rowPart}${colPart}${pagePart}<dataFields count="${spec.values.length}">${dataFields}</dataFields><pivotTableStyleInfo name="${esc(place?.style ?? "PivotStyleLight16")}"${styleOptions}/>${place?.extLst ?? ""}</pivotTableDefinition>`);
 	await addContentType(pkg, parseXml, serialize, defPath, "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml");
 	const defRels = parseXml(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`);
 	addRel(defRels, `${NS_REL}/pivotCacheDefinition`, relativeTarget(defPath, cachePath));
@@ -309,5 +381,5 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	bytes = await applyCellFormats(bytes, sheetName, looks, parseXml, serialize);
 	const { bytes: filled, report } = await refreshPivots(bytes, parseXml, serialize);
 	if (report.skipped.length) throw new PivotError(`The new pivot table couldn't be worked out: ${report.skipped.join("; ")}.`);
-	return { bytes: filled, sheet: sheetName };
+	return { bytes: valueFormats.size ? await applyNumberFormats(filled, sheetName, valueFormats, parseXml, serialize) : filled, sheet: sheetName, ref };
 }

@@ -58,6 +58,9 @@ test("a rectangle with a piece taken out", () => {
 test("data validation: a list on some cells, then part of it taken off", async () => {
 	assert.equal(listSource("Yes, No ,Maybe"), '"Yes,No,Maybe"');
 	assert.equal(listSource("=$A$1:$A$3"), "$A$1:$A$3");
+	// In German the items are typed apart by ";", and the file's commas can't be in one.
+	assert.equal(listSource("Ja; Nein", ";"), '"Ja,Nein"');
+	assert.throws(() => listSource("1,5;2,5", ";"), RuleError);
 	let wb = await setValidation(fixture("openpyxl-budget.xlsx"), "Budget", [rect(2, 6, 5, 6)], { type: "list", formula1: listSource("Yes,No"), allowBlank: true, arrow: true, errorStyle: "stop", error: "Pick one" }, parseXml, serialize);
 	let sheet = findSheet(await readWorkbook(wb, parseXml), "Budget")!;
 	assert.equal(validationAt(sheet, "F3")?.formula1, '"Yes,No"');
@@ -231,4 +234,23 @@ test("Rules Manager: an edit keeps what the rule window doesn't show, and a data
 	assert.match(xml, /<x14:id>\{00000000-000E-0000-0000-000001000000\}<\/x14:id>/);
 	assert.match(xml, /<x14:dataBar minLength="0" maxLength="100" gradient="0" border="1"><x14:cfvo type="autoMin"\/><x14:cfvo type="autoMax"\/><x14:fillColor rgb="FFFF0000"\/><x14:borderColor rgb="FF638EC6"\/>/);
 	assert.match(xml, /<cfRule type="dataBar" priority="5"><dataBar>.*?<color rgb="FFFF0000"\/><\/dataBar>/);
+});
+
+test("date periods, icon sets and scales or bars with stops of their own are written as Excel writes them and read back to edit", async () => {
+	const { conditionDraft } = await import("../src/rules-draft");
+	let wb = await addCondition(fixture("cond.xlsx"), "Budget", [rect(2, 1, 10, 1)], { kind: "timePeriod", period: "lastWeek" }, { fill: "#ffc7ce" }, parseXml, serialize);
+	wb = await addCondition(wb, "Budget", [rect(2, 2, 10, 2)], { kind: "iconSet", set: "3Arrows", reverse: true, showValue: false, stops: [{ type: "percent", val: "0" }, { type: "num", val: "5" }, { type: "formula", val: "$C$1" }] }, {}, parseXml, serialize);
+	wb = await addCondition(wb, "Budget", [rect(2, 3, 10, 3)], { kind: "colorScale", colors: ["#f8696b", "#63be7b"], stops: [{ type: "num", val: "0" }, { type: "percentile", val: "90" }] }, {}, parseXml, serialize);
+	wb = await addCondition(wb, "Budget", [rect(2, 4, 10, 4)], { kind: "dataBar", color: "#638ec6", stops: [{ type: "percent", val: "10" }, { type: "max" }] }, {}, parseXml, serialize);
+	const xml = await part(wb, "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<cfRule type="timePeriod" timePeriod="lastWeek" dxfId="\d+" priority="4"><formula>AND\(TODAY\(\)-ROUNDDOWN\(A2,0\)&gt;=\(WEEKDAY\(TODAY\(\)\)\),TODAY\(\)-ROUNDDOWN\(A2,0\)&lt;\(WEEKDAY\(TODAY\(\)\)\+7\)\)<\/formula>/);
+	assert.match(xml, /<cfRule type="iconSet" priority="3"><iconSet iconSet="3Arrows" showValue="0" reverse="1"><cfvo type="percent" val="0"\/><cfvo type="num" val="5"\/><cfvo type="formula" val="\$C\$1"\/><\/iconSet>/);
+	assert.match(xml, /<colorScale><cfvo type="num" val="0"\/><cfvo type="percentile" val="90"\/><color rgb="FFF8696B"\/><color rgb="FF63BE7B"\/><\/colorScale>/);
+	assert.match(xml, /<dataBar><cfvo type="percent" val="10"\/><cfvo type="max"\/><color rgb="FF638EC6"\/><\/dataBar>/);
+	const rules = (await readWorkbook(wb, parseXml)).sheets[0]!.conditions!.flatMap((b) => b.rules);
+	const draft = (p: number) => conditionDraft(rules.find((r) => r.priority === p)!, undefined, (f) => `=${f}`);
+	assert.deepEqual(draft(4), { kind: "timePeriod", period: "lastWeek", look: undefined });
+	assert.deepEqual(draft(3), { kind: "iconSet", iconSet: "3Arrows", reverse: true, iconOnly: true, stops: [{ type: "percent", val: "0" }, { type: "num", val: "5" }, { type: "formula", val: "=$C$1" }] });
+	assert.deepEqual(draft(2)?.stops, [{ type: "num", val: "0" }, { type: "percentile", val: "50" }, { type: "percentile", val: "90" }]);
+	assert.deepEqual(draft(1)?.stops, [{ type: "percent", val: "10" }, { type: "max" }]);
 });

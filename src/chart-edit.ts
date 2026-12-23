@@ -21,7 +21,17 @@ export const CX = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 export type ChartKind = "column" | "bar" | "line" | "area" | "pie" | "doughnut";
 /** Excel's newer kinds (Excel 2016's chartex charts). */
 export type NewerKind = "waterfall" | "funnel" | "histogram" | "pareto" | "boxWhisker" | "treemap" | "sunburst";
-export type AnyKind = ChartKind | NewerKind;
+/** A scatter chart, made and changed with its X values in its first column (or the labels down the side). */
+export type AnyKind = ChartKind | "scatter" | NewerKind;
+export const SCATTER = { kind: "scatter" as const, label: "Scatter" };
+
+/** Column, bar, line and area charts side by side (or over each other for lines and areas), stacked, or stacked to 100%. */
+export type Stacking = "clustered" | "stacked" | "percentStacked";
+export const STACKINGS: { stacking: Stacking; label: string }[] = [
+	{ stacking: "clustered", label: "Side by side" },
+	{ stacking: "stacked", label: "Stacked" },
+	{ stacking: "percentStacked", label: "Stacked to 100%" },
+];
 export const NEWER_KINDS_LIST: { kind: NewerKind; label: string }[] = [
 	{ kind: "waterfall", label: "Waterfall" },
 	{ kind: "funnel", label: "Funnel" },
@@ -93,6 +103,10 @@ export interface ChartChange {
 	axes?: AxisChange;
 	/** A map's region names and colour scale. */
 	map?: Partial<MapLook>;
+	/** A column, bar, line or area chart's stacking. */
+	stacking?: Stacking;
+	/** A straight trendline on every series (column, bar, line and scatter charts not stacked), or none. */
+	trendline?: boolean;
 }
 
 /** A chart's look, as it is in the file. */
@@ -110,6 +124,10 @@ export interface ChartLook {
 	legend: LegendPlace;
 	/** null for a chart without axes (a pie). */
 	axes: { min: string; max: string; catTitle: string; valTitle: string } | null;
+	/** A column, bar, line or area chart's stacking. */
+	stacking?: Stacking;
+	/** Whether every series has a straight trendline; undefined where a chart can't have one. */
+	trendline?: boolean;
 }
 
 /** What can be changed about a chart, as it is in the file. */
@@ -270,7 +288,9 @@ export function chartFacts(xml: string, parseXml: ParseXml): ChartFacts {
 	const title = titleText(kid(chart, C, "title"));
 	const plot = plotGroups(doc);
 	const group = plot?.groups.length === 1 ? plot.groups[0]! : null;
-	const kind = group ? kindOf(group) : null;
+	// A scatter chart is listed as one when it's plain (markers and lines, not a combined chart).
+	// (A scatter whose series each have X values of their own isn't one block: it's kept as it is, like other kinds.)
+	const kind: AnyKind | null = group ? (group.localName === "scatterChart" ? (dataOf(group) || !kids(group, C, "ser").length ? "scatter" : null) : kindOf(group)) : null;
 	const look = plot?.groups.length ? lookOf(doc) : null;
 	if (!group || !kind) {
 		const groups = plot?.groups ?? [];
@@ -760,9 +780,11 @@ export function editChartXml(xml: string, change: ChartChange, wb: Workbook, par
 	// Data first, so the series are shaped for the new kind after.
 	if (change.data && change.data !== facts.data) setData(doc, change.data, wb, like ? parseXml(like) : doc);
 	if (change.kind && change.kind !== facts.kind) {
-		if (isNewerKind(change.kind)) throw new ChartEditError("That kind is made by changing the chart in its file, not its part.");
+		if (isNewerKind(change.kind) || change.kind === "scatter" || facts.kind === "scatter") throw new ChartEditError("That kind is made by changing the chart in its file, not its part.");
 		setKind(doc, change.kind);
 	}
+	if (change.stacking) setStacking(doc, change.stacking);
+	if (change.trendline !== undefined) setTrendlines(doc, change.trendline);
 	if (change.title !== undefined && change.title !== facts.title) setTitle(doc, change.title);
 	if (change.map) throw new ChartEditError("Only a map has region names and a colour scale.");
 	if (change.colors || change.labels !== undefined || change.legend || change.axes) {
@@ -787,8 +809,8 @@ export async function editChart(bytes: Uint8Array, part: string, change: ChartCh
 	const newer = parseXml(xml).documentElement.namespaceURI === CX;
 	const now = newer ? newerKindOf(parseXml(xml)) : chartFacts(xml, parseXml).kind;
 	// To or from a kind Ingot doesn't list (scatter, 3-D…), likewise: its cells charted again as the new kind.
-	if (change.kind && change.kind !== now && (newer || isNewerKind(change.kind) || !now)) {
-		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.map) throw new ChartEditError("Save the new kind first, then change its look.");
+	if (change.kind && change.kind !== now && (newer || isNewerKind(change.kind) || !now || change.kind === "scatter" || now === "scatter")) {
+		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.map || change.stacking || change.trendline !== undefined) throw new ChartEditError("Save the new kind first, then change its look.");
 		return (await remakeChart(bytes, part, change.kind, wb, parseXml, serialize, { data: change.data, title: change.title })).bytes;
 	}
 	if (newer) {
@@ -1141,7 +1163,78 @@ function lookOf(doc: Document): ChartLook {
 		min: val(kid(scaling, C, "min")) ?? "", max: val(kid(scaling, C, "max")) ?? "",
 		catTitle: titleText(kid(category, C, "title")), valTitle: titleText(kid(value, C, "title")),
 	} : null;
-	return { colors, slices: !!slices, labels: labelsShown(doc), legend: place, axes };
+	const plot = plotGroups(doc);
+	const only = plot?.groups.length === 1 ? plot.groups[0]! : null;
+	const grouping = only && ["barChart", "lineChart", "areaChart"].includes(only.localName) ? val(kid(only, C, "grouping")) ?? "standard" : null;
+	const stacking: Stacking | undefined = grouping === null ? undefined : grouping === "stacked" || grouping === "percentStacked" ? grouping : "clustered";
+	const series = allSeries(doc).map((x) => x.ser);
+	const trendline = only && canTrend(only) && series.length ? series.every((ser) => kids(ser, C, "trendline").length > 0) : undefined;
+	return { colors, slices: !!slices, labels: labelsShown(doc), legend: place, axes, ...(stacking ? { stacking } : {}), ...(trendline !== undefined ? { trendline } : {}) };
+}
+
+/** Excel draws trendlines on unstacked column, bar, line and scatter charts. */
+function canTrend(group: Element): boolean {
+	if (group.localName === "scatterChart") return true;
+	const g = val(kid(group, C, "grouping")) ?? "standard";
+	return (group.localName === "barChart" || group.localName === "lineChart") && g !== "stacked" && g !== "percentStacked";
+}
+
+/** Sets a column, bar, line or area chart's stacking, as Excel's chart kinds do: bars stacked overlap fully, and a 100%
+ *  chart's value axis shows percents. */
+function setStacking(doc: Document, stacking: Stacking): void {
+	const plot = plotGroups(doc);
+	const group = plot?.groups.length === 1 ? plot.groups[0]! : null;
+	if (!plot || !group || !["barChart", "lineChart", "areaChart"].includes(group.localName)) throw new ChartEditError("Only column, bar, line and area charts stack.");
+	const bars = group.localName === "barChart";
+	const was = val(kid(group, C, "grouping")) ?? "standard";
+	const now = stacking === "clustered" ? (bars ? "clustered" : "standard") : stacking;
+	if (was === now) return;
+	let grouping = kid(group, C, "grouping");
+	if (!grouping) {
+		grouping = make(doc, C, "grouping");
+		insertBefore(group, grouping, ["varyColors", "ser", "dLbls", "gapWidth", "overlap", "serLines", "dropLines", "hiLowLines", "upDownBars", "marker", "smooth", "axId", "extLst"]);
+	}
+	grouping.setAttribute("val", now);
+	if (bars) {
+		drop(kid(group, C, "overlap"));
+		insertBefore(group, make(doc, C, "overlap", { val: stacking === "clustered" ? "-27" : "100" }), ["serLines", "axId", "extLst"]);
+	}
+	// Stacked series can't have trendlines in Excel.
+	if (stacking !== "clustered") for (const ser of kids(group, C, "ser")) for (const t of kids(ser, C, "trendline")) drop(t);
+	const { value } = axesOf(doc);
+	const fmt = kid(value, C, "numFmt");
+	if (stacking === "percentStacked") {
+		if (fmt) { fmt.setAttribute("formatCode", "0%"); fmt.setAttribute("sourceLinked", "1"); }
+		else if (value) insertBefore(value, make(doc, C, "numFmt", { formatCode: "0%", sourceLinked: "1" }), ["majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx"]);
+	} else if (was === "percentStacked" && fmt?.getAttribute("formatCode") === "0%") fmt.setAttribute("formatCode", "General");
+}
+
+/** A straight trendline on every series, as Excel's Chart Elements › Trendline adds, or none. */
+function setTrendlines(doc: Document, on: boolean): void {
+	const plot = plotGroups(doc);
+	const group = plot?.groups.length === 1 ? plot.groups[0]! : null;
+	if (on && (!group || !canTrend(group))) throw new ChartEditError("Excel draws trendlines on column, bar, line and scatter charts that aren't stacked.");
+	for (const { ser } of allSeries(doc)) {
+		const had = kids(ser, C, "trendline");
+		if (!on) { for (const t of had) drop(t); continue; }
+		if (had.length) continue;
+		const ln = make(doc, A, "ln", { w: "19050", cap: "rnd" }, make(doc, A, "solidFill", {}, make(doc, A, "schemeClr", { val: "accent1" })), make(doc, A, "prstDash", { val: "sysDot" }));
+		// Each series' line in its own colour, as Excel draws it, when the series sets one.
+		const own = colorIn(kid(ser, C, "spPr"), LINES.includes(group!.localName)) || colorIn(kid(ser, C, "spPr"), false);
+		if (own) kid(ln, A, "solidFill")!.replaceChild(make(doc, A, "srgbClr", { val: own.replace("#", "").toUpperCase() }), kid(kid(ln, A, "solidFill"), A, "schemeClr")!);
+		else drop(kid(ln, A, "solidFill"));
+		const t = make(doc, C, "trendline", {}, make(doc, C, "spPr", {}, ln), make(doc, C, "trendlineType", { val: "linear" }), make(doc, C, "dispRSqr", { val: "0" }), make(doc, C, "dispEq", { val: "0" }));
+		insertBefore(ser, t, ["errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"]);
+	}
+}
+
+/** A new scatter chart's series as Excel's "Scatter" draws them: markers, no lines. */
+export function markersOnly(doc: Document): void {
+	for (const ser of Array.from(doc.getElementsByTagNameNS(C, "ser"))) {
+		if (!kid(ser, C, "spPr")) insertBefore(ser, make(doc, C, "spPr", {}, make(doc, A, "ln", { w: "25400", cap: "rnd" }, make(doc, A, "noFill"), make(doc, A, "round"))), AFTER_SPPR);
+		if (!kid(ser, C, "marker")) insertBefore(ser, make(doc, C, "marker", {}, make(doc, C, "symbol", { val: "circle" }), make(doc, C, "size", { val: "5" })), AFTER_SPPR.slice(AFTER_SPPR.indexOf("marker") + 1));
+		if (!kid(ser, C, "smooth")) insertBefore(ser, make(doc, C, "smooth", { val: "0" }), ["bubbleSize", "bubble3D", "extLst"]);
+	}
 }
 
 function setLook(doc: Document, change: ChartChange, look: ChartLook): void {
