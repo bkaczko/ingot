@@ -81,6 +81,11 @@
 	text-overflow: ellipsis;
 }
 
+/* A sheet whose gridlines are off (View › Gridlines): every line a cell draws in the grid's colour goes. */
+.ingot-grid.is-plain td {
+	--background-modifier-border: transparent;
+}
+
 .ingot-grid thead tr > * {
 	position: sticky;
 	top: var(--ingot-top, 0);
@@ -1213,9 +1218,13 @@
 	width: 100%;
 	height: 100%;
 	object-fit: fill;
+	/* Excel goes by the turn the file gives a photo, not the one the photo asks for. */
+	image-orientation: none;
 	user-select: none;
 	-webkit-user-select: none;
 }
+/* Longer than its box one way before it's turned, past Obsidian's own limit for images. */
+.ingot-charts .ingot-picture img.is-turned { position: absolute; max-width: none; max-height: none; }
 .ingot-chart.ingot-picture,
 .ingot-chart-pane.ingot-picture {
 	background: none;
@@ -1364,3 +1373,7 @@
 	height: 0;
 	border: 0;
 }
+
+/* A chart's or a rule's choices wrap when the window is narrow. */
+.ingot-chart-form .setting-item-control { flex-wrap: wrap; }
+.ingot-icon-pick { max-width: 11em; }

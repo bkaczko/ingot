@@ -2,6 +2,7 @@
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
+import { decodePng } from "../png";
 import { readFileSync } from "fs";
 
 const b64 = (f: string) => readFileSync(`tests/fixtures/${f}`).toString("base64");
@@ -191,6 +192,20 @@ describe("charts and pictures", function () {
 		expect(await zip.file("xl/drawings/drawing1.xml")!.async("string")).toMatch(/<(?:xdr:)?twoCellAnchor [^>]*editAs="oneCell"><(?:xdr:)?from><(?:xdr:)?col>1<\/(?:xdr:)?col><(?:xdr:)?colOff>0<\/(?:xdr:)?colOff><(?:xdr:)?row>8<\/(?:xdr:)?row>/);
 	});
 
+	it("shows a picture placed past the cells in use", async function () {
+		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/picture.xlsx"));
+		const drawing = await zip.file("xl/drawings/drawing1.xml")!.async("string");
+		zip.file("xl/drawings/drawing1.xml", drawing.replace(/<xdr:col>\d+</g, "<xdr:col>30<").replace(/<xdr:row>\d+</g, "<xdr:row>90<"));
+		const shown = await browser.executeObsidian(async ({ app }, data) => {
+			const file = await app.vault.createBinary("Far.xlsx", Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)).buffer);
+			await app.workspace.getLeaf(false).openFile(file);
+			const pic = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-picture img");
+			for (let t = 0; t < 100 && !pic()?.offsetWidth; t++) await (window as any).__ingotSettle(100);
+			return [pic()?.offsetWidth, pic()?.offsetHeight];
+		}, Buffer.from(await zip.generateAsync({ type: "uint8array" })).toString("base64"));
+		expect(shown).toEqual([200, 80]);
+	});
+
 	it("refuses to move a picture on a sheet that protects its objects", async function () {
 		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/picture.xlsx"));
 		const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
@@ -224,5 +239,98 @@ describe("charts and pictures", function () {
 		}, book);
 		expect(r.notice).toContain("This sheet is protected");
 		expect(r.back).toBe(0);
+	});
+
+	it("shows and prints a photo taken turned the right way up, and saves what's being typed when Obsidian quits", async function () {
+		const r = await browser.executeObsidian(async ({ app, obsidian }, book, photo) => {
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const raw = (s: string) => Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0)).buffer;
+			await app.vault.createBinary("photo.jpg", raw(photo));
+			const file = await app.vault.createBinary("Photo.xlsx", raw(book));
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any;
+			const root = view.contentEl as HTMLElement;
+			const a1 = await until(() => root.querySelector<HTMLElement>("td[data-ref=A1]"));
+			a1!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse", button: 0 }));
+			a1!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+			(await until(() => Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((i) => i.textContent?.trim() === "Insert picture")))!.click();
+			(await until(() => Array.from(document.querySelectorAll<HTMLElement>(".prompt .suggestion-item")).find((i) => i.textContent?.includes("photo.jpg"))))!.click();
+			const pic = await until(() => { const i = root.querySelector<HTMLImageElement>(".ingot-picture img"); return i?.complete && i.naturalWidth ? i : null; });
+			const box = pic!.closest(".ingot-picture")!.getBoundingClientRect(), img = pic!.getBoundingClientRect();
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+
+			let printed: { box: number[]; img: number[]; transform: string } | null = null;
+			if (!obsidian.Platform.isMobile) {
+				const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow")!;
+				Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+					configurable: true,
+					get(this: HTMLIFrameElement) {
+						const win = desc.get!.call(this) as Window | null;
+						if (win && this.classList.contains("ingot-print-frame")) win.print = () => {
+							const el = win.document.querySelector<HTMLElement>(".ingot-print-object img")!, b = el.parentElement!.getBoundingClientRect(), i = el.getBoundingClientRect();
+							printed = { box: [b.width, b.height], img: [i.width, i.height, i.left - b.left, i.top - b.top], transform: el.style.transform };
+						};
+						return win;
+					},
+				});
+				try {
+					view.printSheet();
+					await until(() => printed);
+				} finally {
+					Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", desc);
+				}
+			}
+			// Dragged wider by the handle on its right, it fills the box as it goes; let go of, it's as it was.
+			const shown = view.chartsShown.find((s: any) => s.kind === "picture"), grip = shown.el as HTMLElement;
+			const fits = () => { const b = grip.getBoundingClientRect(), i = grip.querySelector("img")!.getBoundingClientRect(); return [b.width, b.height, i.width, i.height, i.left - b.left, i.top - b.top]; };
+			const drag = (type: string, x: number) => grip.dispatchEvent(new PointerEvent(type, { bubbles: false, pointerId: 1, pointerType: "mouse", button: 0, clientX: x, clientY: 0 }));
+			const start = new PointerEvent("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 0, clientY: 0 });
+			Object.defineProperty(start, "currentTarget", { value: grip });
+			view.dragObject(shown, start, "e");
+			drag("pointermove", 60);
+			const dragged = fits();
+			drag("pointercancel", 60);
+			const back = fits();
+			return { dragged, back, left: box.left, top: box.top, box: [box.width, box.height], img: [img.width, img.height, img.left - box.left, img.top - box.top], dpr: window.devicePixelRatio, printed: printed as { box: number[]; img: number[]; transform: string } | null, mobile: obsidian.Platform.isMobile };
+		}, b64("ironcalc-budget.xlsx"), b64("photo-turned.jpg"));
+		const near = (got: number[], want: number[]) => got.forEach((n, i) => expect(Math.abs(n - want[i]!)).toBeLessThan(1));
+		near(r.box, [150, 300]);
+		near(r.img, [150, 300, 0, 0]);
+		near(r.dragged, [210, 300, 210, 300, 0, 0]);
+		near(r.back, [150, 300, 150, 300, 0, 0]);
+		if (!r.mobile) {
+			near(r.printed!.box, [150, 300]);
+			near(r.printed!.img, [150, 300, 0, 0]);
+			expect(r.printed!.transform).toContain("rotate(90deg)");
+		}
+		// Red above blue, its yellow corner at the top right, as the photo was taken.
+		const shot = decodePng(Buffer.from(await browser.takeScreenshot(), "base64"));
+		const at = (x: number, y: number) => { const [a, b, c] = shot.px(Math.round((r.left + x) * r.dpr), Math.round((r.top + y) * r.dpr)); return a > 200 && b > 200 && c < 90 ? "yellow" : a > 150 && c < 90 ? "red" : c > 150 && a < 90 ? "blue" : `${a},${b},${c}`; };
+		expect([at(60, 100), at(135, 30), at(60, 30), at(60, 200)]).toEqual(["red", "yellow", "red", "blue"]);
+
+		const saved = await browser.executeObsidian(async ({ app }) => {
+			const view = app.workspace.getLeaf(false).view as any, file = view.file;
+			view.startEdit(view.workbook.sheets[view.sheetIndex], "H3", "typed as it quit");
+			const typing = !!document.querySelector(".ingot-input");
+			// Obsidian waits for what's been added here before it closes.
+			const waits: Promise<unknown>[] = [];
+			(app.workspace as any).trigger("quit", { add: (f: () => Promise<unknown>) => waits.push(f()), addPromise: (p: Promise<unknown>) => waits.push(p), isEmpty: () => !waits.length });
+			await Promise.all(waits);
+			return { typing, waited: waits.length, bytes: Array.from(new Uint8Array(await app.vault.adapter.readBinary(file.path))) };
+		});
+		expect(saved.typing).toBe(true);
+		expect(saved.waited).toBeGreaterThan(0);
+		const zip = await JSZip.loadAsync(new Uint8Array(saved.bytes));
+		const parts = await Promise.all(Object.keys(zip.files).filter((f) => /sheet1\.xml$|sharedStrings\.xml$/.test(f)).map((f) => zip.file(f)!.async("string")));
+		expect(parts.join("")).toContain("typed as it quit");
+		expect(parts.join("")).toMatch(/<c r="H3"/);
 	});
 });

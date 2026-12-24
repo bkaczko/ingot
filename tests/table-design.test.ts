@@ -4,8 +4,9 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { RuleError, addTable } from "../src/rules";
-import { TABLE_STYLES, changeTable, styleSwatch, typedRange } from "../src/table-design";
+import { TABLE_STYLES, changeTable, growTable, styleSwatch, typedRange } from "../src/table-design";
 import type { TableChange } from "../src/table-design";
+import { applyFormat } from "../src/styles";
 import { applyEdits } from "../src/xlsx-write";
 import { readWorkbook } from "../src/xlsx";
 import { TABLE_PART, rowsXml, salesTable, smallBook } from "./small-book";
@@ -59,12 +60,12 @@ test("Resize Table: columns added with their headings, taken away, rows added, a
 	assert.match(xml, /<autoFilter ref="A1:E4"\/>/);
 	assert.match(xml, /<tableColumns count="5">.*<tableColumn id="4" name="Total"\/><tableColumn id="5" name="Share"\/><\/tableColumns>/);
 	assert.deepEqual((await readWorkbook(wb, parseXml)).tables![0]!.columns, ["Category", "Jan", "Feb", "Total", "Share"]);
-	// Blank headings become Column6 and so on, written in their cells; rows can be added under.
+	// Blank headings become Column1 and so on, written in their cells; rows can be added under.
 	wb = await change(wb, { resize: { r1: 1, c1: 1, r2: 7, c2: 6 } });
 	xml = await table(wb);
 	assert.match(xml, /ref="A1:F7"/);
-	assert.match(xml, /<tableColumn id="6" name="Column6"\/>/);
-	assert.equal((await cell(wb, "F1"))?.value, "Column6");
+	assert.match(xml, /<tableColumn id="6" name="Column1"\/>/);
+	assert.equal((await cell(wb, "F1"))?.value, "Column1");
 	// Smaller again; a filter's columns follow the left edge.
 	wb = await change(wb, { resize: { r1: 1, c1: 1, r2: 4, c2: 2 } });
 	assert.match(await table(wb), /ref="A1:B4"[^>]*><autoFilter ref="A1:B4"\/><tableColumns count="2"><tableColumn id="1" name="Category"\/><tableColumn id="2" name="Jan"\/><\/tableColumns>/);
@@ -146,4 +147,89 @@ test("a resize won't take out a column a slicer, a name or a rule reads", async 
 	await assert.rejects(resize(book("", rule), 1, 1), /A formatting rule or validation reads the column Reg\./);
 	// The other column can go.
 	for (const b of [book("", "", slicer), book(name, "")]) assert.match(await table(await resize(b, 2, 2)), /ref="B1:B2"/);
+});
+
+/** The table Sales on A1:C4, its last column worked out, with what reads it on its sheet and another, and a chart. */
+async function growing(more: Record<number, Record<string, string | number | [string, number]>> = {}): Promise<Uint8Array> {
+	const t = salesTable("A1:C4", ["Item", "Qty", "Twice"], { Twice: "B2*2" });
+	const rows = rowsXml({
+		1: { A: "Item", B: "Qty", C: "Twice" }, 2: { A: "a", B: 1, C: ["B2*2", 2] }, 3: { A: "b", B: 2, C: ["B3*2", 4] }, 4: { A: "c", B: 3, C: ["B4*2", 6] },
+		8: { E: ["SUM(B2:B4)", 6], F: ["SUM(B2:B3)", 3], G: ["SUM(B1:B4)", 6], H: ["SUM($A$2:$C$4)", 18], I: ["SUM(Sales[Qty])", 6] }, ...more,
+	});
+	const rules = '<conditionalFormatting sqref="B2:B4 E8"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>2</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="B2:B4 D9"><formula1>$A$2:$A$4</formula1></dataValidation></dataValidations>';
+	return smallBook({ S: rows + rules + TABLE_PART, T: rowsXml({ 1: { A: ["SUM(S!B2:B4)", 6] } }) }, {
+		...t, wb: "<definedNames><definedName name=\"Items\">S!$A$2:$A$4</definedName></definedNames>",
+		parts: { ...t.parts, "xl/charts/chart1.xml": '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:f>S!$B$2:$B$4</c:f><c:f>S!$B$1</c:f></c:chartSpace>' },
+	});
+}
+const under = { r1: 5, c1: 2, r2: 5, c2: 2 };
+const typeIn = (b: Uint8Array, ref: string, value: number | string) => applyEdits(b, [{ sheet: "S", ref, value }], parseXml, serialize);
+
+test("a row typed under a table joins it: its formulas, rules and whatever reads whole columns take it in, as in Excel", async () => {
+	const out = await growTable(await typeIn(await growing(), "B5", 10), "S", under, parseXml, serialize);
+	const wb = await readWorkbook(out, parseXml), f = (s: number, ref: string) => wb.sheets[s]!.cells.get(ref)?.formula;
+	assert.equal(wb.tables![0]!.ref, "A1:C5");
+	assert.equal(f(0, "C5"), "B5*2");
+	assert.deepEqual(["C4", "E8", "F8", "G8", "H8", "I8"].map((r) => f(0, r)), ["B4*2", "SUM(B2:B5)", "SUM(B2:B3)", "SUM(B1:B5)", "SUM($A$2:$C$5)", "SUM(Sales[Qty])"]);
+	assert.equal(f(1, "A1"), "SUM(S!B2:B5)");
+	assert.equal(wb.names[0]!.formula, "S!$A$2:$A$5");
+	const zip = await JSZip.loadAsync(out), xml = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+	assert.match(xml, /<conditionalFormatting sqref="B2:B5 E8">/);
+	assert.match(xml, /sqref="B2:B5 D9"><formula1>\$A\$2:\$A\$5</);
+	assert.match(await zip.file("xl/charts/chart1.xml")!.async("string"), /S!\$B\$2:\$B\$5<.*S!\$B\$1</);
+	assert.match(await zip.file("xl/tables/table1.xml")!.async("string"), /<autoFilter ref="A1:C5"/);
+});
+
+test("a column typed beside a table joins it with a heading; nothing does beside other cells, or once it's in", async () => {
+	const right = { r1: 3, c1: 4, r2: 3, c2: 4 };
+	const wide = await readWorkbook(await growTable(await typeIn(await growing(), "D3", "x"), "S", right, parseXml, serialize), parseXml);
+	assert.equal(wide.tables![0]!.ref, "A1:D4");
+	assert.equal(wide.sheets[0]!.cells.get("D1")?.value, "Column1");
+	// The row under it has a note already.
+	const noted = await typeIn(await growing({ 5: { A: "note" } }), "B5", 10);
+	assert.equal(await growTable(noted, "S", under, parseXml, serialize), noted);
+	// Nothing was put there after all.
+	const empty = await growing();
+	assert.equal(await growTable(empty, "S", under, parseXml, serialize), empty);
+	const grown = await growTable(await typeIn(await growing(), "B5", 10), "S", under, parseXml, serialize);
+	assert.equal(await growTable(grown, "S", under, parseXml, serialize), grown);
+});
+
+test("a table's column formula that reads the whole column takes the new row in, in every row, as in Excel", async () => {
+	const share = (row: number, last = 4) => `B${row}/SUM($B$2:B$${last})`;
+	const t = salesTable("A1:D4", ["Item", "Qty", "Share", "Run"], { Share: share(2), Run: "SUM($B$2:B2)" });
+	const row = (r: number, qty: number, run: number) => ({ A: "x", B: qty, C: [share(r), qty / 4] as [string, number], D: [`SUM($B$2:B${r})`, run] as [string, number] });
+	const book = await smallBook({ S: rowsXml({ 1: { A: "Item", B: "Qty", C: "Share", D: "Run" }, 2: row(2, 1, 1), 3: row(3, 1, 2), 4: row(4, 2, 4) }) + TABLE_PART }, t);
+	const out = await growTable(await typeIn(book, "B5", 4), "S", under, parseXml, serialize);
+	const cells = (await readWorkbook(out, parseXml)).sheets[0]!.cells;
+	assert.deepEqual([2, 3, 4, 5].map((r) => cells.get(`C${r}`)?.formula), [2, 3, 4, 5].map((r) => share(r, 5)));
+	// A running total still stops at its own row.
+	assert.deepEqual([2, 4, 5].map((r) => cells.get(`D${r}`)?.formula), ["SUM($B$2:B2)", "SUM($B$2:B4)", "SUM($B$2:B5)"]);
+	assert.match(await table(out), /<calculatedColumnFormula>B2\/SUM\(\$B\$2:B\$5\)</);
+});
+
+test("a new row takes its columns' formats, over the one typing a date gives, and from blank cells too", async () => {
+	const at = (r: number, c: number) => ({ r1: r, c1: c, r2: r, c2: c });
+	const format = (b: Uint8Array, r: number, c: number, change: Parameters<typeof applyFormat>[3]) => applyFormat(b, "Budget", at(r, c), change, parseXml, serialize);
+	const put = (b: Uint8Array, ref: string, value: number) => applyEdits(b, [{ sheet: "Budget", ref, value }], parseXml, serialize);
+	const base = (await addTable(await budget(), "Budget", { r1: 20, c1: 1, r2: 21, c2: 2 }, ["x", "y"], parseXml, serialize)).bytes;
+	let b = await format(await format(base, 21, 1, { numFmt: "d-mmm", bold: true }), 21, 2, { fill: "#FFFF00" });
+	b = await format(await put(b, "A22", 46027), 22, 1, { numFmt: "yyyy-mm-dd" });
+	const wb = await readWorkbook(await growTable(b, "Budget", { r1: 22, c1: 1, r2: 22, c2: 1 }, parseXml, serialize), parseXml);
+	const s = wb.sheets[0]!, look = (ref: string) => wb.styles![s.cells.get(ref)?.style ?? s.blank?.get(ref) ?? 0]!;
+	assert.deepEqual([look("A22").fmt, look("A22").bold, s.cells.get("A22")?.value], ["d-mmm", true, 46027]);
+	assert.equal(look("B22").fill, look("B21").fill);
+	assert.ok(look("B22").fill);
+});
+
+test("another table's column formula that reads the grown column grows with its cells", async () => {
+	const t = salesTable("A1:B3", ["Item", "Qty"]);
+	const f = (row: number, last = 3) => `F${row}/SUM($B$2:$B$${last})`;
+	const other = `<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="2" name="Other" displayName="Other" ref="F1:G3"><tableColumns count="2"><tableColumn id="1" name="Q"/><tableColumn id="2" name="S"><calculatedColumnFormula>${f(2)}</calculatedColumnFormula></tableColumn></tableColumns></table>`;
+	const book = await smallBook({ S: rowsXml({ 1: { A: "Item", B: "Qty", F: "Q", G: "S" }, 2: { A: "a", B: 1, F: 1, G: [f(2), 0.5] }, 3: { A: "b", B: 1, F: 2, G: [f(3), 1] } }) + '<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>' },
+		{ rels: { "xl/worksheets/_rels/sheet1.xml.rels": [...t.rels["xl/worksheets/_rels/sheet1.xml.rels"], ["rId2", "table", "../tables/table2.xml"]] }, parts: { ...t.parts, "xl/tables/table2.xml": other } });
+	const one = await growTable(await typeIn(book, "B4", 2), "S", { r1: 4, c1: 2, r2: 4, c2: 2 }, parseXml, serialize);
+	const two = await growTable(await typeIn(one, "F4", 4), "S", { r1: 4, c1: 6, r2: 4, c2: 6 }, parseXml, serialize);
+	const cells = (await readWorkbook(two, parseXml)).sheets[0]!.cells;
+	assert.deepEqual([2, 3, 4].map((r) => cells.get(`G${r}`)?.formula), [2, 3, 4].map((r) => f(r, 4)));
 });

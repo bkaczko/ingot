@@ -145,8 +145,8 @@ function args(t: Tok[], open: number): [number, number][] {
 	let depth = 0;
 	let start = open + 1;
 	for (let i = open + 1; i < close; i++) {
-		if (at(t, i).k === "(") depth++;
-		else if (at(t, i).k === ")") depth--;
+		if (at(t, i).k === "(" || at(t, i).v === "{") depth++;
+		else if (at(t, i).k === ")" || at(t, i).v === "}") depth--;
 		else if (at(t, i).k === "," && depth === 0) {
 			out.push([start, i]);
 			start = i + 1;
@@ -451,16 +451,18 @@ const AGGREGATE_FNS = ["", "AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT"
 export type KeepCells = (ref: string, nested: boolean, hidden: boolean) => { mask: string | null; cells: string[] } | null;
 export function engineFormula(formula: string, keep?: KeepCells): string {
 	formula = libreOfficeAddIns(formula);
-	if (!/AGGREGATE\s*\(/i.test(formula)) return formula;
+	if (!/(?:AGGREGATE|BAHTTEXT|XNPV)\s*\(/i.test(formula)) return formula;
 	const t = lex(formula);
 	const write = (a: number, b: number): string => {
 		let out = "";
 		for (let i = a; i < b; i++) {
 			const tok = at(t, i);
-			if (tok.k === "name" && tok.v.toUpperCase() === "AGGREGATE" && at(t, i + 1).k === "(") {
+			const fn = tok.k === "name" && at(t, i + 1).k === "(" ? tok.v.toUpperCase() : "";
+			if (fn === "AGGREGATE" || fn === "BAHTTEXT" || fn === "XNPV") {
 				const close = closing(t, i + 1);
 				const parts = args(t, i + 1).map(([x, y]) => write(x, y).trim());
-				const rewritten = aggregate(parts, keep);
+				// Two arguments for XNPV (Excel takes three only) stop IronCalc altogether; one is an error like any other.
+				const rewritten = fn === "XNPV" ? (parts.length === 2 ? "XNPV(1)" : null) : fn === "BAHTTEXT" ? (parts.length === 1 && parts[0] ? bahtText(parts[0]) : null) : aggregate(parts, keep);
 				if (rewritten && at(t, close).k === ")") {
 					out += rewritten;
 					i = close;
@@ -486,6 +488,18 @@ export function libreOfficeAddIns(formula: string): string {
 		const m = tok.k === "name" && at(t, i + 1).k === "(" ? /^com\.sun\.star\.sheet\.addin\.analysis\.get([a-z][a-z0-9.]*)$/i.exec(tok.v) : null;
 		return m ? m[1]!.toUpperCase() : tok.v;
 	}).join("");
+}
+
+/** BAHTTEXT, an amount in Thai words, by functions IronCalc has: each six digits read out in turn, "ล้าน" (million) between them. */
+function bahtText(value: string): string {
+	const digits = '"หนึ่ง","สอง","สาม","สี่","ห้า","หก","เจ็ด","แปด","เก้า"', places = ["แสน", "หมื่น", "พัน", "ร้อย", "สิบ", ""];
+	// `more`: something was said before these digits, so a 1 at their end is "เอ็ด".
+	const read = (text: string, more: string) => places.map((place, i) => {
+		const d = `VALUE(MID(${text},${i + 1},1))`, word = `CHOOSE(${d},${digits})`;
+		return `IF(${d}=0,"",${i === 4 ? `IF(${d}<3,IF(${d}=2,"ยี่",""),${word})` : i === 5 ? `IF(AND(${d}=1,OR(${more},VALUE(LEFT(${text},5))>0)),"เอ็ด",${word})` : word}&"${place}")`;
+	}).join("&");
+	return `LET(ing_v,ROUND(${value},2),ing_a,ABS(ing_v),ing_b,INT(ing_a),ing_s,ROUND((ing_a-ing_b)*100,0),ing_t,TEXT(ing_b,"000000000000000000"),ing_x,LEFT(ing_t,6),ing_y,MID(ing_t,7,6),ing_z,RIGHT(ing_t,6),ing_c,"0000"&TEXT(ing_s,"00"),`
+		+ `IF(ing_v<0,"ลบ","")&IF(ing_a>=1E+18,BAHTTEXT(ing_v),IF(ing_a=0,"ศูนย์บาทถ้วน",IF(ing_b=0,"",${read("ing_x", "FALSE")}&IF(VALUE(ing_x)>0,"ล้าน","")&${read("ing_y", "VALUE(ing_x)>0")}&IF(ing_b>=1000000,"ล้าน","")&${read("ing_z", "ing_b>=1000000")}&"บาท")&IF(ing_s=0,"ถ้วน",${read("ing_c", "FALSE")}&"สตางค์"))))`;
 }
 
 function aggregate(parts: string[], keep?: KeepCells): string | null {
@@ -724,11 +738,14 @@ export function legacyIntersect(formula: string): string {
 
 /**
  * SUBTOTAL(1-11, …) as SUBTOTAL(101-111, …): the same when every hidden row of the sheets it reads was hidden by a
- * filter, which both skip. `filteredOnly` says that of a sheet (lowercase; "" for the formula's own).
+ * filter, which both skip. `filteredOnly` says that of a sheet (lowercase; "" for the formula's own). On a sheet that has
+ * rows hidden by hand too, which 1-11 count, its ranges leave out the rows the filter hid: `filteredOut` gives those.
  */
-export function filteredSubtotals(formula: string, filteredOnly: (sheet: string) => boolean): string {
+export function filteredSubtotals(formula: string, filteredOnly: (sheet: string) => boolean, filteredOut: (sheet: string) => number[] = () => [], unsure = false): string {
 	const t = lex(formula);
 	let changed = false;
+	// Cells Ingot can't tell the rows of, where some rows are filtered out and others hidden by hand: the saved result stays.
+	const unknown = `INGOT.UNKNOWN(${formula})`;
 	for (let i = 0; i < t.length; i++) {
 		const tok = at(t, i);
 		if (tok.k !== "name" || !/^(?:_xlfn\.)?SUBTOTAL$/i.test(tok.v) || at(t, i + 1).k !== "(") continue;
@@ -750,9 +767,50 @@ export function filteredSubtotals(formula: string, filteredOnly: (sheet: string)
 		if (num.k === "num" && /^(?:[1-9]|1[01])$/.test(num.v) && at(t, next(t, n + 1)).k === "," && [...sheets].every(filteredOnly)) {
 			t[n] = { k: "num", v: String(Number(num.v) + 100) };
 			changed = true;
+		} else if (num.k === "num" && /^(?:[1-9]|1[01])$/.test(num.v)) {
+			for (let j = next(t, n + 1) + 1; j < close; j++) {
+				const x = at(t, j), named = (x.k === "sheet" || x.k === "name") && at(t, j + 1).k === "!";
+				if (unsure && x.k === "name" && at(t, j + 1).k === "(") return unknown;
+				if (!named && (x.k !== "name" || at(t, j + 1).k === "(")) continue;
+				const end = operandEnd(t, j), start = named ? j + 2 : j;
+				const sheet = named ? x.v.replace(/^'(.*)'$/, "$1").split("''").join("'").toLowerCase() : "";
+				const out = shownParts(t.slice(start, end).map((y) => y.v).join(""), filteredOut(sheet), unsure);
+				if (out === undefined) return unknown;
+				if (out) {
+					t[j] = { k: "name", v: out.map((r) => `${named ? `${x.v}!` : ""}${r}`).join(",") };
+					for (let k = j + 1; k < end; k++) t[k] = { k: "ws", v: "" };
+					changed = true;
+				}
+				j = Math.max(j, end - 1);
+			}
 		}
 	}
 	return changed ? t.map((x) => x.v).join("") : formula;
+}
+
+/**
+ * A range without the rows in `out` (in order), as the ranges between them; null when it has none of them. Undefined
+ * when it isn't cells it can read (a name) and `unsure`, or comes to more parts than a formula takes.
+ */
+function shownParts(range: string, out: number[], unsure: boolean): string[] | null | undefined {
+	const m = /^(\$?[A-Za-z]{1,3})(\$?)(\d+)(?::(\$?[A-Za-z]{1,3})(\$?)(\d+))?$/.exec(range), whole = /^(\$?[A-Za-z]{1,3}):(\$?[A-Za-z]{1,3})$/.exec(range);
+	const rows = /^(\$?)(\d+):(\$?)(\d+)$/.exec(range);
+	if (!m && !whole && !rows) return unsure ? undefined : null;
+	const a = m ? Number(m[3]) : rows ? Number(rows[2]) : 1, b = m ? Number(m[6] ?? m[3]) : rows ? Number(rows[4]) : 1048576;
+	const top = Math.min(a, b), bottom = Math.max(a, b);
+	const hidden = out.filter((row) => row >= top && row <= bottom);
+	if (!hidden.length) return null;
+	const left = m ? m[1]! + m[2]! : whole ? whole[1]! : "", right = m?.[4] ? m[4] + m[5]! : whole ? whole[2]! : left;
+	const parts: string[] = [];
+	let from = top;
+	for (const row of hidden) {
+		if (row > from) parts.push(`${left}${from}:${right}${row - 1}`);
+		from = row + 1;
+	}
+	if (from <= bottom) parts.push(`${left}${from}:${right}${bottom}`);
+	// With every row filtered out, an empty cell stands for the range: the sheet's last.
+	if (!parts.length) return ["XFD1048576"];
+	return parts.length <= 250 ? parts : undefined;
 }
 
 /** A table, where it sits: what a reference to it (Table1[Sales]) needs to become cells. */

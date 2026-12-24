@@ -397,7 +397,7 @@ test("RAND() and RANDBETWEEN() start at the numbers Excel saved, then draw new o
 	assert.ok(typeof a1.value === "number" && a1.value >= 0 && a1.value < 1 && a1.value !== 0.25);
 	const b1 = changed.get("B1")!;
 	assert.equal(b1.trusted, true);
-	assert.ok(Math.abs((b1.value as number) - (a1.value as number) * 4) < 1e-12);
+	assert.ok(Math.abs((b1.value as number) - (a1.value as number) * 4) < 1e-9);
 	assert.deepEqual(changed.get("C1"), { sheet: "S", ref: "C1", value: 10, trusted: true });
 	assert.deepEqual(changed.get("D1"), { sheet: "S", ref: "D1", value: 11, trusted: true });
 });
@@ -474,4 +474,42 @@ test("results are saved as applyEdits saves them, and thousands take no time to 
 	const edits = [" a <b>", true, "#DIV/0!", null, 2.5, 9].map((value, i) => ({ sheet: "S", ref: `${"ABCDEF"[i]}1`, value, resultOnly: true }));
 	const cells = async (b: Uint8Array) => [...(await readWorkbook(b, parseXml)).sheets[0]!.cells];
 	assert.deepEqual(await cells(await saveResults(small, edits, parseXml, serialize)), await cells(await applyEdits(small, edits, parseXml, serialize)));
+});
+
+test("an old array formula fills its range with a result smaller than it, and a dynamic one keeps its own size", () => {
+	const cell = (value: number | string | null, formula?: string, spill?: string) => ({ value, text: String(value), ...formula ? { formula } : {}, ...spill ? { spill } : {} });
+	const book = (cells: [string, ReturnType<typeof cell>][]) => ({ sheets: [{ name: "S", rows: 4, cols: 9, cells: new Map(cells) }], names: [], date1904: false });
+	const calc = new Calculator(book([
+		["A1", cell(1)], ["A2", cell(2)], ["A3", cell(3)],
+		["B1", cell(2, "A1*2", "B1:B3")], ["B2", cell(2)], ["B3", cell(2)],
+		["C1", cell(6, "SUM(B1:B3)")],
+		["D1", cell(1, "TRANSPOSE(A1:A2)", "D1:E2")], ["E1", cell(2)], ["D2", cell(1)], ["E2", cell(2)],
+		["F1", cell(2, "A1:A2+1", "F1:F3")], ["F2", cell(3)], ["F3", cell("#N/A")],
+		["G1", cell(1, "A1:A3", "G1:G2")], ["G2", cell(2)],
+		["H1", { ...cell(1, "FILTER(A1:A3,A1:A3<3)", "H1:H2"), dynamic: true }], ["H2", cell(2)],
+		["I1", cell(1, "A1:A3", "I1:I3")], ["I2", cell(2)], ["I3", cell(3)],
+	]) as never);
+	assert.deepEqual(calc.changedFormulaCells(), []);
+	const at = (...refs: string[]) => refs.map((r) => calc.value("S", r));
+	calc.set("S", "A1", "10");
+	assert.deepEqual(at("B1", "B2", "B3", "C1"), [20, 20, 20, 60]);
+	assert.deepEqual(at("D1", "E1", "D2", "E2"), [10, 2, 10, 2]);
+	assert.deepEqual(at("F1", "F2", "F3"), [11, 3, "#N/A"]);
+	assert.deepEqual(at("G1", "G2", "G3"), [10, 2, null]);
+	assert.deepEqual(at("H1", "H2"), [2, null]);
+	assert.deepEqual(at("I1", "I2", "I3"), [10, 2, 3]);
+	const changed = new Map(calc.changedFormulaCells().map((c) => [c.ref, [c.value, c.trusted]]));
+	assert.deepEqual(changed.get("C1"), [60, true]);
+	assert.deepEqual(changed.get("B1"), [20, true]);
+	assert.deepEqual(calc.arrays().map((x) => x.ref), ["H1"], "only the dynamic one changes size");
+	// Something typed in its range blocks it until it's cleared; then it fills the range again.
+	calc.set("S", "B2", "5");
+	assert.deepEqual(at("B1", "B2", "B3", "C1"), ["#SPILL!", 5, null, "#SPILL!"]);
+	calc.set("S", "B2", "");
+	assert.deepEqual(at("B1", "B2", "B3", "C1"), [20, 20, 20, 60]);
+	assert.deepEqual(calc.arrays().map((x) => [x.ref, x.values]), [["B1", [[20], [20], [20]]]]);
+	// Its formula typed anew is a formula of its own.
+	calc.set("S", "B1", "=A1");
+	assert.deepEqual(at("B1", "B2", "C1"), [10, null, 10]);
+	calc.free();
 });

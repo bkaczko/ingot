@@ -1275,7 +1275,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ## xlsx (SheetJS Community Edition) 0.20.3
 
-Licence: Apache-2.0. Ingot reads `.xls` workbooks with it. From cdn.sheetjs.com, kept in `vendor/xlsx-0.20.3.tgz`.
+Licence: Apache-2.0. Ingot reads `.xls` workbooks with it. From cdn.sheetjs.com, kept in `vendor/xlsx-0.20.3.tgz`. The build changes a few of its loops so they end on damaged files (`scripts/gl-imports.mjs`).
 
 ### LICENSE
 

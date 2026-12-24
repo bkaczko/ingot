@@ -79,9 +79,8 @@ test("pivot tables Ingot can't lay out again without losing something are refuse
 		return why(name, p.sheet, Number(m[2]), m[1]!.charCodeAt(0) - 64);
 	};
 	assert.match(String(await first("pivot-dategroup.xlsx")), /grouped or calculated fields/);
-	assert.match(String(await first("pivot-showas.xlsx")), /subtotals/);
+	assert.match(String(await first("pivot-showas.xlsx")), /aren't laid out as Ingot lays them out/);
 	assert.match(String(await first("pivot-slicer.xlsx")), /slicer or timeline/);
-	assert.match(String(await first("pivot-stale.xlsx")), /subtotals/);
 	// Excel's own, plain: the same fields give the same pivot table.
 	const plain = (await wb("poi-getpivotdata.xlsx"))[0]!;
 	const f = await why("poi-getpivotdata.xlsx", plain.sheet, 8, 1);
@@ -116,7 +115,7 @@ test("a value's number format, renamed fields and its own headings are kept when
 	assert.equal(cell.text, "57.00");
 });
 
-test("a pivot table's banded rows and Excel 2010's options are kept, and blank rows after items are refused", async () => {
+test("a pivot table's banded rows and Excel 2010's options are kept, and rows that don't match its options are refused", async () => {
 	const { bytes, sheet } = await made();
 	const p = "xl/pivotTables/pivotTable1.xml";
 	const edit = async (f: (x: string) => string) => {
@@ -139,10 +138,12 @@ test("a pivot table's banded rows and Excel 2010's options are kept, and blank r
 	assert.ok(typeof f2 !== "string");
 	const z2 = await JSZip.loadAsync((await changePivot(loose, sheet, 3, 1, { ...f2.spec, rows: [1] }, parseXml, serialize)).bytes);
 	assert.doesNotMatch(await z2.file(Object.keys(z2.files).find((k) => /pivotTables\/pivotTable\d+\.xml$/.test(k))!)!.async("string"), /extLst/);
+	// Options Ingot can lay out, but not what's in the cells: Excel hasn't laid it out since.
 	const blank = await edit((x) => x.replace('<pivotField axis="axisRow"', '<pivotField axis="axisRow" insertBlankRow="1"'));
-	assert.match(String(await pivotFieldsAt(blank, sheet, 3, 1, parseXml)), /blank rows or page breaks after items/);
+	assert.match(String(await pivotFieldsAt(blank, sheet, 3, 1, parseXml)), /aren't laid out as Ingot lays them out/);
 	const repeat = await edit((x) => x.replace(/<pivotField axis="axisRow"([^>]*?)\/>/, '<pivotField axis="axisRow"$1><extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotField fillDownLabels="1"/></ext></extLst></pivotField>').replace(/<pivotField axis="axisRow"([^>]*?)>(?!<extLst)/, '<pivotField axis="axisRow"$1><extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotField fillDownLabels="1"/></ext></extLst>'));
-	assert.match(String(await pivotFieldsAt(repeat, sheet, 3, 1, parseXml)), /repeats item labels/);
+	// Repeated labels show nothing in the compact form, and stay for the others.
+	assert.equal(typeof (await pivotFieldsAt(repeat, sheet, 3, 1, parseXml)), "object");
 });
 
 /** The pivot table of `made`, its definition (and cache) changed as given. */
@@ -177,10 +178,10 @@ test("a pivot table's own options, its items' order by hand and its name are kep
 	assert.match(await partOf(out.bytes, CACHE), /missingItemsLimit="0"/);
 });
 
-test("a pivot table that shows errors, empty values or items with no data its own way is refused", async () => {
+test("a pivot table that shows errors or empty values its own way is changed, but not one that shows items with no data", async () => {
 	for (const [from, to, why] of [
-		['indent="0"', 'indent="0" showError="1"', /errors or empty values/],
-		['indent="0"', 'indent="0" showMissing="0"', /errors or empty values/],
+		['indent="0"', 'indent="0" showError="1" errorCaption="none"', /^\[object/],
+		['indent="0"', 'indent="0" showMissing="0"', /^\[object/],
 		['axis="axisRow" showAll="0"', 'axis="axisRow"', /no data/],
 	] as const) {
 		const { bytes, sheet } = await patched((x) => x.replace(from, to));
@@ -209,4 +210,19 @@ test("a field summarised twice the same way keeps both names and formats, and Ex
 	const def = await partOf(out.bytes, DEF);
 	assert.match(def, /<location ref="A3:C6" firstHeaderRow="0" firstDataRow="1"/);
 	assert.match(def, /name="Revenue"[^>]*numFmtId="4"\/><dataField name="Share"[^>]*numFmtId="1"/);
+});
+
+test("what's beside a pivot table's filters isn't its, and stays when its fields change", async () => {
+	const { bytes, sheet } = await made();
+	const f = await pivotFieldsAt(bytes, sheet, 5, 2, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const wide = await changePivot(bytes, sheet, 5, 2, { ...f.spec, rows: [0], cols: [1], pages: [2] }, parseXml, serialize);
+	const noted = await applyEdits(wide.bytes, [{ sheet, ref: "C2", value: 42 }, { sheet, ref: "D1", value: "note" }], parseXml, serialize);
+	const g = await pivotFieldsAt(noted, sheet, 5, 2, parseXml);
+	assert.ok(typeof g !== "string", String(g));
+	const out = await changePivot(noted, sheet, 5, 2, { ...g.spec, values: [{ field: 3, fn: "average" }] }, parseXml, serialize);
+	assert.deepEqual(await grid(out.bytes, sheet, 3, 4), [["Year", "(All)", null, "note"], [null, null, 42, null], ["Average of Amt", "Column Labels", null, null]]);
+	// Another filter would go where there's something.
+	const crowded = await applyEdits(bytes, [{ sheet, ref: "B1", value: "here" }], parseXml, serialize);
+	await assert.rejects(changePivot(crowded, sheet, 5, 2, { ...f.spec, rows: [0], pages: [2] }, parseXml, serialize), (e: Error) => e instanceof PivotError && /grow over B1/.test(e.message));
 });

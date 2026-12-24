@@ -18,6 +18,8 @@ export interface XlsLooks {
 	looks: Look[];
 	/** Per worksheet, in order: "row,col" (from 1) → cell style index. */
 	sheets: Map<string, number>[];
+	/** An .xls file's colours, its fonts by the number its records have them by, and where each sheet starts (-1 for a chart sheet). */
+	xls?: { palette: string[]; fonts: string[]; starts: number[] };
 }
 
 export const DEFAULT_PALETTE = [
@@ -72,6 +74,7 @@ export function readXlsLooks(stream: Uint8Array): XlsLooks | null {
 					font: view.getUint16(d, true),
 					align: stream[d + 6]!,
 					rotation: stream[d + 7]!,
+					shrink: !!(stream[d + 8]! & 0x10),
 					border: [view.getUint32(d + 10, true), view.getUint32(d + 14, true)],
 					fill: [view.getUint16(d + 18, true)],
 				});
@@ -126,7 +129,7 @@ export function readXlsLooks(stream: Uint8Array): XlsLooks | null {
 		}
 		return cells;
 	});
-	return { defaultFont: fontAt(0), looks, sheets };
+	return { defaultFont: fontAt(0), looks, sheets, xls: { palette, fonts: Array.from({ length: fonts.length + 1 }, (_, i) => fontAt(i)), starts: sheetStarts } };
 }
 
 /** The cells a record sets and their styles. */
@@ -188,6 +191,7 @@ interface Xf {
 	font: number;
 	align: number;
 	rotation: number;
+	shrink?: boolean;
 	border: number[];
 	fill: number[];
 }
@@ -238,7 +242,7 @@ function look(xf: Xf, biff8: boolean, font: string, palette: string[], ext?: Map
 	const wrap = !!(xf.align & 8);
 	// Rotation: 1-90 up, 91-180 down (as 90 + degrees), 255 stacked letters; .xlsx uses the same numbers.
 	const rotation = biff8 ? xf.rotation : 0;
-	const attrs = [h && `horizontal="${h}"`, v && `vertical="${v}"`, wrap && 'wrapText="1"', rotation && rotation <= 180 || rotation === 255 ? `textRotation="${rotation}"` : ""].filter(Boolean);
+	const attrs = [h && `horizontal="${h}"`, v && `vertical="${v}"`, wrap && 'wrapText="1"', rotation && rotation <= 180 || rotation === 255 ? `textRotation="${rotation}"` : "", biff8 && xf.shrink && !wrap && 'shrinkToFit="1"'].filter(Boolean);
 	return { font, fill, border, alignment: attrs.length ? `<alignment ${attrs.join(" ")}/>` : "", wrap };
 }
 

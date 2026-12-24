@@ -13,6 +13,9 @@ import { saveFilter } from "../src/filter";
 import type { ColumnFilter, FilterLooks } from "../src/filter";
 import { odsFilterProblem } from "../src/ods-filter";
 import { chartFactsIn, editChart } from "../src/chart-edit";
+import { shiftStructure } from "../src/structure";
+import { changeSheets } from "../src/sheets";
+import { applyEdits } from "../src/xlsx-write";
 import { isDateFormat } from "../src/format";
 import { indexToCol, readWorkbook } from "../src/xlsx";
 import type { Workbook } from "../src/xlsx";
@@ -260,4 +263,53 @@ test("text that looks like a date, ticked in an .ods filter, is kept when the fi
 	x = await saveFilter(x, wb.sheets[0]!, af, { columns: new Map([...af.columns, [2, { values: ["x"], blank: false }]]) }, parseXml, serialize, false, () => false);
 	const saved = await saveOds(original, x, parseXml, serialize);
 	assert.match(await content(saved), /table:field-number="0"[^>]*>(?=[^]*?table:value="2024-01-15")(?=[^]*?table:value="X1")/);
+});
+
+test("an .ods file's checks follow the sheet whose cells use them, whichever sheet LibreOffice wrote as their base", async () => {
+	const T = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+	const original = new Uint8Array(readFileSync("tests/fixtures/libreoffice-cond.ods"));
+	const checks = async (bytes: Uint8Array, name = "Budget") => ((await readWorkbook(await odsToXlsx(bytes, parseXml), parseXml)).sheets.find((s) => s.name === name)?.validations ?? []).map((v) => [v.formula1, v.ranges[0]!.r1, v.ranges[0]!.c1]);
+	const shifted = async (bytes: Uint8Array, sheet: string, axis: "row" | "col") => {
+		const shift = { sheet, axis, at: 1, count: 1 };
+		return saveOds(bytes, await shiftStructure(await odsToXlsx(bytes, parseXml), shift, parseXml, serialize), parseXml, serialize, shift);
+	};
+	const list = async (bytes: Uint8Array) => (await checks(bytes)).find((c) => c[0] !== '"Yes,No"');
+	assert.deepEqual(await list(original), ["$A$2:$A$4", 2, 6]);
+	assert.deepEqual(await list(await shifted(original, "Budget", "row")), ["$A$3:$A$5", 3, 6]);
+	assert.deepEqual(await list(await shifted(original, "Budget", "col")), ["$B$2:$B$4", 2, 7]);
+	assert.deepEqual(await list(await shifted(original, "Summary", "row")), ["$A$2:$A$4", 2, 6]);
+	const deleted = await saveOds(original, await changeSheets(await odsToXlsx(original, parseXml), { kind: "delete", sheet: "Summary" }, parseXml, serialize), parseXml, serialize);
+	assert.deepEqual(await checks(deleted), await checks(original));
+
+	// One used on two sheets moves only on the one that changed.
+	const cell = (v: number) => num(v).replace("<table:table-cell ", '<table:table-cell table:content-validation-name="val1" ');
+	const sheet = (name: string) => `<table:table table:name="${name}"><table:table-row>${num(1)}${cell(1)}</table:table-row><table:table-row>${num(2)}</table:table-row></table:table>`;
+	const both = await ods(`<table:content-validations><table:content-validation table:name="val1" table:condition="of:cell-content-is-in-list([.$A$1:.$A$2])" table:base-cell-address="A.B1"/></table:content-validations>${sheet("A")}${sheet("B")}`);
+	const moved = await shifted(both, "B", "row");
+	assert.deepEqual([await checks(moved, "A"), await checks(moved, "B")], [[["$A$1:$A$2", 1, 2]], [["$A$2:$A$3", 2, 2]]]);
+	assert.equal(parseXml(await content(moved)).getElementsByTagNameNS(T, "content-validation").length, 2);
+});
+
+test("deleting the column or sheet an .ods chart draws adds no other chart", async () => {
+	const original = new Uint8Array(readFileSync("tests/fixtures/libreoffice-pictures-charts.ods"));
+	const objects = async (bytes: Uint8Array) => (await content(bytes)).match(/<draw:object /g)?.length ?? 0;
+	const wb = await readWorkbook(await odsToXlsx(original, parseXml), parseXml);
+	const had = await objects(original);
+	assert.ok(had > 1);
+	for (const s of wb.sheets) for (let at = 1; at <= Math.min(s.cols, 4); at++) {
+		const shift = { sheet: s.name, axis: "col" as const, at, count: -1 };
+		const out = await saveOds(original, await shiftStructure(await odsToXlsx(original, parseXml), shift, parseXml, serialize), parseXml, serialize, shift);
+		assert.ok(await objects(out) <= had, `${s.name} column ${at}`);
+	}
+});
+
+test("Shrink to fit goes with a cell's format in an .ods file, and comes off with it", async () => {
+	const style = '<style:style style:name="s1" style:family="table-cell"><style:table-cell-properties style:shrink-to-fit="true"/></style:style>';
+	const original = await ods(`<table:table table:name="S"><table:table-row>${num(1).replace("<table:table-cell ", '<table:table-cell table:style-name="s1" ')}${num(2)}</table:table-row></table:table>`, style);
+	const x = await odsToXlsx(original, parseXml), wb = await readWorkbook(x, parseXml);
+	const shrunk = wb.sheets[0]!.cells.get("A1")!.style!;
+	assert.equal(wb.styles![shrunk]!.shrink, true);
+	const saved = await saveOds(original, await applyEdits(x, [{ sheet: "S", ref: "A1", value: 1, style: 0 }, { sheet: "S", ref: "B1", value: 2, style: shrunk }], parseXml, serialize), parseXml, serialize);
+	const now = await readWorkbook(await odsToXlsx(saved, parseXml), parseXml);
+	assert.deepEqual(["A1", "B1"].map((r) => !!now.styles![now.sheets[0]!.cells.get(r)!.style ?? 0]!.shrink), [false, true]);
 });

@@ -1,7 +1,7 @@
 // Changes an Excel chart's title, kind, data and look, in the chart's own part of the file. Everything else in the chart
 // (its fonts, number formats, other settings) is kept, so the file opens in Excel as the same chart with those changes.
-// Kinds change only between Excel's flat column, bar, line, area, pie and doughnut charts, with one kind per chart;
-// data changes only for those too. The look (series colours, data labels, legend, axis limits and titles) changes for
+// Kinds change in place between Excel's flat column, bar, line, area, pie and doughnut charts, combos of columns, lines and
+// areas (each series on the main or the second axis) and stock charts; others are made again (chart-kind.ts). The look (series colours, data labels, legend, axis limits and titles) changes for
 // any of Excel's classic charts, and for the newer kinds (a treemap's or sunburst's shapes take colours of their own).
 // A map's look changes (its legend, labels and colour scale), but not its cells: Excel finds its places with Bing.
 // The title of any chart can change.
@@ -22,8 +22,40 @@ export type ChartKind = "column" | "bar" | "line" | "area" | "pie" | "doughnut";
 /** Excel's newer kinds (Excel 2016's chartex charts). */
 export type NewerKind = "waterfall" | "funnel" | "histogram" | "pareto" | "boxWhisker" | "treemap" | "sunburst";
 /** A scatter chart, made and changed with its X values in its first column (or the labels down the side). */
-export type AnyKind = ChartKind | "scatter" | NewerKind;
+export type ListedKind = ChartKind | "scatter" | NewerKind;
+/** Column, line and area series in one chart, and stock charts. Kept apart from the kinds above (`ChartFacts.mixed`, not
+ *  `kind`), as an .ods file has no form for them that Ingot writes. */
+export type MixedKind = "combo" | "stockHlc" | "stockOhlc";
+export type AnyKind = ListedKind | MixedKind;
 export const SCATTER = { kind: "scatter" as const, label: "Scatter" };
+export const MIXED_KINDS: { kind: MixedKind; label: string }[] = [
+	{ kind: "combo", label: "Combo (columns and line)" },
+	{ kind: "stockHlc", label: "Stock (high-low-close)" },
+	{ kind: "stockOhlc", label: "Stock (open-high-low-close)" },
+];
+export const isMixedKind = (k: string | null | undefined): k is MixedKind => MIXED_KINDS.some((x) => x.kind === k);
+
+/** What each series of a column, line or area chart can be drawn as. */
+export type SeriesKind = "column" | "line" | "area";
+export const SERIES_KINDS: { kind: SeriesKind; label: string }[] = [
+	{ kind: "column", label: "Column" },
+	{ kind: "line", label: "Line" },
+	{ kind: "area", label: "Area" },
+];
+/** How one series is drawn, and whether it's on the second axis, at the chart's right. */
+export interface SeriesPlace { kind: SeriesKind; second: boolean }
+
+export type TrendType = "linear" | "exp" | "log" | "poly" | "power" | "movingAvg";
+export const TRENDS: { type: TrendType; label: string }[] = [
+	{ type: "linear", label: "Linear" },
+	{ type: "exp", label: "Exponential" },
+	{ type: "log", label: "Logarithmic" },
+	{ type: "poly", label: "Polynomial" },
+	{ type: "power", label: "Power" },
+	{ type: "movingAvg", label: "Moving average" },
+];
+/** A trendline: a polynomial has an order (2 to 6), and a moving average a period (how many points it averages). */
+export interface Trend { type: TrendType; order?: number; period?: number }
 
 /** Column, bar, line and area charts side by side (or over each other for lines and areas), stacked, or stacked to 100%. */
 export type Stacking = "clustered" | "stacked" | "percentStacked";
@@ -105,15 +137,20 @@ export interface ChartChange {
 	map?: Partial<MapLook>;
 	/** A column, bar, line or area chart's stacking. */
 	stacking?: Stacking;
-	/** A straight trendline on every series (column, bar, line and scatter charts not stacked), or none. */
-	trendline?: boolean;
+	/** A trendline on every series that can have one (`true`: a straight one where there's none yet), or none. */
+	trendline?: boolean | Trend;
+	/** How each series of a column, line or area chart is drawn, in the order of the look's `series`. */
+	series?: SeriesPlace[];
+	/** The second value axis's limits and title. */
+	axes2?: Omit<AxisChange, "catTitle">;
 }
 
 /** A chart's look, as it is in the file. */
 export interface ChartLook {
 	/** Each series (or each slice, for a pie) and its colour: "#rrggbb" as the file sets it, or "" for Excel's own.
 	 *  `auto`: the colour drawn when the file sets none, where it's known. */
-	colors: { name: string; color: string; auto?: string }[];
+	/** `unseen`: a series with neither line nor markers to colour (a stock chart's high). */
+	colors: { name: string; color: string; auto?: string; unseen?: boolean }[];
 	/** Whether `colors` are a pie's slices. */
 	slices: boolean;
 	/** Whether `colors` are a treemap's or sunburst's shapes, each branch before the shapes inside it. */
@@ -126,20 +163,30 @@ export interface ChartLook {
 	axes: { min: string; max: string; catTitle: string; valTitle: string } | null;
 	/** A column, bar, line or area chart's stacking. */
 	stacking?: Stacking;
-	/** Whether every series has a straight trendline; undefined where a chart can't have one. */
+	/** Whether every series has a trendline; undefined where a chart can't have one. */
 	trendline?: boolean;
+	/** The trendline the series have, or "mixed" when they aren't all the same; undefined when there are none. */
+	trend?: Trend | "mixed";
+	/** How each of two or more series is drawn, in the order of `colors`, where each can be drawn its own way. */
+	series?: SeriesPlace[];
+	/** The second value axis, when there is one. */
+	axes2?: { min: string; max: string; valTitle: string };
 }
 
 /** What can be changed about a chart, as it is in the file. */
 export interface ChartFacts {
 	title: string;
-	/** null when it isn't one of the kinds Ingot lists (a combined, 3-D or scatter chart, a map…). */
-	kind: AnyKind | null;
+	/** null when it isn't one of these (a combo, stock or 3-D chart, a map…). */
+	kind: ListedKind | null;
+	/** A combo or stock chart as Ingot makes them, when it's one. */
+	mixed?: MixedKind;
 	/** What it is, when it isn't one of the kinds listed (Scatter, 3-D column, Combined…): its cells can change, and its
 	 *  kind by making it again as one of those. */
 	current?: string;
 	/** The cells it charts, when they form one block; "" when they don't. */
 	data: string;
+	/** Its cells aren't one block: a block typed in their place makes its series again. */
+	loose?: boolean;
 	/** Why the kind and data can't be changed, when they can't. */
 	why?: string;
 	/** Only the classic kinds are offered (an .ods file has no form for the newer ones). */
@@ -189,6 +236,40 @@ function plotGroups(doc: Document): { area: Element; groups: Element[] } | null 
 	const area = kid(chart, C, "plotArea");
 	if (!area) return null;
 	return { area, groups: kids(area, C).filter((k) => PLOT_KINDS.includes(k.localName)) };
+}
+
+/** The category and value axes a plot element uses. */
+function axesFor(area: Element, group: Element): { cat?: Element; value?: Element } {
+	const ids = kids(group, C, "axId").map(val);
+	const used = kids(area, C).filter((a) => AXES.includes(a.localName) && ids.includes(val(kid(a, C, "axId"))));
+	return { cat: used.find((a) => a.localName !== "valAx"), value: used.find((a) => a.localName === "valAx") };
+}
+
+/** A chart's plot elements and its main value axis, when every series is a column, line or area one with axes (two pairs
+ *  at most, as Excel has): the charts whose series can each be drawn their own way. */
+function placeable(doc: Document): { area: Element; groups: Element[]; main: Element } | null {
+	const plot = plotGroups(doc);
+	if (!plot?.groups.length || !plot.groups.every((g) => ["column", "line", "area"].includes(kindOf(g) ?? ""))) return null;
+	const pairs = plot.groups.map((g) => axesFor(plot.area, g));
+	if (pairs.some((p) => !p.cat || !p.value) || new Set(pairs.map((p) => p.value)).size > 2) return null;
+	// The second axis crosses at the far end, and its categories, the same as the main ones, are hidden.
+	const main = pairs.find((p) => val(kid(p.value, C, "crosses")) !== "max" && val(kid(p.cat, C, "delete")) !== "1") ?? pairs[0]!;
+	return { ...plot, main: main.value! };
+}
+
+/** How each series is drawn, in the order the file lists them; null for a chart whose series are all of one kind only. */
+function placesOf(doc: Document): SeriesPlace[] | null {
+	const plot = placeable(doc);
+	return plot && plot.groups.flatMap((g) => kids(g, C, "ser").map(() => ({ kind: kindOf(g) as SeriesKind, second: axesFor(plot.area, g).value !== plot.main })));
+}
+
+function mixedKindOf(doc: Document): MixedKind | undefined {
+	const groups = plotGroups(doc)?.groups ?? [];
+	if (groups.length === 1 && groups[0]!.localName === "stockChart") {
+		const count = kids(groups[0]!, C, "ser").length, bars = !!kid(groups[0], C, "upDownBars");
+		return count === 4 && bars ? "stockOhlc" : count === 3 && !bars && kid(groups[0], C, "hiLowLines") ? "stockHlc" : undefined;
+	}
+	return groups.length > 1 && placeable(doc) ? "combo" : undefined;
 }
 
 function kindOf(group: Element): ChartKind | null {
@@ -271,8 +352,13 @@ export function blockOf(fs: string[]): string {
 	// One block only if the parts fill it: no cells between them left out.
 	const covered = new Set<string>();
 	for (const r of refs) for (let y = r.r0; y <= r.r1; y++) for (let x = r.c0; x <= r.c1; x++) covered.add(`${y},${x}`);
-	const corner = covered.has(`${r0},${c0}`) ? 0 : 1;
-	if (covered.size + corner !== (r1 - r0 + 1) * (c1 - c0 + 1)) return "";
+	// The corner between the headings and the labels isn't in any reference: one cell, or more with several columns (or
+	// rows) of labels.
+	let wide = 0, high = 0;
+	while (c0 + wide <= c1 && !covered.has(`${r0},${c0 + wide}`)) wide++;
+	while (r0 + high <= r1 && !covered.has(`${r0 + high},${c0}`)) high++;
+	for (let y = 0; y < high; y++) for (let x = 0; x < wide; x++) if (covered.has(`${r0 + y},${c0 + x}`)) return "";
+	if (covered.size + wide * high !== (r1 - r0 + 1) * (c1 - c0 + 1)) return "";
 	return `${quoteSheet(refs[0]!.sheet)}!${indexToCol(c0)}${r0}:${indexToCol(c1)}${r1}`;
 }
 
@@ -290,16 +376,18 @@ export function chartFacts(xml: string, parseXml: ParseXml): ChartFacts {
 	const group = plot?.groups.length === 1 ? plot.groups[0]! : null;
 	// A scatter chart is listed as one when it's plain (markers and lines, not a combined chart).
 	// (A scatter whose series each have X values of their own isn't one block: it's kept as it is, like other kinds.)
-	const kind: AnyKind | null = group ? (group.localName === "scatterChart" ? (dataOf(group) || !kids(group, C, "ser").length ? "scatter" : null) : kindOf(group)) : null;
+	const kind: ListedKind | null = group ? (group.localName === "scatterChart" ? (dataOf(group) || !kids(group, C, "ser").length ? "scatter" : null) : kindOf(group)) : null;
 	const look = plot?.groups.length ? lookOf(doc) : null;
 	if (!group || !kind) {
 		const groups = plot?.groups ?? [];
 		if (!groups.length) return { title, kind: null, data: "", why: "This chart has nothing in it to change but its title.", look };
-		const data = dataOf(...groups);
-		if (!data) return { title, kind: null, data: "", current: otherKind(groups), why: "This chart's cells aren't one block, so they can't be changed in Ingot.", look };
-		return { title, kind: null, data, current: otherKind(groups), look };
+		const data = dataOf(...groups), mixed = mixedKindOf(doc);
+		if (!data && !groups.every((g) => SER_ORDER[g.localName])) return { title, kind: null, data: "", current: otherKind(groups), why: "This chart's cells can't be changed in Ingot.", look };
+		if (!data) return { title, kind: null, data: "", current: otherKind(groups), ...(mixed ? { mixed } : {}), loose: true, look };
+		return { title, kind: null, data, current: otherKind(groups), ...(mixed ? { mixed } : {}), look };
 	}
-	return { title, kind, data: dataOf(group), look };
+	const data = dataOf(group);
+	return { title, kind, data, ...(data || !kids(group, C, "ser").length ? {} : { loose: true }), look };
 }
 
 // ---------- the title ----------
@@ -425,11 +513,17 @@ function setKind(doc: Document, kind: ChartKind): void {
 		const legend = kid(kid(doc.documentElement, C, "chart"), C, "legend");
 		if (legend) for (const e of kids(legend, C, "legendEntry")) drop(e);
 	}
+	// Its series' colours: a line's is its outline's, the others' their fill's.
+	const reshape = (s: Element, i: number) => {
+		const made = reshapeSeries(doc, s, kind, round !== wasRound, i, !!stacked);
+		if (!round && !wasRound) restyle(doc, made, s, old, kind === "line");
+		return made;
+	};
 	for (const name of shape.group) {
 		if (name === "barDir") group.appendChild(make(doc, C, "barDir", { val: kind === "bar" ? "bar" : "col" }));
 		else if (name === "grouping") group.appendChild(make(doc, C, "grouping", { val: stacked ?? (shape.tag === "barChart" ? "clustered" : "standard") }));
 		else if (name === "varyColors") group.appendChild(make(doc, C, "varyColors", { val: round ? "1" : "0" }));
-		else if (name === "ser") kids(old, C, "ser").forEach((s, i) => group.appendChild(reshapeSeries(doc, s, kind, round !== wasRound, i, !!stacked)));
+		else if (name === "ser") kids(old, C, "ser").forEach((s, i) => group.appendChild(reshape(s, i)));
 		else if (name === "dLbls") for (const d of keep("dLbls")) { fixLabels(d, kind, !!stacked); group.appendChild(d); }
 		else if (name === "gapWidth") group.appendChild(kid(old, C, "gapWidth")?.cloneNode(true) as Element ?? make(doc, C, "gapWidth", { val: "150" }));
 		else if (name === "overlap") { if (stacked) group.appendChild(make(doc, C, "overlap", { val: "100" })); }
@@ -455,14 +549,19 @@ function setKind(doc: Document, kind: ChartKind): void {
 	if (round) drop(kid(area, C, "dTable"));
 }
 
+/** Two axis numbers the chart doesn't use yet. */
+function freshIds(doc: Document): [string, string] {
+	const taken = new Set(Array.from(doc.getElementsByTagNameNS(C, "axId")).map(val));
+	let n = 500000000;
+	const fresh = () => { while (taken.has(String(n))) n++; taken.add(String(n)); return String(n); };
+	return [fresh(), fresh()];
+}
+
 /** The two axes a chart with axes uses: its own, or new ones when it had none (it was a pie). */
 function axisIds(doc: Document, area: Element, old: Element, kind: ChartKind): string[] {
 	const ids = kids(old, C, "axId").map(val).filter((v): v is string => !!v);
 	if (ids.length === 2) return ids;
-	const taken = new Set(Array.from(doc.getElementsByTagNameNS(C, "axId")).map(val));
-	let n = 500000000;
-	const fresh = () => { while (taken.has(String(n))) n++; taken.add(String(n)); return String(n); };
-	const cat = fresh(), value = fresh();
+	const [cat, value] = freshIds(doc);
 	const common = (id: string, cross: string, pos: string) => [
 		make(doc, C, "axId", { val: id }), make(doc, C, "scaling", {}, make(doc, C, "orientation", { val: "minMax" })), make(doc, C, "delete", { val: "0" }), make(doc, C, "axPos", { val: pos }),
 	];
@@ -513,6 +612,203 @@ function reshapeSeries(doc: Document, ser: Element, kind: ChartKind, dropLook: b
 		}
 	}
 	return out;
+}
+
+// ---------- combos, the second axis and stock charts ----------
+
+/** Gives a series drawn another way (`made`) the colour it had (as `was`, in `group`), where the new kind keeps it: a
+ *  line's in its outline, a column's or area's in its fill. */
+function restyle(doc: Document, made: Element, was: Element, group: Element, line: boolean): void {
+	const spPr = kid(made, C, "spPr");
+	if (!spPr || LINES.includes(group.localName) === line) return;
+	const hidden = line ? kid(spPr, A, "noFill") : kid(kid(spPr, A, "ln"), A, "noFill");
+	const colour = colourOf(was, group) ?? hidden;
+	if (!colour) {
+		drop(spPr);
+		return;
+	}
+	const fill = colour.cloneNode(true) as Element;
+	made.replaceChild(line ? make(doc, C, "spPr", {}, make(doc, A, "ln", { w: "28575", cap: "rnd" }, fill, make(doc, A, "round"))) : make(doc, C, "spPr", {}, fill), spPr);
+}
+
+/** A plot element with no series yet, as Excel starts one. */
+function newGroup(doc: Document, kind: SeriesKind, ids: string[]): Element {
+	const one = (name: string, v: string) => make(doc, C, name, { val: v });
+	return make(doc, C, SHAPES[kind].tag, {}, ...(kind === "column" ? [one("barDir", "col"), one("grouping", "clustered"), one("varyColors", "0"), one("gapWidth", "219"), one("overlap", "-27")]
+		: [one("grouping", "standard"), one("varyColors", "0"), ...(kind === "line" ? [one("marker", "1")] : [])]), ...ids.map((id) => one("axId", id)));
+}
+
+/** Puts a series into a plot element where its order places it. */
+function placeSeries(group: Element, ser: Element): void {
+	const order = (s: Element) => Number(val(kid(s, C, "order")));
+	const all = kids(group, C, "ser"), next = all.find((s) => order(s) > order(ser));
+	group.insertBefore(ser, next ?? all[all.length - 1]?.nextSibling ?? kids(group).find((k) => !GROUP_HEAD.includes(k.localName)) ?? null);
+}
+
+/** A second pair of axes, as Excel adds one: the values up the right side, crossing at the far end of categories that are
+ *  the main ones again, hidden. Returns their numbers. */
+function secondAxes(doc: Document, area: Element, main: { cat: Element; value: Element }): string[] {
+	const [catId, valueId] = freshIds(doc);
+	const one = (name: string, v: string) => make(doc, C, name, { val: v });
+	const like = (from: Element, name: string) => { const k = kid(from, C, name); return k ? [k.cloneNode(true) as Element] : []; };
+	const scaling = (from?: Element) => make(doc, C, "scaling", {}, one("orientation", val(kid(kid(from, C, "scaling"), C, "orientation")) ?? "minMax"));
+	const value = make(doc, C, "valAx", {}, one("axId", valueId), scaling(), one("delete", "0"), one("axPos", "r"), make(doc, C, "numFmt", { formatCode: "General", sourceLinked: "1" }),
+		...["majorTickMark", "minorTickMark"].map((n) => like(main.value, n)[0] ?? one(n, "none")), one("tickLblPos", "nextTo"), ...like(main.value, "spPr"), ...like(main.value, "txPr"),
+		one("crossAx", catId), one("crosses", "max"), one("crossBetween", val(kid(main.value, C, "crossBetween")) ?? "between"));
+	const cat = make(doc, C, main.cat.localName, {}, one("axId", catId), scaling(main.cat), one("delete", "1"), one("axPos", "b"), ...like(main.cat, "numFmt"),
+		...["majorTickMark", "minorTickMark"].map((n) => like(main.cat, n)[0] ?? one(n, "none")), one("tickLblPos", "nextTo"), one("crossAx", valueId), one("crosses", "autoZero"),
+		...["auto", "lblAlgn", "lblOffset", "baseTimeUnit", "noMultiLvlLbl"].flatMap((n) => like(main.cat, n)));
+	for (const ax of [value, cat]) insertBefore(area, ax, ["dTable", "spPr", "extLst"]);
+	return [catId, valueId];
+}
+
+/** Takes out the axes no series uses. When the main ones go, the second ones take their place. */
+function dropUnusedAxes(doc: Document, main?: Element): void {
+	const { area, groups } = plotGroups(doc)!;
+	const used = new Set(groups.flatMap((g) => kids(g, C, "axId").map(val)));
+	for (const ax of kids(area, C).filter((k) => AXES.includes(k.localName))) if (!used.has(val(kid(ax, C, "axId")))) drop(ax);
+	if (!main || main.parentNode || !groups[0]) return;
+	const { cat, value } = axesFor(area, groups[0]);
+	if (!cat || !value) return;
+	kid(cat, C, "delete")?.setAttribute("val", "0");
+	kid(value, C, "axPos")?.setAttribute("val", "l");
+	kid(value, C, "crosses")?.setAttribute("val", "autoZero");
+	const lines = kid(main, C, "majorGridlines");
+	if (lines && !kid(value, C, "majorGridlines")) insertBefore(value, lines, ["minorGridlines", "title", ...AFTER_AXIS_TITLE]);
+}
+
+/** Draws each series as `places` says, as Excel's Change Chart Type › Combo does: one plot element for each kind on each
+ *  pair of axes, areas behind columns behind lines, and the second axis's over the main one's. The series keep their
+ *  numbers, their order and their look. */
+function arrange(doc: Document, places: SeriesPlace[]): void {
+	const plot = placeable(doc);
+	if (!plot) throw new ChartEditError("Only a column, line or area chart's series can each be drawn their own way.");
+	const all = allSeries(doc), { area, main } = plot;
+	if (places.length !== all.length) throw new ChartEditError("The chart's series have changed since. Open this window again.");
+	if (places.every((p) => p.second)) throw new ChartEditError("Keep at least one series on the main axis.");
+	const key = (p: SeriesPlace) => `${p.kind} ${p.second}`;
+	const now = new Map(plot.groups.map((g) => [g, { kind: kindOf(g) as SeriesKind, second: axesFor(area, g).value !== main }]));
+	const to = new Map<string, Element>();
+	for (const [g, p] of now) if (!to.has(key(p))) to.set(key(p), g);
+	const idsOf = (second: boolean) => { for (const [g, p] of now) if (p.second === second) return kids(g, C, "axId").map((a) => val(a)!); return null; };
+	const mainGroup = plot.groups.find((g) => !now.get(g)!.second)!;
+	const mainIds = idsOf(false)!;
+	let secondIds = idsOf(true);
+	const after = new Map<Element, Element>();
+	all.forEach(({ ser, group }, i) => {
+		const want = places[i]!;
+		let target = to.get(key(want));
+		if (target === group) return;
+		if (!target) {
+			if (want.second) secondIds ??= secondAxes(doc, area, axesFor(area, mainGroup) as { cat: Element; value: Element });
+			target = newGroup(doc, want.kind, want.second ? secondIds! : mainIds);
+			insertBefore(area, target, AXES);
+			to.set(key(want), target);
+		}
+		const grouping = val(kid(target, C, "grouping")), stacked = grouping === "stacked" || grouping === "percentStacked";
+		const made = reshapeSeries(doc, ser, want.kind, false, i, stacked);
+		const line = want.kind === "line";
+		restyle(doc, made, ser, group, line);
+		// A point's own look is a fill or a marker, by the kind it was made for.
+		if (LINES.includes(group.localName) !== line) for (const p of kids(made, C, "dPt")) drop(p);
+		if (stacked) for (const t of kids(made, C, "trendline")) drop(t);
+		// Labels the plot element gave all its series go with this one.
+		const labels = kid(group, C, "dLbls");
+		if (labels && !kid(made, C, "dLbls")) {
+			const copy = labels.cloneNode(true) as Element;
+			fixLabels(copy, want.kind, stacked);
+			insertBefore(made, copy, AFTER_DLBLS);
+		}
+		placeSeries(target, made);
+		drop(ser);
+		after.set(ser, made);
+	});
+	if (!after.size) return;
+	for (const g of plotGroups(doc)!.groups) if (!kids(g, C, "ser").length) drop(g);
+	const rank = (g: Element) => ["areaChart", "barChart", "lineChart"].indexOf(g.localName) + (axesFor(area, g).value === main ? 0 : 3);
+	const groups = plotGroups(doc)!.groups.sort((a, b) => rank(a) - rank(b));
+	for (const g of groups) insertBefore(area, g, AXES);
+	dropUnusedAxes(doc, main);
+	// Columns stand between the gridlines, so everything drawn with them does; areas alone start on the first one.
+	const between = groups.some((g) => g.localName === "barChart") ? "between" : groups.every((g) => g.localName === "areaChart") ? "midCat" : null;
+	if (between) for (const ax of kids(area, C, "valAx")) kid(ax, C, "crossBetween")?.setAttribute("val", between);
+	// The legend's own settings number the series as the file lists them.
+	const legend = kid(kid(doc.documentElement, C, "chart"), C, "legend");
+	const listed = allSeries(doc).map((x) => x.ser);
+	for (const e of kids(legend ?? area, C, "legendEntry")) {
+		const idx = kid(e, C, "idx"), was = all[Number(val(idx))]?.ser;
+		if (idx && was) idx.setAttribute("val", String(listed.indexOf(after.get(was) ?? was)));
+	}
+}
+
+/** A stock chart's prices as plain lines, for it to become another kind. */
+function stockToLine(doc: Document): void {
+	const { area, groups } = plotGroups(doc)!;
+	const old = groups[0]!;
+	if (old.localName !== "stockChart") return;
+	const group = newGroup(doc, "line", kids(old, C, "axId").map((a) => val(a)!));
+	for (const s of kids(old, C, "ser")) {
+		const ser = s.cloneNode(true) as Element;
+		// Excel hides the lines and marks only the close.
+		if (kid(kid(kid(ser, C, "spPr"), A, "ln"), A, "noFill")) drop(kid(ser, C, "spPr"));
+		drop(kid(ser, C, "marker"));
+		insertBefore(ser, make(doc, C, "marker", {}, make(doc, C, "symbol", { val: "none" })), AFTER_MARKER);
+		placeSeries(group, ser);
+	}
+	const labels = kid(old, C, "dLbls");
+	if (labels) insertBefore(group, labels, ["marker", "smooth", "axId"]);
+	area.replaceChild(group, old);
+}
+
+/** A line chart's prices as Excel's stock chart: hidden lines, with a line from each high to its low, and either a dot at
+ *  the close or, with the opens too, a bar from open to close (white when it rose, dark when it fell). */
+function lineToStock(doc: Document, opens: boolean): void {
+	const { area, groups } = plotGroups(doc)!;
+	const old = groups[0]!;
+	const series = kids(old, C, "ser"), need = opens ? 4 : 3;
+	if (series.length !== need) throw new ChartEditError(`${opens ? "An open-high-low-close" : "A high-low-close"} chart takes ${need} columns of numbers after its dates, in that order; these cells have ${series.length}.`);
+	const grey = (lum: string, off: string) => make(doc, A, "solidFill", {}, make(doc, A, "schemeClr", { val: "tx1" }, make(doc, A, "lumMod", { val: lum }), make(doc, A, "lumOff", { val: off })));
+	const line = (lum: string, off: string) => make(doc, A, "ln", { w: "9525", cap: "flat", cmpd: "sng", algn: "ctr" }, grey(lum, off), make(doc, A, "round"));
+	const group = make(doc, C, "stockChart");
+	series.forEach((s, i) => {
+		for (const k of kids(s, C)) if (["spPr", "marker", "dPt", "trendline"].includes(k.localName)) drop(k);
+		insertBefore(s, make(doc, C, "spPr", {}, make(doc, A, "ln", { w: "28575", cap: "rnd" }, make(doc, A, "noFill"), make(doc, A, "round"))), AFTER_SPPR);
+		insertBefore(s, !opens && i === 2 ? make(doc, C, "marker", {}, make(doc, C, "symbol", { val: "dot" }), make(doc, C, "size", { val: "3" }), make(doc, C, "spPr", {}, grey("75000", "25000"), line("75000", "25000")))
+			: make(doc, C, "marker", {}, make(doc, C, "symbol", { val: "none" })), AFTER_MARKER);
+		group.appendChild(s);
+	});
+	const labels = kid(old, C, "dLbls");
+	if (labels) group.appendChild(labels);
+	group.appendChild(make(doc, C, "hiLowLines", {}, make(doc, C, "spPr", {}, line("75000", "25000"))));
+	if (opens) {
+		const bar = (name: string, fill: Element) => make(doc, C, name, {}, make(doc, C, "spPr", {}, fill, line("65000", "35000")));
+		group.appendChild(make(doc, C, "upDownBars", {}, make(doc, C, "gapWidth", { val: "150" }),
+			bar("upBars", make(doc, A, "solidFill", {}, make(doc, A, "schemeClr", { val: "bg1" }))), bar("downBars", grey("65000", "35000"))));
+	}
+	for (const id of kids(old, C, "axId")) group.appendChild(id);
+	area.replaceChild(group, old);
+	// Dates run along a date axis, a place for each day, as Excel makes one.
+	const { cat } = axesFor(area, group);
+	const format = kid(series[0], C, "cat")?.getElementsByTagNameNS(C, "formatCode")[0]?.textContent ?? "";
+	if (cat?.localName !== "catAx" || !isDateFormat(format)) return;
+	const dates = make(doc, C, "dateAx");
+	for (const k of kids(cat)) if (!["lblAlgn", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "extLst"].includes(k.localName)) dates.appendChild(k);
+	const fmt = kid(dates, C, "numFmt");
+	if (fmt && fmt.getAttribute("sourceLinked") !== "0") fmt.setAttribute("formatCode", format);
+	dates.appendChild(make(doc, C, "baseTimeUnit", { val: "days" }));
+	area.replaceChild(dates, cat);
+}
+
+/** Changes the chart between the kinds made in place: the plain ones, combos and stock charts. */
+function changeKind(doc: Document, kind: ChartKind | MixedKind): void {
+	if (kind === "combo" && allSeries(doc).length < 2) throw new ChartEditError("A combo chart needs two or more columns of numbers.");
+	const base: ChartKind = kind === "combo" ? "column" : kind === "stockHlc" || kind === "stockOhlc" ? "line" : kind;
+	stockToLine(doc);
+	if (plotGroups(doc)!.groups.length > 1) arrange(doc, allSeries(doc).map(() => ({ kind: base === "line" || base === "area" ? base : "column", second: false })));
+	setKind(doc, base);
+	// Excel's recommended combo: columns, with the last series a line on the second axis.
+	if (kind === "combo") arrange(doc, allSeries(doc).map((_, i, all) => (i === all.length - 1 ? { kind: "line", second: true } : { kind: "column", second: false })));
+	if (kind === "stockHlc" || kind === "stockOhlc") lineToStock(doc, kind === "stockOhlc");
 }
 
 // ---------- the data ----------
@@ -577,7 +873,7 @@ function labelRange(ser: Element, valsRef: string, wb: Workbook): Element | null
 
 /** Series from a block of cells, as Excel makes them from a selection: one per column when there are at least as many
  *  rows as columns, else one per row; a first row or column of text names the series and labels the categories. */
-export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } = {}): { name?: { ref: string; text: string }; cats?: { ref: string; texts: string[]; numbers: boolean; values: (number | null)[]; format: string }; vals: { ref: string; values: (number | null)[]; format: string } }[] {
+export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean; levels?: { byCol: boolean; count: number } } = {}): { name?: { ref: string; text: string; parts?: string[] }; cats?: { ref: string; texts: string[]; numbers: boolean; values: (number | null)[]; format: string; levels?: { ref: string; texts: string[][] } }; vals: { ref: string; values: (number | null)[]; format: string } }[] {
 	const rows = g.r1 - g.r0 + 1, cols = g.c1 - g.c0 + 1;
 	// A chart whose cells change keeps its series running the way they did, and its labels, as Excel's Select Data does.
 	// Columns of words beside the numbers don't count towards which way they run.
@@ -601,8 +897,8 @@ export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } 
 		if (byCol) headCol = hint.labels && cols > 1;
 		else headRow = hint.labels && rows > 1;
 	}
-	// Columns (rows) of words aren't series. Before the numbers they're labels, of which the last, the innermost, is
-	// used (Excel shows them all, a level each). An empty one stays: it may be formulas with no saved results yet.
+	// Columns (rows) of words aren't series. Before the numbers they're labels, a level each, the last the innermost, as
+	// in Excel. An empty one stays: it may be formulas with no saved results yet.
 	const wordsIn = (byCol: boolean) => (line: number) => wordy(byCol
 		? from(g.r0 + (headRow ? 1 : 0), g.r1).map((r) => g.value(r, line))
 		: from(g.c0 + (headCol ? 1 : 0), g.c1).map((c) => g.value(line, c)));
@@ -610,8 +906,12 @@ export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } 
 		while (at + 1 < end && words(at + 1)) at++;
 		return at;
 	};
-	const labelCol = headCol ? lastLabel(g.c0, g.c1, wordsIn(true)) : g.c0;
-	const labelRow = headRow && !byCol ? lastLabel(g.r0, g.r1, wordsIn(false)) : g.r0;
+	// Levels the chart had (years, say, then months) stay, numbers or not.
+	const levels = hint.levels?.byCol === byCol ? hint.levels.count : 1;
+	const labelCol = headCol ? Math.max(lastLabel(g.c0, g.c1, wordsIn(true)), byCol ? Math.min(g.c0 + levels, g.c1) - 1 : g.c0) : g.c0;
+	const labelRow = headRow && !byCol ? Math.max(lastLabel(g.r0, g.r1, wordsIn(false)), Math.min(g.r0 + levels, g.r1) - 1) : g.r0;
+	// The outermost with anything in it.
+	const firstLabel = (from: number, to: number, empty: (line: number) => boolean) => { while (from < to && empty(from)) from++; return from; };
 	const ref = (ra: number, ca: number, rb: number, cb: number) => `${quoteSheet(g.sheet)}!$${indexToCol(ca)}$${ra}${ra === rb && ca === cb ? "" : `:$${indexToCol(cb)}$${rb}`}`;
 	const dr0 = headRow ? labelRow + 1 : g.r0, dc0 = headCol ? labelCol + 1 : g.c0;
 	if (dr0 > g.r1 || dc0 > g.c1) throw new ChartEditError("Those cells have headings but no values to chart.");
@@ -620,19 +920,25 @@ export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } 
 	if (lines.length > 255) throw new ChartEditError("A chart can have at most 255 series.");
 	const anyNumber = lines.some((line) => (byCol ? Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => g.value(dr0 + i, line)) : Array.from({ length: g.c1 - dc0 + 1 }, (_, i) => g.value(line, dc0 + i))).some((v) => typeof v === "number"));
 	if (!anyNumber) throw new ChartEditError("Those cells have no numbers to chart.");
+	const outerCol = firstLabel(g.c0, labelCol, (c) => from(dr0, g.r1).every((r) => blank(r, c)));
+	const outerRow = firstLabel(g.r0, labelRow, (r) => from(dc0, g.c1).every((c) => blank(r, c)));
 	for (const line of lines) {
 		const pts = byCol ? Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => [dr0 + i, line] as const) : Array.from({ length: g.c1 - dc0 + 1 }, (_, i) => [line, dc0 + i] as const);
-		const head = byCol ? (headRow ? [g.r0, line] as const : null) : (headCol ? [line, labelCol] as const : null);
+		const head = byCol ? (headRow ? [[g.r0, line] as const] : []) : headCol ? from(outerCol, labelCol).map((c) => [line, c] as const) : [];
 		const catCells = byCol ? (headCol ? pts.map(([r]) => [r, labelCol] as const) : null) : (headRow ? pts.map(([, c]) => [labelRow, c] as const) : null);
 		const first = pts[0]!, last = pts[pts.length - 1]!;
+		// Each level's texts, the innermost first, as Excel lists them.
+		const deep = !catCells ? [] : byCol ? from(outerCol, labelCol).reverse().map((c) => pts.map(([r]) => g.text(r, c))) : from(outerRow, labelRow).reverse().map((r) => pts.map(([, c]) => g.text(r, c)));
+		const names = head.map(([r, c]) => g.text(r, c));
 		out.push({
-			name: head ? { ref: ref(head[0], head[1], head[0], head[1]), text: g.text(head[0], head[1]) } : undefined,
+			name: head.length ? { ref: ref(head[0]![0], head[0]![1], head[head.length - 1]![0], head[head.length - 1]![1]), text: names.filter(Boolean).join(" "), ...(names.length > 1 ? { parts: names } : {}) } : undefined,
 			cats: catCells ? {
 				ref: ref(catCells[0]![0], catCells[0]![1], catCells[catCells.length - 1]![0], catCells[catCells.length - 1]![1]),
 				texts: catCells.map(([r, c]) => g.text(r, c)),
 				numbers: catCells.every(([r, c]) => typeof g.value(r, c) === "number"),
 				values: catCells.map(([r, c]) => { const v = g.value(r, c); return typeof v === "number" ? v : null; }),
 				format: g.format(catCells[0]![0], catCells[0]![1]),
+				...(deep.length > 1 ? { levels: { ref: byCol ? ref(first[0], outerCol, last[0], labelCol) : ref(outerRow, first[1], labelRow, last[1]), texts: deep } } : {}),
 			} : undefined,
 			vals: {
 				ref: ref(first[0], first[1], last[0], last[1]),
@@ -650,6 +956,12 @@ function cache(doc: Document, tag: "strCache" | "numCache", items: (string | num
 	el.appendChild(make(doc, C, "ptCount", { val: String(items.length) }));
 	items.forEach((v, i) => { if (v !== null && v !== "") el.appendChild(make(doc, C, "pt", { idx: String(i) }, make(doc, C, "v", {}, String(v)))); });
 	return el;
+}
+
+/** Labels in several columns (rows), a level each, as Excel keeps them: only the cells with something in them. */
+function levelsRef(doc: Document, levels: { ref: string; texts: string[][] }): Element {
+	return make(doc, C, "multiLvlStrRef", {}, make(doc, C, "f", {}, levels.ref), make(doc, C, "multiLvlStrCache", {}, make(doc, C, "ptCount", { val: String(levels.texts[0]?.length ?? 0) }),
+		...levels.texts.map((texts) => make(doc, C, "lvl", {}, ...texts.flatMap((t, i) => (t ? [make(doc, C, "pt", { idx: String(i) }, make(doc, C, "v", {}, t))] : []))))));
 }
 
 /** Each plot element's series parts, in the schema's order. */
@@ -670,11 +982,11 @@ type Made = ReturnType<typeof seriesFrom>[number];
 /** The chart's series made again from `range`, as Excel's Select Data does: each kind of a combined chart keeps as
  *  many series as it had, and any more join the last. A scatter's first column holds the X values (a bubble's then
  *  Y and size by turns), and a stock chart's series are its prices, so their number can't change. */
-function setData(doc: Document, range: string, wb: Workbook, like: Document = doc): void {
-	const { area, groups } = plotGroups(doc)!;
+function setData(doc: Document, range: string, wb: Workbook, like: Document = doc, prices = 0): void {
+	const { groups } = plotGroups(doc)!;
 	if (groups.some((g) => !SER_ORDER[g.localName])) throw new ChartEditError("This kind of chart's data can't be changed in Ingot.");
 	// Which way the series ran, and whether they had labels (a scatter's X values).
-	// (`like`: the chart this one is made again from, as another kind.)
+	// (`like`: the chart this one is made again from, as another kind; `prices`: how many series a stock chart needs.)
 	const likeGroups = plotGroups(like)?.groups ?? [];
 	const first = likeGroups.map((g) => kids(g, C, "ser")[0]).find(Boolean);
 	const ref = (part: string) => first && kid(first, C, part)?.getElementsByTagNameNS(C, "f")[0]?.textContent;
@@ -682,12 +994,22 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 	const g = grid(range, wb);
 	// The same cells keep running the same way (along rows, say, for a square block); other cells are looked at afresh.
 	const same = likeGroups.length > 0 && dataOf(...likeGroups).toLowerCase() === blockOf([range.trim()]).toLowerCase();
-	const byCol = !same ? undefined : span && span.start.row !== span.end.row ? true : span && span.start.col !== span.end.col ? false : undefined;
-	// Labels the chart had from the new cells' first column (row) stay labels, numbers or not.
+	const down = span && span.start.row !== span.end.row ? true : span && span.start.col !== span.end.col ? false : undefined;
+	// So do a combo's or stock chart's, whose series each have their own part, unless there's only one line of cells.
+	const keep = same || (!!mixedKindOf(doc) && (down ? g.r1 > g.r0 : g.c1 > g.c0));
+	const byCol = keep ? down : undefined;
+	// Labels the chart had from the new cells' first column (row) stay labels, numbers or not, with as many levels.
 	const cats = parseTarget((ref("cat") ?? ref("xVal") ?? "").replace(/\$/g, ""));
-	const labels = cats && (byCol ?? true) ? (cats.start.col === g.c0 && cats.end.col === g.c0 ? true : undefined)
-		: cats && cats.start.row === g.r0 && cats.end.row === g.r0 ? true : undefined;
-	let made: Made[] = seriesFrom(g, { byCol, labels });
+	const deepCols = cats && down === true && cats.end.col < g.c1 ? cats.end.col - g.c0 : 0, deepRows = cats && down === false && cats.end.row < g.r1 ? cats.end.row - g.r0 : 0;
+	const labels = cats && (byCol ?? true) ? (cats.start.col === g.c0 && (cats.end.col === g.c0 || deepCols > 0) ? true : undefined)
+		: cats && cats.start.row === g.r0 && (cats.end.row === g.r0 || deepRows > 0) ? true : undefined;
+	const levels = labels && down !== undefined ? { byCol: down, count: 1 + Math.max(0, down ? deepCols : deepRows) } : undefined;
+	let made: Made[] = seriesFrom(g, { byCol, labels, levels });
+	// A few days of prices are wider than long, which would run them along the rows: they're in columns all the same.
+	if (prices && made.length !== prices && g.r1 > g.r0) {
+		const columns = seriesFrom(g, { byCol: true });
+		if (columns.length === prices) made = columns;
+	}
 	const xy = groups.find((g) => g.localName === "scatterChart" || g.localName === "bubbleChart");
 	const bubble = xy?.localName === "bubbleChart";
 	// The X values of a scatter: the labels down the side, else the first column of numbers.
@@ -719,11 +1041,14 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 	const at = new Map<number, number>();
 	groups.forEach((gr, gi) => olds[gi]!.forEach((ser) => { const p = place(ser); if (p !== null && !at.has(p)) at.set(p, gi); }));
 	const lastGroup = groups.length - 1;
-	const groupOf = made.map((s, i) => {
+	const places = made.map((s) => {
 		const t = parseTarget(s.vals.ref.replace(/\$/g, ""));
-		const p = t ? (byCol === false ? t.start.row - g.r0 : t.start.col - g.c0) : null;
-		return (p !== null ? at.get(p) : undefined) ?? (at.size ? lastGroup : Math.min(i, lastGroup));
+		return t ? (byCol === false ? t.start.row - g.r0 : t.start.col - g.c0) : -1;
 	});
+	// Cells somewhere else altogether: each series keeps the kind and axis of the one in its turn.
+	const turns = olds.flatMap((sers, gi) => sers.map((ser, i) => ({ gi, at: Number(val(kid(ser, C, "order")) ?? i) }))).sort((a, b) => a.at - b.at);
+	const moved = !places.some((p) => at.has(p));
+	const groupOf = places.map((p, i) => (moved ? turns[i]?.gi : at.get(p)) ?? lastGroup);
 	const counts = groups.map(() => 0);
 	for (const [i, s] of made.entries()) {
 		const gi = groupOf[i]!, group = groups[gi]!, order = SER_ORDER[group.localName]!;
@@ -747,7 +1072,7 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 		const after = (name: string) => order.slice(order.indexOf(name) + 1);
 		ser.insertBefore(make(doc, C, "order", { val: String(i) }), ser.firstChild);
 		ser.insertBefore(make(doc, C, "idx", { val: String(i) }), ser.firstChild);
-		if (s.name) insertBefore(ser, make(doc, C, "tx", {}, make(doc, C, "strRef", {}, make(doc, C, "f", {}, s.name.ref), cache(doc, "strCache", [s.name.text]))), after("tx"));
+		if (s.name) insertBefore(ser, make(doc, C, "tx", {}, make(doc, C, "strRef", {}, make(doc, C, "f", {}, s.name.ref), cache(doc, "strCache", s.name.parts ?? [s.name.text]))), after("tx"));
 		const labels = (cats: NonNullable<Made["cats"]>) => cats.numbers
 			// Numbers (dates too) as numbers, with their format, as Excel caches them; not as they're shown.
 			? make(doc, C, "numRef", {}, make(doc, C, "f", {}, cats.ref), cache(doc, "numCache", cats.values, cats.format))
@@ -758,7 +1083,7 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 			insertBefore(ser, make(doc, C, "yVal", {}, numbers(s.vals)), after("yVal"));
 			if (order.includes("bubbleSize")) insertBefore(ser, make(doc, C, "bubbleSize", {}, numbers(sizes[i]!.vals)), after("bubbleSize"));
 		} else {
-			if (s.cats) insertBefore(ser, make(doc, C, "cat", {}, labels(s.cats)), after("cat"));
+			if (s.cats) insertBefore(ser, make(doc, C, "cat", {}, s.cats.levels ? levelsRef(doc, s.cats.levels) : labels(s.cats)), after("cat"));
 			insertBefore(ser, make(doc, C, "val", {}, numbers(s.vals)), after("val"));
 		}
 		if (old[j]) group.replaceChild(ser, old[j]);
@@ -772,9 +1097,9 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 	// A kind left with no series goes, and the axes only it used.
 	const empty = groups.filter((g) => !kids(g, C, "ser").length);
 	if (empty.length && empty.length < groups.length) {
+		const main = placeable(doc)?.main;
 		for (const g of empty) drop(g);
-		const used = new Set(plotGroups(doc)!.groups.flatMap((g) => kids(g, C, "axId").map(val)));
-		for (const ax of kids(area, C).filter((k) => AXES.includes(k.localName))) if (!used.has(val(kid(ax, C, "axId")))) drop(ax);
+		dropUnusedAxes(doc, main);
 	}
 	// The legend's own settings name series by number (slices, on a pie); past the new ones they'd point at nothing.
 	const round = groups.length === 1 && ROUND_GROUPS.includes(groups[0]!.localName);
@@ -789,25 +1114,35 @@ function setData(doc: Document, range: string, wb: Workbook, like: Document = do
 export function editChartXml(xml: string, change: ChartChange, wb: Workbook, parseXml: ParseXml, serialize: SerializeXml, like?: string): string {
 	const doc = parseXml(xml);
 	const facts = chartFacts(xml, parseXml);
-	if ((change.kind && change.kind !== facts.kind) || change.data) {
-		if (!facts.kind && !(facts.current && facts.data && !change.kind)) throw new ChartEditError(facts.why ?? "This chart's kind and data can't be changed in Ingot.");
+	const now = facts.kind ?? facts.mixed;
+	const newKind = change.kind && change.kind !== now ? change.kind : undefined;
+	if (newKind ? !now : change.data) {
+		if (!facts.kind && !(facts.current && (facts.data || facts.loose) && !change.kind)) throw new ChartEditError(facts.why ?? "This chart's kind and data can't be changed in Ingot.");
 	}
 	// Data first, so the series are shaped for the new kind after.
-	if (change.data && change.data !== facts.data) setData(doc, change.data, wb, like ? parseXml(like) : doc);
-	if (change.kind && change.kind !== facts.kind) {
-		if (isNewerKind(change.kind) || change.kind === "scatter" || facts.kind === "scatter") throw new ChartEditError("That kind is made by changing the chart in its file, not its part.");
-		setKind(doc, change.kind);
+	const prices = newKind === "stockHlc" ? 3 : newKind === "stockOhlc" ? 4 : 0;
+	if (newKind && facts.mixed) stockToLine(doc);
+	const data = change.data && change.data !== facts.data ? change.data : prices && allSeries(doc).length !== prices ? facts.data : "";
+	if (data) setData(doc, data, wb, like ? parseXml(like) : doc, prices);
+	if (newKind) {
+		if (isNewerKind(newKind) || newKind === "scatter" || facts.kind === "scatter") throw new ChartEditError("That kind is made by changing the chart in its file, not its part.");
+		changeKind(doc, newKind);
 	}
 	if (change.stacking) setStacking(doc, change.stacking);
-	if (change.trendline !== undefined) setTrendlines(doc, change.trendline);
+	if (change.trendline !== undefined) setTrendlines(doc, change.trendline, wb);
 	if (change.title !== undefined && change.title !== facts.title) setTitle(doc, change.title);
 	if (change.map) throw new ChartEditError("Only a map has region names and a colour scale.");
-	if (change.colors || change.labels !== undefined || change.legend || change.axes) {
+	if (change.colors || change.labels !== undefined || change.legend || change.axes || change.axes2) {
 		if (!facts.look) throw new ChartEditError("Only the title of this kind of chart can be changed in Ingot.");
-		if (change.colors?.some((c) => c !== null) && ((change.kind && change.kind !== facts.kind) || change.data)) {
+		if (change.colors?.some((c) => c !== null) && (newKind || change.data)) {
 			throw new ChartEditError("Save the new kind or data first, then change the colours.");
 		}
 		setLook(doc, change, facts.look);
+	}
+	// Last, as the look's colours are numbered by the series' order in the file, which this changes.
+	if (change.series) {
+		if (newKind || change.data) throw new ChartEditError("Save the new kind or data first, then change how each series is drawn.");
+		arrange(doc, change.series);
 	}
 	return serialize(doc);
 }
@@ -822,10 +1157,11 @@ export async function editChart(bytes: Uint8Array, part: string, change: ChartCh
 	const xml = (await zip.file(name)!.async("string")).replace(/^\uFEFF/, "");
 	// To or from one of the newer kinds: the chart is made again of that kind, in the same place.
 	const newer = parseXml(xml).documentElement.namespaceURI === CX;
-	const now = newer ? newerKindOf(parseXml(xml)) : chartFacts(xml, parseXml).kind;
+	const facts = newer ? null : chartFacts(xml, parseXml);
+	const now = facts ? facts.kind ?? facts.mixed : newerKindOf(parseXml(xml));
 	// To or from a kind Ingot doesn't list (scatter, 3-D…), likewise: its cells charted again as the new kind.
 	if (change.kind && change.kind !== now && (newer || isNewerKind(change.kind) || !now || change.kind === "scatter" || now === "scatter")) {
-		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.map || change.stacking || change.trendline !== undefined) throw new ChartEditError("Save the new kind first, then change its look.");
+		if (change.colors || change.labels !== undefined || change.legend || change.axes || change.axes2 || change.map || change.stacking || change.series || change.trendline !== undefined) throw new ChartEditError("Save the new kind first, then change its look.");
 		return (await remakeChart(bytes, part, change.kind, wb, parseXml, serialize, { data: change.data, title: change.title })).bytes;
 	}
 	if (newer) {
@@ -872,7 +1208,7 @@ export async function chartFactsIn(bytes: Uint8Array, part: string, parseXml: Pa
 	const data = blockOf(chartExRefs(doc).map((f) => names.get(f.toLowerCase())?.textContent?.trim() ?? f));
 	const kind = newerKindOf(doc);
 	if (data && kind) return { ...facts, kind, data, why: undefined };
-	return data ? { ...facts, data, dataOnly: true, why: undefined } : { ...facts, why: "This chart's cells aren't one block, so they can't be changed in Ingot." };
+	return { ...facts, data, ...(data ? {} : { loose: true }), ...(kind ? { kind } : { dataOnly: true }), why: undefined };
 }
 
 // ---------- the newer kinds' data ----------
@@ -1049,6 +1385,8 @@ export function setNames(xml: string, set: Map<string, string>, parseXml: ParseX
 const AFTER_SPPR = ["invertIfNegative", "pictureOptions", "marker", "explosion", "dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"];
 const AFTER_DPT = ["dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"];
 const AFTER_DLBLS = AFTER_DPT.slice(1);
+/** What comes after a line's markers. */
+const AFTER_MARKER = ["dPt", ...AFTER_DPT];
 const AFTER_AXIS_TITLE = ["numFmt", "majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx", "crosses", "crossesAt", "crossBetween", "auto", "lblAlgn", "lblOffset", "baseTimeUnit", "majorUnit", "majorTimeUnit", "minorUnit", "minorTimeUnit", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "dispUnits", "extLst"];
 /** Kinds whose series are lines, coloured by their outline rather than a fill. */
 const LINES = ["lineChart", "scatterChart", "radarChart", "stockChart"];
@@ -1066,7 +1404,7 @@ function slicesOf(doc: Document): { ser: Element; count: number; names: string[]
 	const ser = groups.length === 1 && ROUND_GROUPS.includes(groups[0]!.localName) ? kids(groups[0]!, C, "ser") : [];
 	const one = ser.length === 1 ? ser[0] : undefined;
 	if (!one) return null;
-	const names = cachedTexts(kid(one, C, "cat"));
+	const names = categoryNames(kid(one, C, "cat"));
 	const values = kid(one, C, "val");
 	const target = parseTarget((values?.getElementsByTagNameNS(C, "f")[0]?.textContent ?? "").replace(/\$/g, ""));
 	const cells = target ? (target.end.row - target.start.row + 1) * (target.end.col - target.start.col + 1) : 0;
@@ -1081,9 +1419,18 @@ function cachedTexts(el: Element | undefined): string[] {
 	return Array.from(out, (t) => t ?? "");
 }
 
+/** Labels in several levels as one text each ("East Q1"), each outer one going on until the next. */
+function categoryNames(cat: Element | undefined): string[] {
+	const levels = Array.from(cat?.getElementsByTagNameNS(C, "lvl") ?? []).map(cachedTexts);
+	if (levels.length < 2) return cachedTexts(cat);
+	for (const outer of levels.slice(1)) for (let i = 1; i < levels[0]!.length; i++) outer[i] ||= outer[i - 1] ?? "";
+	return levels[0]!.map((t, i) => [...levels.slice(1).reverse().map((l) => l[i]), t].filter(Boolean).join(" "));
+}
+
+/** A series' name; one without is numbered by its place in the chart, which its place in the file needn't be. */
 function seriesName(ser: Element, i: number): string {
 	const tx = kid(ser, C, "tx");
-	return cachedTexts(tx)[0] ?? (kid(tx, C, "v")?.textContent || `Series ${i + 1}`);
+	return (cachedTexts(tx).filter(Boolean).join(" ") || undefined) ?? (kid(tx, C, "v")?.textContent || `Series ${Number(val(kid(ser, C, "order")) ?? i) + 1}`);
 }
 
 /** The colour a look element sets, as "#rrggbb", or "" when it leaves it to Excel. */
@@ -1162,9 +1509,15 @@ function labelsShown(doc: Document): boolean {
 	});
 }
 
-/** The chart's value axis and category axis (for a scatter chart, its up-and-down and its along axes). */
-function axesOf(doc: Document): { value?: Element; category?: Element } {
-	const plot = plotGroups(doc);
+/** The chart's value axis and category axis (for a scatter chart, its up-and-down and its along axes), or the second
+ *  value axis and its hidden categories. */
+function axesOf(doc: Document, second = false): { value?: Element; category?: Element } {
+	const plot = plotGroups(doc), places = placeable(doc);
+	if (places) {
+		const pair = places.groups.map((g) => axesFor(places.area, g)).find((p) => (p.value === places.main) !== second);
+		return pair ? { value: pair.value, category: pair.cat } : {};
+	}
+	if (second) return {};
 	const group = plot?.groups.find((g) => kids(g, C, "axId").length >= 2);
 	if (!plot || !group) return {};
 	const ids = kids(group, C, "axId").map(val);
@@ -1184,31 +1537,43 @@ function lookOf(doc: Document): ChartLook {
 		const points = new Map(kids(slices.ser, C, "dPt").map((p) => [Number(val(kid(p, C, "idx"))), p]));
 		colors = Array.from({ length: slices.count }, (_, i) => ({ name: slices.names[i] || `Slice ${i + 1}`, color: colorIn(kid(points.get(i), C, "spPr"), false) }));
 	} else {
-		colors = allSeries(doc).map(({ ser, group }, i) => ({ name: seriesName(ser, i), color: hexOf(colourOf(ser, group)) }));
+		const unseen = (ser: Element, group: Element) => LINES.includes(group.localName) && !!kid(kid(kid(ser, C, "spPr"), A, "ln"), A, "noFill") && val(kid(kid(ser, C, "marker"), C, "symbol")) === "none";
+		colors = allSeries(doc).map(({ ser, group }, i) => ({ name: seriesName(ser, i), color: hexOf(colourOf(ser, group)), ...(unseen(ser, group) ? { unseen: true } : {}) }));
 	}
 	const legend = kid(kid(doc.documentElement, C, "chart"), C, "legend");
 	const pos = legend ? val(kid(legend, C, "legendPos")) ?? "r" : null;
 	const place: LegendPlace = pos === null ? "none" : pos === "b" ? "bottom" : pos === "t" ? "top" : pos === "l" ? "left" : "right";
-	const { value, category } = axesOf(doc);
-	const scaling = kid(value, C, "scaling");
-	const axes = value ? {
-		min: val(kid(scaling, C, "min")) ?? "", max: val(kid(scaling, C, "max")) ?? "",
-		catTitle: titleText(kid(category, C, "title")), valTitle: titleText(kid(value, C, "title")),
-	} : null;
+	const { value, category } = axesOf(doc), { value: value2 } = axesOf(doc, true);
+	const limits = (axis: Element) => ({ min: val(kid(kid(axis, C, "scaling"), C, "min")) ?? "", max: val(kid(kid(axis, C, "scaling"), C, "max")) ?? "" });
+	const axes = value ? { ...limits(value), catTitle: titleText(kid(category, C, "title")), valTitle: titleText(kid(value, C, "title")) } : null;
+	const axes2 = value2 ? { ...limits(value2), valTitle: titleText(kid(value2, C, "title")) } : undefined;
 	const plot = plotGroups(doc);
 	const only = plot?.groups.length === 1 ? plot.groups[0]! : null;
 	const grouping = only && ["barChart", "lineChart", "areaChart"].includes(only.localName) ? val(kid(only, C, "grouping")) ?? "standard" : null;
 	const stacking: Stacking | undefined = grouping === null ? undefined : grouping === "stacked" || grouping === "percentStacked" ? grouping : "clustered";
-	const series = allSeries(doc).map((x) => x.ser);
-	const trendline = only && canTrend(only) && series.length ? series.every((ser) => kids(ser, C, "trendline").length > 0) : undefined;
-	return { colors, slices: !!slices, labels: labelsShown(doc), legend: place, axes, ...(stacking ? { stacking } : {}), ...(trendline !== undefined ? { trendline } : {}) };
+	const lines = allSeries(doc).filter((x) => canTrend(x.group)).map(({ ser }) => kids(ser, C, "trendline").map(trendOf));
+	const trendline = lines.length ? lines.every((l) => l.length > 0) : undefined;
+	const alike = lines.every((l) => l.length === 1 && JSON.stringify(l[0]) === JSON.stringify(lines[0]![0]));
+	const trend = lines.some((l) => l.length) ? (alike ? lines[0]![0]! : "mixed" as const) : undefined;
+	const places = placesOf(doc);
+	return {
+		colors, slices: !!slices, labels: labelsShown(doc), legend: place, axes, ...(stacking ? { stacking } : {}), ...(trendline !== undefined ? { trendline } : {}),
+		...(trend ? { trend } : {}), ...(places && places.length > 1 ? { series: places } : {}), ...(axes2 ? { axes2 } : {}),
+	};
 }
 
-/** Excel draws trendlines on unstacked column, bar, line and scatter charts. */
+/** Excel draws trendlines on unstacked column, bar, line and area charts, and on scatter and bubble charts. */
 function canTrend(group: Element): boolean {
-	if (group.localName === "scatterChart") return true;
+	if (group.localName === "scatterChart" || group.localName === "bubbleChart") return true;
 	const g = val(kid(group, C, "grouping")) ?? "standard";
-	return (group.localName === "barChart" || group.localName === "lineChart") && g !== "stacked" && g !== "percentStacked";
+	return ["barChart", "lineChart", "areaChart"].includes(group.localName) && g !== "stacked" && g !== "percentStacked";
+}
+
+/** A trendline as the file has it. */
+function trendOf(el: Element): Trend {
+	const type = val(kid(el, C, "trendlineType")) as TrendType | null ?? "linear";
+	const number = (name: string) => Number(val(kid(el, C, name)) ?? 2);
+	return { type, ...(type === "poly" ? { order: number("order") } : type === "movingAvg" ? { period: number("period") } : {}) };
 }
 
 /** Sets a column, bar, line or area chart's stacking, as Excel's chart kinds do: bars stacked overlap fully, and a 100%
@@ -1243,23 +1608,81 @@ function setStacking(doc: Document, stacking: Stacking): void {
 	} else if (was === "percentStacked" && fmt?.getAttribute("formatCode") === "0%") fmt.setAttribute("formatCode", "General");
 }
 
-/** A straight trendline on every series, as Excel's Chart Elements › Trendline adds, or none. */
-function setTrendlines(doc: Document, on: boolean): void {
-	const plot = plotGroups(doc);
-	const group = plot?.groups.length === 1 ? plot.groups[0]! : null;
-	if (on && (!group || !canTrend(group))) throw new ChartEditError("Excel draws trendlines on column, bar, line and scatter charts that aren't stacked.");
-	for (const { ser } of allSeries(doc)) {
-		const had = kids(ser, C, "trendline");
-		if (!on) { for (const t of had) drop(t); continue; }
-		if (had.length) continue;
-		const ln = make(doc, A, "ln", { w: "19050", cap: "rnd" }, make(doc, A, "solidFill", {}, make(doc, A, "schemeClr", { val: "accent1" })), make(doc, A, "prstDash", { val: "sysDot" }));
-		// Each series' line in its own colour, as Excel draws it, when the series sets one.
-		const own = colorIn(kid(ser, C, "spPr"), LINES.includes(group!.localName)) || colorIn(kid(ser, C, "spPr"), false);
-		if (own) kid(ln, A, "solidFill")!.replaceChild(make(doc, A, "srgbClr", { val: own.replace("#", "").toUpperCase() }), kid(kid(ln, A, "solidFill"), A, "schemeClr")!);
-		else drop(kid(ln, A, "solidFill"));
-		const t = make(doc, C, "trendline", {}, make(doc, C, "spPr", {}, ln), make(doc, C, "trendlineType", { val: "linear" }), make(doc, C, "dispRSqr", { val: "0" }), make(doc, C, "dispEq", { val: "0" }));
-		insertBefore(ser, t, ["errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"]);
+/** The numbers a series' cells hold (or, for cells that can't be read, those saved with the chart); null for others. */
+function numbersOf(part: Element | undefined, wb: Workbook): (number | null)[] {
+	const f = part?.getElementsByTagNameNS(C, "f")[0]?.textContent ?? "";
+	const t = f.includes(",") ? null : parseTarget(f.replace(/\$/g, ""));
+	if (t?.sheet && wb.sheets.some((s) => s.name.toLowerCase() === t.sheet!.replace(/^'(.*)'$/, "$1").replace(/''/g, "'").toLowerCase())) {
+		const g = grid(f, wb), out: (number | null)[] = [];
+		for (let r = g.r0; r <= g.r1; r++) for (let c = g.c0; c <= g.c1; c++) { const v = g.value(r, c); out.push(typeof v === "number" ? v : null); }
+		// Formulas with no saved results yet: what the chart has.
+		if (out.some((v) => v !== null)) return out;
 	}
+	return cachedTexts(part).map((v) => (v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : null));
+}
+
+/** Why Excel can't draw a trendline through a series, or null when it can. */
+function noTrend(trend: Trend, ser: Element, name: string, wb: Workbook): string | null {
+	const ys = numbersOf(kid(ser, C, "val") ?? kid(ser, C, "yVal"), wb).filter((v): v is number => v !== null);
+	const label = TRENDS.find((t) => t.type === trend.type)!.label.toLowerCase();
+	const cant = `Excel can't draw ${/^[aeiou]/.test(label) ? "an" : "a"} ${label} trendline through ${name}`;
+	if ((trend.type === "exp" || trend.type === "power") && ys.some((y) => y <= 0)) return `${cant}: it has values of zero or less.`;
+	if (trend.type === "log" || trend.type === "power") {
+		// Categories count from 1; a scatter chart's X values do too when some aren't numbers.
+		const xs = numbersOf(kid(ser, C, "xVal"), wb);
+		if (!xs.includes(null) && xs.some((x) => x! <= 0)) return `${cant}: it has X values of zero or less.`;
+	}
+	if (trend.type === "movingAvg" && (trend.period ?? 2) >= ys.length) return `${cant} over ${trend.period ?? 2} points: it has ${ys.length}, and the period must be less.`;
+	return null;
+}
+
+/** A trendline on every series that can have one, as Excel's Chart Elements › Trendline adds, or none. One a series has
+ *  already keeps its look and name; `true` leaves it as it is. */
+function setTrendlines(doc: Document, to: boolean | Trend, wb: Workbook): void {
+	if (to === false) {
+		for (const { ser } of allSeries(doc)) for (const t of kids(ser, C, "trendline")) drop(t);
+		return;
+	}
+	const series = allSeries(doc).map((x, i) => ({ ...x, name: seriesName(x.ser, i) })).filter((x) => canTrend(x.group));
+	if (!series.length) throw new ChartEditError("Excel draws trendlines on column, bar, line, area and scatter charts that aren't stacked.");
+	const trend: Trend = to === true ? { type: "linear" } : to;
+	const whole = (n: number | undefined, least: number, most: number) => n === undefined || (Number.isInteger(n) && n >= least && n <= most);
+	if (trend.type === "poly" && !whole(trend.order, 2, 6)) throw new ChartEditError("A polynomial trendline's order must be a whole number from 2 to 6.");
+	if (trend.type === "movingAvg" && !whole(trend.period, 2, 255)) throw new ChartEditError("A moving average's period must be a whole number from 2 to 255.");
+	const todo = series.filter(({ ser }) => to !== true || !kids(ser, C, "trendline").length);
+	for (const { ser, name } of todo) {
+		const why = noTrend(trend, ser, name, wb);
+		if (why) throw new ChartEditError(why);
+	}
+	for (const { ser, group } of todo) {
+		const [had, ...more] = kids(ser, C, "trendline");
+		for (const t of more) drop(t);
+		const t = had ?? newTrendline(doc, ser, group);
+		const type = kid(t, C, "trendlineType") ?? make(doc, C, "trendlineType");
+		type.setAttribute("val", trend.type);
+		if (!type.parentNode) insertBefore(t, type, ["order", "period", "forward", "backward", "intercept", "dispRSqr", "dispEq", "trendlineLbl", "extLst"]);
+		drop(kid(t, C, "order"));
+		drop(kid(t, C, "period"));
+		const extra = trend.type === "poly" ? make(doc, C, "order", { val: String(trend.order ?? 2) }) : trend.type === "movingAvg" ? make(doc, C, "period", { val: String(trend.period ?? 2) }) : null;
+		if (extra) t.insertBefore(extra, type.nextSibling);
+		// What the new kind can't have: a fixed start, or, for a moving average, a forecast and an equation.
+		if (!["linear", "exp", "poly"].includes(trend.type)) drop(kid(t, C, "intercept"));
+		if (trend.type === "movingAvg") {
+			for (const n of ["forward", "backward", "trendlineLbl"]) drop(kid(t, C, n));
+			for (const n of ["dispRSqr", "dispEq"]) kid(t, C, n)?.setAttribute("val", "0");
+		}
+		// An equation typed over is the old line's.
+		drop(kid(kid(t, C, "trendlineLbl"), C, "tx"));
+		if (!had) insertBefore(ser, t, ["errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"]);
+	}
+}
+
+/** A straight trendline in its series' own colour, dotted, as Excel draws one. */
+function newTrendline(doc: Document, ser: Element, group: Element): Element {
+	const ln = make(doc, A, "ln", { w: "19050", cap: "rnd" }, make(doc, A, "prstDash", { val: "sysDot" }));
+	const own = colorIn(kid(ser, C, "spPr"), LINES.includes(group.localName)) || colorIn(kid(ser, C, "spPr"), false);
+	if (own) ln.insertBefore(make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: own.replace("#", "").toUpperCase() })), ln.firstChild);
+	return make(doc, C, "trendline", {}, make(doc, C, "spPr", {}, ln), make(doc, C, "trendlineType", { val: "linear" }), make(doc, C, "dispRSqr", { val: "0" }), make(doc, C, "dispEq", { val: "0" }));
 }
 
 /** A new scatter chart's series as Excel's "Scatter" draws them: markers, no lines. */
@@ -1299,7 +1722,8 @@ function setLook(doc: Document, change: ChartChange, look: ChartLook): void {
 		for (const { ser } of allSeries(doc)) labelSeries(doc, ser, change.labels);
 	}
 	if (change.legend && change.legend !== look.legend) setLegend(doc, change.legend);
-	if (change.axes) setAxes(doc, change.axes, look);
+	if (change.axes) setAxes(doc, change.axes, look.axes);
+	if (change.axes2) setAxes(doc, change.axes2, look.axes2 ? { ...look.axes2, catTitle: "" } : null, true);
 }
 
 /** A series' own colour: its fill or line, or its markers' when it's markers alone. */
@@ -1317,8 +1741,7 @@ function colourOf(ser: Element, group: Element): Element | undefined {
 export function carryLook(from: Document, to: Document): void {
 	const olds = allSeries(from), news = allSeries(to);
 	const round = (x: { group: Element }[]) => x.length > 0 && ROUND_GROUPS.includes(x[0]!.group.localName);
-	const kind = news[0] ? kindOf(news[0].group) ?? "line" : null;
-	if (!kind) return;
+	if (!news.length) return;
 	// A pie's colours are its slices', not its series'.
 	const alike = round(olds) === round(news);
 	// The same cells keep their look (a scatter chart may take the first series as its X values); other cells, by place.
@@ -1344,7 +1767,7 @@ export function carryLook(from: Document, to: Document): void {
 		// Labels that show cells of their own need Excel's extension, which names the old series.
 		for (const l of kids(copy, C, "dLbl")) if (l.getElementsByTagNameNS(A, "fld").length || Number(val(kid(l, C, "idx"))) >= count) drop(l);
 		for (const e of [...Array.from(copy.getElementsByTagNameNS(C, "extLst")), ...round(news) ? [] : Array.from(copy.getElementsByTagNameNS(C, "leaderLines"))]) drop(e);
-		fixLabels(copy, kind);
+		fixLabels(copy, kindOf(group) ?? "line");
 		drop(kid(ser, C, "dLbls"));
 		insertBefore(ser, copy, AFTER_DLBLS);
 	});
@@ -1421,11 +1844,11 @@ function limit(text: string, name: string): number | null {
 	return n;
 }
 
-function setAxes(doc: Document, change: AxisChange, look: ChartLook): void {
-	const { value, category } = axesOf(doc);
-	if (!value || !look.axes) throw new ChartEditError("This chart has no axes.");
-	const min = change.min !== undefined ? limit(change.min, "minimum") : limit(look.axes.min, "minimum");
-	const max = change.max !== undefined ? limit(change.max, "maximum") : limit(look.axes.max, "maximum");
+function setAxes(doc: Document, change: AxisChange, was: ChartLook["axes"], second = false): void {
+	const { value, category } = axesOf(doc, second);
+	if (!value || !was) throw new ChartEditError(second ? "This chart has no second axis." : "This chart has no axes.");
+	const min = change.min !== undefined ? limit(change.min, "minimum") : limit(was.min, "minimum");
+	const max = change.max !== undefined ? limit(change.max, "maximum") : limit(was.max, "maximum");
 	if (min !== null && max !== null && min >= max) throw new ChartEditError("The minimum must be less than the maximum.");
 	if (change.min !== undefined || change.max !== undefined) {
 		let scaling = kid(value, C, "scaling");
@@ -1440,22 +1863,22 @@ function setAxes(doc: Document, change: AxisChange, look: ChartLook): void {
 		// A logarithmic axis can't start at zero or below.
 		if (kid(scaling, C, "logBase") && ((min !== null && min <= 0) || (max !== null && max <= 0))) throw new ChartEditError("A logarithmic axis needs limits above zero.");
 	}
-	for (const [axis, text, old] of [[category, change.catTitle, look.axes.catTitle], [value, change.valTitle, look.axes.valTitle]] as const) {
+	for (const [axis, text, old] of [[category, change.catTitle, was.catTitle], [value, change.valTitle, was.valTitle]] as const) {
 		if (text === undefined || text === old) continue;
 		if (!axis) throw new ChartEditError("This chart has no category axis.");
-		const was = kid(axis, C, "title");
+		const had = kid(axis, C, "title");
 		if (!text) {
-			drop(was);
+			drop(had);
 			continue;
 		}
-		const title = titleFor(doc, was, text);
+		const title = titleFor(doc, had, text);
 		// A new title on an upright axis reads upwards, as Excel writes it.
 		const bodyPr = title.getElementsByTagNameNS(A, "bodyPr")[0];
-		if (!was && bodyPr && upright(doc, axis, axis === value)) {
+		if (!had && bodyPr && upright(doc, axis, axis === value)) {
 			bodyPr.setAttribute("rot", "-5400000");
 			bodyPr.setAttribute("vert", "horz");
 		}
-		if (was) axis.replaceChild(title, was);
+		if (had) axis.replaceChild(title, had);
 		else insertBefore(axis, title, AFTER_AXIS_TITLE);
 	}
 }

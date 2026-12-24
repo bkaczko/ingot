@@ -4,9 +4,12 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectMinus, renameTable, RuleError, setValidation, tableHeadings, typedFormula } from "../src/rules";
+import { addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectMinus, renameTable, RuleError, setValidation, tableHeadings, typedFormula, savedStops } from "../src/rules";
 import { renameNames } from "../src/file-formula";
-import { validationAt } from "../src/cond";
+import { formulaJobs, validationAt } from "../src/cond";
+import { duplicateSheet } from "../src/sheet-copy";
+import { strictly, tableSlicerBook } from "./slicer-book";
+import { rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -99,7 +102,7 @@ test("conditional formatting: a rule goes first with its own format, and Clear R
 });
 
 test("Format as Table: headings, a table part Excel reads, refusals, rename and Convert to Range", async () => {
-	assert.deepEqual(tableHeadings(["Name", "", "Name", "Total"]), ["Name", "Column2", "Name2", "Total"]);
+	assert.deepEqual(tableHeadings(["Name", "", "Name", "Total", ""]), ["Name", "Column1", "Name2", "Total", "Column2"]);
 	const { bytes, name } = await addTable(fixture("references.xlsx"), "Jan", rect(1, 1, 2, 1), ["Amount"], parseXml, serialize);
 	assert.equal(name, "Table1");
 	const read = await readWorkbook(bytes, parseXml);
@@ -188,7 +191,7 @@ test("Rules Manager: a single rule edited in its place, given other cells, or de
 	await assert.rejects(changeCondition(wb, "Budget", 42, { delete: true }, parseXml, serialize), RuleError);
 });
 
-test("Rules Manager: a data bar's Excel 2010 half goes and moves with it; Excel 2010's own rules aren't edited", async () => {
+test("Rules Manager: a data bar's Excel 2010 half goes and moves with it, and Excel 2010's own rules are edited", async () => {
 	const zip = await JSZip.loadAsync(fixture("cond.xlsx"));
 	const sheet = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
 	const id = "{00000000-000E-0000-0000-000001000000}";
@@ -199,7 +202,10 @@ test("Rules Manager: a data bar's Excel 2010 half goes and moves with it; Excel 
 	let xml = await part(wb, "xl/worksheets/sheet1.xml");
 	assert.match(xml, /<conditionalFormatting sqref="C2:C6"><cfRule type="dataBar"/);
 	assert.match(xml, /<xm:sqref>C2:C6<\/xm:sqref>/);
-	await assert.rejects(changeCondition(wb, "Budget", 10, { spec: { kind: "containsBlanks" }, look: { bold: true } }, parseXml, serialize), /Excel 2010/);
+	// Made one of the older kinds, it goes to the sheet's main list, in its place.
+	xml = await part(await changeCondition(wb, "Budget", 10, { spec: { kind: "containsBlanks" }, look: { bold: true } }, parseXml, serialize), "xl/worksheets/sheet1.xml");
+	assert.match(xml, /<conditionalFormatting sqref="E2:E4"><cfRule type="containsBlanks" dxfId="\d+" priority="10">/);
+	assert.doesNotMatch(xml, /3Stars/);
 	wb = await changeCondition(wb, "Budget", 10, { ranges: [rect(2, 5, 9, 5)] }, parseXml, serialize);
 	assert.match(await part(wb, "xl/worksheets/sheet1.xml"), /<xm:sqref>E2:E9<\/xm:sqref>/);
 	wb = await changeCondition(wb, "Budget", 5, { delete: true }, parseXml, serialize);
@@ -255,6 +261,42 @@ test("date periods, icon sets and scales or bars with stops of their own are wri
 	assert.deepEqual(draft(1)?.stops, [{ type: "percent", val: "10" }, { type: "max" }]);
 });
 
+test("averages by standard deviations, icons compared with >, of any set, and rules that read another sheet", async () => {
+	const { conditionDraft } = await import("../src/rules-draft");
+	const { conditionalLooks } = await import("../src/cond");
+	const name = "xl/worksheets/sheet1.xml", stops = [{ type: "percent", val: "0" }, { type: "num", val: "2", gt: true }, { type: "max" }];
+	const add = (wb: Uint8Array, col: number, spec: Parameters<typeof addCondition>[3], look = {}) => addCondition(wb, "Budget", [rect(20, col, 24, col)], spec, look, parseXml, serialize);
+	const { applyEdits } = await import("../src/xlsx-write");
+	let wb: Uint8Array = await applyEdits(fixture("cond.xlsx"), [1, 2, 3, 4, 5].flatMap((v, i) => ["A", "B", "C", "D", "E"].map((c) => ({ sheet: "Budget", ref: `${c}${20 + i}`, value: v }))), parseXml, serialize);
+	wb = await add(wb, 1, { kind: "average", below: false, stdDev: 1 }, { bold: true });
+	wb = await add(wb, 2, { kind: "average", below: true, equal: true }, { bold: true });
+	wb = await add(wb, 3, { kind: "iconSet", set: "3Arrows", reverse: false, showValue: true, stops }, {});
+	wb = await add(wb, 4, { kind: "iconSet", set: "3Arrows", reverse: false, showValue: true, stops, icons: [{ set: "NoIcons", id: 0 }, { set: "3Stars", id: 1 }, { set: "3Flags", id: 2 }] }, {});
+	wb = await add(wb, 5, { kind: "cellIs", operator: "greaterThan", formulas: ["Other!$A$1"] }, { fill: "#ffc7ce" });
+	const xml = await part(wb, name);
+	assert.match(xml, /<cfRule type="aboveAverage" stdDev="1" dxfId="\d+" priority="5"\/>/);
+	assert.match(xml, /<cfRule type="aboveAverage" aboveAverage="0" equalAverage="1"/);
+	assert.match(xml, /<iconSet iconSet="3Arrows"><cfvo type="percent" val="0"\/><cfvo type="num" val="2" gte="0"\/><cfvo type="max"\/><\/iconSet>/);
+	assert.match(xml, /<x14:iconSet iconSet="3Arrows" custom="1"><x14:cfvo type="percent"><xm:f>0<\/xm:f><\/x14:cfvo><x14:cfvo type="num" gte="0"><xm:f>2<\/xm:f><\/x14:cfvo><x14:cfvo type="max"\/><x14:cfIcon iconSet="NoIcons" iconId="0"\/>/);
+	assert.match(xml, /<x14:cfRule type="cellIs" operator="greaterThan" priority="1" id="\{[-0-9A-F]+\}"><xm:f>Other!\$A\$1<\/xm:f><x14:dxf><fill>.*?<\/fill><\/x14:dxf><\/x14:cfRule><xm:sqref>E20:E24<\/xm:sqref>/);
+	assert.equal([...xml.matchAll(/<ext /g)].length, 1);
+	const sheet = (await readWorkbook(wb, parseXml)).sheets[0]!, rules = sheet.conditions!.flatMap((b) => b.rules);
+	const draft = (p: number) => conditionDraft(rules.find((r) => r.priority === p)!, undefined, (f) => `=${f}`);
+	assert.equal(draft(5)?.edge, "1");
+	assert.equal(draft(4)?.edge, "equal");
+	assert.deepEqual(draft(3)?.stops, stops);
+	assert.deepEqual(draft(2)?.icons, [{ set: "NoIcons", id: 0 }, { set: "3Stars", id: 1 }, { set: "3Flags", id: 2 }]);
+	assert.equal(rules.find((r) => r.priority === 1)?.look?.fill, "#ffc7ce");
+	const looks = conditionalLooks(sheet, [], false, new Map([20, 21, 22, 23, 24].map((r) => [`${sheet.conditions!.findIndex((b) => b.rules[0]!.look)}.0.0@E${r}`, 3])));
+	assert.deepEqual([20, 21, 22, 23, 24].map((r) => looks.get(`D${r}`)?.icon?.set), [undefined, undefined, "3Stars", "3Stars", "3Flags"]);
+	assert.deepEqual([22, 23].map((r) => looks.get(`E${r}`)?.fill), [undefined, "#ffc7ce"]);
+	// A rule that comes to read another sheet moves to Excel 2010's part with its format, and back.
+	const there = await changeCondition(wb, "Budget", 5, { spec: { kind: "expression", formula: "Other!A1>1" }, look: { bold: true } }, parseXml, serialize);
+	assert.match(await part(there, name), /<x14:cfRule type="expression" priority="5" id="[^"]+"><xm:f>Other!A1&gt;1<\/xm:f><x14:dxf><font><b\/><\/font><\/x14:dxf>/);
+	const back = await part(await changeCondition(there, "Budget", 5, { spec: { kind: "expression", formula: "A1>1" }, look: { italic: true } }, parseXml, serialize), name);
+	assert.match(back, /<conditionalFormatting sqref="A20:A24"><cfRule type="expression" dxfId="\d+" priority="5"><formula>A1&gt;1/);
+});
+
 test("a formula typed in a window is saved only as Excel can read it", () => {
 	assert.equal(typedFormula("=SUM(a1:a3"), "SUM(A1:A3)");
 	assert.equal(typedFormula("XLOOKUP(A1,B:B,C:C)>2"), "_xlfn.XLOOKUP(A1,B:B,C:C)>2");
@@ -303,4 +345,68 @@ test("editing a data bar keeps the settings the window doesn't show", async () =
 	const out = await part(await changeCondition(await zip.generateAsync({ type: "uint8array" }), "Budget", 50, { spec: { kind: "dataBar", color: "#ff0000" } } as never, parseXml, serialize), name);
 	assert.match(out, /<dataBar showValue="0" minLength="5" maxLength="80">/);
 	assert.match(out, /<color rgb="FFFF0000"\/>/);
+});
+
+test("a scale's stops: 50% is 50 percent, a number is a number, and a fixed cell can give one, as in Excel", () => {
+	const number = (t: string) => (/^-?[\d.]+%$/.test(t) ? Number(t.slice(0, -1)) / 100 : /^-?[\d.]+$/.test(t) ? Number(t) : null);
+	const stop = (type: string, val: string) => { const got = savedStops([{ type, val }], (f) => f, number); return typeof got === "string" ? got : got[0]!.val; };
+	assert.deepEqual([stop("percent", "50%"), stop("percentile", "33.3 %"), stop("percent", "50"), stop("num", "50%"), stop("num", "$A$1"), stop("num", "=S!$A$1"), stop("formula", "=$A$1+1")], ["50", "33.3", "50", "0.5", "$A$1", "S!$A$1", "$A$1+1"]);
+	assert.match(stop("percent", "150%")!, /from 0 to 100/);
+	assert.match(stop("num", "high")!, /isn't a number/);
+});
+
+test("a data bar or colour scale with an end on another sheet goes in Excel 2010's part, and is worked out", async () => {
+	for (const spec of [{ kind: "dataBar", color: "#638ec6", stops: [{ type: "num", val: "'Net Worth'!$B$2" }, { type: "max" }] }, { kind: "colorScale", colors: ["#ff0000", "#00ff00"], stops: [{ type: "num", val: "'Net Worth'!$B$2" }, { type: "max" }] }] as const) {
+		const b = await addCondition(fixture("cond.xlsx"), "Budget", [rect(1, 1, 10, 1)], spec as never, {}, parseXml, serialize);
+		const sheet = (await readWorkbook(b, parseXml)).sheets.find((s) => s.name === "Budget")!;
+		const jobs = formulaJobs(sheet).filter((j) => /stop0$/.test(j.key) && j.formula.includes("Net Worth"));
+		assert.equal(jobs.length, 1, spec.kind);
+		const xml = await (await JSZip.loadAsync(b)).file("xl/worksheets/sheet1.xml")!.async("string");
+		assert.match(xml, /<x14:cfvo type="num"><xm:f>'Net Worth'!\$B\$2<\/xm:f>/);
+		if (spec.kind === "dataBar") assert.match(xml, /<x14:fillColor rgb="FF638EC6"/);
+	}
+});
+
+test("a rule can be added to a workbook that has no styles yet", async () => {
+	const book = await smallBook({ S: rowsXml({ 1: { A: 1 }, 2: { A: 5 } }) });
+	const out = await addCondition(book, "S", [{ r1: 1, c1: 1, r2: 2, c2: 1 }], { kind: "average", below: false, stdDev: 1 }, { fill: "#ff0000" }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(out);
+	assert.match(await zip.file("xl/styles.xml")!.async("string"), /<dxfs count="1"><dxf>/);
+	assert.match(await zip.file("xl/_rels/workbook.xml.rels")!.async("string"), /Target="styles.xml"/);
+	assert.match(await zip.file("[Content_Types].xml")!.async("string"), /styles\+xml/);
+	assert.deepEqual((await readWorkbook(out, parseXml)).sheets[0]!.conditions![0]!.rules.map((r) => [r.type, r.stdDev, r.dxf]), [["aboveAverage", 1, 0]]);
+});
+
+const changed = async (bytes: Uint8Array, name: string, fn: (xml: string) => string) => {
+	const zip = await JSZip.loadAsync(bytes);
+	const xml = await zip.file(name)!.async("string"), out = fn(xml);
+	assert.notEqual(out, xml);
+	zip.file(name, out);
+	return zip.generateAsync({ type: "uint8array" });
+};
+
+test("converting a table takes its slicers along, in a Strict workbook too, and shows the rows its filter hid", async () => {
+	for (const book of [await tableSlicerBook(), await strictly(await tableSlicerBook())]) {
+		const out = await convertTable(book, "T", parseXml, serialize);
+		assert.ok(!Object.keys((await JSZip.loadAsync(out)).files).some((n) => /(slicer|table).*\.xml/i.test(n)));
+		assert.doesNotMatch(await part(out, "xl/workbook.xml"), /slicer/i);
+		assert.doesNotMatch(await part(out, "xl/worksheets/sheet1.xml"), /hidden=/);
+		assert.equal(/purl\.oclc/.test(await part(out, "xl/workbook.xml")), /purl\.oclc/.test(await part(book, "xl/workbook.xml")));
+	}
+	// A row the filter shows was hidden by hand.
+	const byHand = await changed(await tableSlicerBook(), "xl/worksheets/sheet1.xml", (x) => x.replace('<row r="4"', '<row r="4" hidden="1"'));
+	assert.deepEqual((await part(await convertTable(byHand, "T", parseXml, serialize), "xl/worksheets/sheet1.xml")).match(/<row [^>]*hidden[^>]*>/g), ['<row r="4" hidden="1">']);
+});
+
+test("a table isn't converted while a slicer that can't be removed filters it", async () => {
+	// No sheet draws this one.
+	const undrawn = await changed(await tableSlicerBook(), "xl/drawings/drawing1.xml", (x) => x.replace(/<xdr:twoCellAnchor>.*<\/xdr:twoCellAnchor>/s, ""));
+	for (const book of [undrawn, await strictly(undrawn)]) await assert.rejects(convertTable(book, "T", parseXml, serialize), (e: Error) => e instanceof RuleError && /can't remove a slicer that filters T/.test(e.message));
+	// One on another sheet, S (2), whose protection covers its objects.
+	const { bytes } = await duplicateSheet(await tableSlicerBook(), "S", parseXml, serialize);
+	const moved = await changed(bytes, "xl/slicerCaches/slicerCache2.xml", (x) => x.replace('tableId="8"', 'tableId="7"'));
+	const guard = (objects: string) => changed(moved, "xl/worksheets/sheet2.xml", (x) => x.replace("</sheetData>", `</sheetData><sheetProtection sheet="1"${objects}/>`));
+	await assert.rejects(convertTable(await guard(' objects="1"'), "T", parseXml, serialize), (e: Error) => e instanceof RuleError && /is on S \(2\), which is protected/.test(e.message));
+	const out = await JSZip.loadAsync(await convertTable(await guard(""), "T", parseXml, serialize));
+	assert.ok(!Object.keys(out.files).some((n) => /slicer.*\.xml/i.test(n)));
 });

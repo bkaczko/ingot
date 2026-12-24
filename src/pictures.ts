@@ -10,6 +10,8 @@ import { shapeSvg } from "./shapes";
 import { readSlicer, readTimeline, slicerLayout, slicerSvg, timelineLayout, timelineSvg } from "./slicers";
 import type { Workbook } from "./xlsx";
 
+export interface Turn { rot: number; flipH: boolean; flipV: boolean; width: number; height: number }
+
 export interface Picture {
 	sheet: string;
 	/** Its top-left corner: a cell (from 1) and how far into it, in pixels. */
@@ -18,6 +20,8 @@ export interface Picture {
 	height: number;
 	mime: string;
 	data: Uint8Array;
+	/** How it's turned (degrees clockwise) and mirrored in that box, and its own size before it's turned. */
+	turn?: Turn;
 	name?: string;
 	/** Where it is in the file: its drawing part, and which of that drawing's anchors (by place among its children). */
 	drawing?: string;
@@ -60,6 +64,16 @@ export function sheetGrid(xml: string): Grid {
 
 const kids = (el: Element, name: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === name);
 const all = (el: Document | Element, name: string): Element[] => Array.from(el.getElementsByTagNameNS("*", name));
+
+/** Whether a turn is nearer upright than lying down: then the box of what's turned is as wide as it is tall. */
+export const isQuarter = (rot: number): boolean => { const d = ((rot % 180) + 180) % 180; return d >= 45 && d < 135; };
+
+/** How an xfrm turns and mirrors what it places, or null when it doesn't. */
+export function turnOf(xfrm: Element | null | undefined): { rot: number; flipH: boolean; flipV: boolean } | null {
+	const on = (a: string) => ["1", "true"].includes(xfrm?.getAttribute(a) ?? "");
+	const rot = Number(xfrm?.getAttribute("rot") ?? 0) / 60000 || 0;
+	return rot || on("flipH") || on("flipV") ? { rot, flipH: on("flipH"), flipV: on("flipV") } : null;
+}
 
 /** What a drawing's anchor (or mc:AlternateContent) draws, by its shapes' ids and names: it stays as other anchors move. */
 export const drawingKey = (top: Element): string => all(top, "cNvPr").map((c) => `${c.getAttribute("id") ?? ""}:${c.getAttribute("name") ?? ""}`).join("|");
@@ -159,7 +173,11 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 					if (el.localName === "pic") {
 						const img = await image(el);
 						if (!img) { if (bytes > MAX_BYTES) return out; continue; }
-						out.push({ sheet: sheetName, from, width: w, height: h, ...img, ...(name ? { name } : {}), ...at });
+						const turn = turnOf(all(el, "xfrm")[0]);
+						// Its own size is before it's turned; its box, on the sheet, is after, to the nearest quarter, as in Excel.
+						const own = ext.w > 0 && ext.h > 0, quarter = !!turn && isQuarter(turn.rot);
+						if (quarter && own) [w, h] = [h, w];
+						out.push({ sheet: sheetName, from, width: w, height: h, ...img, ...(turn ? { turn: { ...turn, width: quarter ? h : w, height: quarter ? w : h } } : {}), ...(name ? { name } : {}), ...at });
 						continue;
 					}
 					if (el.localName === "graphicFrame" && all(el, "timeslicer").length) {
@@ -238,7 +256,9 @@ async function groupSvg(group: Element, w: number, h: number, theme: Record<stri
 		const r = (n: number) => Math.round(n * 100) / 100;
 		if (el.localName === "pic") {
 			const img = await image(el);
-			if (img && img.mime !== "image/svg+xml") parts.push(`<image x="${r(x)}" y="${r(y)}" width="${r(cw)}" height="${r(ch)}" preserveAspectRatio="none" href="data:${img.mime};base64,${BASE64(img.data)}"/>`);
+			const turn = turnOf(own), mx = r(x + cw / 2), my = r(y + ch / 2);
+			const moved = turn ? ` transform="translate(${mx} ${my}) rotate(${turn.rot}) scale(${turn.flipH ? -1 : 1} ${turn.flipV ? -1 : 1}) translate(${-mx} ${-my})"` : "";
+			if (img && img.mime !== "image/svg+xml") parts.push(`<image x="${r(x)}" y="${r(y)}" width="${r(cw)}" height="${r(ch)}"${moved} style="image-orientation:none" preserveAspectRatio="none" href="data:${img.mime};base64,${BASE64(img.data)}"/>`);
 			continue;
 		}
 		const inner = el.localName === "grpSp" ? await groupSvg(el, Math.max(1, cw), Math.max(1, ch), theme, image) : shapeSvg(el, Math.max(1, cw), Math.max(1, ch), { theme });

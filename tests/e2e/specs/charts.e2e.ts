@@ -463,6 +463,87 @@ describe("Charts", function () {
 		await browser.saveScreenshot(`.e2e-output/charts/${device()}-inserted.png`);
 	});
 
+	it("inserts a combo with a second axis, then draws its series other ways and adds a trendline, from its button", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Combo.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("Combo.xlsx#Budget!B3", "", false);
+			const p = (plugins as any).ingot;
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const chart = (title: string) => [...document.querySelectorAll<HTMLElement>(".workspace-leaf.mod-active .ingot-chart:not(.ingot-chart-pane)")].find((el) => el.getAttribute("aria-label") === title && el.querySelectorAll("path").length > 0);
+			const set = (el: HTMLInputElement | HTMLSelectElement, v: string) => {
+				el.value = v;
+				el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+			};
+			const form = () => document.querySelector<HTMLElement>(".modal .ingot-chart-form");
+			const press = (text: string) => Array.from(form()!.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === text)!.click();
+			await until(() => document.querySelector(".workspace-leaf.mod-active .ingot-chart"));
+			const td = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active td[data-ref=B3]")!;
+			if (!td().hasClass("is-highlighted")) td().click();
+			td().dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+			await (window as any).__ingotSettle(300);
+			[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Insert chart")!.click();
+			await until(form);
+			set(form()!.querySelector<HTMLInputElement>(".ingot-chart-title-input")!, "Both");
+			set(form()!.querySelector<HTMLSelectElement>(".ingot-chart-kind")!, "combo");
+			set(form()!.querySelector<HTMLInputElement>(".ingot-chart-data")!, "Budget!A1:C4");
+			press("Insert");
+			await until(() => !form());
+			await until(() => chart("Both"));
+			await p.editor.idle();
+			const inserted = Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			// The window shows it as it is.
+			chart("Both")!.querySelector<HTMLButtonElement>(".ingot-chart-edit")!.click();
+			await until(form);
+			const all = <T extends Element>(cls: string) => [...form()!.querySelectorAll<T>(cls)];
+			const kinds = () => all<HTMLSelectElement>(".ingot-chart-series-kind"), sides = () => all<HTMLSelectElement>(".ingot-chart-series-axis");
+			const shown = { kind: form()!.querySelector<HTMLSelectElement>(".ingot-chart-kind")!.value, kinds: kinds().map((e) => e.value), sides: sides().map((e) => e.value), max2: !!form()!.querySelector(".ingot-chart-max2") };
+			const box = document.querySelector<HTMLElement>(".modal")!.getBoundingClientRect();
+			const inside = [...kinds(), ...sides()].every((e) => { const b = e.getBoundingClientRect(); return b.left >= box.left - 1 && b.right <= box.right + 1; });
+			// The trendline's order shows only for a polynomial.
+			const order = form()!.querySelector<HTMLInputElement>(".ingot-chart-trend-order")!;
+			const hidden = order.offsetParent === null;
+			set(form()!.querySelector<HTMLSelectElement>(".ingot-chart-trendline")!, "poly");
+			const showing = order.offsetParent !== null;
+			// Every series on the second axis is refused, and the window stays open to fix it.
+			set(sides()[0]!, "second");
+			press("Save");
+			const why = await until(() => form()?.querySelector(".ingot-chart-error")?.textContent ?? "");
+			set(sides()[0]!, "main");
+			set(kinds()[0]!, "area");
+			press("Save");
+			const closed = await until(() => !form());
+			await p.editor.idle();
+			const saved = Array.from(new Uint8Array(await app.vault.readBinary(file)));
+			return { inserted, shown, inside, hidden, showing, why, closed, saved, errors: (window as any).__ingotErrors };
+		}, book);
+		expect(r.errors).toEqual([]);
+		const part = async (bytes: number[]) => (await JSZip.loadAsync(new Uint8Array(bytes))).file("xl/charts/chart2.xml")!.async("string");
+		const made = await part(r.inserted);
+		expect(made).toContain("<c:barChart>");
+		expect(made).toContain("<c:lineChart>");
+		expect(made).toContain('<c:crosses val="max"/>');
+		expect(r.shown).toEqual({ kind: "combo", kinds: ["column", "line"], sides: ["main", "second"], max2: true });
+		expect(r.inside).toBe(true);
+		expect(r.hidden).toBe(true);
+		expect(r.showing).toBe(true);
+		expect(r.why).toContain("at least one series on the main axis");
+		expect(r.closed).toBe(true);
+		const saved = await part(r.saved);
+		expect(saved).toContain("<c:areaChart>");
+		expect(saved).not.toContain("<c:barChart>");
+		expect(saved.split('<c:trendlineType val="poly"/><c:order val="2"/>').length).toBe(3);
+		await browser.saveScreenshot(`.e2e-output/charts/${device()}-combo.png`);
+	});
+
 	it("changes the cells a treemap draws from, from its button", async function () {
 		const book = Buffer.from(await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")))).toString("base64");
 		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
@@ -630,7 +711,7 @@ describe("Charts", function () {
 			await (window as any).__ingotSettle(500);
 			const modal = document.querySelector<HTMLElement>(".modal")!;
 			const box = modal.getBoundingClientRect();
-			const inputs = Array.from(modal.querySelectorAll<HTMLElement>("input, select, button")).map((e) => e.getBoundingClientRect());
+			const inputs = Array.from(modal.querySelectorAll<HTMLElement>("input, select, button")).map((e) => e.getBoundingClientRect()).filter((b) => b.width > 0);
 			return { fits: box.left >= 0 && box.right <= innerWidth + 1, inside: inputs.every((b) => b.left >= box.left - 1 && b.right <= box.right + 1), focused: document.activeElement?.classList.contains("ingot-chart-title-input") ?? false };
 		}, book);
 		await browser.saveScreenshot(`.e2e-output/charts/${device()}-edit-window.png`);

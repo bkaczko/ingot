@@ -3,10 +3,10 @@
 // pivot tables and anything Ingot doesn't understand survive the save.
 import type { RichRun } from "./styles";
 import JSZip from "jszip";
-import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
-import type { ParseXml } from "./xlsx";
+import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget, unescapeText } from "./xlsx";
+import type { CellValue, ParseXml } from "./xlsx";
 import { moveFormula } from "./refs";
-import { ColumnRename, nameColumns, renameColumns } from "./tables";
+import { ColumnRename, columnAttr, nameColumns, renameColumns } from "./tables";
 
 export type SerializeXml = (doc: Document) => string;
 
@@ -25,6 +25,8 @@ export interface CellEdit {
 	rich?: RichRun[];
 	/** A formula moved from a cell that didn't spill: saved as the old kind, as it was, even if it could spill. */
 	legacy?: boolean;
+	/** A formula worked out over whole ranges (an array formula moved or copied): saved as a dynamic array, whatever it holds. */
+	array?: boolean;
 	/** `value` is an error, like #N/A, kept as an error rather than as text (Paste special › Values of an error). */
 	error?: boolean;
 }
@@ -34,6 +36,8 @@ const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationsh
 export interface WriteOptions {
 	/** Ask spreadsheet apps to recalculate on open even if no formula changed (Ingot couldn't recalculate this time). */
 	recalcOnOpen?: boolean;
+	/** Dynamic array formulas whose results fill other cells than the file says, with those results. */
+	arrays?: { sheet: string; ref: string; values: CellEdit["value"][][] }[];
 }
 
 export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit[], parseXml: ParseXml, serialize: SerializeXml, options: WriteOptions = {}): Promise<Uint8Array> {
@@ -65,11 +69,13 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 	}
 
 	const bySheet = new Map<string, CellEdit[]>();
+	for (const a of options.arrays ?? []) bySheet.set(a.sheet.toLowerCase(), []);
 	for (const e of edits) bySheet.set(e.sheet.toLowerCase(), [...(bySheet.get(e.sheet.toLowerCase()) ?? []), e]);
 
 	// A formula typed with a function that spills (FILTER, UNIQUE, GROUPBY…) is saved as Excel saves one: an array
 	// formula marked with the dynamic array cell metadata. Without it Excel reads it as an old formula, showing one value.
-	const spillMeta = edits.some((e) => e.formula && !e.legacy && SPILLS.test(e.formula)) ? await dynamicArrayMetadata(zip, find, read, wbPath, wbRels, parseXml, serialize) : null;
+	const ranges = edits.some((e) => e.formula && !e.array && !e.legacy) ? await rangeNames(zip, wbDoc) : () => false;
+	const spillMeta = edits.some((e) => e.formula && (e.array || (!e.legacy && SPILLS.test(e.formula, ranges)))) ? await dynamicArrayMetadata(zip, find, read, wbPath, wbRels, parseXml, serialize) : null;
 
 	// A table's column takes its name from its heading, so typing in the heading renames the column (as in Excel, which
 	// otherwise finds fault with the file).
@@ -101,7 +107,9 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 		if (!target || !zipName) throw new Error(`Can't find the worksheet part for "${name}".`);
 		const doc = parseXml((await zip.file(zipName)!.async("string")).replace(/^\uFEFF/, ""));
 		const headers = await tableHeaders(target, sheetEdits);
-		if (editSheet(doc, headers.edits, spillMeta)) formulasChanged = true;
+		if (editSheet(doc, headers.edits, spillMeta, ranges)) formulasChanged = true;
+		const arrays = options.arrays?.filter((a) => a.sheet.toLowerCase() === name.toLowerCase()) ?? [];
+		if (arrays.length && fillArrays(doc, arrays, new Set(sheetEdits.filter((e) => !e.resultOnly).map((e) => e.ref.toUpperCase())))) formulasChanged = true;
 		renamed.push(...headers.renamed);
 		zip.file(zipName, serialize(doc));
 	}
@@ -125,6 +133,22 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 			if (follow(doc, ["f", "formula", "formula1", "formula2", "calculatedColumnFormula", "totalsRowFormula"])) zip.file(name, serialize(doc));
 		}
 		if (follow(wbDoc, ["definedName"])) zip.file(find(wbPath) ?? wbPath, serialize(wbDoc));
+		// A table's slicer names its column too.
+		const caches = Object.keys(zip.files).filter((n) => /(^|[\\/])slicerCaches[\\/][^\\/]*\.xml$/i.test(n));
+		const ids = new Map<string, string>();
+		for (const name of caches.length ? Object.keys(zip.files) : []) {
+			if (!/(^|[\\/])tables[\\/][^\\/]*\.xml$/i.test(name)) continue;
+			const root = parseXml((await zip.file(name)!.async("string")).replace(/^\uFEFF/, "")).documentElement;
+			ids.set(root.getAttribute("id") ?? "", (root.getAttribute("displayName") ?? root.getAttribute("name") ?? "").toLowerCase());
+		}
+		for (const name of caches) {
+			const doc = parseXml((await zip.file(name)!.async("string")).replace(/^\uFEFF/, "")), root = doc.documentElement;
+			const table = ids.get(doc.getElementsByTagNameNS("*", "tableSlicerCache")[0]?.getAttribute("tableId") ?? "none");
+			const to = table && renamed.find((r) => r.tables.includes(table) && r.from.toLowerCase() === unescapeText(root.getAttribute("sourceName") ?? "").toLowerCase())?.to;
+			if (!to) continue;
+			root.setAttribute("sourceName", columnAttr(to));
+			zip.file(name, serialize(doc));
+		}
 		formulasChanged = true;
 	}
 
@@ -160,6 +184,18 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
+/** Whether a name in a formula is a range of cells: a defined name for one, or a table on its own. */
+async function rangeNames(zip: JSZip, wbDoc: Document): Promise<(name: string) => boolean> {
+	const found = new Set<string>();
+	for (const n of Array.from(wbDoc.getElementsByTagNameNS("*", "definedName"))) if (SPILLS.test(n.textContent ?? "")) found.add((n.getAttribute("name") ?? "").toLowerCase());
+	for (const path of Object.keys(zip.files)) {
+		if (!/(^|[\\/])tables[\\/][^\\/]*\.xml$/i.test(path)) continue;
+		const name = /\bdisplayName="([^"]*)"/.exec(await zip.file(path)!.async("string"))?.[1];
+		if (name) found.add(name.toLowerCase());
+	}
+	return (name) => found.has(name.toLowerCase());
+}
+
 /** Functions whose result spills over cells (dynamic arrays), the older array ones included. */
 const SPILL_FNS = /(?:^|[^\w.])(?:_xlfn\.)?(?:_xlws\.)?(?:FILTER|SORT|SORTBY|UNIQUE|SEQUENCE|RANDARRAY|GROUPBY|PIVOTBY|VSTACK|HSTACK|TOCOL|TOROW|WRAPROWS|WRAPCOLS|TAKE|DROP|CHOOSEROWS|CHOOSECOLS|EXPAND|TEXTSPLIT|MAKEARRAY|MAP|SCAN|BYROW|BYCOL|TRIMRANGE|_TRO_ALL|_TRO_LEADING|_TRO_TRAILING|TRANSPOSE|MMULT|MUNIT|MINVERSE|FREQUENCY|LINEST|LOGEST|TREND|GROWTH|ANCHORARRAY|OFFSET|INDIRECT)\s*\(/i;
 
@@ -178,8 +214,13 @@ const REDUCERS = new Set(("SUM SUMIF SUMIFS SUMPRODUCT SUMSQ SUMX2MY2 SUMX2PY2 S
  * it up (=A1:A5, =A1:A5*2, =ROUND(A1:A5,0), =IF(A1>0,B1:B5,0)). Text in quotes doesn't count.
  */
 export const SPILLS = {
-	test(formula: string): boolean {
-		const plain = formula.replace(/"(?:[^"]|"")*"/g, '""');
+	test(formula: string, isRange: (name: string) => boolean = () => false): boolean {
+		const plain = formula.replace(/"(?:[^"]|"")*"/g, '""')
+			// A table's column (Sales[Qty]) is a range; its own row's cell (Sales[@Qty]) and a heading aren't.
+			.replace(/'(?:[^']|'')*'!|([\p{L}_\\][\p{L}\p{N}_.\\]*)\[((?:[^[\]']|'.|\[(?:[^[\]']|'.)*\])*)\]/gu, (all: string, table: string | undefined, inner: string | undefined) =>
+				table === undefined ? all : /^\s*@|\[#(?:This Row|Headers|Totals)\]/i.test(inner ?? "") && !/\]\s*:\s*\[/.test(inner ?? "") ? "$A$1" : "$A$1:$A$2")
+			// A name on its own, not part of a reference or a call.
+			.replace(/([\p{L}\p{N}_.$!:'\\]+)([([])?/gu, (all: string, name: string, call?: string) => (!call && /^[\p{L}_\\][\p{L}\p{N}_.\\]*$/u.test(name) && isRange(name) ? "$A$1:$A$2" : all));
 		if (SPILL_FNS.test(plain)) return true;
 		const range = /(?:'(?:[^']|'')+'!|[\p{L}_][\p{L}\p{N}_.]*!)?\$?[A-Za-z]{1,3}\$?\d*:\$?[A-Za-z]{0,3}\$?\d*(?![\w(])/uy;
 		const stack: string[] = [];
@@ -196,6 +237,9 @@ export const SPILLS = {
 				// The function the range is given to, past any brackets that only group.
 				const fn = [...stack].reverse().find((f) => f !== "");
 				if (fn === undefined || !REDUCERS.has(fn)) return true;
+				// Worked on cell by cell before it's summed, as in SUM((A1:A9="x")*B1:B9), which only these take as it is.
+				const near = /[-+*/^&=<>]\s*$/.test(plain.slice(0, i)) || /^\s*[-+*/^&=<>%]/.test(plain.slice(i + m[0].length));
+				if (near && fn !== "SUMPRODUCT" && fn !== "LOOKUP") return true;
 				i += m[0].length - 1;
 			}
 		}
@@ -204,6 +248,15 @@ export const SPILLS = {
 };
 
 const NS_DA = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
+
+/** The part that says cells marked cm="1" hold dynamic arrays, as Excel writes it. */
+export const DYNAMIC_METADATA = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="${NS_DA}"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>`;
+
+/**
+ * The same for array formulas held at the range they were entered in, as all of an .ods file's are. Cells marked so can
+ * still be edited, unlike an old array formula's, which have no mark.
+ */
+export const HELD_METADATA = DYNAMIC_METADATA.replace('fDynamic="1"', 'fDynamic="0"');
 
 /**
  * The cell metadata index (cm) that marks a dynamic array formula, from the workbook's metadata part, added if it has
@@ -282,7 +335,7 @@ async function dynamicArrayMetadata(zip: JSZip, find: (p: string) => string | un
 	const dir = wbPath.includes("/") ? wbPath.slice(0, wbPath.lastIndexOf("/") + 1) : "";
 	const path = `${dir}metadata.xml`;
 	if (find(path)) return null;
-	zip.file(path, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="${NS_DA}"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>`);
+	zip.file(path, DYNAMIC_METADATA);
 	const root = wbRels.documentElement;
 	const ids = new Set(Array.from(root.getElementsByTagNameNS("*", "Relationship")).map((r) => r.getAttribute("Id")));
 	let n = 1;
@@ -307,7 +360,7 @@ async function dynamicArrayMetadata(zip: JSZip, find: (p: string) => string | un
 }
 
 /** Applies edits to one worksheet document. Returns true if any formula was added, changed or removed. */
-function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = null): boolean {
+function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = null, ranges: (name: string) => boolean = () => false): boolean {
 	const ws = doc.documentElement;
 	let sheetData = ws.getElementsByTagNameNS("*", "sheetData")[0];
 	if (!sheetData) {
@@ -315,8 +368,15 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		insertInOrder(ws, sheetData, WORKSHEET_ORDER);
 	}
 	let formulas = false;
+	nameCells(sheetData);
 	const locked = lockedRanges(sheetData);
+	/** The cell metadata of formulas changed along with all their results. */
+	const freed = freeArrays(doc, sheetData, locked, edits);
+	if (freed.size) formulas = true;
 	const colStyles = columnStyles(ws);
+	const styledRows = new Set(children(sheetData, "row").filter((r) => Number(r.getAttribute("s"))).map((r) => Number(r.getAttribute("r"))));
+	/** Whether a place is in a row or column with a format, which a cell without one has to be in the file to go against. */
+	const inLine = (row: number, col: number) => styledRows.has(row) || colStyles.some((c) => col >= c.min && col <= c.max);
 	for (const e of edits) {
 		const pos = parseA1(e.ref);
 		if (!pos) throw new Error(`"${e.ref}" isn't a cell reference.`);
@@ -324,7 +384,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		const hit = e.resultOnly ? undefined : locked.find((r) => pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
 		// Like Excel, a cell in an old (Ctrl+Shift+Enter) array formula's or a data table's range can't be changed on its own.
 		if (hit && !hit.spill) throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
-		let spilling: string | null = null;
+		let spilling: string | null = e.formula && !e.legacy ? freed.get(ref) ?? null : null;
 		if (hit?.spill) {
 			const top = pos.row === hit.r0 && pos.col === hit.c0;
 			// Delete on a cell a formula spills into does nothing, as in Excel: its value is the formula's.
@@ -343,7 +403,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 				formulas = true;
 			}
 		}
-		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula, colStyles);
+		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula && !e.style && !(e.style === 0 && inLine(pos.row, pos.col)), colStyles);
 		if (!c) continue; // clearing a cell that doesn't exist
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
@@ -373,7 +433,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 			else c.removeAttribute("s");
 		}
 		if (e.formula) {
-			if (!spilling && spillMeta && !e.legacy && SPILLS.test(e.formula)) spilling = spillMeta;
+			if (!spilling && spillMeta && (e.array || (!e.legacy && SPILLS.test(e.formula, ranges)))) spilling = spillMeta;
 			const f = newElement(doc, "f");
 			// eslint-disable-next-line no-control-regex -- characters XML can't hold, which a formula has no use for
 			f.textContent = e.formula.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
@@ -392,6 +452,118 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		growDimension(ws, pos.row, pos.col);
 	}
 	return formulas;
+}
+
+/** Gives each row and cell its own reference: a file may leave them out, when each follows the one before. */
+export function nameCells(sheetData: Element): void {
+	let row = 0;
+	for (const r of children(sheetData, "row")) {
+		row = Number(r.getAttribute("r")) || row + 1;
+		if (!r.getAttribute("r")) r.setAttribute("r", String(row));
+		let col = 0;
+		for (const c of children(r, "c")) {
+			const ref = c.getAttribute("r");
+			col = (ref ? parseA1(ref)?.col : undefined) ?? col + 1;
+			if (!ref) c.setAttribute("r", `${indexToCol(col)}${row}`);
+		}
+	}
+}
+
+/** Array formulas (and data tables) every cell of which is changed or cleared at once, which Excel allows: they go first. */
+function freeArrays(doc: Document, sheetData: Element, locked: Locked[], edits: CellEdit[]): Map<string, string> {
+	const freed = new Map<string, string>();
+	const wide = locked.filter((r) => r.r1 > r.r0 || r.c1 > r.c0);
+	if (!wide.length) return freed;
+	const changed = new Set(edits.filter((e) => !e.resultOnly).map((e) => e.ref.toUpperCase()));
+	for (const r of wide) {
+		if ((r.r1 - r.r0 + 1) * (r.c1 - r.c0 + 1) > changed.size) continue;
+		let whole = true;
+		for (let row = r.r0; whole && row <= r.r1; row++) for (let col = r.c0; whole && col <= r.c1; col++) whole = changed.has(`${indexToCol(col)}${row}`);
+		if (!whole) continue;
+		locked.splice(locked.indexOf(r), 1);
+		const anchor = `${indexToCol(r.c0)}${r.r0}`, cell = r.f.parentNode as Element;
+		clearSpill(doc, sheetData, r, anchor, []);
+		for (const n of Array.from(cell.childNodes)) cell.removeChild(n);
+		for (const a of ["t", "vm", "cm"]) cell.removeAttribute(a);
+		if (r.spill) freed.set(anchor, r.spill);
+	}
+	return freed;
+}
+
+/** Saves what dynamic array formulas now fill: their results in the cells, and none in those they filled before. `typed`: cells just typed in, which are left. */
+function fillArrays(doc: Document, arrays: NonNullable<WriteOptions["arrays"]>, typed: Set<string>): boolean {
+	const ws = doc.documentElement, sheetData = ws.getElementsByTagNameNS("*", "sheetData")[0];
+	if (!sheetData) return false;
+	const cells = new Map<string, Element>(), colStyles = columnStyles(ws);
+	let last = 0, any = false;
+	for (const r of children(sheetData, "row")) {
+		last = Number(r.getAttribute("r"));
+		for (const c of children(r, "c")) cells.set(c.getAttribute("r") ?? "", c);
+	}
+	const empty = (c: Element) => {
+		for (const n of Array.from(c.childNodes)) c.removeChild(n);
+		for (const x of ["t", "vm"]) c.removeAttribute(x);
+	};
+	const shrink = (own: Locked, rows: number, cols: number) => {
+		const r1 = Math.min(own.r1, own.r0 + rows - 1), c1 = Math.min(own.c1, own.c0 + cols - 1);
+		for (let row = own.r0; row <= own.r1; row++) for (let col = own.c0; col <= own.c1; col++) {
+			const ref = `${indexToCol(col)}${row}`, c = (row <= r1 && col <= c1) || typed.has(ref) ? undefined : cells.get(ref);
+			if (c && !child(c, "f")) empty(c);
+		}
+		own.f.setAttribute("ref", `${indexToCol(own.c0)}${own.r0}${r1 > own.r0 || c1 > own.c0 ? `:${indexToCol(c1)}${r1}` : ""}`);
+	};
+	const result = (c: Element, v: CellValue) => {
+		for (const n of children(c, "v")) c.removeChild(n);
+		for (const x of ["t", "vm"]) c.removeAttribute(x);
+		writeValue(doc, c, v, true);
+	};
+	// Those that fill less now first, so that another can take the cells they leave.
+	for (const own of lockedRanges(sheetData)) {
+		const a = own.spill && arrays.find((x) => cells.get(x.ref) === own.f.parentNode);
+		if (a) shrink(own, a.values.length, a.values[0]?.length ?? 1);
+	}
+	for (const a of arrays) {
+		const anchor = cells.get(a.ref), locked = lockedRanges(sheetData), own = locked.find((r) => r.f.parentNode === anchor);
+		if (!anchor || !own?.spill) continue;
+		const rows = a.values.length, cols = a.values[0]?.length ?? 1;
+		const now = { r0: own.r0, c0: own.c0, r1: own.r0 + rows - 1, c1: own.c0 + cols - 1 };
+		const within = (r: { r0: number; c0: number; r1: number; c1: number }, row: number, col: number) => row >= r.r0 && row <= r.r1 && col >= r.c0 && col <= r.c1;
+		const each = (f: (row: number, col: number, ref: string) => boolean): boolean => {
+			for (let row = now.r0; row <= now.r1; row++) for (let col = now.c0; col <= now.c1; col++) if ((row !== own.r0 || col !== own.c0) && f(row, col, `${indexToCol(col)}${row}`)) return true;
+			return false;
+		};
+		// Never over a cell that holds something: Excel says #SPILL! there.
+		if (now.r1 > 1048576 || now.c1 > 16384 || each((row, col, ref) => {
+			const c = cells.get(ref);
+			return locked.some((r) => r !== own && within(r, row, col)) || (!!c && (!!child(c, "f") || ((!within(own, row, col) || typed.has(ref)) && (!!child(c, "v") || !!child(c, "is")))));
+		})) {
+			shrink(own, 1, 1);
+			result(anchor, "#SPILL!");
+			any = true;
+			continue;
+		}
+		result(anchor, a.values[0]?.[0] ?? null);
+		own.f.setAttribute("ref", `${indexToCol(now.c0)}${now.r0}${rows * cols > 1 ? `:${indexToCol(now.c1)}${now.r1}` : ""}`);
+		each((row, col, ref) => {
+			let c = cells.get(ref);
+			if (!c) {
+				if (row > last) {
+					const r = newElement(doc, "row");
+					r.setAttribute("r", String(row));
+					sheetData.appendChild(r);
+					last = row;
+				}
+				c = findOrCreateCell(doc, sheetData, row, col, ref, false, colStyles)!;
+				cells.set(ref, c);
+			}
+			empty(c);
+			writeValue(doc, c, a.values[row - now.r0]![col - now.c0] ?? null, true);
+			return false;
+		});
+		growDimension(ws, now.r1, now.c1);
+		any = true;
+	}
+	return any;
 }
 
 type Locked = { r0: number; c0: number; r1: number; c1: number; f: Element; spill?: string };
@@ -544,7 +716,7 @@ export function newCellStyle(rowEl: Element | null, col: number, cols: ColumnSty
 }
 
 /** Turns every cell of a shared formula group into its own formula, so editing the cell that holds the text is safe. */
-function expandSharedFormula(doc: Document, sheetData: Element, si: string): void {
+export function expandSharedFormula(doc: Document, sheetData: Element, si: string): void {
 	let master: { formula: string; row: number; col: number } | null = null;
 	for (const r of children(sheetData, "row")) {
 		for (const c of children(r, "c")) {

@@ -4,9 +4,12 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { adjustDecimals, applyFormat, ptToPx, pxToPt, readStyleSheet, setColumnWidths, setRowHeights } from "../src/styles";
+import { adjustDecimals, applyCellFormats, applyFormat, clearPartFonts, ptToPx, pxToPt, readStyleSheet, setColumnWidths, setRowHeights } from "../src/styles";
 import { csvToXlsx } from "../src/csv";
+import { applyEdits } from "../src/xlsx-write";
 import { formatCodeError } from "../src/format";
+import { strictly } from "./slicer-book";
+import { smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -313,3 +316,52 @@ test("vertical alignment, text direction and indent are saved as Excel writes th
 
 const pick = (s?: { valign?: string; rotate?: number; indent?: number; align?: string }) =>
 	Object.fromEntries(Object.entries({ valign: s?.valign, rotate: s?.rotate, indent: s?.indent, align: s?.align }).filter(([, v]) => v !== undefined));
+
+/** A1 and A2 share a text with a red Arial 9 part; A3 has one in it; all of A4 is one red part. */
+const partsBook = () => {
+	const red = '<rPr><b/><u val="double"/><sz val="9"/><color rgb="FFFF0000"/><rFont val="Arial"/><family val="2"/></rPr>';
+	return smallBook({ S: `<sheetData>${[1, 2].map((r) => `<row r="${r}"><c r="A${r}" t="s"><v>1</v></c></row>`).join("")}<row r="3"><c r="A3" t="inlineStr"><is><r><t xml:space="preserve">x </t></r><r>${red}<t>y</t></r></is></c></row><row r="4"><c r="A4" t="s"><v>2</v></c></row></sheetData>` }, {
+		wbRels: [["rId8", "sharedStrings", "sharedStrings.xml"]],
+		parts: { "xl/sharedStrings.xml": `<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>plain</t></si><si><r><t xml:space="preserve">a </t></r><r>${red}<t>red</t></r></si><si><r>${red}<t>all</t></r></si></sst>` },
+	});
+};
+const RED = { own: true, bold: true, underline: true, color: "#ff0000", size: 9, font: "Arial" };
+
+test("formatting a whole cell changes the parts of its text with fonts of their own, and only in that cell", async () => {
+	for (const start of [await partsBook(), await strictly(await partsBook())]) {
+		const rich = async (b: Uint8Array, ref: string) => (await readWorkbook(b, parseXml)).sheets[0]!.cells.get(ref)?.rich;
+		const format = (change: Parameters<typeof applyFormat>[3], r1 = 1, r2 = r1) => applyFormat(start, "S", { r1, c1: 1, r2, c2: 1 }, change, parseXml, serialize);
+		const blue = await format({ color: "#0000FF" });
+		assert.deepEqual(await rich(blue, "A1"), [{ text: "a " }, { text: "red", ...RED, color: "#0000ff" }]);
+		assert.deepEqual(await rich(blue, "A2"), [{ text: "a " }, { text: "red", ...RED }], "the text they share stays");
+		assert.deepEqual((await rich(await format({ bold: false, italic: true, underline: false, strike: true }, 3), "A3"))![1], { text: "y", own: true, italic: true, strike: true, color: "#ff0000", size: 9, font: "Arial" });
+		assert.deepEqual((await rich(await format({ size: 20, font: "Georgia", color: null }, 3), "A3"))![1], { text: "y", own: true, bold: true, underline: true, size: 20, font: "Georgia" });
+		assert.deepEqual((await rich(await format({ size: null, font: null }, 3), "A3"))![1], { text: "y", ...RED, size: 11, font: "Calibri" });
+		// A whole column, one cell's own format, and a fill, which no part has.
+		assert.equal((await rich(await format({ italic: true }, 1, 1048576), "A2"))![1]!.italic, true);
+		const one = await applyCellFormats(start, "S", new Map([["A2", { change: { italic: true } }]]), parseXml, serialize);
+		assert.deepEqual([(await rich(one, "A1"))![1]!.italic, (await rich(one, "A2"))![1]!.italic], [undefined, true]);
+		assert.match((await parts(await format({ fill: "#ffff00" }))).get("xl/worksheets/sheet1.xml")!, /<c r="A1"[^>]*t="s"/);
+		// Clearing the formats takes the parts' fonts away.
+		const clear = await format({ clear: true });
+		assert.deepEqual([(await rich(clear, "A1"))?.some((r) => r.own) ?? false, (await readWorkbook(clear, parseXml)).sheets[0]!.cells.get("A1")!.value], [false, "a red"]);
+	}
+});
+
+test("a text that is all one part with a font of its own shows it, and keeps it when moved", async () => {
+	const start = await partsBook(), cell = (await readWorkbook(start, parseXml)).sheets[0]!.cells.get("A4")!;
+	assert.deepEqual(cell.rich, [{ text: "all", ...RED }]);
+	const moved = await applyEdits(start, [{ sheet: "S", ref: "A4", value: null }, { sheet: "S", ref: "B4", value: cell.value, rich: cell.rich }], parseXml, serialize);
+	assert.deepEqual((await readWorkbook(moved, parseXml)).sheets[0]!.cells.get("B4")!.rich, cell.rich);
+});
+
+test("pasting only a format onto text with parts of its own gives the parts the cell's font too", async () => {
+	const start = await partsBook(), cells = async (b: Uint8Array) => (await readWorkbook(b, parseXml)).sheets[0]!.cells;
+	const plain = (c: { value: unknown; rich?: { own?: true }[] } | undefined) => [c?.value, !c?.rich?.some((r) => r.own)];
+	// From this workbook (after its style is set), and from another app.
+	const own = await cells(await clearPartFonts(start, "S", ["A1", "A3", "A4", "C9"], parseXml, serialize));
+	assert.deepEqual(["A1", "A2", "A3", "A4"].map((r) => plain(own.get(r))), [["a red", true], ["a red", false], ["x y", true], ["all", true]]);
+	const other = await cells(await applyCellFormats(start, "S", new Map([["A1", { change: { italic: true }, fresh: true }]]), parseXml, serialize));
+	assert.deepEqual(["A1", "A2"].map((r) => plain(other.get(r))), [["a red", true], ["a red", false]]);
+	assert.equal(await clearPartFonts(start, "S", ["B1"], parseXml, serialize), start);
+});

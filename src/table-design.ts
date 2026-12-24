@@ -2,14 +2,14 @@
 // banded rows and columns, first and last column, and the table's style. The table part is written as Excel writes it;
 // the cells that change with it (new headings, the totals row) are written as cells.
 import { RuleError, listTables, rectText } from "./rules";
-import { MAX_COL, MAX_ROW, parseRefBody } from "./refs";
+import { MAX_COL, MAX_ROW, mapRefs, moveFormula, parseRefBody, refBodyText } from "./refs";
 import { openPackage, save } from "./styles";
-import { dropColumnRefs } from "./structure";
+import { dropColumnRefs, firstRow } from "./structure";
 import type { Rect } from "./styles";
 import { applyEdits } from "./xlsx-write";
 import type { CellEdit, SerializeXml } from "./xlsx-write";
-import { indexToCol, newElement, readWorkbook } from "./xlsx";
-import type { ParseXml } from "./xlsx";
+import { indexToCol, newElement, parseA1, readWorkbook, styleIndex } from "./xlsx";
+import type { ParseXml, Workbook } from "./xlsx";
 
 /** What a table's style can show (Table Design › Table Style Options). */
 export type TableOption = "header" | "totals" | "filter" | "rowStripes" | "columnStripes" | "firstColumn" | "lastColumn";
@@ -279,7 +279,8 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 		const heading = (c: number) => {
 			const cell = header ? sheet!.cells.get(ref(to.r1, c)) : undefined;
 			const raw = cell?.text || (cell?.value === null || cell?.value === undefined ? "" : String(cell.value));
-			const base = raw.replace(/[\r\n]+/g, " ").trim().slice(0, 255) || `Column${c - to.c1 + 1}`;
+			let base = raw.replace(/[\r\n]+/g, " ").trim().slice(0, 255);
+			for (let n = 1; !base; n++) if (!taken.has(`column${n}`)) base = `Column${n}`;
 			let out = base;
 			for (let n = 2; taken.has(out.toLowerCase()); n++) out = `${base}${n}`;
 			taken.add(out.toLowerCase());
@@ -316,6 +317,162 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 	}
 
 	pkg.zip.file(t.path, serialize(doc));
+	const bytes = await save(pkg.zip);
+	return edits.length ? applyEdits(bytes, edits, parseXml, serialize) : bytes;
+}
+
+/** The table that cells just filled in, right under it or right beside it, join, and its range with them; null when none does. */
+export function tableToGrow(wb: Workbook, sheetName: string, block: Rect): { name: string; from: Rect; to: Rect } | null {
+	const sheet = wb.sheets.find((s) => s.name === sheetName);
+	if (!sheet) return null;
+	const tables = (wb.tables ?? []).filter((t) => t.sheet === sheetName).flatMap((t) => { const r = typedRange(t.ref); return r ? [{ ...t, rect: r }] : []; });
+	for (const t of tables) {
+		const r = t.rect;
+		const under = block.r1 === r.r2 + 1 && block.c1 >= r.c1 && block.c2 <= r.c2 && !t.totalsRows;
+		const right = block.c1 === r.c2 + 1 && block.r1 >= r.r1 && block.r2 <= r.r2;
+		if (!under && !right) continue;
+		const to = under ? { ...r, r2: block.r2 } : { ...r, c2: block.c2 };
+		if (to.r2 > MAX_ROW || to.c2 > MAX_COL) return null;
+		// As in Excel, not when something's there already beside what was typed.
+		const added = under ? { ...to, r1: r.r2 + 1 } : { ...to, c1: r.c2 + 1 };
+		for (let row = added.r1; row <= added.r2; row++) for (let col = added.c1; col <= added.c2; col++) {
+			if (row >= block.r1 && row <= block.r2 && col >= block.c1 && col <= block.c2) continue;
+			const c = sheet.cells.get(`${indexToCol(col)}${row}`);
+			if (c && (c.formula || (c.value !== null && c.value !== ""))) return null;
+		}
+		if (tables.some((x) => x !== t && overlaps(x.rect, added)) || (sheet.merges ?? []).some((m) => overlaps(m, added))) return null;
+		return { name: t.name, from: r, to };
+	}
+	return null;
+}
+
+/**
+ * Takes the cells of `block`, just filled in under or beside a table, into it, as Excel does as they're typed. New rows
+ * get the formats of the one above, the table's column formulas, and its checks and conditional formats; whatever reads
+ * the whole of a column (a formula, a name, a chart) reads the new rows too. The same bytes when no table grows.
+ */
+export async function growTable(data: Uint8Array, sheetName: string, block: Rect, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const wb = await readWorkbook(data, parseXml);
+	const grow = tableToGrow(wb, sheetName, block);
+	const cells = wb.sheets.find((s) => s.name === sheetName)?.cells;
+	const has = (row: number, col: number) => { const c = cells?.get(`${indexToCol(col)}${row}`); return !!c && (!!c.formula || (c.value !== null && c.value !== "")); };
+	if (!grow || !cells) return data;
+	let any = false;
+	for (let r = block.r1; r <= block.r2 && !any; r++) for (let c = block.c1; c <= block.c2 && !any; c++) any = has(r, c);
+	if (!any) return data;
+	const { from, to } = grow;
+	const out = await changeTable(data, grow.name, { resize: to }, parseXml, serialize);
+	if (to.r2 === from.r2) return out;
+
+	const pkg = await openPackage(out, parseXml);
+	const book = parseXml((await pkg.read(pkg.wbPath))!);
+	const tables = await listTables(pkg, book, parseXml), t = tables.find((x) => x.name === grow.name)!;
+	const top = from.r1 + Number(t.doc.documentElement.getAttribute("headerRowCount") ?? 1);
+	const longer = (r: Rect) => r.r2 === from.r2 && (r.r1 === top || r.r1 === from.r1) && r.c1 >= from.c1 && r.c2 <= from.c2;
+	/** `home`: the sheet the formula's on. `fixed`: only references that mean the same cells wherever it's used, or, for "rows", in every row. */
+	const grown = (formula: string, home: string, fixed: boolean | "rows" = false) => mapRefs(formula, (x) => {
+		const p = parseRefBody(x.body);
+		const r = p?.r1 !== undefined && p.r2 !== undefined && p.c1 !== undefined && p.c2 !== undefined && x.body.includes(":") ? { r1: p.r1, c1: p.c1, r2: p.r2, c2: p.c2 } : null;
+		const hit = r && (x.sheet ?? home).toLowerCase() === sheetName.toLowerCase() && longer(r) && (!fixed || (p!.abs.r1 && p!.abs.r2 && (fixed === "rows" || (p!.abs.c1 && p!.abs.c2))));
+		return x.prefix + (hit ? refBodyText({ ...p!, r2: to.r2 }) : x.body);
+	});
+	const all = (d: Document | Element, n: string) => Array.from(d.getElementsByTagNameNS("*", n));
+	let changed = false;
+	const set = (el: Element, now: string) => {
+		if (now === el.textContent) return;
+		el.textContent = now;
+		changed = true;
+	};
+	const put = (path: string, d: Document) => {
+		if (changed) pkg.zip.file(pkg.find(path) ?? path, serialize(d));
+		changed = false;
+	};
+	for (const s of wb.sheets) {
+		const path = await pkg.sheetPath(s.name).catch(() => null), xml = path && await pkg.read(path);
+		if (!path || !xml) continue;
+		const d = parseXml(xml), here = s.name === sheetName;
+		// Formulas saved as one with offsets are each written out where one of them changes.
+		const shared = new Map<string, { text: string; row: number; col: number; all: { el: Element; now: string; was: string }[] }>();
+		for (const f of all(d, "f")) {
+			const cell = f.parentNode as Element, at = cell.localName === "c" ? parseA1(cell.getAttribute("r") ?? "") : null;
+			if (!at) {
+				if (!kids(f).length) set(f, grown(f.textContent ?? "", s.name, (cell.localName !== "sparkline")));
+				continue;
+			}
+			// The table's own formulas read the new row where they read the whole column from every row (B2/SUM(B$2:B$9)), as in Excel.
+			const own = here && at.row >= from.r1 && at.row <= to.r2 && at.col >= from.c1 && at.col <= from.c2;
+			if (f.getAttribute("t") === "shared") {
+				const si = f.getAttribute("si") ?? "";
+				if (f.textContent) shared.set(si, { text: f.textContent, row: at.row, col: at.col, all: [] });
+				const g = shared.get(si);
+				if (!g) continue;
+				const was = moveFormula(g.text, at.row - g.row, at.col - g.col);
+				g.all.push({ el: f, was, now: grown(was, s.name, own && "rows") });
+			} else set(f, grown(f.textContent ?? "", s.name, own && "rows"));
+		}
+		for (const g of shared.values()) if (g.all.some((x) => x.now !== x.was)) for (const x of g.all) {
+			for (const a of ["t", "si", "ref"]) x.el.removeAttribute(a);
+			x.el.textContent = x.now;
+			changed = true;
+		}
+		for (const n of ["formula", "formula1", "formula2"]) for (const el of all(d, n)) if (!kids(el).length) set(el, grown(el.textContent ?? "", s.name, true));
+		if (here) for (const kind of ["conditionalFormatting", "dataValidation"]) for (const el of all(d, kind)) {
+			const inner = kids(el, "sqref")[0], was = el.getAttribute("sqref") ?? inner?.textContent ?? "";
+			const now = was.split(/\s+/).map((ref) => { const r = typedRange(ref); return r && longer(r) ? rectText({ ...r, r2: to.r2 }) : ref; }).join(" ");
+			if (now === was) continue;
+			if (el.getAttribute("sqref") !== null) el.setAttribute("sqref", now);
+			else inner!.textContent = now;
+			changed = true;
+		}
+		put(path, d);
+	}
+	for (const el of all(book, "definedName")) if (!(el.getAttribute("name") ?? "").startsWith("_xlnm.")) set(el, grown(el.textContent ?? "", "\u0000", true));
+	put(pkg.wbPath, book);
+	for (const name of Object.keys(pkg.zip.files)) {
+		if (!/^\/?xl[\\/]charts[\\/]chart[^\\/]*\.xml$/i.test(name)) continue;
+		const d = parseXml((await pkg.read(name)) ?? "<a/>");
+		for (const f of all(d, "f")) set(f, grown(f.textContent ?? "", "\u0000"));
+		put(name, d);
+	}
+
+	// Other tables' column formulas that read the whole column, as their cells above.
+	for (const x of tables) if (x !== t) {
+		for (const f of all(x.doc, "calculatedColumnFormula")) set(f, grown(f.textContent ?? "", x.sheet, "rows"));
+		put(x.path, x.doc);
+	}
+
+	const grid = wb.sheets.find((s) => s.name === sheetName);
+	const styleOf = (ref: string) => (grid ? styleIndex(grid, ref) : cells.get(ref)?.style ?? 0);
+	// A cell whose only format is the one typing gave it (a date's, a percentage's) takes the column's, as in Excel.
+	const looks = (style: number) => JSON.stringify({ ...wb.styles?.[style], fmt: "" });
+	const onlyTyped = (style: number) => looks(style) === looks(0);
+	const edits: CellEdit[] = [];
+	const columns = kids(kids(t.doc.documentElement, "tableColumns")[0]!, "tableColumn");
+	for (let col = from.c1; col <= from.c2; col++) {
+		const above = styleOf(`${indexToCol(col)}${from.r2}`);
+		const calc = kids(columns[col - from.c1]!, "calculatedColumnFormula")[0];
+		if (calc) set(calc, grown(calc.textContent ?? "", sheetName, "rows"));
+		const text = calc?.textContent ?? "";
+		// The column's formula doesn't say which row its relative references are written for: a cell that has it does.
+		const fixed = moveFormula(text, 1, 0) === text;
+		let like: { row: number; formula: string } | null = null;
+		if (text && calc!.getAttribute("array") !== "1") {
+			for (let row = from.r2; row >= top && !like; row--) {
+				const f = grown(cells.get(`${indexToCol(col)}${row}`)?.formula ?? "", sheetName, "rows");
+				if (f && (fixed ? f === text : moveFormula(text, firstRow(f) - firstRow(text), 0) === f)) like = { row, formula: f };
+			}
+			if (!like && fixed) like = { row: from.r2, formula: text };
+		}
+		for (let row = from.r2 + 1; row <= to.r2; row++) {
+			const ref = `${indexToCol(col)}${row}`, now = cells.get(ref);
+			const style = above && (!styleOf(ref) || (onlyTyped(styleOf(ref)) && wb.styles?.[above]?.fmt !== "General")) ? { style: above } : {};
+			if (has(row, col)) {
+				if (style.style && !now!.formula) edits.push({ sheet: sheetName, ref, value: now!.value, ...style, ...(now!.rich ? { rich: now!.rich } : {}), ...(now!.error ? { error: true } : {}) });
+			} else if (like) edits.push({ sheet: sheetName, ref, value: null, formula: moveFormula(like.formula, row - like.row, 0), ...style });
+			else if (style.style) edits.push({ sheet: sheetName, ref, value: null, ...style });
+		}
+	}
+	put(t.path, t.doc);
 	const bytes = await save(pkg.zip);
 	return edits.length ? applyEdits(bytes, edits, parseXml, serialize) : bytes;
 }

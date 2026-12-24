@@ -23,11 +23,12 @@ test("Refresh works a pivot table's values out again from its cells, as Excel do
 	const zip = await JSZip.loadAsync(bytes);
 	assert.match(await zip.file("xl/pivotCache/pivotCacheDefinition1.xml")!.async("string"), /refreshOnLoad="1"/);
 
-	// A price changed in Ingot, and a new name: its value changes, and the new item is reported for Excel to lay out.
+	// A price changed in Ingot, and a new name: its value changes, and the new item gets a row, sorted in.
 	const edited = await applyEdits(bytes, [{ sheet: "Sheet1", ref: "C3", value: 250 }, { sheet: "Sheet1", ref: "A6", value: "X9" }], parseXml, serialize);
 	const again = await refreshPivots(edited, parseXml, serialize);
-	assert.equal(await value(again.bytes, "Sheet2", "C5"), 250);
-	assert.deepEqual(again.report.newItems, ["Name: X9"]);
+	assert.deepEqual([again.report.newItems, again.report.relaid], [[], ["PivotTable1"]]);
+	const sheet = (await readWorkbook(again.bytes, parseXml)).sheets.find((x) => x.name === "Sheet2")!;
+	assert.ok([...sheet.cells.values()].some((c) => c.value === "X9") && [...sheet.cells.values()].some((c) => c.value === 250));
 	// Up to date: nothing changes.
 	assert.equal((await refreshPivots(again.bytes, parseXml, serialize)).report.changed, 0);
 });
@@ -47,8 +48,11 @@ test("a pivot table's slicer filters it: the pick is saved and the pivot table r
 	const before = fixture("pivot-slicer.xlsx");
 	assert.equal(await value(before, "Pie Charts", "B11"), 25);
 	const both = await pickPivotSlicer(before, "Slicer_Team", [0, 1], parseXml, serialize);
-	const total = await value(both.bytes, "Pie Charts", "B11");
-	assert.ok(typeof total === "number" && total > 25);
+	// Events only the other team has get rows, and the total is under them.
+	const wb = await readWorkbook(both.bytes, parseXml), table = wb.pivots!.find((p) => p.sheet === "Pie Charts" && p.ref.startsWith("A3:"))!;
+	const end = Number(/\d+$/.exec(table.ref)![0]);
+	assert.ok(end > 11, table.ref);
+	assert.deepEqual([await value(both.bytes, "Pie Charts", `A${end}`), await value(both.bytes, "Pie Charts", `B${end}`)], ["Grand Total", 39]);
 	const zip = await JSZip.loadAsync(both.bytes);
 	assert.match(await zip.file("xl/slicerCaches/slicerCache1.xml")!.async("string"), /<i x="0" s="1"\/><i x="1" s="1"\/><i x="2" nd="1"\/>/);
 	assert.match(await zip.file("xl/pivotTables/pivotTable2.xml")!.async("string"), /<item x="0"\/><item x="1"\/><item h="1" x="2"\/>/);
@@ -165,32 +169,33 @@ test("value and top-10 filters: each item's total decides what shows, within eac
 	const passing = await withFilter(one.bytes, greater(2));
 	let r = await refreshPivots(passing, parseXml, serialize);
 	assert.deepEqual([r.report.changed, r.report.refiltered, r.report.skipped], [0, [], []]);
-	// East's Amt edited to 1: it no longer passes "more than 2". Its row empties and the total leaves it out.
+	// East's Amt edited to 1: it no longer passes "more than 2". Its row goes and the total leaves it out.
 	r = await refreshPivots(await applyEdits(passing, [{ sheet: "Net Worth", ref: "M5", value: 1 }], parseXml, serialize), parseXml, serialize);
-	assert.deepEqual(r.report.refiltered, ["Region: East (no longer passes its filter)"]);
-	assert.deepEqual(await Promise.all(["B4", "B7"].map((ref) => value(r.bytes, one.sheet, ref))), [null, 28]);
-	// Top 2 regions shown when all three are: East is reported, and left out of the total.
+	const shown = async () => (await Promise.all(["A4", "A5", "A6", "A7", "B6"].map((ref) => value(r.bytes, one.sheet, ref)))).join();
+	assert.deepEqual([r.report.refiltered, r.report.relaid, await shown()], [[], ["PivotTable1"], "North,South,Grand Total,,28"]);
+	assert.equal((await refreshPivots(r.bytes, parseXml, serialize)).bytes, r.bytes);
+	// Top 2 regions shown when all three are: East goes, and isn't in the total.
 	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "count", 0, `<top10 val="2" filterVal="2"/>`)), parseXml, serialize);
-	assert.deepEqual([r.report.refiltered, await value(r.bytes, one.sheet, "B7")], [["Region: East (no longer passes its filter)"], 28]);
+	assert.deepEqual([r.report.refiltered, await shown()], [[], "North,South,Grand Total,,28"]);
 	// The top 10 of three: all of them.
 	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "count", 0, `<top10 val="10" filterVal="10"/>`)), parseXml, serialize);
 	assert.deepEqual([r.report.refiltered, r.report.changed], [[], 0]);
 	// The top 50 percent: North (15 of 31), then South gets there.
 	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "percent", 0, `<top10 percent="1" val="50" filterVal="50"/>`)), parseXml, serialize);
-	assert.deepEqual(r.report.refiltered, ["Region: East (no longer passes its filter)"]);
+	assert.deepEqual([r.report.refiltered, await shown()], [[], "North,South,Grand Total,,28"]);
 	// The bottom items making up a sum of 3: East alone.
 	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "sum", 0, `<top10 top="0" val="3" filterVal="3"/>`)), parseXml, serialize);
-	assert.deepEqual(r.report.refiltered.sort(), ["Region: North (no longer passes its filter)", "Region: South (no longer passes its filter)"]);
+	assert.deepEqual([r.report.refiltered, await value(r.bytes, one.sheet, "A4"), await value(r.bytes, one.sheet, "B5")], [[], "East", 3]);
 	// Between 4 and 14: South only... North is 15.
 	r = await refreshPivots(await withFilter(one.bytes, valueFilterXml(0, "valueBetween", 0, `<customFilters and="1"><customFilter operator="greaterThanOrEqual" val="4"/><customFilter operator="lessThanOrEqual" val="14"/></customFilters>`)), parseXml, serialize);
-	assert.deepEqual(r.report.refiltered.sort(), ["Region: East (no longer passes its filter)", "Region: North (no longer passes its filter)"]);
+	assert.deepEqual([r.report.refiltered, await value(r.bytes, one.sheet, "A4"), await value(r.bytes, one.sheet, "B5")], [[], "South", 13]);
 
 	// On the inner field, the top 1 kind within each region: North B (8 of 15), South B (12), East A.
 	const nested = await salesPivot({ rows: [0, 1], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
 	r = await refreshPivots(await withFilter(nested.bytes, valueFilterXml(1, "count", 0, `<top10 val="1" filterVal="1"/>`)), parseXml, serialize);
-	assert.deepEqual(r.report.refiltered.sort(), ["Kind: A (no longer passes its filter)", "Kind: A (no longer passes its filter)"]);
-	// North's line shows its kinds that pass: B alone, 8.
-	assert.deepEqual(await Promise.all(["A6", "B6", "B7", "B8"].map((ref) => value(r.bytes, nested.sheet, ref))), ["North", 8, null, 8]);
+	assert.deepEqual([r.report.refiltered, r.report.relaid], [[], ["PivotTable1"]]);
+	// Each region's line shows its kinds that pass: North's is B alone, 8.
+	assert.deepEqual(await Promise.all(["A4", "A5", "A6", "B6", "A7", "B7", "A8", "A9", "A10", "B10"].map((ref) => value(r.bytes, nested.sheet, ref))), ["East", "A", "North", 8, "B", 8, "South", "B", "Grand Total", 23]);
 });
 
 test("calculated items are still left for Excel", async () => {
@@ -265,10 +270,12 @@ test("a slicer on a filter field changes the filter's own pick and what its cell
 	const tab = new RegExp(`<sheet [^>]*name="${sheet}"[^>]*>`).exec(await zip.file("xl/workbook.xml")!.async("string"))![0];
 	zip.file("xl/slicerCaches/slicerCache1.xml", `<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="S" sourceName="Region"><pivotTables><pivotTable tabId="${/sheetId="(\d+)"/.exec(tab)![1]}" name="PivotTable1"/></pivotTables><data><tabular pivotCacheId="1"><items count="3"><i x="2"/><i x="0" s="1"/><i x="1"/></items></tabular></data></slicerCacheDefinition>`);
 	const start = await zip.generateAsync({ type: "uint8array" });
+	// The grand total, wherever the kinds left put it.
+	const total = async (b: Uint8Array) => { const cells = (await readWorkbook(b, parseXml)).sheets.find((x) => x.name === sheet)!.cells; return cells.get([...cells].find(([, c]) => c.value === "Grand Total")![0].replace("A", "B"))!.value; };
 	const pick = async (items: number[]) => {
 		const { bytes: b } = await pickPivotSlicer(start, "S", items, parseXml, serialize);
 		const def = await (await JSZip.loadAsync(b)).file("xl/pivotTables/pivotTable1.xml")!.async("string");
-		return [await value(b, sheet, "B1"), await value(b, sheet, "B6"), /<pageField [^>]*?( item="\d+")?(?: hier="-1")?\/>/.exec(def)![1]?.trim(), (def.match(/ h="1"/g) ?? []).length, def.includes("multipleItemSelectionAllowed")];
+		return [await value(b, sheet, "B1"), await total(b), /<pageField [^>]*?( item="\d+")?(?: hier="-1")?\/>/.exec(def)![1]?.trim(), (def.match(/ h="1"/g) ?? []).length, def.includes("multipleItemSelectionAllowed")];
 	};
 	assert.deepEqual(await pick([1]), ["South", 12, 'item="2"', 0, false]);
 	assert.deepEqual(await pick([1, 2]), ["(Multiple Items)", 15, undefined, 1, true]);
@@ -285,10 +292,11 @@ test("line breaks in items and headings match, as Excel saves them", async () =>
 	assert.deepEqual([await value(r.bytes, sheet, "B4"), r.report.newItems, r.report.skipped], [6, [], []]);
 });
 
-test("items that come together for the first time are reported, but not under a collapsed or a new item", async () => {
+test("items that come together for the first time are reported when Ingot can't lay the pivot table out, but not under a collapsed or a new item", async () => {
 	const rows = [["Region", "Kind", "Amt"], ["North", "A", 5], ["South", "B", 12], ["North", "B", 8], ["East", "A", 3]];
 	const spec = { rows: [0, 1], values: [{ field: 2, fn: "sum" as const }] };
-	const { bytes } = await pivotOf(rows, spec);
+	// Page breaks after items: Ingot leaves its rows as they are.
+	const { bytes } = await pivotOf(rows, spec, { def: (x) => x.replace('axis="axisRow"', 'axis="axisRow" insertPageBreak="1"') });
 	const newItems = async (b: Uint8Array, ref: string, v: string) => (await refreshPivots(await applyEdits(b, [{ sheet: "Net Worth", ref, value: v }], parseXml, serialize), parseXml, serialize)).report.newItems;
 	assert.deepEqual(await newItems(bytes, "K5", "B"), ["Region > Kind: East > B"]);
 	assert.deepEqual(await newItems(bytes, "K5", "C"), ["Kind: C"]);

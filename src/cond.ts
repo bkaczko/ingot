@@ -19,6 +19,8 @@ export interface CondRule {
 	priority: number;
 	stopIfTrue?: boolean;
 	dxf?: number;
+	/** The format of a rule in Excel 2010's part of the sheet, which is kept with it rather than in the styles. */
+	look?: Partial<CellStyle>;
 	operator?: string;
 	formulas: string[];
 	text?: string;
@@ -31,7 +33,8 @@ export interface CondRule {
 	timePeriod?: string;
 	scale?: { cfvo: Cfvo[]; colors: string[] };
 	bar?: { cfvo: Cfvo[]; color: string; showValue: boolean };
-	icons?: { set: string; cfvo: Cfvo[]; reverse: boolean; showValue: boolean };
+	/** `custom`: its icons one by one, lowest first, each from any set ("NoIcons" for none). */
+	icons?: { set: string; cfvo: Cfvo[]; reverse: boolean; showValue: boolean; custom?: { set: string; id: number }[] };
 }
 
 export interface CondBlock { ranges: Rect[]; rules: CondRule[] }
@@ -145,8 +148,8 @@ function readCfvo(el: Element): Cfvo {
 	return { type: ATTR(el, "type") ?? "num", ...(v !== undefined ? { val: v } : {}), gte: ATTR(el, "gte") !== "0" };
 }
 
-/** A sheet's conditional formatting rules, from its XML. `theme` gives the theme's colours for scales and bars. */
-export function sheetConditions(xml: string, parseXml: ParseXml, theme: string[]): CondBlock[] {
+/** A sheet's conditional formatting rules, from its XML. `theme` gives the theme's colours for scales and bars; `readLook` reads a format kept with its rule. */
+export function sheetConditions(xml: string, parseXml: ParseXml, theme: string[], readLook?: (dxf: Element) => Partial<CellStyle>): CondBlock[] {
 	const out: CondBlock[] = [];
 	if (!/<(?:\w+:)?conditionalFormatting\b/.test(xml)) return out;
 	for (const sec of sections(xml, "conditionalFormatting")) {
@@ -168,6 +171,8 @@ export function sheetConditions(xml: string, parseXml: ParseXml, theme: string[]
 			if (ATTR(r, "stopIfTrue") === "1" || ATTR(r, "stopIfTrue") === "true") rule.stopIfTrue = true;
 			const dxf = ATTR(r, "dxfId");
 			if (dxf !== undefined) rule.dxf = Number(dxf);
+			const own = kids(r, "dxf")[0];
+			if (own && readLook) rule.look = readLook(own);
 			const op = ATTR(r, "operator");
 			if (op) rule.operator = op;
 			const text = ATTR(r, "text");
@@ -185,7 +190,8 @@ export function sheetConditions(xml: string, parseXml: ParseXml, theme: string[]
 			const db = kids(r, "dataBar")[0];
 			if (db) rule.bar = { cfvo: kids(db, "cfvo").map(readCfvo), color: argbCss(kids(db, "color")[0], theme), showValue: ATTR(db, "showValue") !== "0" };
 			const is = kids(r, "iconSet")[0];
-			if (is) rule.icons = { set: ATTR(is, "iconSet") ?? "3TrafficLights1", cfvo: kids(is, "cfvo").map(readCfvo), reverse: ATTR(is, "reverse") === "1", showValue: ATTR(is, "showValue") !== "0" };
+			const each = is ? kids(is, "cfIcon").map((c) => ({ set: ATTR(c, "iconSet") ?? "NoIcons", id: Number(ATTR(c, "iconId") ?? 0) })) : [];
+			if (is) rule.icons = { ...(each.length ? { custom: each } : {}), set: ATTR(is, "iconSet") ?? "3TrafficLights1", cfvo: kids(is, "cfvo").map(readCfvo), reverse: ATTR(is, "reverse") === "1", showValue: ATTR(is, "showValue") !== "0" };
 			rules.push(rule);
 		}
 		if (rules.length) out.push({ ranges, rules });
@@ -244,8 +250,7 @@ export interface ListChoice { text: string; cell?: Cell }
 
 /** A check's formula as it reads for one cell it covers. */
 const checkFormula = (v: Validation, f: string, at?: { row: number; col: number }): string => {
-	const from = originOf(v.ranges);
-	return at ? moveFormula(f.trim().replace(/^=/, ""), at.row - from.row, at.col - from.col) : f.trim().replace(/^=/, "");
+	return at ? formulaFor(f.trim(), originOf(v.ranges), at.row, at.col) : f.trim().replace(/^=/, "");
 };
 
 /** The cells a check's formula stands for: a range, whole columns, a name, a table's column or an INDIRECT of one; null for anything else. */
@@ -302,7 +307,12 @@ export function listChoices(v: Validation, sheet: Sheet, book: CheckBook, at?: {
 	const f = (v.formula1 ?? "").trim();
 	if (/^".*"$/s.test(f)) return f.slice(1, -1).replace(/""/g, '"').split(",").map((s) => s.trim()).filter((s) => s !== "").map((text) => ({ text }));
 	const src = sourceCells(checkFormula(v, f, at), sheet, book, at?.row);
-	if (!src) return [];
+	return src ? choicesIn(src) : [];
+}
+
+type Cells = NonNullable<ReturnType<typeof sourceCells>>;
+
+function choicesIn(src: Cells): ListChoice[] {
 	const out: ListChoice[] = [];
 	for (let r = src.r1; r <= src.r2; r++) {
 		for (let c = src.c1; c <= src.c2; c++) {
@@ -311,6 +321,124 @@ export function listChoices(v: Validation, sheet: Sheet, book: CheckBook, at?: {
 		}
 	}
 	return out;
+}
+
+/** Works formulas out in the calculation engine, each naming the sheet of every cell it reads; null when it can't. */
+export type Evaluate = (formulas: string[]) => Promise<CellValue[] | null>;
+
+/** `text` split at `sep` where it isn't inside brackets or quotes. */
+function splitTop(text: string, sep: string): string[] {
+	const out = [""];
+	let depth = 0, quote = "";
+	for (const ch of text) {
+		if (quote) quote = ch === quote ? "" : quote;
+		else if (ch === '"' || ch === "'") quote = ch;
+		else if ("([{".includes(ch)) depth++;
+		else if (")]}".includes(ch)) depth--;
+		if (ch === sep && !depth && !quote) out.push("");
+		else out[out.length - 1] += ch;
+	}
+	return out;
+}
+
+/** The cells a formula comes to when it works out which (OFFSET, INDEX, INDIRECT, IF, CHOOSE, A2:INDEX(…), A2#); null when Ingot can't tell. */
+async function workedCells(formula: string, sheet: Sheet, book: CheckBook, evaluate: Evaluate, row?: number, depth = 0): Promise<Cells | null> {
+	const f = formula.trim().replace(/^=/, "").trim().replace(/^_xlfn\.(?:_xlws\.)?/i, "");
+	if (depth > 12 || !f) return null;
+	const cells = (g: string) => workedCells(g, sheet, book, evaluate, row, depth + 1);
+	const direct = sourceCells(f, sheet, book, row);
+	if (direct) return direct;
+	const spilled = /^(.+)#$/.exec(f)?.[1] ?? /^ANCHORARRAY\((.+)\)$/i.exec(f)?.[1];
+	if (spilled) {
+		const at = sourceCells(spilled, sheet, book, row);
+		const r = at && parseRefBody(at.sheet.cells.get(`${indexToCol(at.c1)}${at.r1}`)?.spill?.replace(/\$/g, "") ?? "");
+		return at && r?.r1 !== undefined && r.c1 !== undefined ? { sheet: at.sheet, r1: r.r1, c1: r.c1, r2: r.r2 ?? r.r1, c2: r.c2 ?? r.c1 } : null;
+	}
+	const ends = splitTop(f, ":");
+	if (ends.length === 2) {
+		const [a, b] = [await cells(ends[0]!), await cells(ends[1]!)];
+		return a && b && a.sheet === b.sheet ? { sheet: a.sheet, r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2) } : null;
+	}
+	const name = book.names.find((n) => n.name.toLowerCase() === f.toLowerCase() && (n.scope ?? undefined) === book.sheets.findIndex((s) => s.name === sheet.name))
+		?? book.names.find((n) => n.name.toLowerCase() === f.toLowerCase() && (n.scope ?? undefined) === undefined);
+	if (name) return cells(name.formula);
+	const call = /^([A-Z][A-Z0-9.]*)?\((.*)\)$/is.exec(f);
+	// "(A)+(B)" isn't one pair of brackets.
+	if (!call || splitTop(f, ")").length !== 2) return null;
+	const args = splitTop(call[2]!, ",").map((a) => a.trim());
+	if (!call[1]) return args.length === 1 ? cells(args[0]!) : null;
+	const values = async (list: (string | undefined)[]): Promise<(CellValue | undefined)[] | null> => {
+		const asked = list.filter((a): a is string => !!a);
+		const got = asked.length ? await evaluate(asked.map((a) => onSheet(a, sheet.name))) : [];
+		return got && list.map((a) => (a ? got[asked.indexOf(a)] : undefined));
+	};
+	/** Numbers for `list`, cut to whole ones as Excel does, `none` for those left out; null when one isn't a number. */
+	const whole = async (list: (string | undefined)[], none: number[]): Promise<number[] | null> => {
+		const got = await values(list);
+		const out = got?.map((v, i) => (v === undefined || v === null ? none[i]! : typeof v === "number" ? Math.trunc(v) : NaN));
+		return out && !out.some(Number.isNaN) ? out : null;
+	};
+	switch (call[1].toUpperCase()) {
+		case "OFFSET": {
+			const base = await cells(args[0] ?? "");
+			const n = base && await whole([args[1], args[2], args[3], args[4]], [0, 0, base.r2 - base.r1 + 1, base.c2 - base.c1 + 1]);
+			if (!base || !n || !n[2] || !n[3]) return null;
+			const span = (from: number, size: number): [number, number] => (size > 0 ? [from, from + size - 1] : [from + size + 1, from]);
+			const [r1, r2] = span(base.r1 + n[0]!, n[2]), [c1, c2] = span(base.c1 + n[1]!, n[3]);
+			return r1 < 1 || c1 < 1 || r2 > MAX_ROW || c2 > MAX_COL ? null : { sheet: base.sheet, r1, c1, r2: Math.min(r2, Math.max(r1, base.sheet.rows)), c2: Math.min(c2, Math.max(c1, base.sheet.cols)) };
+		}
+		case "INDEX": {
+			const base = await cells(args[0] ?? "");
+			// One number counts along a single row.
+			const along = !!base && args.length === 2 && base.r1 === base.r2;
+			const n = base && await whole(along ? [undefined, args[1]] : [args[1], args[2]], [0, 0]);
+			if (!base || !n) return null;
+			const [r, c] = [n[0]!, n[1]!];
+			// Whole columns were cut to the rows in use, so past those there's only an empty cell.
+			if (r < 0 || c < 0 || c > base.c2 - base.c1 + 1 || (base.r2 < base.sheet.rows && r > base.r2 - base.r1 + 1)) return null;
+			return { sheet: base.sheet, r1: r ? base.r1 + r - 1 : base.r1, r2: r ? base.r1 + r - 1 : base.r2, c1: c ? base.c1 + c - 1 : base.c1, c2: c ? base.c1 + c - 1 : base.c2 };
+		}
+		case "INDIRECT": {
+			const to = args.length === 1 || /^(?:TRUE|1)?$/i.test(args[1]!) ? (await values([args[0]]))?.[0] : undefined;
+			return typeof to === "string" && !to.startsWith("#") ? cells(to) : null;
+		}
+		case "IF": {
+			const is = (await values([args[0]]))?.[0];
+			return typeof is === "boolean" || typeof is === "number" ? cells(args[is ? 1 : 2] ?? "") : null;
+		}
+		case "CHOOSE": {
+			const n = (await whole([args[0]], [0]))?.[0];
+			return n && n > 0 && n < args.length ? cells(args[n]!) : null;
+		}
+		case "IFERROR":
+		case "IFNA": return (await cells(args[0] ?? "")) ?? cells(args[1] ?? "");
+		default: return null;
+	}
+}
+
+/** What a check needs the calculation engine for: a dropdown's choices when a formula works out its cells, and limits that are formulas. */
+export interface WorkedCheck { choices?: ListChoice[]; limits?: (number | undefined)[] }
+
+/** Works out what `checkAllows` and `listChoices` can't on their own for the cell at `at`; null when there's nothing to, or it can't be. */
+export async function workOutCheck(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, evaluate: Evaluate): Promise<WorkedCheck | null> {
+	if (v.type === "list") {
+		const f = (v.formula1 ?? "").trim();
+		if (/^".*"$/s.test(f) || listChoices(v, sheet, book, at).length) return null;
+		const src = await workedCells(checkFormula(v, f, at), sheet, book, evaluate, at.row);
+		return src ? { choices: choicesIn(src) } : null;
+	}
+	if (v.type === "custom") return null;
+	const list = [v.formula1, v.formula2];
+	// With Ignore blank on, an empty cell as a limit sets none, as in Excel.
+	const unset = (f: string) => {
+		const src = v.allowBlank ? sourceCells(checkFormula(v, f, at), sheet, book, at.row) : null;
+		return !!src && src.r1 === src.r2 && src.c1 === src.c2 && (src.sheet.cells.get(`${indexToCol(src.c1)}${src.r1}`)?.value ?? null) === null;
+	};
+	const ask = list.filter((f): f is string => f !== undefined && limitValue(v, f, sheet, book, at, new Date()) === undefined && !unset(f));
+	if (!ask.length) return null;
+	const got = await evaluate(ask.map((f) => onSheet(checkFormula(v, f, at), sheet.name)));
+	if (!got) return null;
+	return { limits: list.map((f) => { const x = f === undefined || !ask.includes(f) ? undefined : got[ask.indexOf(f)]; return typeof x === "number" ? x : undefined; }) };
 }
 
 /** A limit's value for one cell: a number, one cell's value, or TODAY() with days added; undefined when it takes the engine to know. */
@@ -332,12 +460,12 @@ function limitValue(v: Validation, f: string | undefined, sheet: Sheet, book: Ch
 
 /**
  * Whether a cell's check lets in what's typed, `input` as Ingot reads typing and `shown` as it was typed or picked;
- * undefined when Ingot can't tell (a formula of its own, a limit it can't work out here).
+ * undefined when Ingot can't tell (a formula of its own, a limit it can't work out here). `worked`: what workOutCheck found.
  */
-export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, input: string, shown: string, ctx: TypedContext = {}): boolean | undefined {
+export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, input: string, shown: string, ctx: TypedContext = {}, worked?: WorkedCheck | null): boolean | undefined {
 	const value = typedValue(input, ctx).value;
 	if (v.type === "list") {
-		const choices = listChoices(v, sheet, book, at);
+		const choices = worked?.choices ?? listChoices(v, sheet, book, at);
 		if (!choices.length) return undefined;
 		const typed = [input, shown].map((s) => s.trim().toLowerCase());
 		// The choices are as the cells show them, so what's typed is compared as typed, and as the value it is.
@@ -347,7 +475,7 @@ export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { 
 	const n = v.type === "textLength" ? String(value ?? "").length : value;
 	if (typeof n !== "number" || (v.type === "whole" && !Number.isInteger(n))) return false;
 	const today = ctx.today ?? new Date();
-	const a = limitValue(v, v.formula1, sheet, book, at, today), b = limitValue(v, v.formula2, sheet, book, at, today);
+	const a = limitValue(v, v.formula1, sheet, book, at, today) ?? worked?.limits?.[0], b = limitValue(v, v.formula2, sheet, book, at, today) ?? worked?.limits?.[1];
 	const op = v.operator ?? "between";
 	if (a === undefined || ((op === "between" || op === "notBetween") && b === undefined)) return undefined;
 	// Times are fractions of a day, saved with their last digit rounded.
@@ -365,6 +493,33 @@ export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { 
 		case "lessThanOrEqual": return n < a || same(a);
 		default: return undefined;
 	}
+}
+
+/**
+ * Whether a check that's a formula of its own lets in what the cell at `at` now holds, `evaluate` working formulas out
+ * with it there; undefined when that can't be told. With Ignore blank on, one that reads an empty cell lets anything in,
+ * as in Excel.
+ */
+export async function customAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, evaluate: Evaluate): Promise<boolean | undefined> {
+	if (v.type !== "custom" || !v.formula1?.trim()) return undefined;
+	const f = checkFormula(v, v.formula1, at);
+	if (v.allowBlank) {
+		let blank = false;
+		mapRefs(f, (t) => {
+			const p = parseRefBody(t.body);
+			if (p?.r1 !== undefined && p.c1 !== undefined && p.r1 === p.r2 && p.c1 === p.c2) {
+				const on = t.sheet === undefined ? sheet : book.sheets.find((s) => s.name.toLowerCase() === t.sheet!.toLowerCase());
+				if (on && !(on.name === sheet.name && p.r1 === at.row && p.c1 === at.col)) {
+					const c = on.cells.get(`${indexToCol(p.c1)}${p.r1}`);
+					blank ||= !c || (c.value === null && !c.formula);
+				}
+			}
+			return t.prefix + t.body;
+		});
+		if (blank) return undefined;
+	}
+	const got = (await evaluate([onSheet(f, sheet.name)]))?.[0];
+	return typeof got === "boolean" ? got : typeof got === "number" ? got !== 0 : undefined;
 }
 
 /** What picking a choice puts in a cell: the text to type when it reads back as the source cell's value (a date then looks like one), else that exact value. */
@@ -434,6 +589,11 @@ export function formulaJobs(sheet: Sheet): FormulaJob[] {
 	(sheet.conditions ?? []).forEach((block, b) => {
 		const from = originOf(block.ranges);
 		block.rules.forEach((rule, i) => {
+			// The ends and stops of a scale: one answer for all its cells.
+			(rule.scale ?? rule.bar ?? rule.icons)?.cfvo.forEach((c, k) => {
+				if (c.val === undefined || Number.isFinite(Number(c.val)) || simpleOperand(c.val, sheet, 0, 0)) return;
+				jobs.push({ key: `${b}.${i}.stop${k}`, sheet: sheet.name, at: `${indexToCol(from.col)}${from.row}`, formula: c.val.replace(/^=/, "") });
+			});
 			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : [];
 			for (const k of needs) {
 				const f = rule.formulas[k];
@@ -473,9 +633,9 @@ function percentile(sorted: number[], p: number): number {
 }
 
 /** A threshold's value among `sorted` numbers. */
-function threshold(c: Cfvo, sorted: number[], sheet: Sheet): number | undefined {
+function threshold(c: Cfvo, sorted: number[], sheet: Sheet, worked?: CellValue): number | undefined {
 	const min = sorted[0] ?? 0, max = sorted[sorted.length - 1] ?? 0;
-	const val = c.val !== undefined ? simpleOperand(c.val, sheet, 0, 0)?.v : undefined;
+	const val = c.val !== undefined ? simpleOperand(c.val, sheet, 0, 0)?.v ?? worked : undefined;
 	const n = typeof val === "number" ? val : Number(c.val);
 	switch (c.type) {
 		case "min": case "autoMin": return min;
@@ -494,7 +654,7 @@ function mixColor(a: string, b: string, t: number): string {
 const RED = "#e5484d", YELLOW = "#f5b800", GREEN = "#30a46c", GRAY = "#8b8d98", BLACK = "#3a3a3a", GOLD = "#f0b400", BLUE = "#3e7bd6";
 
 /** An icon set's icons, lowest first. */
-function iconsOf(set: string): { glyph: string; color: string }[] {
+export function iconsOf(set: string): { glyph: string; color: string }[] {
 	const n = Number(set[0]) || 3;
 	const gray = /Gray/.test(set);
 	const tone = (cs: string[]) => cs.map((c) => (gray ? GRAY : c));
@@ -560,6 +720,7 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 	for (const { block, b, rule, i } of all) {
 		const cells = [...cellsOf(block, sheet)];
 		const from = originOf(block.ranges);
+		const stopAt = (k: number) => values?.get(`${b}.${i}.stop${k}`);
 		// What rules over the whole range need: its numbers in order, and how often each value comes up.
 		let sorted: number[] | undefined;
 		const numbers = () => (sorted ??= cells.map(([r, c]) => num(valueAt(r, c)?.value)).filter((n): n is number => n !== undefined).sort((a, z) => a - z));
@@ -650,7 +811,7 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 					const s = rule.scale;
 					if (typeof v !== "number" || !s || s.colors.length < 2) break;
 					const ns = numbers();
-					const t = s.cfvo.map((c) => threshold(c, ns, sheet));
+					const t = s.cfvo.map((c, k) => threshold(c, ns, sheet, stopAt(k)));
 					if (t.some((x) => x === undefined)) break;
 					const th = t as number[];
 					let fill: string;
@@ -665,7 +826,7 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 					const d = rule.bar;
 					if (typeof v !== "number" || !d) break;
 					const ns = numbers();
-					const lo = threshold(d.cfvo[0] ?? { type: "min", gte: true }, ns, sheet) ?? 0, hi = threshold(d.cfvo[1] ?? { type: "max", gte: true }, ns, sheet) ?? 0;
+					const lo = threshold(d.cfvo[0] ?? { type: "min", gte: true }, ns, sheet, stopAt(0)) ?? 0, hi = threshold(d.cfvo[1] ?? { type: "max", gte: true }, ns, sheet, stopAt(1)) ?? 0;
 					const t = hi === lo ? 1 : Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
 					// Excel 2007's bars run from a tenth of the cell to nine tenths.
 					look.bar = { to: 0.1 + 0.8 * t, color: d.color };
@@ -681,21 +842,21 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 					let level = 0;
 					s.cfvo.forEach((c, k) => {
 						if (!k) return;
-						const t = threshold(c, ns, sheet);
+						const t = threshold(c, ns, sheet, stopAt(k));
 						if (t !== undefined && (c.gte ? v >= t : v > t)) level = k;
 					});
 					const id = Math.min(s.reverse ? icons.length - 1 - level : level, icons.length - 1);
-					look.icon = { ...icons[id]!, set: s.set, id };
+					const one = s.custom?.[level];
+					const of = one ? iconsOf(one.set)[one.id] : icons[id];
+					if (one?.set !== "NoIcons" && of) look.icon = { ...of, set: one?.set ?? s.set, id: one?.id ?? id };
 					if (!s.showValue) look.hideValue = true;
 					hit = true;
 					break;
 				}
 			}
 			if (!hit) continue;
-			if (rule.dxf !== undefined) {
-				const d = dxfs[rule.dxf];
-				if (d) Object.assign(look, d);
-			}
+			const d = rule.look ?? (rule.dxf !== undefined ? dxfs[rule.dxf] : undefined);
+			if (d) Object.assign(look, d);
 			// A rule earlier in the order (lower priority number) keeps what it set.
 			const have = looks.get(ref) ?? {};
 			for (const [k, x] of Object.entries(look)) if (x !== undefined && (have as Record<string, unknown>)[k] === undefined) (have as Record<string, unknown>)[k] = x;

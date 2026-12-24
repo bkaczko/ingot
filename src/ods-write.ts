@@ -3,14 +3,18 @@
 // and formulas, cell formats, column widths and row heights. Everything else in the file stays exactly as it was.
 
 import JSZip from "jszip";
-import { Cell, DefinedName, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook } from "./xlsx";
-import { BorderLine, CellStyle } from "./styles";
-import { odsChartObjects, odsToXlsx, sheetNames } from "./ods";
+import { Cell, DefinedName, ParseXml, Sheet, Workbook, indexToCol, parseA1, readWorkbook, styleIndex } from "./xlsx";
+import { BorderLine, CellStyle, RichRun } from "./styles";
+import { odsChartObjects, odsCopy, sheetNames } from "./ods";
+import type { OdsGrid, OdsLinks } from "./ods";
+import { OdsDrawingError, changeOdsDrawings, copyDrawings, declareDrawing, listFiles, sheetFrames } from "./ods-drawings";
+import { CheckArea, OdsRuleError, changeOdsChecks, changeOdsConditions, dropUnusedChecks, sheetParts } from "./ods-rules";
 import { MAX_COL, MAX_ROW, mapRefs, shiftSpan } from "./refs";
 import type { Shift } from "./refs";
-import { anchorSheet, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
+import { anchorLine, anchorSheet, moveOdfFormula, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
 import { isDateFormat } from "./format";
-import { OdsSheetChange, OdsSheetError, changeOdsSheets } from "./ods-sheets";
+import { copyName } from "./sheet-copy";
+import { OdsSheetChange, OdsSheetError, changeOdsSheets, chartToCopy, copyOdsSheet, homeValidations } from "./ods-sheets";
 import { odsFilterProblem, writeOdsFilter } from "./ods-filter";
 import { ODS_COL_CM, ODS_ROW_CM, OdsChartChange, OdsChartError, changeOdsChart, endCell, newCharts, odfChart, odsChartChange } from "./ods-chart";
 
@@ -28,6 +32,8 @@ const OOO = "http://openoffice.org/2004/office";
 const XMLNS = "http://www.w3.org/2000/xmlns/";
 const LOEXT = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0";
 const XLINK = "http://www.w3.org/1999/xlink";
+const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+const SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 const TABLEOOO = "http://openoffice.org/2009/table";
 const PREFIXES: [string, string][] = [["table", TABLE], ["office", OFFICE], ["text", TEXT], ["style", STYLE], ["fo", FO], ["number", NUMBER], ["of", OF], ["dc", DC], ["loext", LOEXT], ["xlink", XLINK]];
 
@@ -51,10 +57,12 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 	const doc = parseXml(content.replace(/^\uFEFF/, ""));
 	const stylesXml = await zip.file("styles.xml")?.async("string");
 	const stylesDoc = stylesXml ? parseXml(stylesXml.replace(/^\uFEFF/, "")) : null;
-	const now = await readWorkbook(edited, parseXml);
+	let now = await readWorkbook(edited, parseXml);
 	let was: Workbook;
 	// The .xlsx copy of the file as it stands, before Ingot's changes.
 	let base: Uint8Array;
+	// What each part of that copy came from in the file.
+	let links: OdsLinks;
 	// The .ods file that copy was made from.
 	let baseOds = original;
 	if (shift) {
@@ -69,15 +77,23 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		if (stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
 		baseOds = await zip.generateAsync({ type: "uint8array" });
-		base = await odsToXlsx(baseOds, parseXml);
+		({ xlsx: base, links } = await odsCopy(baseOds, parseXml));
 		was = await readWorkbook(base, parseXml);
 	} else {
-		base = await odsToXlsx(original, parseXml);
+		({ xlsx: base, links } = await odsCopy(original, parseXml));
 		was = await readWorkbook(base, parseXml);
 	}
 
 	// Sheets added, renamed, deleted, moved, hidden or shown: the file's own change first, as for rows above.
 	const steps = sheetSteps(was, now);
+	// A new sheet named as a copy of the one before it (Duplicate) that has something in it is that sheet's copy.
+	const add = steps?.length === 1 && steps[0]!.kind === "add" ? steps[0] : undefined, source = add?.kind === "add" ? now.sheets[add.at - 1] : undefined;
+	if (steps && add?.kind === "add" && source && add.name === copyName(source.name, was.sheets.map((s) => s.name))) {
+		const s = now.sheets[add.at]!;
+		const some = s.cells.size || s.blank?.size || s.widths?.size || s.heights?.size || s.merges?.length || s.conditions?.length || s.validations?.length || s.lines
+			|| (await copyDrawings(await JSZip.loadAsync(edited), parseXml))[add.at]?.length;
+		if (some) steps[0] = { kind: "copy", from: source.name, name: add.name };
+	}
 	if (steps?.length) {
 		const odsNames0 = sheetTables(doc).map((t, i) => attr(t, TABLE, "name") ?? `Sheet${i + 1}`);
 		const excel = sheetNames(odsNames0);
@@ -92,6 +108,10 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		}
 		try {
 			for (const step of steps) {
+				if (step.kind === "copy") {
+					await copySheet(zip, doc, settings, own(step.from), step.name, charts, parseXml, serialize);
+					continue;
+				}
 				changeOdsSheets(doc, stylesDoc, [...charts.values()], settings, step.kind === "rename" ? { ...step, from: own(step.from) }
 					: step.kind === "move" ? { kind: "move", order: step.order.map(own) } : step.kind === "add" ? step : { ...step, name: own(step.name) });
 			}
@@ -104,8 +124,9 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		if (settings) zip.file("settings.xml", serialize(settings));
 		for (const [path, d] of charts) zip.file(path, serialize(d));
 		baseOds = await zip.generateAsync({ type: "uint8array" });
-		base = await odsToXlsx(baseOds, parseXml);
+		({ xlsx: base, links } = await odsCopy(baseOds, parseXml));
 		was = await readWorkbook(base, parseXml);
+		now = inOrder(now, was.sheets.map((s) => s.name));
 	}
 
 	if (was.sheets.length !== now.sheets.length || was.sheets.some((s, i) => s.name !== now.sheets[i]!.name)) refuse("added, removed or renamed sheets");
@@ -128,15 +149,16 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		writeOdsNames(doc, body!, tables, was.names, now.names, sheetName, odsNames);
 		out.changed = true;
 	}
-	// Charts inserted in Ingot: an embedded chart object each, in a frame on its sheet.
-	const added = await newCharts(base, edited, parseXml);
-	if (added.length) {
-		const manifestXml = await zip.file("META-INF/manifest.xml")?.async("string");
-		const manifest = manifestXml ? parseXml(manifestXml.replace(/^\uFEFF/, "")) : null;
-		const MANIFEST = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
-		const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0", SVG = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
-		let n = 1;
-		for (const c of added) {
+	// Checks, formatting rules, pictures and charts moved with their cells above when rows, columns or sheets did.
+	const own = !shift && !steps?.length;
+	const wasZip = await JSZip.loadAsync(base), nowZip = await JSZip.loadAsync(edited);
+	// Pictures and charts inserted, moved, resized, reordered or deleted. A new chart is an embedded chart object.
+	if (own) {
+		const flat = doc.documentElement.localName === "document", frames = sheetFrames(tables);
+		const drawnWas = await copyDrawings(wasZip, parseXml), drawnNow = await copyDrawings(nowZip, parseXml);
+		for (const c of await newCharts(base, edited, parseXml)) {
+			declareDrawing(doc);
+			let n = 1;
 			// A name no embedded object has, chart or not (LibreOffice keeps some as a plain file "Object 1").
 			while (zip.file(`Object ${n}`) || Object.keys(zip.files).some((f) => f.startsWith(`Object ${n}/`))) n++;
 			const width = (c.to.col - c.from.col) * ODS_COL_CM, height = (c.to.row - c.from.row) * ODS_ROW_CM;
@@ -147,41 +169,65 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 				if (e instanceof OdsChartError) throw new OdsSaveError(e.message);
 				throw e;
 			}
-			zip.file(`Object ${n}/content.xml`, made.content);
-			if (manifest) {
-				for (const [path, type] of [[`Object ${n}/`, "application/vnd.oasis.opendocument.chart"], [`Object ${n}/content.xml`, "text/xml"]] as const) {
-					const e = manifest.createElementNS(MANIFEST, "manifest:file-entry");
-					e.setAttributeNS(MANIFEST, "manifest:full-path", path);
-					if (path.endsWith("/")) e.setAttributeNS(MANIFEST, "manifest:version", "1.3");
-					e.setAttributeNS(MANIFEST, "manifest:media-type", type);
-					manifest.documentElement.appendChild(e);
-				}
-			}
 			const frame = doc.createElementNS(DRAW, "draw:frame");
+			const drawn = Array.from(tables[c.sheet]!.getElementsByTagNameNS(DRAW, "*"));
+			const depth = Math.max(-1, ...drawn.map((e) => Number(attr(e, DRAW, "z-index")) || 0), ...out.framesOn(c.sheet).map((f) => Number(attr(f, DRAW, "z-index")) || 0)) + 1;
+			const names = new Set([...Array.from(doc.getElementsByTagNameNS(DRAW, "frame")), ...tables.flatMap((_, i) => out.framesOn(i))].map((f) => attr(f, DRAW, "name")));
+			let k = n;
+			while (names.has(`Chart ${k}`)) k++;
 			frame.setAttributeNS(TABLE, "table:end-cell-address", endCell(odsNames[c.sheet] ?? "", c.to));
 			frame.setAttributeNS(TABLE, "table:end-x", "0cm");
 			frame.setAttributeNS(TABLE, "table:end-y", "0cm");
-			frame.setAttributeNS(DRAW, "draw:z-index", String(n));
-			frame.setAttributeNS(DRAW, "draw:name", `Chart ${n}`);
+			frame.setAttributeNS(DRAW, "draw:z-index", String(depth));
+			frame.setAttributeNS(DRAW, "draw:name", `Chart ${k}`);
 			frame.setAttributeNS(SVG, "svg:width", `${width.toFixed(3)}cm`);
 			frame.setAttributeNS(SVG, "svg:height", `${height.toFixed(3)}cm`);
 			frame.setAttributeNS(SVG, "svg:x", "0cm");
 			frame.setAttributeNS(SVG, "svg:y", "0cm");
 			const object = doc.createElementNS(DRAW, "draw:object");
 			object.setAttributeNS(DRAW, "draw:notify-on-update-of-ranges", made.ranges.join(" "));
-			object.setAttributeNS(XLINK, "xlink:href", `./Object ${n}`);
-			object.setAttributeNS(XLINK, "xlink:type", "simple");
-			object.setAttributeNS(XLINK, "xlink:show", "embed");
-			object.setAttributeNS(XLINK, "xlink:actuate", "onLoad");
+			if (flat) {
+				// A flat file has the chart's own document inside its frame.
+				const chart = doc.createElementNS(OFFICE, `${doc.documentElement.lookupPrefix(OFFICE) ?? "office"}:document`);
+				const from = parseXml(made.content).documentElement;
+				for (const a of Array.from(from.attributes)) if (a.prefix === "xmlns") chart.setAttributeNS(XMLNS, a.name, a.value);
+				setAttr(chart, OFFICE, "version", "1.3");
+				setAttr(chart, OFFICE, "mimetype", "application/vnd.oasis.opendocument.chart");
+				for (const e of children(from)) chart.appendChild(doc.importNode(e, true));
+				object.appendChild(chart);
+			} else {
+				zip.file(`Object ${n}/content.xml`, made.content);
+				await listFiles(zip, [[`Object ${n}/`, "application/vnd.oasis.opendocument.chart"], [`Object ${n}/content.xml`, "text/xml"]], parseXml, serialize);
+				object.setAttributeNS(XLINK, "xlink:href", `./Object ${n}`);
+				object.setAttributeNS(XLINK, "xlink:type", "simple");
+				object.setAttributeNS(XLINK, "xlink:show", "embed");
+				object.setAttributeNS(XLINK, "xlink:actuate", "onLoad");
+			}
 			frame.appendChild(object);
 			out.frame(c.sheet, c.from.row, c.from.col, frame);
-			n++;
 		}
-		if (manifest) zip.file("META-INF/manifest.xml", serialize(manifest));
+		try {
+			if (await changeOdsDrawings(drawnWas, drawnNow, { zip, doc, flat, tables, names: odsNames, frames, links: links.frames, grids: links.grids, edited: nowZip, anchor: (i, row, col, frame) => out.frame(i, row, col, frame), parseXml, serialize })) out.changed = true;
+		} catch (e) {
+			if (e instanceof OdsDrawingError) throw new OdsSaveError(e.message);
+			throw e;
+		}
 	}
 	// Charts the file has, changed in Ingot (Edit chart: the title, kind, legend or cells), each a change on its own.
-	if (!shift && !steps?.length && await changeCharts(zip, doc, base, edited, baseOds, sheetName, parseXml, serialize)) out.changed = true;
-	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, i, was.sheets[i]!, sheet, was, now);
+	if (own && await changeCharts(zip, doc, base, edited, baseOds, sheetName, parseXml, serialize)) out.changed = true;
+	const checkNames = links.checks.flat();
+	if (own) {
+		const file = { doc, body: body!, tables, names: odsNames, formula: (f: string) => odfFormula(f, sheetName) };
+		try {
+			for (const [i, areas] of changeOdsChecks(await sheetParts(wasZip, parseXml), await sheetParts(nowZip, parseXml), links.checks, file, parseXml)) out.checks.set(i, areas);
+			if (changeOdsConditions(was, now, file, { styles: links.styles, make: (from, parts, look) => out.ruleStyle(from, parts, look), plain: (n) => out.plainStyle(n) })) out.changed = true;
+		} catch (e) {
+			if (e instanceof OdsRuleError) refuse(e.message);
+			throw e;
+		}
+	}
+	for (const [i, sheet] of now.sheets.entries()) out.sheet(tables[i]!, i, was.sheets[i]!, sheet, was, now, shift, links.grids[i]);
+	if (out.checks.size) dropUnusedChecks(doc, body!, checkNames);
 	// Filters (Data › AutoFilter): the sheet's database range with buttons.
 	const filterKey = (sheet: Sheet) => {
 		const af = sheet.autoFilters?.find((f) => !f.table);
@@ -206,6 +252,7 @@ export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml
 		.filter(([, a, b]) => (a?.rows ?? 0) !== (b?.rows ?? 0) || (a?.cols ?? 0) !== (b?.cols ?? 0));
 	if (!out.changed && !frozen.length && !shift && !steps?.length) return original;
 	if (out.changed || shift || steps?.length) zip.file("content.xml", serialize(doc));
+	if (out.stylesChanged && stylesDoc) zip.file("styles.xml", serialize(stylesDoc));
 	if (frozen.length) await freeze(zip, frozen.map(([name, f]) => [name, f ?? { rows: 0, cols: 0 }]), parseXml, serialize);
 	// The first entry, stored as it is: how an app tells an OpenDocument file's kind.
 	const mimetype = (await zip.file("mimetype")?.async("string")) ?? "application/vnd.oasis.opendocument.spreadsheet";
@@ -255,6 +302,49 @@ async function changeCharts(zip: JSZip, doc: Document, base: Uint8Array, edited:
 		}
 	}
 	return true;
+}
+
+/** Copies a sheet in the file, with the embedded objects (charts) and pictures of them its frames show. */
+async function copySheet(zip: JSZip, doc: Document, settings: Document | null, from: string, name: string, charts: Map<string, Document>, parseXml: ParseXml, serialize: (doc: Document) => string): Promise<void> {
+	const taken = new Set<string>();
+	const folders = copyOdsSheet(doc, settings, from, name, () => {
+		let n = 1;
+		while (taken.has(`Object ${n}`) || zip.file(`Object ${n}`) || Object.keys(zip.files).some((f) => f.startsWith(`Object ${n}/`))) n++;
+		taken.add(`Object ${n}`);
+		return `Object ${n}`;
+	});
+	const types = new Map<string, string>(), manifest = await zip.file("META-INF/manifest.xml")?.async("string");
+	for (const e of manifest ? Array.from(parseXml(manifest.replace(/^\uFEFF/, "")).getElementsByTagNameNS("*", "file-entry")) : []) {
+		const at = (n: string) => Array.from(e.attributes).find((a) => a.localName === n)?.value ?? "";
+		types.set(at("full-path"), at("media-type"));
+	}
+	const listed: [string, string][] = [];
+	for (const [was, now] of folders) {
+		const places = (path: string) => (path === was || path.startsWith(`${was}/`) ? now + path.slice(was.length) : path === `ObjectReplacements/${was}` ? `ObjectReplacements/${now}` : null);
+		for (const [path, type] of types) { const to = places(path); if (to) listed.push([to, type]); }
+		for (const f of Object.values(zip.files)) { const to = f.dir ? null : places(f.name); if (to) zip.file(to, await f.async("uint8array")); }
+		// The copy's chart draws the copy's cells.
+		const chart = charts.get(`${was}/content.xml`);
+		if (chart) {
+			const own = parseXml(serialize(chart));
+			chartToCopy(own, from, name);
+			charts.set(`${now}/content.xml`, own);
+		}
+	}
+	if (listed.length) await listFiles(zip, listed, parseXml, serialize);
+}
+
+/**
+ * The workbook with its sheets in the order of `names`, and without any it doesn't have: a sheet's scenarios go where it
+ * goes in the file, which the copy, where they're sheets like any other, doesn't know.
+ */
+function inOrder(wb: Workbook, names: string[]): Workbook {
+	const lower = wb.sheets.map((s) => s.name.toLowerCase()), at = names.map((n) => lower.indexOf(n.toLowerCase()));
+	if (at.includes(-1) || (at.length === wb.sheets.length && at.every((n, i) => n === i))) return wb;
+	return {
+		...wb, sheets: at.map((k) => wb.sheets[k]!),
+		names: wb.names.flatMap((n) => (n.scope === undefined || n.scope === null ? [n] : at.includes(n.scope) ? [{ ...n, scope: at.indexOf(n.scope) }] : [])),
+	};
 }
 
 /**
@@ -368,9 +458,9 @@ async function freeze(zip: JSZip, sheets: [string, { rows: number; cols: number 
 // ---------- comparing ----------
 
 /** The parts of a cell's format compared; a change to any other part isn't saved. */
-const LOOK: (keyof CellStyle)[] = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "valign", "wrap", "rotate", "indent", "size", "font", "border", "diagonal", "unlocked"];
+const LOOK: (keyof CellStyle)[] = ["fmt", "bold", "italic", "underline", "strike", "color", "fill", "align", "valign", "wrap", "shrink", "rotate", "indent", "size", "font", "border", "diagonal", "unlocked"];
 
-const styleAt = (wb: Workbook, sheet: Sheet, ref: string): CellStyle | undefined => wb.styles?.[sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? 0];
+const styleAt = (wb: Workbook, sheet: Sheet, ref: string): CellStyle | undefined => wb.styles?.[styleIndex(sheet, ref)];
 
 const content = (c: Cell | undefined) => JSON.stringify([c?.value === "" ? null : c?.value ?? null, c?.formula ?? "", !!c?.error, c?.spill ?? ""]);
 
@@ -477,6 +567,17 @@ class Runs {
 		private setCount: (el: Element, n: number) => void,
 	) {}
 
+	/** Where one past the last goes: after its group or the rows and columns printed on every page, which don't grow. */
+	private past(): [Element, Node | null] {
+		const last = this.runs[this.runs.length - 1];
+		if (!last) return this.where();
+		let from = last.el;
+		for (let p = from.parentNode as Element | null; p && /^table-(?:row|column|header|rows|columns)/.test(p.localName) && p.localName !== "table-row"; p = p.parentNode as Element | null) {
+			if (/^table-(?:header-rows|header-columns|row-group|column-group)$/.test(p.localName)) from = p;
+		}
+		return [from.parentNode as Element, from.nextSibling];
+	}
+
 	/** The element for position `at` alone, splitting a repeated one or adding one past the end. */
 	at(at: number): Element {
 		let lo = 0, hi = this.runs.length - 1;
@@ -487,7 +588,7 @@ class Runs {
 			else return this.split(mid, at);
 		}
 		const last = this.runs[this.runs.length - 1];
-		const [parent, next] = last ? [last.el.parentNode as Element, last.el.nextSibling] : this.where();
+		const [parent, next] = this.past();
 		const end = last ? last.start + last.n : 1;
 		if (at > end) {
 			const gap = this.make(at - end);
@@ -498,6 +599,35 @@ class Runs {
 		parent.insertBefore(el, next);
 		this.runs.push({ el, start: at, n: 1 });
 		return el;
+	}
+
+	/** The elements for positions `from` to `to`, a repeated one split only where they begin and end. */
+	between(from: number, to: number): Element[] {
+		// Both ends' elements are there first, then those between them.
+		const last = this.runs[this.runs.length - 1], end = last ? last.start + last.n : 1;
+		if (to >= end) {
+			const [parent, next] = this.past();
+			for (const [start, n] of [[end, from - end], [Math.max(end, from), to - Math.max(end, from) + 1]] as const) {
+				if (n < 1) continue;
+				const el = this.make(n);
+				parent.insertBefore(el, next);
+				this.runs.push({ el, start, n });
+			}
+		}
+		this.cut(from);
+		this.cut(to + 1);
+		return this.runs.filter((r) => r.start >= from && r.start + r.n - 1 <= to).map((r) => r.el);
+	}
+
+	/** Splits a repeated element so one begins at `at`. */
+	private cut(at: number): void {
+		const i = this.runs.findIndex((r) => at > r.start && at < r.start + r.n);
+		if (i < 0) return;
+		const r = this.runs[i]!, rest = r.el.cloneNode(true) as Element, n = at - r.start;
+		(r.el.parentNode as Element).insertBefore(rest, r.el.nextSibling);
+		this.setCount(rest, r.n - n);
+		this.setCount(r.el, n);
+		this.runs.splice(i, 1, { el: r.el, start: r.start, n }, { el: rest, start: at, n: r.n - n });
 	}
 
 	/** Puts `now` in the place of `old`, an element this list holds that was replaced in the file. */
@@ -743,7 +873,12 @@ class OdsDoc {
 	private tracked: Element | null = null;
 	private nextChange = 1;
 
-	constructor(private doc: Document, stylesDoc: Document | null, private date1904: boolean, private sheetName: Map<string, string>) {
+	/** Cells to give a check, or take it off, on each sheet (from 0), done when the sheet is saved. */
+	readonly checks = new Map<number, CheckArea[]>();
+	/** Whether a style was added to the file's own named ones, which are in styles.xml. */
+	stylesChanged = false;
+
+	constructor(private doc: Document, private stylesDoc: Document | null, private date1904: boolean, private sheetName: Map<string, string>) {
 		const root = doc.documentElement;
 		for (const [prefix, ns] of PREFIXES) if (!root.lookupPrefix(ns)) root.setAttributeNS(XMLNS, `xmlns:${prefix}`, ns);
 		const tracked = trackedChanges(doc);
@@ -813,12 +948,17 @@ class OdsDoc {
 
 	private frames = new Map<number, { row: number; col: number; frame: Element }[]>();
 
-	/** A drawing's frame to anchor at a cell of sheet `index` (from 1), placed when the sheet is saved. */
+	/** A drawing's frame to anchor at a cell of sheet `index` (from 0), placed when the sheet is saved. */
 	frame(index: number, row: number, col: number, frame: Element): void {
 		this.frames.set(index, [...(this.frames.get(index) ?? []), { row, col, frame }]);
 	}
 
-	sheet(table: Element, index: number, was: Sheet, now: Sheet, wbWas: Workbook, wbNow: Workbook): void {
+	/** The frames waiting to be placed on a sheet. */
+	framesOn(index: number): Element[] {
+		return (this.frames.get(index) ?? []).map((f) => f.frame);
+	}
+
+	sheet(table: Element, index: number, was: Sheet, now: Sheet, wbWas: Workbook, wbNow: Workbook, shift?: Shift, grid?: OdsGrid): void {
 		// Unprotect Sheet: the protection and its password go, as LibreOffice's Tools › Protect Sheet unticked.
 		if (was.protection && !now.protection) {
 			for (const a of ["protected", "protection-key", "protection-key-digest-algorithm", "protection-key-digest-algorithm-2"]) table.removeAttributeNS(TABLE, a);
@@ -869,8 +1009,7 @@ class OdsDoc {
 			}
 			return null;
 		};
-		const cellAt = (row: number, col: number): Element => {
-			const r = rowRuns.at(row);
+		const cellsIn = (r: Element): Runs => {
 			let runs = cellRuns.get(r);
 			if (!runs) {
 				runs = new Runs(runsOf(children(r).filter((c) => c.namespaceURI === TABLE && (c.localName === "table-cell" || c.localName === "covered-table-cell")), "number-columns-repeated"), (n) => {
@@ -880,20 +1019,26 @@ class OdsDoc {
 				}, () => [r, null], counter("number-columns-repeated"));
 				cellRuns.set(r, runs);
 			}
-			return runs.at(col);
+			return runs;
 		};
+		const cellAt = (row: number, col: number): Element => cellsIn(rowRuns.at(row)).at(col);
 
 		const refs = new Set([...was.cells.keys(), ...now.cells.keys(), ...was.blank?.keys() ?? [], ...now.blank?.keys() ?? []]);
 		for (const ref of refs) {
 			const before = was.cells.get(ref), after = now.cells.get(ref);
 			const lookWas = styleAt(wbWas, was, ref), lookNow = styleAt(wbNow, now, ref);
-			const looks = LOOK.filter((k) => JSON.stringify(lookWas?.[k] ?? null) !== JSON.stringify(lookNow?.[k] ?? null));
+			// Moved cells took their formats along; the two copies list only so many empty ones, each from its own first row.
+			const at0 = shift && !before && !after ? parseA1(ref) : null, along = at0 && shift ? (shift.axis === "row" ? at0.row : at0.col) : 0;
+			const moved = !!at0 && !(shift!.sheet.toLowerCase() === now.name.toLowerCase() && shift!.count > 0 && along >= shift!.at && along < shift!.at + shift!.count);
+			const looks = moved ? [] : LOOK.filter((k) => JSON.stringify(lookWas?.[k] ?? null) !== JSON.stringify(lookNow?.[k] ?? null));
 			const values = content(before) !== content(after);
-			if (!values && !looks.length) continue;
+			const recolored = !values && JSON.stringify(before?.rich ?? null) !== JSON.stringify(after?.rich ?? null);
+			if (!values && !looks.length && !recolored) continue;
 			const at = parseA1(ref)!;
 			const cell = cellAt(at.row, at.col);
 			this.changed = true;
 			if (looks.length) this.restyle(cell, attr(cell, TABLE, "style-name") ?? colDefault(at.col), looks, lookNow ?? wbNow.styles?.[0]);
+			if (recolored && !this.restyleParts(cell, before?.rich, after?.rich, lookNow)) this.fill(cell, after, lookNow?.fmt ?? "General");
 			if (values) {
 				// A formula that only has a new result keeps the file's own text for it, which Ingot may have read loosely.
 				const same = !!before?.formula && before.formula === after?.formula && (before.spill ?? "") === (after?.spill ?? "");
@@ -913,14 +1058,21 @@ class OdsDoc {
 			this.note(cellAt(at.row, at.col), after);
 		}
 
+		// A hidden one's size isn't read, and stays; one shown again has the size it had, unless it was given another.
+		const keeps = (axis: "row" | "col", n: number, size: number | undefined): boolean => {
+			const [a, b] = axis === "col" ? [was.hiddenCols, now.hiddenCols] : [was.hiddenRows, now.hiddenRows];
+			if (b?.has(n)) return true;
+			if (!a?.has(n)) return false;
+			const own = grid?.own(axis, n);
+			return size === undefined || (own !== undefined && Math.abs(own - size) < 1.5);
+		};
 		for (const c of new Set([...was.widths?.keys() ?? [], ...now.widths?.keys() ?? []])) {
 			const w = now.widths?.get(c);
-			if (w === was.widths?.get(c)) continue;
+			if ((w ?? now.defaultWidth) === (was.widths?.get(c) ?? was.defaultWidth) || keeps("col", c, w)) continue;
 			this.changed = true;
 			// A size of 0 is kept as one (as Ingot reads an .xlsx file's), not as a hidden column.
 			const col = colRuns.at(c);
-			col.removeAttributeNS(TABLE, "visibility");
-			this.set(col, TABLE, "style-name", this.sized("table-column", w ?? now.defaultWidth ?? 64));
+			this.set(col, TABLE, "style-name", this.sized("table-column", w ?? now.defaultWidth ?? 64, attr(col, TABLE, "style-name")));
 		}
 		// Hidden rows and columns (Hide, Unhide).
 		for (const c of new Set([...was.hiddenCols ?? [], ...now.hiddenCols ?? []])) {
@@ -944,11 +1096,10 @@ class OdsDoc {
 		}
 		for (const r of new Set([...was.heights?.keys() ?? [], ...now.heights?.keys() ?? []])) {
 			const h = now.heights?.get(r);
-			if (h === was.heights?.get(r)) continue;
+			if (h === was.heights?.get(r) || keeps("row", r, h)) continue;
 			this.changed = true;
 			const row = rowRuns.at(r);
-			row.removeAttributeNS(TABLE, "visibility");
-			this.set(row, TABLE, "style-name", this.sized("table-row", h));
+			this.set(row, TABLE, "style-name", this.sized("table-row", h, attr(row, TABLE, "style-name")));
 		}
 
 		for (const f of this.frames.get(index) ?? []) {
@@ -1005,6 +1156,17 @@ class OdsDoc {
 			if (levels(was.outline) === levels(now.outline) && shut(was.outline) === shut(now.outline)) continue;
 			this.changed = true;
 			this.groups(table, axis, axis === "row" ? rowRuns : colRuns, now.outline);
+		}
+
+		// Checks (Data Validation) last, when every cell is what it'll be: a repeated run of cells stays one where it can.
+		for (const { rect, name } of this.checks.get(index) ?? []) {
+			this.changed = true;
+			for (const row of rowRuns.between(rect.r1, rect.r2)) {
+				for (const cell of cellsIn(row).between(rect.c1, rect.c2)) {
+					if (name === null) cell.removeAttributeNS(TABLE, "content-validation-name");
+					else this.set(cell, TABLE, "content-validation-name", name);
+				}
+			}
 		}
 	}
 
@@ -1121,9 +1283,10 @@ class OdsDoc {
 		for (const line of comment.text.split(/\r?\n/)) note.appendChild(this.paragraph(line));
 	}
 
-	/** A column or row style of the given size in pixels; a row without one fits its contents. */
-	private sized(family: "table-column" | "table-row", px: number | undefined): string {
-		const key = `${family}|${px ?? ""}`;
+	/** A column or row style of the given size in pixels, with the page breaks of the one it had (`was`); a row without a size fits its contents. */
+	private sized(family: "table-column" | "table-row", px: number | undefined, was: string | null): string {
+		const breaks = pageBreaks([this.doc, this.stylesDoc], family, was);
+		const key = `${family}|${px ?? ""}|${breaks.join()}`;
 		const known = this.made.get(key);
 		if (known) return known;
 		const style = this.el(STYLE, "style");
@@ -1137,7 +1300,8 @@ class OdsDoc {
 			this.set(props, STYLE, "row-height", length);
 			this.set(props, STYLE, "use-optimal-row-height", px === undefined ? "true" : "false");
 		}
-		this.set(props, FO, "break-before", "auto");
+		this.set(props, FO, "break-before", breaks.includes("before") ? "page" : "auto");
+		if (breaks.includes("after")) this.set(props, FO, "break-after", "page");
 		style.appendChild(props);
 		this.auto.appendChild(style);
 		this.made.set(key, name);
@@ -1155,7 +1319,7 @@ class OdsDoc {
 			// "of" names OpenDocument's formula syntax, by the prefix the file gives it.
 			this.set(cell, TABLE, "formula", `${this.doc.documentElement.lookupPrefix(OF) ?? "of"}:=${odfFormula(c.formula, this.sheetName)}`);
 			const spill = c.spill?.split(":");
-			const end = spill?.[1] ? parseA1(spill[1]) : null, start = spill?.[0] ? parseA1(spill[0]) : null;
+			const start = spill?.[0] ? parseA1(spill[0]) : null, end = spill?.[1] ? parseA1(spill[1]) : start;
 			if (start && end) {
 				this.set(cell, TABLE, "number-matrix-columns-spanned", String(end.col - start.col + 1));
 				this.set(cell, TABLE, "number-matrix-rows-spanned", String(end.row - start.row + 1));
@@ -1197,11 +1361,100 @@ class OdsDoc {
 			type("string");
 			if (c.formula) this.set(cell, OFFICE, "string-value", String(value ?? ""));
 		}
+		if (c.rich && typeof value === "string" && !c.formula && c.rich.map((r) => r.text).join("") === value) {
+			this.parts(cell, c.rich);
+			return;
+		}
 		for (const line of shown.split(/\r?\n/)) cell.appendChild(this.paragraph(line));
 	}
 
-	/** A line of text as a paragraph: runs of spaces and tabs written as OpenDocument keeps them. */
-	private paragraph(line: string): Element {
+	/** A text formatted part by part (moved or copied, or partly replaced), as paragraphs with a span for each part. */
+	private parts(cell: Element, runs: RichRun[]): void {
+		let p = this.el(TEXT, "p"), before = "";
+		cell.appendChild(p);
+		for (const run of runs) {
+			run.text.split(/\r?\n/).forEach((line, i) => {
+				if (i) {
+					cell.appendChild(p = this.el(TEXT, "p"));
+					before = "";
+				}
+				if (!line) return;
+				let into = p;
+				if (run.own) {
+					into = p.appendChild(this.el(TEXT, "span"));
+					this.set(into, TEXT, "style-name", this.textStyle(run));
+				}
+				for (const n of Array.from(this.paragraph(line, before).childNodes)) into.appendChild(n);
+				before = line[line.length - 1]!;
+			});
+		}
+	}
+
+	/**
+	 * Formats the parts of a cell's text along with the cell: what changed in their fonts is the cell's own now. Their
+	 * links and fields stay. False when they changed some other way.
+	 */
+	private restyleParts(cell: Element, was: RichRun[] | undefined, now: RichRun[] | undefined, look: CellStyle | undefined): boolean {
+		// A note's text isn't the cell's.
+		const inText = (el: Element) => {
+			let up = el.parentNode;
+			while (up && up !== cell && (up as Element).localName !== "annotation") up = up.parentNode;
+			return up === cell;
+		};
+		const spans = Array.from(cell.getElementsByTagNameNS(TEXT, "span")).filter(inText);
+		// Back to the cell's own font: a pasted format, or Clear formats.
+		if (was && !now?.some((r) => r.own)) {
+			for (const span of spans) span.removeAttributeNS(TEXT, "style-name");
+			return true;
+		}
+		if (!was || !now || was.length !== now.length || was.some((r, i) => r.text !== now[i]!.text || r.own !== now[i]!.own || r.vert !== now[i]!.vert)) return false;
+		const parts = (["bold", "italic", "underline", "strike", "color", "size", "font"] as const).filter((k) => was.some((r, i) => r[k] !== now[i]![k]));
+		const cells = { ...look, size: look?.size ?? look?.baseSize, font: look?.font ?? look?.baseFont };
+		if (now.some((r) => r.own && parts.some((k) => (r[k] || undefined) !== (cells[k] || undefined)))) return false;
+		for (const span of spans) {
+			const old = attr(span, TEXT, "style-name"), key = `span|${old ?? ""}|${parts.join()}|${JSON.stringify(parts.map((k) => look?.[k] ?? null))}`;
+			let name = this.made.get(key);
+			if (!name) {
+				const own = old ? children(this.auto).find((s) => attr(s, STYLE, "family") === "text" && attr(s, STYLE, "name") === old) : undefined;
+				const style = own ? own.cloneNode(true) as Element : this.el(STYLE, "style");
+				name = this.fresh("ingot-t");
+				this.set(style, STYLE, "name", name);
+				this.set(style, STYLE, "family", "text");
+				// A named style (Emphasis) is built on.
+				if (!own && old) this.set(style, STYLE, "parent-style-name", old);
+				this.apply(style, [...parts], look);
+				this.auto.appendChild(style);
+				this.made.set(key, name);
+			}
+			this.set(span, TEXT, "style-name", name);
+		}
+		return true;
+	}
+
+	/** The name of a text style with a part's whole font. */
+	private textStyle({ text: _, ...font }: RichRun): string {
+		const key = `text|${JSON.stringify(font)}`, known = this.made.get(key);
+		if (known) return known;
+		const style = this.el(STYLE, "style"), props = this.el(STYLE, "text-properties"), name = this.fresh("ingot-t");
+		this.set(style, STYLE, "name", name);
+		this.set(style, STYLE, "family", "text");
+		this.set(props, FO, "font-weight", font.bold ? "bold" : "normal");
+		this.set(props, FO, "font-style", font.italic ? "italic" : "normal");
+		this.set(props, STYLE, "text-underline-style", font.underline ? "solid" : "none");
+		this.set(props, STYLE, "text-line-through-style", font.strike ? "solid" : "none");
+		if (font.color) this.set(props, FO, "color", font.color.toLowerCase());
+		else this.set(props, STYLE, "use-window-font-color", "true");
+		if (font.size) this.set(props, FO, "font-size", `${font.size}pt`);
+		if (font.font) this.set(props, FO, "font-family", `'${font.font.replace(/'/g, "")}'`);
+		if (font.vert) this.set(props, STYLE, "text-position", `${font.vert === "subscript" ? "sub" : "super"} 58%`);
+		style.appendChild(props);
+		this.auto.appendChild(style);
+		this.made.set(key, name);
+		return name;
+	}
+
+	/** A line of text (after the character `before` it, if any) as a paragraph: runs of spaces and tabs written as OpenDocument keeps them. */
+	private paragraph(line: string, before = ""): Element {
 		const p = this.el(TEXT, "p");
 		let run = "";
 		const flush = () => {
@@ -1214,7 +1467,7 @@ class OdsDoc {
 				flush();
 				p.appendChild(this.el(TEXT, "tab"));
 				i++;
-			} else if (ch === " " && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+			} else if (ch === " " && /^[ \t]?$/.test(line[i - 1] ?? before)) {
 				let j = i;
 				while (line[j] === " ") j++;
 				flush();
@@ -1258,6 +1511,50 @@ class OdsDoc {
 	}
 
 	/** A style's properties element of a kind, added in the order OpenDocument wants them if it isn't there. */
+	/** A cell style by the name LibreOffice shows for it, as rules name theirs. */
+	private shownStyle(name: string): Element | undefined {
+		return [...this.styles.values()].find((s) => attr(s, STYLE, "display-name") === name) ?? this.styles.get(name);
+	}
+
+	/** Whether a rule's style holds only a fill, a text colour, bold, italic, underline or strikethrough, on the usual look. */
+	plainStyle(name: string): boolean {
+		const s = this.shownStyle(name);
+		if (!s || (attr(s, STYLE, "parent-style-name") ?? "Default") !== "Default" || attr(s, STYLE, "data-style-name") || name === "Default") return false;
+		return children(s).every((p) => Array.from(p.attributes).every((a) => a.prefix === "xmlns" || /^(?:background-color|color|use-window-font-color|font-weight|font-style|text-underline|text-line-through)/.test(a.localName)) && !children(p).length);
+	}
+
+	/**
+	 * A named style for a rule, as LibreOffice makes them (ConditionalStyle_1): the style `from` with `parts` changed, or
+	 * a new one. They're in styles.xml with the file's other named styles; a flat file (.fods) has one XML for both.
+	 */
+	ruleStyle(from: string | null, parts: (keyof CellStyle)[], look: Partial<CellStyle>): string {
+		const own = from ? this.shownStyle(from) : undefined;
+		const style = own ? this.doc.importNode(own, true) : this.el(STYLE, "style");
+		const shown = new Set([...this.styles.values()].map((s) => attr(s, STYLE, "display-name")));
+		let n = 1;
+		while (this.names.has(`ConditionalStyle_5f_${n}`) || this.names.has(`ConditionalStyle_${n}`) || shown.has(`ConditionalStyle_${n}`)) n++;
+		const name = `ConditionalStyle_5f_${n}`;
+		this.set(style, STYLE, "name", name);
+		this.set(style, STYLE, "display-name", `ConditionalStyle_${n}`);
+		this.set(style, STYLE, "family", "table-cell");
+		if (!own && this.styles.has("Default")) this.set(style, STYLE, "parent-style-name", "Default");
+		this.apply(style, parts, look as CellStyle);
+		const home = this.doc.documentElement.localName === "document" || !this.stylesDoc ? this.doc : this.stylesDoc;
+		const root = home.documentElement;
+		let list = children(root).find((c) => c.namespaceURI === OFFICE && c.localName === "styles");
+		if (!list) {
+			const prefix = root.lookupPrefix(OFFICE);
+			list = home.createElementNS(OFFICE, prefix ? `${prefix}:styles` : "styles");
+			root.insertBefore(list, children(root).find((c) => c.namespaceURI === OFFICE && ["automatic-styles", "master-styles", "body"].includes(c.localName)) ?? null);
+		}
+		const added = home === this.doc ? style : home.importNode(style, true);
+		list.appendChild(added);
+		if (home !== this.doc) this.stylesChanged = true;
+		this.names.add(name);
+		this.styles.set(name, added);
+		return `ConditionalStyle_${n}`;
+	}
+
 	private props(style: Element, kind: "table-cell" | "paragraph" | "text"): Element {
 		const local = `${kind}-properties`;
 		const found = children(style).find((c) => c.namespaceURI === STYLE && c.localName === local);
@@ -1319,6 +1616,7 @@ class OdsDoc {
 					if (look?.indent) placeIndent();
 					break;
 				case "wrap": this.set(cellProps(), FO, "wrap-option", look?.wrap ? "wrap" : "no-wrap"); break;
+				case "shrink": this.set(cellProps(), STYLE, "shrink-to-fit", look?.shrink ? "true" : "false"); break;
 				case "valign": this.set(cellProps(), STYLE, "vertical-align", look?.valign === "center" ? "middle" : look?.valign ?? "bottom"); break;
 				case "rotate": {
 					const r = look?.rotate ?? 0;
@@ -1704,7 +2002,6 @@ export function odfFormula(formula: string, sheetName: ReadonlyMap<string, strin
 
 // ---------- inserting and deleting rows and columns ----------
 
-const DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
 const CHART = "urn:oasis:names:tc:opendocument:xmlns:chart:1.0";
 const ROW_GROUPS = /^table-(?:header-)?rows$|^table-row-group$/;
 const COL_GROUPS = /^table-(?:header-)?columns$|^table-column-group$/;
@@ -1741,6 +2038,13 @@ function rename(el: Element, local: string): Element {
 	return out;
 }
 
+/** The page breaks ("before", "after") a row's or column's style sets. */
+function pageBreaks(docs: (Document | null)[], family: "table-row" | "table-column", name: string | null): string[] {
+	const style = name && docs.flatMap((d) => (d ? Array.from(d.getElementsByTagNameNS(STYLE, "style")) : [])).find((s) => attr(s, STYLE, "family") === family && attr(s, STYLE, "name") === name);
+	const props = style ? children(style).find((c) => c.localName === `${family}-properties`) : undefined;
+	return props ? ["before", "after"].filter((k) => attr(props, FO, `break-${k}`) === "page") : [];
+}
+
 /**
  * Inserts or deletes rows or columns of `table` in the .ods file, and moves every reference to them across the file:
  * formulas, named ranges, validations, conditional formats, filters and sorts, print ranges, drawings' anchors and
@@ -1753,7 +2057,7 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 	const row = s.axis === "row";
 	const max = row ? MAX_ROW : MAX_COL;
 	const end = s.at - s.count - 1;
-	const onSheet = (text: string | null) => !!text && text.split(/\s+/).some((r) => anchorSheet(r.split(":")[0]!)?.toLowerCase() === name.toLowerCase());
+	const onSheet = (text: string | null) => !!text && (text.match(/(?:'(?:[^']|'')*'|[^\s'])+/g) ?? []).some((r) => anchorSheet(/^(?:'(?:[^']|'')*'|[^':])+/.exec(r)?.[0] ?? "")?.toLowerCase() === name.toLowerCase());
 	const all = (d: Document, ns: string, local: string) => Array.from(d.getElementsByTagNameNS(ns, local));
 	const docs = [doc, ...stylesDoc ? [stylesDoc] : [], ...charts];
 
@@ -1824,6 +2128,43 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 				cc += n;
 			}
 			rr += rep;
+		}
+	}
+
+	if (!scenario) homeValidations(doc);
+	// A rule or check written for a cell that goes is written for the next one that stays, as its other cells have it.
+	for (const el of s.count < 0 ? docs.flatMap((d) => Array.from(d.getElementsByTagNameNS("*", "*"))) : []) {
+		for (const ns of [TABLE, CALCEXT, STYLE]) {
+			const base = attr(el, ns, "base-cell-address");
+			if (!base || !onSheet(base)) continue;
+			const at = anchorLine(base, s.axis);
+			if (at === null || at < s.at || at > end) continue;
+			const by = end < max ? end + 1 - at : s.at - 1 - at;
+			for (const [fns, local] of [[TABLE, "condition"], [TABLE, "expression"], [CALCEXT, "value"], [STYLE, "condition"]] as const) {
+				const f = attr(el, fns, local);
+				if (f) el.setAttributeNS(fns, attrName(el, fns, local), moveOdfFormula(f, row ? by : 0, row ? 0 : by));
+			}
+			el.setAttributeNS(ns, attrName(el, ns, "base-cell-address"), base.replace(row ? /\d+$/ : /[A-Z]+(?=\$?\d+$)/i, row ? String(at + by) : indexToCol(at + by)));
+		}
+	}
+	// Pictures and charts in cells that go move to the next that stays, as in Excel, where only deleting them does.
+	const adrift: { row: number; col: number; frames: Element[] }[] = [];
+	if (s.count < 0) {
+		let rr = 1;
+		for (const el of walk(table, "table-row", ROW_GROUPS)) {
+			let cc = 1;
+			for (const cell of cellEls(el)) {
+				const at = row ? rr : cc, frames = at >= s.at && at <= end ? children(cell).filter((c) => c.namespaceURI === DRAW) : [];
+				if (frames.length) adrift.push({ row: row ? s.at : rr, col: row ? cc : s.at, frames });
+				for (const f of frames) {
+					const until = attr(f, TABLE, "end-cell-address"), last = until ? anchorLine(until, s.axis) : null;
+					// One that ended in what goes too has no cell to end in, and keeps its size.
+					if (last !== null && last <= end) for (const n of ["end-cell-address", "end-x", "end-y"]) f.removeAttributeNS(TABLE, n);
+					if (attr(f, SVG, row ? "y" : "x")) f.setAttributeNS(SVG, attrName(f, SVG, row ? "y" : "x"), "0in");
+				}
+				cc += count(attr(cell, TABLE, "number-columns-repeated"));
+			}
+			rr += count(attr(el, TABLE, "number-rows-repeated"));
 		}
 	}
 
@@ -1898,14 +2239,58 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 		if (local === "table-row") el.appendChild(make("table-cell", "number-columns-repeated")(1));
 		return el;
 	};
+	/**
+	 * Gives a row, column or cell that's put in the formats of the one before it, as LibreOffice and Excel do, and a check
+	 * (Data Validation) that's on both sides of it.
+	 */
+	const likeBefore = (el: Element, before: Element, after: Element): void => {
+		const take = (to: Element, name: string, value: string | null) => { if (value) to.setAttributeNS(TABLE, attrName(to, TABLE, name), value); };
+		if (el.localName === "table-row") {
+			while (el.firstChild) el.removeChild(el.firstChild);
+			const next = cellEls(after), step = cellEls(before);
+			let [i, j] = [0, 0], left = 0, right = 0;
+			while (i < step.length) {
+				if (!left) left = count(attr(step[i]!, TABLE, "number-columns-repeated"));
+				if (!right && next[j]) right = count(attr(next[j]!, TABLE, "number-columns-repeated"));
+				const n = right ? Math.min(left, right) : left, cell = make("table-cell", "number-columns-repeated")(n), check = attr(step[i]!, TABLE, "content-validation-name");
+				take(cell, "style-name", attr(step[i]!, TABLE, "style-name"));
+				if (check && next[j] && attr(next[j]!, TABLE, "content-validation-name") === check) take(cell, "content-validation-name", check);
+				el.appendChild(cell);
+				left -= n;
+				if (!left) i++;
+				if (right && !(right -= n)) j++;
+			}
+			take(el, "default-cell-style-name", attr(before, TABLE, "default-cell-style-name"));
+			return;
+		}
+		take(el, "style-name", attr(before, TABLE, "style-name"));
+		if (el.localName === "table-column" && pageBreaks(docs, "table-column", attr(before, TABLE, "style-name")).length) {
+			// All but its page break, which stays where it was.
+			const like = [doc, stylesDoc].flatMap((d) => (d ? all(d, STYLE, "style") : [])).find((x) => attr(x, STYLE, "family") === "table-column" && attr(x, STYLE, "name") === attr(before, TABLE, "style-name"))!;
+			const own = like.cloneNode(true) as Element, taken = new Set(all(doc, STYLE, "style").map((x) => attr(x, STYLE, "name")));
+			let k = 1;
+			while (taken.has(`ingot-cb${k}`)) k++;
+			own.setAttributeNS(STYLE, attrName(own, STYLE, "name"), `ingot-cb${k}`);
+			const props = children(own).find((c) => c.localName === "table-column-properties");
+			props?.setAttributeNS(FO, attrName(props, FO, "break-before"), "auto");
+			props?.removeAttributeNS(FO, "break-after");
+			const auto = all(doc, OFFICE, "automatic-styles")[0];
+			auto?.appendChild(own);
+			if (auto) take(el, "style-name", `ingot-cb${k}`);
+		}
+		if (el.localName === "table-column") take(el, "default-cell-style-name", attr(before, TABLE, "default-cell-style-name"));
+		else if (attr(before, TABLE, "content-validation-name") === attr(after, TABLE, "content-validation-name")) take(el, "content-validation-name", attr(before, TABLE, "content-validation-name"));
+	};
 	/** Inserts or deletes in a line of elements each covering `rep` places. */
 	const line = (els: () => Element[], local: string, rep: string, limit: number) => {
 		const total = els().reduce((n, el) => n + count(attr(el, TABLE, rep)), 0);
 		if (s.at > total) return;
 		const runs = new Runs(runsOf(els(), rep), make(local, rep), () => { throw new Error("no line"); }, counter(rep));
 		if (s.count > 0) {
-			const at = runs.at(s.at);
-			at.parentNode!.insertBefore(make(local, rep)(s.count), at);
+			const at = runs.at(s.at), list = els(), before = list[list.indexOf(at) - 1];
+			const added = make(local, rep)(s.count);
+			if (before) likeBefore(added, before, at);
+			at.parentNode!.insertBefore(added, at);
 			// What's pushed past the end of the sheet drops off (Ingot has already refused it if anything there had data).
 			let over = total + s.count - limit;
 			for (const el of els().reverse()) {
@@ -1951,6 +2336,13 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 		if (!runs) cellRuns.set(el, runs = new Runs(runsOf(cellEls(el), "number-columns-repeated"), make("table-cell", "number-columns-repeated"), () => [el, null], counter("number-columns-repeated")));
 		return runs.at(cc);
 	};
+	for (const { row: rr, col: cc, frames } of adrift) {
+		const length = (els: Element[], rep: string) => els.reduce((n, el) => n + count(attr(el, TABLE, rep)), 0);
+		// The one before, when what went was the sheet's last.
+		const y = row ? Math.max(1, Math.min(rr, length(walk(table, "table-row", ROW_GROUPS), "number-rows-repeated"))) : rr;
+		const x = row ? cc : Math.max(1, Math.min(cc, MAX_COL, Math.max(length(walk(table, "table-column", COL_GROUPS), "number-columns-repeated"), length(cellEls(rowRuns.at(rr)), "number-columns-repeated"))));
+		for (const f of frames) cellAt(y, x).appendChild(f);
+	}
 	/** A cell as the other kind (covered or not); the row's cells are counted afresh after. */
 	const swap = (el: Element, local: string): Element => {
 		cellRuns.delete(el.parentNode as Element);
@@ -2042,6 +2434,11 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 					// or the like without cells is left out.
 					else if ((ns === CHART && local === "values-cell-range-address" && el.localName === "series") || (ns === TABLE && el.localName === "highlighted-range")) el.parentNode?.removeChild(el);
 					else el.removeAttributeNS(ns, local);
+				} else if (ns === TABLE && local === "buttons") {
+					// A pivot table's filter buttons, by cell.
+					const v = shiftList(a.value, own, s);
+					if (v === null) el.removeAttributeNS(ns, local);
+					else set(v);
 				} else if (ns === TABLE && local === "scenario-ranges") set(shiftList(a.value, own, s) ?? a.value);
 				else if (ns === TABLE && el.localName === "consolidation" && local === "source-cell-range-addresses") {
 					// Data › Consolidate's last settings: without any of its sources left, they go.

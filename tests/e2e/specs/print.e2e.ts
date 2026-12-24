@@ -3,7 +3,7 @@ import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { chartKindsBook } from "../../chart-kinds";
-import { rowsXml, smallBook } from "../../small-book";
+import { NS, rowsXml, smallBook } from "../../small-book";
 
 const b64 = (f: string) => readFileSync(`tests/fixtures/${f}`).toString("base64");
 
@@ -71,7 +71,7 @@ describe("printing", function () {
 		expect(first.html).toMatch(/<table class="ingot-print has-grid" style="width: \d+px;">/);
 		expect(first.html).toContain("is-centered");
 		// Title row 1 prints where it is on the first page, in the body; on later pages it goes on top.
-		expect(/<tbody><tr data-row="1">.*Quarterly report/s.test(first.html)).toBe(true);
+		expect(/<tbody><tr data-row="1"[^>]*>.*Quarterly report/s.test(first.html)).toBe(true);
 		const doc = new (await import("@xmldom/xmldom")).DOMParser().parseFromString(`<body>${first.html}</body>`, "text/html");
 		const tds = Array.from(doc.getElementsByTagName("td"));
 		const texts = tds.map((td) => td.textContent);
@@ -89,6 +89,8 @@ describe("printing", function () {
 		expect(Array.from(sel.getElementsByTagName("td")).map((td) => td.textContent)).toEqual(["Quarterly report", "North", "1,234.50", "South", "10.00"]);
 		const third = (r.printed as { html: string }[])[2]!;
 		expect(third.html).toMatch(/class="ingot-print-object" style="left: \d+px; top: \d+px; width: 200px; height: 80px;"><img src="blob:/);
+		// The page goes down as far as the picture does.
+		expect(third.html).toMatch(/data-row="5"/);
 	});
 	it("prints each print area range and page break on its own page, with title columns and the headers and footers", async function () {
 		const r = await browser.executeObsidian(async ({ app }, data) => {
@@ -306,5 +308,84 @@ describe("printing", function () {
 		expect(chart.w).toBeGreaterThan(chart.pageW * 0.7);
 		expect(chart.h).toBeGreaterThan(chart.pageH * 0.6);
 		expect(chart.marks).toBeGreaterThan(2);
+	});
+
+	it("carries long text on to the next page, and shrinks a cell set to Shrink to fit", async function () {
+		const words = Array.from({ length: 30 }, (_, i) => `word${i + 1}`).join(" ");
+		const book = async (blanks: string) => {
+			const rows = rowsXml({ 1: { A: "top" }, 3: { A: `Start ${words} END` }, 4: { A: "Shrunk to fit its cell", B: "Next" }, 5: { A: 123456789012345 }, 120: { A: "last" } }).replace(/<c r="(A4|A5)"/g, '<c r="$1" s="1"').replace(/(<row r="3">.*?)<\/row>/, `$1${blanks}</row>`);
+			return Buffer.from(await smallBook({ Over: rows }, {
+			wbRels: [["rId9", "styles", "styles.xml"]],
+			parts: { "xl/styles.xml": `<styleSheet ${NS}><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment shrinkToFit="1"/></xf></cellXfs></styleSheet>` },
+			types: '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+		})).toString("base64");
+		};
+		const print = (name: string, data: string) => browser.executeObsidian(async ({ app }, name, data) => {
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(await app.vault.createBinary(name, Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)).buffer));
+			await until(() => (leaf.view.contentEl as HTMLElement).querySelector("td[data-ref=A5]")?.textContent);
+			type Page = { from: string; seen: string; cells: Record<string, { text: string; over: number }> };
+			let printed: Page[] | null = null;
+			const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow")!;
+			Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+				configurable: true,
+				get(this: HTMLIFrameElement) {
+					const win = desc.get!.call(this) as Window | null;
+					if (win && this.classList.contains("ingot-print-frame")) win.print = () => {
+						const doc = win.document;
+						printed = Array.from(doc.querySelectorAll<HTMLElement>(".ingot-print-page")).map((el) => {
+							let seen = "";
+							// The letters inside the part's box, which is what prints.
+							for (const box of Array.from(el.querySelectorAll<HTMLElement>(".ingot-print-spill"))) {
+								const edge = box.getBoundingClientRect(), text = box.querySelector("span")!.firstChild!, range = doc.createRange();
+								for (let i = 0; i < text.textContent!.length; i++) {
+									range.setStart(text, i);
+									range.setEnd(text, i + 1);
+									const at = range.getBoundingClientRect(), mid = (at.left + at.right) / 2;
+									if (mid >= edge.left && mid < edge.right) seen += text.textContent![i];
+								}
+							}
+							const cells: Page["cells"] = {};
+							for (const td of Array.from(el.querySelectorAll<HTMLElement>("td[data-ref]"))) {
+								const range = doc.createRange();
+								range.selectNodeContents(td);
+								cells[td.dataset.ref!] = { text: td.textContent ?? "", over: range.getBoundingClientRect().right - td.getBoundingClientRect().right };
+							}
+							return { from: el.querySelector<HTMLElement>("tr[data-row]")!.dataset.row!, seen, cells };
+						});
+					};
+					return win;
+				},
+			});
+			try {
+				(leaf.view as any).printSheet();
+				await until(() => printed);
+			} finally {
+				Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", desc);
+			}
+			return printed as Page[] | null;
+		}, name, data);
+		const pages = await print("Over.xlsx", await book(""));
+		// Pages of only empty cells past the last column aren't printed.
+		const across = pages!.filter((p) => p.seen).length;
+		expect(across).toBeGreaterThan(1);
+		expect(pages!.length).toBe(new Set(pages!.map((p) => p.from)).size + across - 1);
+		// Every letter once, across the pages.
+		expect(pages!.map((p) => p.seen).join("")).toBe(`Start ${words} END`);
+		// Over empty cells with a format of their own too.
+		const formatted = await print("Formatted.xlsx", await book(Array.from({ length: 24 }, (_, i) => `<c r="${String.fromCharCode(66 + i)}3" s="1"/>`).join("")));
+		expect(formatted!.map((p) => p.seen).join("")).toBe(`Start ${words} END`);
+		expect(pages![0]!.cells.A4!.text).toBe("Shrunk to fit its cell");
+		expect(pages![0]!.cells.A4!.over).toBeLessThanOrEqual(0.5);
+		expect(pages![0]!.cells.A5!.text).toBe("123456789012345");
+		expect(pages![0]!.cells.A5!.over).toBeLessThanOrEqual(0.5);
 	});
 });

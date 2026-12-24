@@ -238,7 +238,11 @@ export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: strin
 	}
 	const db = old ?? make("database-range");
 	if (!old) {
-		db.setAttributeNS(ns, "table:name", `__Anonymous_Sheet_DB__${index}`);
+		// Named by its sheet's number, or the next one free when a moved or copied sheet's has that.
+		const taken = new Set(kids(ranges, "database-range").map((d) => attr(d, "name")));
+		let n = index;
+		while (taken.has(`__Anonymous_Sheet_DB__${n}`)) n++;
+		db.setAttributeNS(ns, "table:name", `__Anonymous_Sheet_DB__${n}`);
 		ranges.appendChild(db);
 	}
 	const q = quoteSheet(sheet);

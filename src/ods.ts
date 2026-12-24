@@ -4,7 +4,7 @@
 //
 // What's kept: every sheet's values, formulas (turned from OpenDocument's way of writing them into Excel's), the values
 // they were saved with, number formats, bold, italic, underline, strikethrough, font colours and sizes, fills,
-// alignment, wrapping, merged cells, column widths and row heights.
+// alignment, wrapping, merged cells, column widths and row heights; page setup and rich text are read by ods-page.ts.
 import JSZip from "jszip";
 import type { ParseXml } from "./xlsx";
 import { indexToCol, parseA1 } from "./xlsx";
@@ -12,6 +12,13 @@ import { toFileFormula } from "./file-formula";
 import { notesVml } from "./comments";
 import { autoFilterXml, odsFilterDxf, readOdsFilters } from "./ods-filter";
 import type { AutoFilter } from "./filter";
+import { moveFormula } from "./refs";
+import { HELD_METADATA } from "./xlsx-write";
+import { isQuarter } from "./pictures";
+import { frameTurn } from "./ods-drawings";
+import type { FrameTurn } from "./ods-drawings";
+import { OdsPages, readFont, richXml } from "./ods-page";
+import type { OdsPage, TextRun } from "./ods-page";
 
 const TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
@@ -62,6 +69,7 @@ interface Look {
 	align?: string;
 	valign?: string;
 	wrap?: boolean;
+	shrink?: boolean;
 	/** Excel's textRotation: 1-90 up, 91-180 down, 255 stacked. */
 	rotate?: number;
 	/** Excel's indent steps (LibreOffice's left margin, 7.5pt a step). */
@@ -80,6 +88,10 @@ interface OdsCell {
 	value?: string;
 	formula?: string;
 	look?: number;
+	/** The rows and columns an array formula's results fill, from its own cell. */
+	fills?: [number, number];
+	/** The parts of a text with fonts of their own. */
+	rich?: TextRun[];
 }
 
 interface OdsSheet {
@@ -87,6 +99,8 @@ interface OdsSheet {
 	/** A hidden row is marked hidden, as Excel does, apart from a row whose height is 0. */
 	rows: { row: number; cells: OdsCell[]; height?: number; hidden?: boolean; level?: number }[];
 	widths: Map<number, number>;
+	/** The width of the columns that aren't listed: the sheet's longest run of columns alike, to its end. */
+	defaultWidth?: number;
 	merges: string[];
 	/** LibreOffice's AutoFilter on the sheet. */
 	filter?: AutoFilter;
@@ -102,7 +116,7 @@ interface OdsSheet {
 	/** Conditional formatting, already as Excel's <conditionalFormatting> elements. */
 	conditions: string[];
 	/** Cells with each data validation (LibreOffice's Data › Validity), by its name. */
-	validity: Map<string, string[]>;
+	validity: Map<string, Span[]>;
 	/** Pictures and charts over the cells. */
 	drawings: OdsDrawing[];
 	/** The sheet tab's colour, as "FFRRGGBB". */
@@ -114,8 +128,15 @@ interface OdsSheet {
 	collapsedCols: Set<number>;
 	/** Hidden columns, which keep their width for when they're shown again. */
 	hiddenCols: Set<number>;
+	/** The look of each whole column, by column number: what its empty cells show down to the sheet's last row. */
+	colLooks: (number | undefined)[];
 	collapsedRows: Set<number>;
+	/** How it prints, and what its view leaves out. */
+	page?: OdsPage;
 }
+
+/** A block of cells, from 1. */
+interface Span { r1: number; c1: number; r2: number; c2: number }
 
 /** A picture or chart over a sheet: its top-left corner (a cell, from 1, and how far into it in pixels) and size. */
 interface OdsDrawing {
@@ -130,6 +151,12 @@ interface OdsDrawing {
 	chart?: OdsChart;
 	/** The chart object's folder in the file ("Object 1"), for a chart kept as its own part. */
 	object?: string;
+	/** What it shows in words (LibreOffice's alternative text). */
+	desc?: string;
+	/** How it's turned and mirrored; its width and height are its own, before that. */
+	turn?: FrameTurn;
+	/** Which of the sheet's frames it is, counted in the file's order. */
+	frame: number;
 }
 
 /** A LibreOffice chart, as much of it as Excel's chart parts hold. */
@@ -144,8 +171,8 @@ interface OdsChart {
 	series: { name?: string; nameRef?: string; cats?: string; vals: string; xs?: string; sizes?: string; color?: string }[];
 }
 
-const attr = (el: Element, ns: string, name: string): string | null => el.getAttributeNS(ns, name) ?? (el.getAttribute(name) || null);
-const children = (el: Element): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1);
+export const attr = (el: Element, ns: string, name: string): string | null => el.getAttributeNS(ns, name) ?? (el.getAttribute(name) || null);
+export const children = (el: Element): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1);
 
 /** A length ("2.258cm", "0.889in", "64pt", "12mm") in pixels, at Excel's 96 per inch. */
 function px(len: string | null): number | undefined {
@@ -180,7 +207,7 @@ function borderLine(value: string): { style: string; color?: string } | null {
 }
 
 /** "#ff0000" as Excel's "FFFF0000"; none for "transparent" or anything else. */
-function argb(c: string | null): string | undefined {
+export function argb(c: string | null): string | undefined {
 	const m = /^#([0-9a-f]{6})$/i.exec(c?.trim() ?? "");
 	return m ? `FF${m[1]!.toUpperCase()}` : undefined;
 }
@@ -462,6 +489,24 @@ function reference(r: string): string | null {
 /** LibreOffice's column width and row height when the file doesn't give one, in pixels. */
 const DEFAULT_COL_PX = 85, DEFAULT_ROW_PX = 17;
 
+/** How wide each of a sheet's columns is and how tall each row, in pixels, as its drawings are placed by; 0 for a hidden one. */
+export interface OdsGrid {
+	col: (c: number) => number;
+	row: (r: number) => number;
+	/** The size a column or row has of its own, hidden or not; undefined without one. */
+	own: (axis: "row" | "col", n: number) => number | undefined;
+}
+
+function odsGrid(sheet: OdsSheet): OdsGrid {
+	const heights = new Map(sheet.rows.map((r) => [r.row, r.hidden ? 0 : r.height ?? DEFAULT_ROW_PX]));
+	const tall = new Map(sheet.rows.filter((r) => r.hidden && r.height !== undefined).map((r) => [r.row, r.height!]));
+	const wide = (c: number) => sheet.widths.get(c) ?? sheet.defaultWidth;
+	return {
+		col: (c) => (sheet.hiddenCols.has(c) ? 0 : wide(c) ?? DEFAULT_COL_PX), row: (r) => heights.get(r) ?? DEFAULT_ROW_PX,
+		own: (axis, n) => (axis === "col" ? wide(n) : tall.get(n)),
+	};
+}
+
 /** An ODF length ("2.5cm", "0.3in") in pixels. */
 function length(v: string | null): number {
 	const m = /^(-?[\d.]+)(cm|mm|in|pt|pc|px)?$/.exec(v?.trim() ?? "");
@@ -473,7 +518,7 @@ function length(v: string | null): number {
 const IMAGE_TYPES: Record<string, string> = { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", bmp: "bmp", svg: "svg", webp: "webp" };
 
 /** A frame's picture, or its chart; undefined for anything else (shapes, text boxes, other embedded objects). */
-async function odsDrawing(zip: JSZip, frame: Element, parseXml: ParseXml): Promise<Omit<OdsDrawing, "col" | "row" | "x" | "y" | "width" | "height"> | undefined> {
+async function odsDrawing(zip: JSZip, frame: Element, parseXml: ParseXml): Promise<Omit<OdsDrawing, "col" | "row" | "x" | "y" | "width" | "height" | "frame"> | undefined> {
 	const name = attr(frame, DRAW, "name") ?? undefined;
 	const object = children(frame).find((x) => x.namespaceURI === DRAW && x.localName === "object");
 	if (object) {
@@ -554,7 +599,6 @@ function odsChart(doc: Document | Element): OdsChart | undefined {
 			...color && /^[0-9A-F]{6}$/.test(color) && kind !== "pie" && kind !== "doughnut" ? { color } : {},
 		});
 	}
-	if (!series.length) return undefined;
 	const title = children(chart).find((x) => x.localName === "title");
 	const legendEl = children(chart).find((x) => x.localName === "legend");
 	const legend = !!legendEl;
@@ -677,30 +721,47 @@ function topArgs(s: string): string[] {
 	return out.map((a) => a.trim());
 }
 
-/** A rule's or check's formula in Excel's form, without its "=". */
+/** A check's formula in Excel's form, without its "=". */
 const xlFormula = (f: string): string | null => excelFormula(`of:=${f}`);
 
-/** LibreOffice's data validations (Data › Validity) as Excel's <dataValidation> attributes and formulas, by name. */
-function validations(body: Element | undefined): Map<string, string> {
-	const out = new Map<string, string>();
+/** A data validation: its attributes as Excel's <dataValidation> has them, its formulas in Excel's form, and the cell they're written for. */
+interface OdsCheck { attrs: string; f1: string | null; f2: string | null; base: { row: number; col: number } | null }
+
+/** The cell an address names ("'My Sheet'.$B$2"), whatever its sheet. */
+function baseCell(address: string | null): { row: number; col: number } | null {
+	const m = /\.\$?([A-Za-z]{1,3})\$?(\d+)$/.exec(address?.trim() ?? "");
+	return m ? parseA1(`${m[1]!.toUpperCase()}${m[2]}`) : null;
+}
+
+/** The top left of all the blocks together, which Excel writes a rule's or check's formulas for. */
+const topLeft = (spans: Span[]) => ({ row: spans.reduce((n, s) => Math.min(n, s.r1), Infinity), col: spans.reduce((n, s) => Math.min(n, s.c1), Infinity) });
+
+/** LibreOffice's data validations (Data › Validity) as Excel's, by name. */
+function validations(body: Element | undefined): Map<string, OdsCheck> {
+	const out = new Map<string, OdsCheck>();
 	const list = body && children(body).find((x) => x.namespaceURI === TABLE && x.localName === "content-validations");
 	for (const v of list ? children(list) : []) {
-		const name = attr(v, TABLE, "name"), cond = attr(v, TABLE, "condition")?.replace(/^of:/, "") ?? "";
+		const name = attr(v, TABLE, "name"), cond = attr(v, TABLE, "condition")?.replace(/^(?:of|oooc):/, "") ?? "";
 		if (!name) continue;
 		let type = "", operator = "", f1: string | null = null, f2: string | null = null;
 		const inList = /^cell-content-is-in-list\((.*)\)$/s.exec(cond);
+		// Excel's Custom: a formula that's true for what's allowed.
+		const custom = /^is-true-formula\((.*)\)$/s.exec(cond);
 		if (inList) {
 			type = "list";
 			const items = topArgs(inList[1]!);
-			if (items.every((i) => /^"(?:[^"]|"")*"$/.test(i))) f1 = `"${items.map((i) => i.slice(1, -1).replace(/""/g, '"')).join(",")}"`;
+			if (items.every((i) => /^"(?:[^"]|"")*"$/.test(i))) f1 = `"${items.map((i) => i.slice(1, -1)).join(",")}"`;
 			else if (items.length === 1) f1 = xlFormula(items[0]!);
+		} else if (custom) {
+			type = "custom";
+			f1 = xlFormula(custom[1]!);
 		} else {
 			const kind = /^cell-content-is-(whole-number|decimal-number|date|time)\(\)\s+and\s+(.*)$/s.exec(cond) ?? /^(cell-content-text-length)(.*)$/s.exec(cond);
 			if (kind) {
 				type = ({ "whole-number": "whole", "decimal-number": "decimal", date: "date", time: "time", "cell-content-text-length": "textLength" } as Record<string, string>)[kind[1]!] ?? "";
-				const rest = kind[2]!.replace(/^cell-content-text-length/, "").trim();
-				const between = /^(?:cell-content-(?:text-length-)?is-)?(not-)?between\((.*)\)$/s.exec(rest);
-				const cmp = /^(?:cell-content\(\))?\s*(<=|>=|!=|<|>|=)\s*(.*)$/s.exec(rest);
+				const rest = kind[2]!.replace(/^cell-content-text-length/, "").replace(/^-(?=is-)/, "").trim();
+				const between = /^(?:cell-content-)?(?:is-)?(not-)?between\((.*)\)$/s.exec(rest);
+				const cmp = /^(?:cell-content)?(?:\(\))?\s*(<=|>=|!=|<|>|=)\s*(.*)$/s.exec(rest);
 				if (between) {
 					operator = between[1] ? "notBetween" : "between";
 					const [a, b] = topArgs(between[2]!);
@@ -712,16 +773,33 @@ function validations(body: Element | undefined): Map<string, string> {
 				}
 			}
 		}
-		if (!type || f1 === null) continue;
+		const help = children(v).find((x) => x.localName === "help-message");
+		const title = help && attr(help, TABLE, "title"), prompt = help ? cellText(help) : "";
+		// Any value allowed, but with a message to show: Excel keeps that as a check too.
+		const any = !cond && !!(title || prompt);
+		if (!any && (!type || f1 === null)) continue;
+		// Without a message, or with it turned off, LibreOffice lets anything in.
 		const err = children(v).find((x) => x.localName === "error-message");
-		const style = attr(err ?? v, TABLE, "message-type") ?? "stop";
-		const shown = err ? attr(err, TABLE, "display") !== "false" : false;
-		const text = err ? cellText(err) : "";
-		out.set(name, `type="${type}"${operator ? ` operator="${operator}"` : ""}${attr(v, TABLE, "allow-empty-cell") !== "false" ? ' allowBlank="1"' : ""}${attr(v, TABLE, "display-list") === "none" ? ' showDropDown="1"' : ""}`
-			+ `${style !== "stop" ? ` errorStyle="${style}"` : ""}${shown ? ' showErrorMessage="1"' : ""}${text ? ` error="${esc(text)}"` : ""}`
-			+ `|<formula1>${esc(f1)}</formula1>${f2 !== null ? `<formula2>${esc(f2)}</formula2>` : ""}`);
+		const style = (err && attr(err, TABLE, "message-type")) ?? "stop";
+		const shown = !!err && attr(err, TABLE, "display") !== "false";
+		const errorTitle = err && attr(err, TABLE, "title"), text = err ? cellText(err) : "";
+		const hideList = ["no", "none"].includes(attr(v, TABLE, "display-list") ?? "");
+		out.set(name, {
+			attrs: `${any ? "" : `type="${type}"`}${operator ? ` operator="${operator}"` : ""}${attr(v, TABLE, "allow-empty-cell") !== "false" ? ' allowBlank="1"' : ""}${hideList ? ' showDropDown="1"' : ""}`
+				+ `${style !== "stop" ? ` errorStyle="${esc(style)}"` : ""}${help && attr(help, TABLE, "display") !== "false" ? ' showInputMessage="1"' : ""} showErrorMessage="${shown ? 1 : 0}"`
+				+ `${errorTitle ? ` errorTitle="${escAttr(errorTitle)}"` : ""}${text ? ` error="${escAttr(text)}"` : ""}${title ? ` promptTitle="${escAttr(title)}"` : ""}${prompt ? ` prompt="${escAttr(prompt)}"` : ""}`,
+			f1, f2, base: baseCell(attr(v, TABLE, "base-cell-address")),
+		});
 	}
 	return out;
+}
+
+/** A check on the cells `spans` as Excel's element: its formulas written for their top left. */
+function checkXml(c: OdsCheck, spans: Span[], rename: (f: string) => string): string {
+	const to = topLeft(spans), from = c.base ?? to;
+	const f = (n: number, text: string | null) => (text === null ? "" : `<formula${n}>${esc(rename(moveFormula(text, to.row - from.row, to.col - from.col)))}</formula${n}>`);
+	const ref = (s: Span) => { const a = `${indexToCol(s.c1)}${s.r1}`, b = `${indexToCol(s.c2)}${s.r2}`; return a === b ? a : `${a}:${b}`; };
+	return `<dataValidation ${c.attrs} sqref="${spans.map(ref).join(" ")}">${f(1, c.f1)}${f(2, c.f2)}</dataValidation>`;
 }
 
 /** A list of ranges split at its spaces, but not those in a quoted sheet name ('My Sheet'.A1). */
@@ -730,27 +808,48 @@ function rangeList(s: string): string[] {
 }
 
 /** "Sheet1.A1:Sheet1.B3 Sheet1.D1" as Excel's "A1:B3 D1". */
-function targetRanges(s: string): string {
-	return rangeList(s).map((r) => reference(r.replace(/^([^.[]*\.)/, ".").replace(/:([^.[]*\.)/, ":."))).filter((r): r is string => !!r && !r.includes("!")).join(" ");
+export function targetRanges(s: string): string {
+	return rangeList(s).map((r) => reference(r.replace(/^\$?(?:'(?:[^']|'')*'|[^.':[]*)\./, ".").replace(/:\$?(?:'(?:[^']|'')*'|[^.':[]*)\./, ":."))).filter((r): r is string => !!r && !r.includes("!")).join(" ");
+}
+
+/** "A1:B3", "D1", "A:A" or "2:5" as a block of cells. */
+function spanOf(ref: string): Span | null {
+	const m = /^\$?([A-Z]{1,3})?\$?(\d+)?(?::\$?([A-Z]{1,3})?\$?(\d+)?)?$/i.exec(ref);
+	if (!m || (!m[1] && !m[2])) return null;
+	const col = (c: string) => parseA1(`${c.toUpperCase()}1`)!.col;
+	const c1 = m[1] ? col(m[1]) : 1, r1 = Number(m[2] ?? 1);
+	return { r1, c1, r2: Number(m[4] ?? m[2] ?? 1048576), c2: m[3] ? col(m[3]) : m[1] ? c1 : 16384 };
+}
+
+/** Each rule in a sheet's <calcext:conditional-formats>, numbered as the .xlsx copy orders them; those on no cells are left out. */
+export function odsRules(el: Element): { el: Element; p: number }[] {
+	let p = 1;
+	return children(el).filter((f) => f.localName === "conditional-format" && targetRanges(attr(f, CALCEXT, "target-range-address") ?? ""))
+		.flatMap((f) => children(f).map((r) => ({ el: r, p: p++ })));
 }
 
 /** LibreOffice's conditional formats (Format › Conditional) as Excel's <conditionalFormatting> elements. */
-function conditionalFormats(el: Element, dxf: (style: string) => number): string[] {
+function conditionalFormats(el: Element, dxf: (style: string) => number, rename: (f: string) => string): string[] {
 	const out: string[] = [];
-	let priority = 1;
+	const xlFormula = (f: string): string | null => {
+		const x = excelFormula(`of:=${f}`);
+		return x === null ? null : rename(x);
+	};
 	const cfvo = (e: Element) => {
 		const t = attr(e, CALCEXT, "type") ?? "number", v = attr(e, CALCEXT, "value") ?? "0";
 		const type = ({ minimum: "min", maximum: "max", "auto-minimum": "min", "auto-maximum": "max", percent: "percent", percentile: "percentile", number: "num", formula: "formula" } as Record<string, string>)[t] ?? "num";
-		const val = type === "formula" ? xlFormula(v) ?? "0" : v;
-		return `<cfvo type="${type}"${type === "min" || type === "max" ? "" : ` val="${esc(val)}"`}/>`;
+		const val = type === "formula" ? xlFormula(v.replace(/^=/, "")) ?? "0" : v;
+		return `<cfvo type="${type}"${type === "min" || type === "max" ? "" : ` val="${esc(val)}"`}${attr(e, CALCEXT, "greater_equal") === "false" ? ' gte="0"' : ""}/>`;
 	};
 	const color = (c: string | null) => `<color rgb="${argb(c) ?? "FF638EC6"}"/>`;
-	for (const f of children(el).filter((x) => x.localName === "conditional-format")) {
+	const byFormat = new Map<Element, { el: Element; p: number }[]>();
+	for (const { el: r, p } of odsRules(el)) byFormat.set(r.parentNode as Element, [...byFormat.get(r.parentNode as Element) ?? [], { el: r, p }]);
+	for (const [f, list] of byFormat) {
 		const sqref = targetRanges(attr(f, CALCEXT, "target-range-address") ?? "");
-		if (!sqref) continue;
+		const cells = sqref.split(" ").map((r) => spanOf(r)).filter((x): x is Span => !!x);
+		const first = topLeft(cells);
 		const rules: string[] = [];
-		for (const r of children(f)) {
-			const p = priority++;
+		for (const { el: r, p } of list) {
 			if (r.localName === "color-scale") {
 				const entries = children(r).filter((x) => x.localName === "color-scale-entry");
 				rules.push(`<cfRule type="colorScale" priority="${p}"><colorScale>${entries.map(cfvo).join("")}${entries.map((e) => color(attr(e, CALCEXT, "color"))).join("")}</colorScale></cfRule>`);
@@ -763,11 +862,12 @@ function conditionalFormats(el: Element, dxf: (style: string) => number): string
 			}
 			if (r.localName === "icon-set") {
 				const entries = children(r).filter((x) => x.localName === "formatting-entry");
-				rules.push(`<cfRule type="iconSet" priority="${p}"><iconSet iconSet="${esc(attr(r, CALCEXT, "icon-set-type") ?? "3TrafficLights1")}"${attr(r, CALCEXT, "show-value") === "false" ? ' showValue="0"' : ""}>${entries.map(cfvo).join("")}</iconSet></cfRule>`);
+				rules.push(`<cfRule type="iconSet" priority="${p}"><iconSet iconSet="${esc(attr(r, CALCEXT, "icon-set-type") ?? "3TrafficLights1")}"${[r, ...entries].some((x) => attr(x, CALCEXT, "show-value") === "false") ? ' showValue="0"' : ""}>${entries.map(cfvo).join("")}</iconSet></cfRule>`);
 				continue;
 			}
 			if (r.localName !== "condition" && r.localName !== "date-is") continue;
-			const style = attr(r, CALCEXT, "apply-style-name");
+			// A date's rule names its style another way.
+			const style = attr(r, CALCEXT, "apply-style-name") ?? attr(r, CALCEXT, "style");
 			const d = style ? ` dxfId="${dxf(style)}"` : "";
 			if (r.localName === "date-is") {
 				const period = ({ today: "today", yesterday: "yesterday", tomorrow: "tomorrow", "last-7-days": "last7Days", "this-week": "thisWeek", "last-week": "lastWeek", "next-week": "nextWeek", "this-month": "thisMonth", "last-month": "lastMonth", "next-month": "nextMonth" } as Record<string, string>)[attr(r, CALCEXT, "date") ?? ""];
@@ -777,7 +877,10 @@ function conditionalFormats(el: Element, dxf: (style: string) => number): string
 			const v = (attr(r, CALCEXT, "value") ?? "").trim();
 			const call = /^([a-z-]+)\((.*)\)$/s.exec(v);
 			const fn = call?.[1] ?? v, args = call ? topArgs(call[2]!) : [];
-			const formulas = (fs: (string | null)[]) => (fs.every((x) => x !== null) ? fs.map((x) => `<formula>${esc(x)}</formula>`).join("") : null);
+			// Written for the rule's base cell; Excel's are for the top left of its cells.
+			const base = baseCell(attr(r, CALCEXT, "base-cell-address")) ?? first;
+			const home = (x: string) => moveFormula(x, first.row - base.row, first.col - base.col);
+			const formulas = (fs: (string | null)[]) => (fs.every((x) => x !== null) ? fs.map((x) => `<formula>${esc(home(x))}</formula>`).join("") : null);
 			const cmp = /^(<=|>=|!=|<|>|=)(.*)$/s.exec(v);
 			let rule: string | null = null;
 			if (cmp) {
@@ -788,8 +891,11 @@ function conditionalFormats(el: Element, dxf: (style: string) => number): string
 				const fs = formulas(args.map(xlFormula));
 				if (fs && args.length === 2) rule = `<cfRule type="cellIs"${d} priority="${p}" operator="${fn === "between" ? "between" : "notBetween"}">${fs}</cfRule>`;
 			} else if (fn === "formula-is") {
-				const fs = formulas([xlFormula(call?.[2] ?? "")]);
-				if (fs) rule = `<cfRule type="expression"${d} priority="${p}">${fs}</cfRule>`;
+				const own = xlFormula(call?.[2] ?? ""), fs = formulas([own]);
+				// Excel's rules for blank cells, which LibreOffice keeps as this formula.
+				const blank = own ? /^LEN\(TRIM\(([A-Z]+\d+)\)\)(=|>)0$/i.exec(home(own)) : null;
+				if (blank && blank[1]!.toUpperCase() === `${indexToCol(first.col)}${first.row}`) rule = `<cfRule type="${blank[2] === "=" ? "containsBlanks" : "notContainsBlanks"}"${d} priority="${p}">${fs}</cfRule>`;
+				else if (fs) rule = `<cfRule type="expression"${d} priority="${p}">${fs}</cfRule>`;
 			} else if (fn === "duplicate" || fn === "unique") rule = `<cfRule type="${fn === "duplicate" ? "duplicateValues" : "uniqueValues"}"${d} priority="${p}"/>`;
 			else if (/^(top|bottom)-(elements|percent)$/.test(fn)) {
 				const [, side, kind] = /^(top|bottom)-(elements|percent)$/.exec(fn)!;
@@ -797,9 +903,9 @@ function conditionalFormats(el: Element, dxf: (style: string) => number): string
 			} else if (/^(above|below)(-equal)?-average$/.test(fn)) {
 				rule = `<cfRule type="aboveAverage"${d} priority="${p}"${fn.startsWith("below") ? ' aboveAverage="0"' : ""}${fn.includes("equal") ? ' equalAverage="1"' : ""}/>`;
 			} else if (fn === "is-error" || fn === "is-no-error") rule = `<cfRule type="${fn === "is-error" ? "containsErrors" : "notContainsErrors"}"${d} priority="${p}"/>`;
-			else if (["contains-text", "not-contains-text", "begins-with", "ends-with"].includes(fn) && /^"(?:[^"]|"")*"$/.test(args[0] ?? "")) {
+			else if (["contains-text", "not-contains-text", "begins-with", "ends-with"].includes(fn) && /^".*"$/s.test(call?.[2] ?? "")) {
 				const type = ({ "contains-text": "containsText", "not-contains-text": "notContainsText", "begins-with": "beginsWith", "ends-with": "endsWith" } as Record<string, string>)[fn]!;
-				rule = `<cfRule type="${type}"${d} priority="${p}" text="${esc(args[0]!.slice(1, -1).replace(/""/g, '"'))}"/>`;
+				rule = `<cfRule type="${type}"${d} priority="${p}" text="${escAttr(call![2]!.slice(1, -1).replace(/""/g, '"'))}"/>`;
 			}
 			if (rule) rules.push(rule);
 		}
@@ -808,7 +914,7 @@ function conditionalFormats(el: Element, dxf: (style: string) => number): string
 	return out;
 }
 
-async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets: OdsSheet[]; looks: Look[]; base: Look; names: OdsName[]; date1904: boolean; dxfs: string[]; validity: Map<string, string> }> {
+async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets: OdsSheet[]; looks: Look[]; base: Look; names: OdsName[]; date1904: boolean; dxfs: string[]; dxfIds: Map<string, number>; validity: Map<string, OdsCheck> }> {
 	let zip: JSZip;
 	try {
 		zip = await JSZip.loadAsync(bytes);
@@ -829,6 +935,8 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	const colStyles = new Map<string, number>();
 	const rowStyles = new Map<string, number>();
 	const hiddenTables = new Set<string>();
+	/** Pictures' styles that mirror them. */
+	const mirrors = new Map<string, { h: boolean; v: boolean }>();
 	const tabColors = new Map<string, string>();
 	const fontFaces = new Map<string, string>();
 	for (const d of [stylesDoc, doc]) {
@@ -861,6 +969,9 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 				const props = children(el).find((c) => c.localName === "table-row-properties");
 				const h = props && attr(props, STYLE, "use-optimal-row-height") !== "true" ? px(attr(props, STYLE, "row-height")) : undefined;
 				if (h !== undefined) rowStyles.set(n, h);
+			} else if (family === "graphic") {
+				const m = children(el).map((c) => attr(c, STYLE, "mirror")).find((x) => x) ?? "";
+				if (/horizontal|vertical/.test(m)) mirrors.set(n, { h: /horizontal/.test(m), v: /vertical/.test(m) });
 			} else if (family === "table") {
 				const props = children(el).find((c) => c.localName === "table-properties");
 				if (props && attr(props, TABLE, "display") === "false") hiddenTables.add(n);
@@ -893,21 +1004,7 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 			}
 			for (const p of children(el)) {
 				if (p.localName === "text-properties") {
-					const w = attr(p, FO, "font-weight");
-					if (w) look.bold = w === "bold" || Number(w) >= 600;
-					const st = attr(p, FO, "font-style");
-					if (st) look.italic = st === "italic" || st === "oblique";
-					const u = attr(p, STYLE, "text-underline-style");
-					if (u) look.underline = u !== "none";
-					const s = attr(p, STYLE, "text-line-through-style");
-					if (s) look.strike = s !== "none";
-					const c = argb(attr(p, FO, "color"));
-					if (c) look.color = c;
-					const size = /^([\d.]+)pt$/.exec(attr(p, FO, "font-size") ?? "");
-					if (size) look.size = Number(size[1]);
-					const face = attr(p, STYLE, "font-name");
-					const family = (face && fontFaces.get(face)) ?? face ?? attr(p, FO, "font-family")?.replace(/^['"]|['"]$/g, "");
-					if (family) look.font = OFFICE_FONTS[family] ?? family;
+					readFont(p, look, fontFaces);
 				} else if (el === defaults) {
 					// Only the font comes from the file-wide defaults: LibreOffice's turn on wrapping, which it doesn't show.
 					continue;
@@ -916,6 +1013,8 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 					if (bg) look.fill = argb(bg);
 					const wrap = attr(p, FO, "wrap-option");
 					if (wrap) look.wrap = wrap === "wrap";
+					const shrink = attr(p, STYLE, "shrink-to-fit");
+					if (shrink) look.shrink = shrink === "true";
 					const protect = attr(p, STYLE, "cell-protect");
 					if (protect) look.unlocked = !/protected/.test(protect) || undefined;
 					const all = attr(p, FO, "border");
@@ -973,11 +1072,13 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 
 	const settings = await zip.file("settings.xml")?.async("string");
 	let frozen = new Map<string, { rows: number; cols: number }>();
+	let settingsDoc: Document | null = null;
 	try {
-		if (settings) frozen = frozenPanes(parseXml(settings.replace(/^\uFEFF/, "")));
+		if (settings) frozen = frozenPanes(settingsDoc = parseXml(settings.replace(/^\uFEFF/, "")));
 	} catch {
-		// Damaged view settings only lose the frozen panes.
+		// Damaged view settings only lose the frozen panes, zoom and what's hidden.
 	}
+	const pages = new OdsPages(doc, stylesDoc, fontFaces, settingsDoc);
 
 	const sheets: OdsSheet[] = [];
 	const definedNames: OdsName[] = [];
@@ -993,9 +1094,13 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	for (const af of filters.values()) {
 		for (const f of af.columns.values()) if ("color" in f && f.color.dxf === undefined) f.color.dxf = dxfs.push(odsFilterDxf(f.color.css ?? null, f.color.cell)) - 1;
 	}
-	for (const table of children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table")) {
+	const tables = children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table");
+	// Sheets whose names Excel doesn't allow, as the copy names them.
+	const ownNames = tables.map((t, i) => attr(t, TABLE, "name") ?? `Sheet${i + 1}`), copyNames = sheetNames(ownNames);
+	const excelNames = new Map(ownNames.map((n, i) => [n, copyNames[i]!] as const).filter(([a, b]) => a !== b));
+	for (const table of tables) {
 		names(table, sheets.length, definedNames);
-		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [], links: new Map(), colLevels: new Map(), collapsedCols: new Set(), collapsedRows: new Set(), hiddenCols: new Set() };
+		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [], links: new Map(), colLevels: new Map(), collapsedCols: new Set(), collapsedRows: new Set(), hiddenCols: new Set(), colLooks: [] };
 		const tab = tabColors.get(attr(table, TABLE, "style-name") ?? "");
 		if (tab) sheet.tabColor = tab;
 		const frames: { col: number; row: number; frame: Element; absolute: boolean }[] = [];
@@ -1006,10 +1111,18 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 		}
 		const fr = frozen.get(sheet.name);
 		if (fr) sheet.frozen = fr;
+		sheet.page = pages.page(table, sheet.name);
+		definedNames.push(...sheet.page.names.map((n) => ({ ...n, scope: sheets.length })));
 		sheets.push(sheet);
 		// Columns: widths and the look of their empty cells.
 		const colDefault: (number | undefined)[] = [];
 		let col = 1;
+		// A run of 1,000 or more is the rest of the sheet, not columns someone set one by one: its width is the sheet's usual one.
+		let most = 999;
+		for (const c of Array.from(table.getElementsByTagNameNS(TABLE, "table-column"))) {
+			const n = count(attr(c, TABLE, "number-columns-repeated")), w = colStyles.get(attr(c, TABLE, "style-name") ?? "");
+			if (n > most && w !== undefined) [most, sheet.defaultWidth] = [n, w];
+		}
 		// A group (Data › Group and Outline) is a level deeper; Excel goes 7 deep.
 		const eachCol = (el: Element, level: number) => {
 			for (const c of children(el)) {
@@ -1020,7 +1133,7 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 					const look = lookOf(attr(c, TABLE, "default-cell-style-name"));
 					const hidden = attr(c, TABLE, "visibility") === "collapse";
 					for (let k = 0; k < n && col <= 16384; k++, col++) {
-						if (w !== undefined && n < 1000) sheet.widths.set(col, w);
+						if (w !== undefined && (n < 1000 || w !== sheet.defaultWidth)) sheet.widths.set(col, w);
 						if (hidden && n < 1000) sheet.hiddenCols.add(col);
 						if (level && n < 1000) sheet.colLevels.set(col, Math.min(level, 7));
 						colDefault[col] = look;
@@ -1032,7 +1145,29 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 			}
 		};
 		eachCol(table, 0);
+		// A column is formatted all the way down when the file lists its rows to the end of the sheet; it then looks as its
+		// longest run of empty rows does. Without them only the cells the file lists have a look, whatever the column's default.
+		const lines = Array.from(table.getElementsByTagNameNS(TABLE, "table-row")).map((el) => ({ el, n: count(attr(el, TABLE, "number-rows-repeated")) }));
+		const longest = lines.reduce((x, l) => (l.n > x.n ? l : x), { el: null as Element | null, n: 0 });
+		if (longest.el && longest.n >= 100_000 && lines.reduce((x, l) => x + l.n, 0) >= 1_000_000) {
+			// Each run of cells in a row: its first column, how many, and their look, unless they hold something.
+			const runs = (r: Element) => {
+				let c = 1;
+				return children(r).filter((x) => x.namespaceURI === TABLE && (x.localName === "table-cell" || x.localName === "covered-table-cell")).map((x) => {
+					const from = c, n = Math.min(count(attr(x, TABLE, "number-columns-repeated")), 16385 - c), name = attr(x, TABLE, "style-name"), own = lookOf(name);
+					c += n;
+					return { from, n, cell: x, look: (col: number) => (name ? own : colDefault[col]) ?? 0 };
+				});
+			};
+			for (const x of runs(longest.el)) if (!readCell(x.cell, nullDate)) for (let c = x.from; c < x.from + x.n; c++) sheet.colLooks[c] = x.look(c);
+			// Empty cells that aren't listed below (a run past 255 columns or 1000 rows) and look otherwise: the column can't have a look then.
+			if (sheet.colLooks.some(Boolean)) for (const l of lines) if (l !== longest) for (const x of runs(l.el)) {
+				if (l.n <= 1000 && x.n < 256 || readCell(x.cell, nullDate)) continue;
+				for (let c = x.from; c < x.from + x.n; c++) if (x.look(c) !== (sheet.colLooks[c] ?? 0)) sheet.colLooks[c] = 0;
+			}
+		}
 		let row = 1;
+		const blocks = new Map<string, Span>();
 		const eachRow = (el: Element, level: number) => {
 			for (const r of children(el)) {
 				if (r.namespaceURI !== TABLE) continue;
@@ -1041,6 +1176,8 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 					const height = rowStyles.get(attr(r, TABLE, "style-name") ?? "");
 					const hidden = attr(r, TABLE, "visibility") === "collapse" || attr(r, TABLE, "visibility") === "filter";
 					const cells: OdsCell[] = [];
+					// The row's cells with each check, in runs.
+					const checked: { name: string; c1: number; c2: number }[] = [];
 					let c = 1;
 					for (const cell of children(r)) {
 						if (cell.namespaceURI !== TABLE) continue;
@@ -1055,8 +1192,11 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 						const as = (look: number | undefined) => (parsed?.type === "n" && look !== undefined && looks[look]?.boolean && (Number(parsed.value) === 0 || Number(parsed.value) === 1) ? { ...parsed, type: "b" as const, value: String(Number(parsed.value)) } : parsed!);
 						const spanC = Math.min(count(attr(cell, TABLE, "number-columns-spanned")), 16385 - c), spanR = Math.min(count(attr(cell, TABLE, "number-rows-spanned")), 1048577 - row);
 						// A repeated run of the same cell (often the empty rest of a row) is written once per column only if it holds something.
-						for (let k = 0; k < (parsed ? n : 0); k++) cells.push({ col: c + k, ...as(lookAt(k)), look: lookAt(k) });
-						if (!parsed && n < 256) for (let k = 0; k < n; k++) if (lookAt(k)) cells.push({ col: c + k, type: "str", look: lookAt(k) });
+						const fills: Pick<OdsCell, "fills"> = parsed?.formula && (attr(cell, TABLE, "number-matrix-rows-spanned") || attr(cell, TABLE, "number-matrix-columns-spanned"))
+							? { fills: [Math.min(count(attr(cell, TABLE, "number-matrix-rows-spanned")), 1048577 - row), Math.min(count(attr(cell, TABLE, "number-matrix-columns-spanned")), 16385 - c)] } : {};
+						const parts = parsed?.type === "s" ? pages.rich(cell, parsed.value) : undefined, rich = parts ? { rich: parts } : {};
+						for (let k = 0; k < (parsed ? n : 0); k++) cells.push({ col: c + k, ...as(lookAt(k)), look: lookAt(k), ...fills, ...rich });
+						if (!parsed && n < 256) for (let k = 0; k < n; k++) if ((lookAt(k) ?? 0) !== (sheet.colLooks[c + k] ?? 0)) cells.push({ col: c + k, type: "str", look: lookAt(k) });
 						// A note can sit on a cell a merge covers, as LibreOffice shows it.
 						const note = children(cell).find((x) => x.namespaceURI === OFFICE && x.localName === "annotation");
 						if (note && n * repeat <= 1000) {
@@ -1068,14 +1208,21 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 						// A link: the cell's first, as Excel has one a cell.
 						const link = cellLink(cell);
 						if (link && n * repeat <= 1000) for (let k = 0; k < n; k++) for (let j = 0; j < repeat; j++) sheet.links.set(`${indexToCol(c + k)}${row + j}`, link);
-						const vname = attr(cell, TABLE, "content-validation-name");
-						if (vname) {
-							const at = sheet.validity.get(vname) ?? [];
-							for (let k = 0; k < n && at.length < 10000; k++) for (let j = 0; j < Math.min(repeat, 10000); j++) at.push(`${indexToCol(c + k)}${row + j}`);
-							sheet.validity.set(vname, at);
-						}
+						const vname = attr(cell, TABLE, "content-validation-name"), run = checked[checked.length - 1];
+						if (vname && run?.name === vname && run.c2 === c - 1) run.c2 = c + n - 1;
+						else if (vname && n) checked.push({ name: vname, c1: c, c2: c + n - 1 });
 						if ((spanC > 1 || spanR > 1) && repeat === 1 && cell.localName === "table-cell") sheet.merges.push(`${indexToCol(c)}${row}:${indexToCol(c + spanC - 1)}${row + spanR - 1}`);
 						c += n;
+					}
+					for (const x of checked) {
+						// Under a run of the same width with the same check, it's one block.
+						const key = `${x.c1},${x.c2},${x.name}`, above = blocks.get(key);
+						if (above?.r2 === row - 1) above.r2 = row + repeat - 1;
+						else {
+							const span = { r1: row, c1: x.c1, r2: row + repeat - 1, c2: x.c2 };
+							blocks.set(key, span);
+							sheet.validity.set(x.name, [...sheet.validity.get(x.name) ?? [], span]);
+						}
 					}
 					const filled = cells.some((x) => x.value !== undefined || x.formula);
 					// A run of identical empty rows (the rest of the sheet, often a million) isn't kept; a run of filled ones is.
@@ -1098,17 +1245,28 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 		for (const shapes of children(table).filter((x) => x.namespaceURI === TABLE && x.localName === "shapes")) {
 			for (const f of children(shapes)) if (f.namespaceURI === DRAW && f.localName === "frame" && frames.length < 500) frames.push({ col: 1, row: 1, frame: f, absolute: true });
 		}
-		for (const { col: c0, row: r0, frame, absolute } of frames) {
+		const place = frames.length ? new Map(Array.from(table.getElementsByTagNameNS(DRAW, "frame")).map((f, k) => [f, k])) : null;
+		const grid = odsGrid(sheet);
+		// Those further back first, as Excel lists them.
+		const z = (f: Element) => Number(attr(f, DRAW, "z-index") ?? 0) || 0;
+		for (const { col: c0, row: r0, frame, absolute } of frames.map((f, k) => ({ ...f, k })).sort((a, b) => z(a.frame) - z(b.frame) || a.k - b.k)) {
 			const drawing = await odsDrawing(zip, frame, parseXml);
 			if (!drawing) continue;
-			let x = length(attr(frame, SVG, "x")), y = length(attr(frame, SVG, "y")), col = c0, row = r0;
-			if (absolute) {
-				// Placed on the sheet: the cell it starts in, from the columns' widths and rows' heights.
-				const heights = new Map(sheet.rows.map((r) => [r.row, r.hidden ? 0 : r.height ?? DEFAULT_ROW_PX]));
-				while (col < 16384 && x >= (sheet.widths.get(col) ?? DEFAULT_COL_PX)) x -= sheet.widths.get(col++) ?? DEFAULT_COL_PX;
-				while (row < 1048576 && y >= (heights.get(row) ?? DEFAULT_ROW_PX)) y -= heights.get(row++) ?? DEFAULT_ROW_PX;
+			const w = length(attr(frame, SVG, "width")), h = length(attr(frame, SVG, "height"));
+			const turned = frameTurn(attr(frame, DRAW, "transform"), w, h, length);
+			const mirror = drawing.image ? mirrors.get(attr(frame, DRAW, "style-name") ?? "") : undefined;
+			const turn = turned?.rot || mirror ? { rot: turned?.rot ?? 0, flipH: !!mirror?.h, flipV: !!mirror?.v } : undefined;
+			let x = turned?.x ?? length(attr(frame, SVG, "x")), y = turned?.y ?? length(attr(frame, SVG, "y")), col = c0, row = r0;
+			// Placed on the sheet, or turned out of its cell: the cell it starts in, from the columns' widths and rows' heights.
+			// Half a pixel out is rounding, not the cell before.
+			while (x <= -0.5 && col > 1) x += grid.col(--col);
+			while (y <= -0.5 && row > 1) y += grid.row(--row);
+			if (absolute || turned) {
+				while (col < 16384 && x + 0.01 >= grid.col(col)) x -= grid.col(col++);
+				while (row < 1048576 && y + 0.01 >= grid.row(row)) y -= grid.row(row++);
 			}
-			sheet.drawings.push({ ...drawing, col, row, x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)), width: Math.round(length(attr(frame, SVG, "width"))), height: Math.round(length(attr(frame, SVG, "height"))) });
+			const desc = children(frame).find((k) => k.namespaceURI === SVG && k.localName === "desc")?.textContent?.trim();
+			sheet.drawings.push({ ...drawing, col, row, x: Math.max(0, Math.round(x)), y: Math.max(0, Math.round(y)), width: Math.round(w), height: Math.round(h), frame: place!.get(frame)!, ...desc ? { desc } : {}, ...turn ? { turn } : {} });
 		}
 		const cf = children(table).find((x) => x.namespaceURI === CALCEXT && x.localName === "conditional-formats");
 		if (cf) sheet.conditions = conditionalFormats(cf, (name) => {
@@ -1117,18 +1275,21 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 				// Only what the style changes from the usual look: the rest of a cell's look stays its own.
 				const l = resolve(name), d = resolve(cellStyles.has("Default") ? "Default" : DEFAULTS);
 				const on = (k: "bold" | "italic" | "strike" | "underline") => !!l[k] && !d[k];
-				const color = l.color && l.color !== d.color ? l.color : undefined, fill = l.fill && l.fill !== d.fill ? l.fill : undefined;
+				// A colour the rule's own style names counts even when it's the usual one: the cell's own can be another.
+				const own = cellStyles.get(name), sets = (ns: string, n: string) => !!own && attr(own, STYLE, "name") !== "Default" && children(own).some((x) => attr(x, ns, n));
+				const color = l.color && (l.color !== d.color || (sets(FO, "color") && !sets(STYLE, "use-window-font-color"))) ? l.color : undefined;
+				const fill = l.fill && (l.fill !== d.fill || sets(FO, "background-color")) ? l.fill : undefined;
 				const font = `${on("bold") ? "<b/>" : ""}${on("italic") ? "<i/>" : ""}${on("strike") ? "<strike/>" : ""}${on("underline") ? "<u/>" : ""}${color ? `<color rgb="${color}"/>` : ""}`;
 				id = dxfs.push(`<dxf>${font ? `<font>${font}</font>` : ""}${fill ? `<fill><patternFill><bgColor rgb="${fill}"/></patternFill></fill>` : ""}</dxf>`) - 1;
 				dxfIds.set(name, id);
 			}
 			return id;
-		});
+		}, (f) => renameSheetRefs(f, excelNames));
 	}
 	if (!sheets.length) throw new OdsError("The file isn't a spreadsheet: it has no sheets.");
 	// What a cell without a style of its own looks like.
 	const base = resolve(cellStyles.has("Default") ? "Default" : DEFAULTS);
-	return { sheets, looks, base, names: definedNames, date1904: nullDate === excel1904, dxfs, validity };
+	return { sheets, looks, base, names: definedNames, date1904: nullDate === excel1904, dxfs, dxfIds, validity };
 }
 
 /** Each sheet's frozen rows and columns, from the first view LibreOffice saved in settings.xml. */
@@ -1156,7 +1317,7 @@ function readCell(cell: Element, nullDate: number): Omit<OdsCell, "col" | "look"
 	const formula = formulaRaw ? excelFormula(formulaRaw) ?? undefined : undefined;
 	const text = cellText(cell);
 	// An error, marked as one or (in older files) a formula's empty text value shown as an error.
-	const isError = /^#(?:DIV\/0!|N\/A|NAME\?|NULL!|NUM!|REF!|VALUE!)$/.test(text);
+	const isError = /^#(?:DIV\/0!|N\/A|NAME\?|NULL!|NUM!|REF!|VALUE!|SPILL!|CALC!)$/.test(text);
 	if (attr(cell, CALCEXT, "value-type") === "error" || (formula && type === "string" && !attr(cell, OFFICE, "string-value") && isError)) {
 		// LibreOffice's own error numbers (Err:502) have no Excel name.
 		return { type: "e", value: isError ? text : "#VALUE!", formula };
@@ -1193,7 +1354,10 @@ function readCell(cell: Element, nullDate: number): Omit<OdsCell, "col" | "look"
 // ---------- writing the workbook ----------
 
 /** Text as a cell's value: "_x0041_" would otherwise be read as an escaped character, so its underscore is escaped. */
-const escText = (s: string) => esc(s.replace(/_(x[0-9A-Fa-f]{4}_)/g, "_x005F_$1"));
+export const escText = (s: string) => esc(s.replace(/_(x[0-9A-Fa-f]{4}_)/g, "_x005F_$1"));
+
+/** Text as an attribute, its line breaks kept. */
+const escAttr = (s: string) => esc(s).replace(/\n/g, "&#10;");
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
 	// Characters XML can't hold at all.
@@ -1203,10 +1367,10 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const BUILTIN_FORMATS: Record<string, number> = { General: 0, "0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4, "0%": 9, "0.00%": 10, "0.00E+00": 11, "@": 49 };
 
 /** A repeat or span count: a whole number, at least 1 (a missing, damaged or negative one counts as 1). */
-const count = (value: string | null | undefined): number => Math.max(1, Math.floor(Number(value ?? "1")) || 1);
+export const count = (value: string | null | undefined): number => Math.max(1, Math.floor(Number(value ?? "1")) || 1);
 
 /** LibreOffice's stand-ins for Office's fonts (same widths), as the fonts Excel has. */
-const OFFICE_FONTS: Record<string, string> = {
+export const OFFICE_FONTS: Record<string, string> = {
 	"Liberation Sans": "Arial", "Liberation Serif": "Times New Roman", "Liberation Mono": "Courier New",
 	Carlito: "Calibri", Caladea: "Cambria",
 };
@@ -1248,7 +1412,7 @@ function stylesXml(looks: Look[], base: Look, dxfs: string[] = []): { xml: strin
 		}
 		const indent = look.indent && look.indent > 0 ? Math.min(250, look.indent) : 0;
 		const horizontal = look.align ?? (indent ? "left" : undefined);
-		const align = horizontal || look.valign || look.wrap || look.rotate ? `<alignment${horizontal ? ` horizontal="${horizontal}"` : ""}${look.valign ? ` vertical="${look.valign}"` : ""}${look.rotate ? ` textRotation="${look.rotate}"` : ""}${look.wrap ? ' wrapText="1"' : ""}${indent ? ` indent="${indent}"` : ""}/>` : "";
+		const align = horizontal || look.valign || look.wrap || look.shrink || look.rotate ? `<alignment${horizontal ? ` horizontal="${horizontal}"` : ""}${look.valign ? ` vertical="${look.valign}"` : ""}${look.rotate ? ` textRotation="${look.rotate}"` : ""}${look.wrap ? ' wrapText="1"' : look.shrink ? ' shrinkToFit="1"' : ""}${indent ? ` indent="${indent}"` : ""}/>` : "";
 		const lock = look.unlocked ? '<protection locked="0"/>' : "";
 		xf.push(xfs.push(`<xf numFmtId="${id}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"${id ? ' applyNumberFormat="1"' : ""}${font ? ' applyFont="1"' : ""}${fill ? ' applyFill="1"' : ""}${border ? ' applyBorder="1"' : ""}${align ? ' applyAlignment="1"' : ""}${lock ? ' applyProtection="1"' : ""}${align || lock ? `>${align}${lock}</xf>` : "/>"}`) - 1);
 	}
@@ -1339,8 +1503,31 @@ export async function odsChartObjects(bytes: Uint8Array, parseXml: ParseXml): Pr
 }
 
 export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<Uint8Array> {
-	const { sheets, looks, base, names: definedNames, date1904, dxfs, validity } = await readOds(bytes, parseXml);
+	return (await odsCopy(bytes, parseXml)).xlsx;
+}
+
+/** What each part of the .xlsx copy came from in the .ods file, for saving changes to it back. */
+export interface OdsLinks {
+	/** For each sheet: its checks' names in the file, in the copy's order. */
+	checks: string[][];
+	/** For each sheet: which of its frames each of the copy's drawings is, in the copy's order, and the chart object's folder. */
+	frames: { frame: number; object?: string }[][];
+	grids: OdsGrid[];
+	/** The cell styles rules apply, as LibreOffice shows their names, with the copy's format for each. */
+	styles: Map<string, number>;
+}
+
+/** The .ods file as .xlsx bytes, and what each part of it came from. */
+export async function odsCopy(bytes: Uint8Array, parseXml: ParseXml): Promise<{ xlsx: Uint8Array; links: OdsLinks }> {
+	const { sheets, looks, base, names: definedNames, date1904, dxfs, dxfIds, validity } = await readOds(bytes, parseXml);
+	const from: OdsLinks = {
+		checks: sheets.map((s) => [...s.validity.keys()].filter((n) => validity.has(n))),
+		frames: sheets.map((s) => s.drawings.map((d) => ({ frame: d.frame, ...d.object ? { object: d.object } : {} }))),
+		grids: sheets.map(odsGrid),
+		styles: dxfIds,
+	};
 	const { xml: styles, xf } = stylesXml(looks, base, dxfs);
+	const spills = sheets.some((s) => s.rows.some((r) => r.cells.some((c) => c.fills && c.formula)));
 	const names = sheetNames(sheets.map((s) => s.name));
 	const zip = new JSZip();
 	const decl = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
@@ -1355,7 +1542,9 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 		+ sheets.map((s, i) => s.drawings.length ? `<Override PartName="/xl/drawings/drawing${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>` : "").join("")
 		+ sheets.flatMap((s) => s.drawings).filter((d) => d.chart).map((_, k) => `<Override PartName="/xl/charts/chart${k + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`).join("")
 		+ [...new Set(sheets.flatMap((s) => s.drawings).map((d) => d.image?.ext).filter((e): e is string => !!e))].map((e) => `<Default Extension="${e}" ContentType="image/${e === "svg" ? "svg+xml" : e}"/>`).join("")
-		+ '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+		+ '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+		+ (spills ? '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>' : "") + "</Types>");
+	if (spills) zip.file("xl/metadata.xml", HELD_METADATA);
 	zip.file("_rels/.rels", `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
 	// Sheet names as formulas name them: renamed sheets (characters Excel doesn't allow) are renamed in formulas too.
 	const renamed = new Map(sheets.map((s, i) => [s.name, names[i]!] as const).filter(([a, b]) => a !== b));
@@ -1375,7 +1564,7 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 		+ `</sheets>${nameXml ? `<definedNames>${nameXml}</definedNames>` : ""}<calcPr calcId="191029"/></workbook>`);
 	zip.file("xl/_rels/workbook.xml.rels", `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
 		+ sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${rel}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")
-		+ `<Relationship Id="rId${sheets.length + 1}" Type="${rel}/styles" Target="styles.xml"/></Relationships>`);
+		+ `<Relationship Id="rId${sheets.length + 1}" Type="${rel}/styles" Target="styles.xml"/>${spills ? `<Relationship Id="rId${sheets.length + 2}" Type="${rel}/sheetMetadata" Target="metadata.xml"/>` : ""}</Relationships>`);
 	zip.file("xl/styles.xml", styles);
 	let charts = 0, images = 0;
 	sheets.forEach((sheet, i) => {
@@ -1386,16 +1575,17 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 				maxCol = Math.max(maxCol, c.col);
 				maxRow = Math.max(maxRow, r.row);
 				const ref = `${indexToCol(c.col)}${r.row}`;
-				const s = c.look ? ` s="${xf[c.look]}"` : "";
+				const s = `${c.look ? ` s="${xf[c.look]}"` : ""}${c.fills && c.formula ? ' cm="1"' : ""}`;
 				const formula = c.formula ? renameSheets(c.formula) : undefined;
-				const f = formula ? `<f>${esc(formula)}</f>` : "";
+				const to = c.fills && (c.fills[0] > 1 || c.fills[1] > 1) ? `:${indexToCol(c.col + c.fills[1] - 1)}${r.row + c.fills[0] - 1}` : "";
+				const f = formula ? `<f${c.fills ? ` t="array" ref="${ref}${to}"` : ""}>${esc(formula)}</f>` : "";
 				if (c.value === undefined && !f) return `<c r="${ref}"${s}/>`;
 				switch (c.type) {
 					case "n": return `<c r="${ref}"${s}>${f}<v>${c.value}</v></c>`;
 					case "b": return `<c r="${ref}"${s} t="b">${f}<v>${c.value}</v></c>`;
 					case "e": return `<c r="${ref}"${s} t="e">${f}<v>${esc(c.value ?? "#VALUE!")}</v></c>`;
 					case "str": return `<c r="${ref}"${s} t="str">${f}<v>${escText(c.value ?? "")}</v></c>`;
-					default: return f ? `<c r="${ref}"${s} t="str">${f}<v>${escText(c.value ?? "")}</v></c>` : `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${escText(c.value ?? "")}</t></is></c>`;
+					default: return f ? `<c r="${ref}"${s} t="str">${f}<v>${escText(c.value ?? "")}</v></c>` : `<c r="${ref}"${s} t="inlineStr"><is>${c.rich ? richXml(c.rich, c.look ? looks[c.look]! : base, base) : `<t xml:space="preserve">${escText(c.value ?? "")}</t>`}</is></c>`;
 				}
 			});
 			const ht = (r.height !== undefined ? ` ht="${(r.height * 0.75).toFixed(2)}" customHeight="1"` : "") + (r.hidden ? ' hidden="1"' : "")
@@ -1407,12 +1597,28 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 		for (const r of sheet.collapsedRows) if (!had.has(r)) parts.push(`<row r="${r}" collapsed="1"/>`);
 		parts.sort((a, b) => Number(/r="(\d+)"/.exec(a)![1]) - Number(/r="(\d+)"/.exec(b)![1]));
 		const colKeys = [...new Set([...sheet.widths.keys(), ...sheet.colLevels.keys(), ...sheet.collapsedCols, ...sheet.hiddenCols])].sort((a, b) => a - b);
+		const lookAt = (c: number) => { const l = sheet.colLooks[c]; return l ? ` style="${xf[l]}"` : ""; };
+		// Runs of the columns between that have only a format.
+		const runs = (from: number, to: number) => {
+			let out = "";
+			for (let c = from, k = c; c <= to; c = k) {
+				while (k <= to && lookAt(k) === lookAt(c)) k++;
+				if (lookAt(c)) out += `<col min="${c}" max="${k - 1}"${lookAt(c)}/>`;
+			}
+			return out;
+		};
+		let colAt = 1;
 		const cols = colKeys.map((c) => {
 			const w = sheet.widths.get(c), level = sheet.colLevels.get(c);
-			return `<col min="${c}" max="${c}"${w === undefined ? "" : ` width="${w === 0 ? 0 : Math.max(0, (w - 5) / 7).toFixed(2)}" customWidth="1"`}${sheet.hiddenCols.has(c) ? ' hidden="1"' : ""}${level ? ` outlineLevel="${level}"` : ""}${sheet.collapsedCols.has(c) ? ' collapsed="1"' : ""}/>`;
+			const between = runs(colAt, c - 1);
+			colAt = c + 1;
+			return `${between}<col min="${c}" max="${c}"${lookAt(c)}${w === undefined ? "" : ` width="${w === 0 ? 0 : Math.max(0, (w - 5) / 7).toFixed(2)}" customWidth="1"`}${sheet.hiddenCols.has(c) ? ' hidden="1"' : ""}${level ? ` outlineLevel="${level}"` : ""}${sheet.collapsedCols.has(c) ? ' collapsed="1"' : ""}/>`;
 		});
+		const rest = runs(colAt, sheet.colLooks.length - 1);
+		if (rest) cols.push(rest);
 		const fr = sheet.frozen;
-		const pane = fr ? `<sheetViews><sheetView workbookViewId="0"><pane${fr.cols ? ` xSplit="${fr.cols}"` : ""}${fr.rows ? ` ySplit="${fr.rows}"` : ""} topLeftCell="${indexToCol(fr.cols + 1)}${fr.rows + 1}" activePane="${fr.rows ? (fr.cols ? "bottomRight" : "bottomLeft") : "topRight"}" state="frozen"/></sheetView></sheetViews>` : "";
+		const page = sheet.page, view = page?.view ?? "";
+		const pane = fr ? `<sheetViews><sheetView${view} workbookViewId="0"><pane${fr.cols ? ` xSplit="${fr.cols}"` : ""}${fr.rows ? ` ySplit="${fr.rows}"` : ""} topLeftCell="${indexToCol(fr.cols + 1)}${fr.rows + 1}" activePane="${fr.rows ? (fr.cols ? "bottomRight" : "bottomLeft") : "topRight"}" state="frozen"/></sheetView></sheetViews>` : view ? `<sheetViews><sheetView${view} workbookViewId="0"/></sheetViews>` : "";
 		// Notes: their text, and the boxes Excel draws for them.
 		const notes = [...sheet.comments].sort(([a], [b]) => a.localeCompare(b));
 		const sheetRels: string[] = [];
@@ -1431,17 +1637,18 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			const drawingRels: string[] = [];
 			const anchors = sheet.drawings.map((d, k) => {
 				const id = `rId${k + 1}`, label = esc(d.name ?? (d.chart ? `Chart ${k + 1}` : `Picture ${k + 1}`));
-				const from = `<xdr:from><xdr:col>${d.col - 1}</xdr:col><xdr:colOff>${emu(d.x)}</xdr:colOff><xdr:row>${d.row - 1}</xdr:row><xdr:rowOff>${emu(d.y)}</xdr:rowOff></xdr:from><xdr:ext cx="${emu(d.width)}" cy="${emu(d.height)}"/>`;
+				const quarter = isQuarter(d.turn?.rot ?? 0), [bw, bh] = quarter ? [d.height, d.width] : [d.width, d.height];
+				const start = `<xdr:from><xdr:col>${d.col - 1}</xdr:col><xdr:colOff>${emu(d.x)}</xdr:colOff><xdr:row>${d.row - 1}</xdr:row><xdr:rowOff>${emu(d.y)}</xdr:rowOff></xdr:from><xdr:ext cx="${emu(bw)}" cy="${emu(bh)}"/>`;
 				if (d.chart) {
 					charts++;
 					zip.file(`xl/charts/chart${charts}.xml`, chartXml(d.chart, renameSheets));
 					drawingRels.push(`<Relationship Id="${id}" Type="${rel}/chart" Target="../charts/chart${charts}.xml"/>`);
-					return `<xdr:oneCellAnchor>${from}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${k + 2}" name="${label}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="${id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>`;
+					return `<xdr:oneCellAnchor>${start}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${k + 2}" name="${label}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="${id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>`;
 				}
 				images++;
 				zip.file(`xl/media/image${images}.${d.image!.ext}`, d.image!.data);
 				drawingRels.push(`<Relationship Id="${id}" Type="${rel}/image" Target="../media/image${images}.${d.image!.ext}"/>`);
-				return `<xdr:oneCellAnchor>${from}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${k + 2}" name="${label}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${id}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(d.width)}" cy="${emu(d.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
+				return `<xdr:oneCellAnchor>${start}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${k + 2}" name="${label}"${d.desc ? ` descr="${escAttr(d.desc)}"` : ""}/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${id}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm${d.turn?.rot ? ` rot="${Math.round(d.turn.rot * 60000)}"` : ""}${d.turn?.flipH ? ' flipH="1"' : ""}${d.turn?.flipV ? ' flipV="1"' : ""}><a:off x="0" y="0"/><a:ext cx="${emu(d.width)}" cy="${emu(d.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
 			});
 			zip.file(`xl/drawings/drawing${i + 1}.xml`, `${decl}<xdr:wsDr xmlns:xdr="${xdr}" xmlns:a="${a}" xmlns:r="${rel}">${anchors.join("")}</xdr:wsDr>`);
 			zip.file(`xl/drawings/_rels/drawing${i + 1}.xml.rels`, `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${drawingRels.join("")}</Relationships>`);
@@ -1454,8 +1661,9 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			return `<hyperlink ref="${ref}" r:id="rId${10 + k}"/>`;
 		});
 		if (sheetRels.length) zip.file(`xl/worksheets/_rels/sheet${i + 1}.xml.rels`, `${decl}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels.join("")}</Relationships>`);
-		zip.file(`xl/worksheets/sheet${i + 1}.xml`, `${decl}<worksheet xmlns="${main}" xmlns:r="${rel}">${sheet.tabColor ? `<sheetPr><tabColor rgb="${sheet.tabColor}"/></sheetPr>` : ""}<dimension ref="A1:${indexToCol(maxCol)}${maxRow}"/>`
+		zip.file(`xl/worksheets/sheet${i + 1}.xml`, `${decl}<worksheet xmlns="${main}" xmlns:r="${rel}">${sheet.tabColor || page?.fit ? `<sheetPr>${sheet.tabColor ? `<tabColor rgb="${sheet.tabColor}"/>` : ""}${page?.fit ? '<pageSetUpPr fitToPage="1"/>' : ""}</sheetPr>` : ""}<dimension ref="A1:${indexToCol(maxCol)}${maxRow}"/>`
 			+ pane
+			+ (sheet.defaultWidth === undefined ? "" : `<sheetFormatPr defaultColWidth="${sheet.defaultWidth === 0 ? 0 : Math.max(0, (sheet.defaultWidth - 5) / 7).toFixed(2)}" defaultRowHeight="15"/>`)
 			+ (cols.length ? `<cols>${cols.join("")}</cols>` : "")
 			+ `<sheetData>${parts.join("")}</sheetData>`
 			+ (sheet.protected ? `<sheetProtection${sheet.protectionKey ? ` algorithmName="ODF-${sheet.protectionKey.algorithm}" hashValue="${esc(sheet.protectionKey.hash)}" saltValue="" spinCount="0"` : ""} sheet="1" objects="1" scenarios="1"/>` : "")
@@ -1463,18 +1671,16 @@ export async function odsToXlsx(bytes: Uint8Array, parseXml: ParseXml): Promise<
 			+ (sheet.merges.length ? `<mergeCells count="${sheet.merges.length}">${sheet.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` : "")
 			+ sheet.conditions.join("")
 			+ (() => {
-				const dv = [...sheet.validity].filter(([n]) => validity.has(n)).map(([n, refs]) => {
-					const [attrs, body] = validity.get(n)!.split("|") as [string, string];
-					return `<dataValidation ${attrs} sqref="${refs.join(" ")}">${body}</dataValidation>`;
-				});
+				const dv = from.checks[i]!.map((n) => checkXml(validity.get(n)!, sheet.validity.get(n)!, renameSheets));
 				return dv.length ? `<dataValidations count="${dv.length}">${dv.join("")}</dataValidations>` : "";
 			})()
 			+ (links.length ? `<hyperlinks>${links.join("")}</hyperlinks>` : "")
+			+ (page?.print ?? "")
 			+ (sheet.drawings.length ? '<drawing r:id="rId3"/>' : "")
 			+ (notes.length ? '<legacyDrawing r:id="rId2"/>' : "")
 			+ "</worksheet>");
 	});
-	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+	return { xlsx: await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), links: from };
 }
 
 /** An ODF angle in degrees: a plain number, or with deg, rad or grad, as ODF 1.3 allows. */

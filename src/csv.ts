@@ -114,6 +114,52 @@ export function parseCsv(text: string, delimiter: string): string[][] {
 	return rows;
 }
 
+/**
+ * How a CSV file writes each of its fields, for keeping the ones nobody changed as they were ("quoted" though they needn't
+ * be, or a formula in small letters): by place, or, for one that moved, by what it says when it's always written the same.
+ */
+export function rawFields(text: string, delimiter: string): (row: number, col: number, field: string) => string | undefined {
+	const body = text.startsWith("\uFEFF") ? text.slice(1) : text;
+	const rows = parseCsv(body, delimiter);
+	const same = (a: string, b: string) => a === b || (a.startsWith("=") && b.startsWith("=") && fromFileFormula(toFileFormula(a.slice(1))) === b.slice(1));
+	const raw: (string | undefined)[][] = [], written = new Map<string, string | null>();
+	let i = 0;
+	for (const row of rows) {
+		const line: (string | undefined)[] = [];
+		for (let c = 0; c < row.length; c++) {
+			const start = i;
+			// As parseCsv reads one: quotes open only where nothing came before them, and may open again after an empty "".
+			let field = "", quoted = false;
+			for (; i < body.length; i++) {
+				const ch = body[i]!;
+				if (quoted) {
+					if (ch !== "\"") field += ch;
+					else if (body[i + 1] === "\"") { field += ch; i++; } else quoted = false;
+				} else if (ch === "\"" && field === "") quoted = true;
+				else if (ch === delimiter || ch === "\n" || ch === "\r") break;
+				else field += ch;
+			}
+			const was = body.slice(start, i);
+			// A quote never closed would take in whatever is written after it, so that one is written afresh.
+			if (quoted) {
+				line.push(undefined);
+				written.set(row[c]!, null);
+				continue;
+			}
+			line.push(was);
+			const key = row[c]!, had = written.get(key);
+			written.set(key, had === undefined || had === was ? was : null);
+			i += body[i] === "\r" && body[i + 1] === "\n" ? 2 : 1;
+		}
+		raw.push(line);
+	}
+	return (r, c, field) => {
+		const was = rows[r - 1]?.[c - 1];
+		if (was !== undefined && same(was, field)) return raw[r - 1]![c - 1];
+		return written.get(field) ?? undefined;
+	};
+}
+
 /** A CSV field as a cell: a number only when writing the number back gives the same text, so nothing is lost. */
 export type CsvCell = { kind: "text"; text: string } | { kind: "number"; value: number; decimals: number } | { kind: "formula"; formula: string };
 
@@ -248,7 +294,7 @@ export async function csvToXlsx(rows: string[][], sheetName: string, values: For
 }
 
 /** The first sheet of a workbook as CSV text in the given style. */
-export function workbookToCsv(wb: Workbook, d: Dialect, widths: CsvWidths = { rows: 0, cols: 0, short: new Map() }, special = d.delimiter): string {
+export function workbookToCsv(wb: Workbook, d: Dialect, widths: CsvWidths = { rows: 0, cols: 0, short: new Map() }, special = d.delimiter, raw?: ReturnType<typeof rawFields>): string {
 	const sheet = wb.sheets[0];
 	const lines: string[] = [];
 	if (sheet) {
@@ -265,11 +311,11 @@ export function workbookToCsv(wb: Workbook, d: Dialect, widths: CsvWidths = { ro
 					text = fmt === "General" ? String(cell.value) : cell.value.toFixed(fmt.split(".")[1]?.length ?? 0);
 				} else if (cell && typeof cell.value === "boolean") text = cell.value ? "TRUE" : "FALSE";
 				else if (cell?.value !== null && cell?.value !== undefined) text = String(cell.value);
-				fields.push(quote(text, special));
+				fields.push(raw?.(r, c, text) ?? quote(text, special));
 			}
 			// A row that was shorter than the others still is.
 			const short = widths.short.get(r);
-			if (short !== undefined) while (fields.length > short && fields[fields.length - 1] === "") fields.pop();
+			if (short !== undefined) while (fields.length > short && /^(?:"")?$/.test(fields[fields.length - 1]!)) fields.pop();
 			lines.push(fields.join(d.delimiter));
 		}
 	}
@@ -277,10 +323,12 @@ export function workbookToCsv(wb: Workbook, d: Dialect, widths: CsvWidths = { ro
 }
 
 /** The same, changed where it would be read back with another delimiter (one column left of a file with ";", holding "x,y"; a first row too short to show the delimiter). */
-export function saveCsv(wb: Workbook, d: Dialect, extension: string, widths?: CsvWidths): string {
+export function saveCsv(wb: Workbook, d: Dialect, extension: string, widths?: CsvWidths, was?: string): string {
 	const fits = (text: string) => sniff(text, extension).delimiter === d.delimiter;
-	const text = workbookToCsv(wb, d, widths);
-	if (fits(text)) return text;
+	for (const raw of was === undefined ? [undefined] : [rawFields(was, d.delimiter), undefined]) {
+		const text = workbookToCsv(wb, d, widths, undefined, raw);
+		if (fits(text)) return text;
+	}
 	const quoted = workbookToCsv(wb, d, widths, DELIMITERS.join(""));
 	return fits(quoted) ? quoted : workbookToCsv(wb, d, widths && { ...widths, short: new Map() }, DELIMITERS.join(""));
 }

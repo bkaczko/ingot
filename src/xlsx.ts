@@ -3,9 +3,9 @@ import JSZip from "jszip";
 import { pivotData } from "./pivot-data";
 import type { PivotData } from "./pivot-data";
 import { boolText, formatNumber } from "./format";
-import { Protection, readProtection } from "./protection";
+import { LineFormats, Protection, emptyCellStyle, lineFormats, readProtection } from "./protection";
 import { moveFormula } from "./refs";
-import { CellStyle, RichRun, ptToPx, readDxfs, readStyleSheet, readTabColor, richRuns, sheetColumns, themeColors } from "./styles";
+import { CellStyle, RichRun, ptToPx, readDxf, readDxfs, readStyleSheet, readTabColor, richRuns, sheetColumns, themeColors } from "./styles";
 import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
 import { AutoFilter, readAutoFilter } from "./filter";
 import { SparklineGroup, readSparklines } from "./sparklines";
@@ -20,6 +20,8 @@ export interface Cell {
 	error?: boolean;
 	/** For an array formula (a dynamic array that spills, or an old Ctrl+Shift+Enter one): the range its results fill. */
 	spill?: string;
+	/** That formula is a dynamic array, whose range follows its result; an old one keeps the range it was entered in. */
+	dynamic?: true;
 	/** The cell's format in the file's style list, when it has one. */
 	style?: number;
 	/** Text whose words have fonts of their own (bold here, red there), run by run; `value` is the whole of it. */
@@ -34,12 +36,16 @@ export interface Sheet {
 	cols: number;
 	/** Rows and columns frozen at the top and left (View › Freeze Panes), when there are any. */
 	frozen?: { rows: number; cols: number };
+	/** What its view leaves out (View › Gridlines, and "Show a zero in cells that have zero value"), when something is. */
+	hides?: { grid: boolean; zeros: boolean };
 	/** Column widths in pixels set in the file, by column number (1 for A); columns without one aren't listed. */
 	widths?: Map<number, number>;
 	/** The sheet's default column width in pixels, when the file sets one. */
 	defaultWidth?: number;
 	/** Empty cells that have a format: which, by reference. */
 	blank?: Map<string, number>;
+	/** The formats of whole columns and rows, when there are any: `blank` then lists every empty cell the file does. */
+	lines?: LineFormats;
 	/** Row heights in pixels the file sets by hand (customHeight), by row number; other rows fit their contents. */
 	heights?: Map<number, number>;
 	/** Comments, by cell reference. */
@@ -141,7 +147,7 @@ export interface Workbook {
 	/** Read from a .csv or .tsv file: one sheet, named after the file. */
 	csv?: boolean;
 	/** Sheets that hold just a chart, each with how many worksheets come before it in the file's tab order. */
-	chartSheets?: { name: string; at: number }[];
+	chartSheets?: { name: string; at: number; page?: PageSetup }[];
 	/** The workbooks formulas link to, [1] first; null for one the file keeps nothing of. */
 	links?: (LinkedBook | null)[];
 	/** The pivot tables GETPIVOTDATA can read. */
@@ -282,6 +288,15 @@ async function readText(parts: Parts, path: string): Promise<string | null> {
 	return f ? (await f.async("string")).replace(/^\uFEFF/, "") : null;
 }
 
+/** A cell's format (its place in the workbook's styles): its own, or an empty one's row's or column's. */
+export function styleIndex(sheet: Sheet, ref: string, cell = sheet.cells.get(ref)): number {
+	if (cell) return cell.style ?? 0;
+	const own = sheet.blank?.get(ref);
+	if (own !== undefined || !sheet.lines) return own ?? 0;
+	const at = parseA1(ref);
+	return at ? emptyCellStyle(sheet.lines, at.row, at.col) : 0;
+}
+
 /** A sheet's hyperlinks: each cell's, from <hyperlinks>, with web addresses from the sheet's relationships. */
 async function sheetHyperlinks(zip: Parts, parseXml: ParseXml, part: string, xml: string): Promise<Map<string, Hyperlink>> {
 	const out = new Map<string, Hyperlink>();
@@ -292,7 +307,7 @@ async function sheetHyperlinks(zip: Parts, parseXml: ParseXml, part: string, xml
 	}
 	const attr = (tag: string, name: string) => {
 		const m = new RegExp(`\\s${name}\\s*=\\s*("([^"]*)"|'([^']*)')`).exec(tag);
-		return m ? unescapeText(m[2] ?? m[3] ?? "") : undefined;
+		return m ? unescapeText(decode(m[2] ?? m[3] ?? "")) : undefined;
 	};
 	for (const m of xml.matchAll(/<(?:\w+:)?hyperlink\b[^>]*>/g)) {
 		const tag = m[0];
@@ -358,6 +373,23 @@ export function escapeText(s: string): string {
 
 // ---------- workbook ----------
 
+/** The cell metadata (cm) that says an array formula isn't dynamic, as Ingot's copy of an .ods file has for all of its. */
+function heldArrays(xml: string | null, parseXml: ParseXml): Set<string> {
+	const out = new Set<string>();
+	if (!xml || !/fDynamic\s*=\s*["'](?:0|false)["']/.test(xml)) return out;
+	const doc = parseXml(xml);
+	const types = all(doc, "metadataType").map((t) => t.getAttribute("name"));
+	const future = all(doc, "futureMetadata").find((f) => f.getAttribute("name") === "XLDAPR");
+	const blocks = future ? children(future, "bk") : [];
+	const cells = all(doc, "cellMetadata")[0];
+	(cells ? children(cells, "bk") : []).forEach((bk, i) => {
+		const rc = children(bk, "rc").find((r) => types[Number(r.getAttribute("t")) - 1] === "XLDAPR");
+		const block = rc ? blocks[Number(rc.getAttribute("v"))] : undefined;
+		if (block && all(block, "dynamicArrayProperties").some((p) => ["0", "false"].includes(p.getAttribute("fDynamic") ?? ""))) out.add(String(i + 1));
+	});
+	return out;
+}
+
 /** fast: false reads every sheet through parseXml, as the scanner's reference. */
 export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: ParseXml, options: { fast?: boolean } = {}): Promise<Workbook> {
 	const fast = options.fast ?? true;
@@ -378,6 +410,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 
 	let shared: string[] = [];
 	let stylesXml: string | null = null, themeXml: string | null = null, sstXml: string | null = null;
+	let held = new Set<string>();
 	/** People who wrote threaded comments, by id. */
 	const people = new Map<string, string>();
 	for (const r of rels.values()) {
@@ -385,6 +418,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			const xml = await readText(zip, r.target);
 			for (const p of xml ? all(parseXml(xml), "person") : []) people.set(p.getAttribute("id") ?? "", p.getAttribute("displayName") ?? "");
 		}
+		if (r.type.endsWith("/sheetMetadata")) held = heldArrays(await readText(zip, r.target), parseXml);
 		if (r.type.endsWith("/sharedStrings")) sstXml = await readText(zip, r.target);
 		else if (r.type.endsWith("/styles")) stylesXml = await readText(zip, r.target);
 		else if (r.type.endsWith("/theme")) themeXml = await readText(zip, r.target);
@@ -408,7 +442,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 
 	const sheets: Sheet[] = [];
 	const tables: TableDef[] = [];
-	const chartSheets: { name: string; at: number }[] = [];
+	const chartSheets: { name: string; at: number; page?: PageSetup }[] = [];
 	const pivots: PivotData[] = [];
 	// A name's localSheetId counts every sheet in the tab order, chart sheets too; this is each one's worksheet index.
 	const worksheetAt: (number | undefined)[] = [];
@@ -417,16 +451,28 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		const name = s.getAttribute("name") ?? `Sheet${sheets.length + 1}`;
 		const rid = s.getAttributeNS(NS_REL, "id") ?? s.getAttribute("r:id");
 		const target = rid ? rels.get(rid) : undefined;
-		if (target?.type.endsWith("/chartsheet")) chartSheets.push({ name, at: sheets.length });
+		if (target?.type.endsWith("/chartsheet")) {
+			const own = await readText(zip, target.target) ?? "", page = pageSetup(own);
+			if (page?.headerFooter) {
+				const pictures = await headerPictures(zip, parseXml, target.target, own);
+				if (pictures) page.headerFooter.pictures = pictures;
+			}
+			// A chart sheet prints on its side unless it says otherwise.
+			chartSheets.push({ name, at: sheets.length, page: { ...page, landscape: !/<(?:\w+:)?pageSetup\b[^>]*\borientation\s*=\s*["']portrait["']/.test(own) } });
+		}
 		if (!target || !target.type.endsWith("/worksheet")) continue; // chart sheets, dialog sheets
 		const xml = await readText(zip, target.target);
-		const protection = xml !== null ? readProtection(xml) : undefined;
-		// On a protected sheet whose rows or columns have formats, which empty cells are locked goes by each one's own.
-		const each = !!protection && (protection.cols.length > 0 || protection.rows.size > 0);
-		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible, each, inline) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible, each, inline);
+		const lines = xml !== null ? lineFormats(xml) : undefined;
+		const protection = xml !== null ? readProtection(xml, lines) : undefined;
+		// Where rows or columns have formats, an empty cell the file lists goes by its own, even the default.
+		const each = !!lines && (lines.cols.some((c) => c[2]) || lines.rows.size > 0 || !!protection && lines.cols.length > 0);
+		const sheet = (xml !== null && fast ? scanSheet(name, xml, shared, formats, date1904, visible, each, inline, held) : null) ?? readSheet(name, xml ? parseXml(xml) : null, shared, formats, date1904, visible, each, inline, held);
 		if (protection) sheet.protection = protection;
+		if (each) sheet.lines = lines;
 		const frozen = xml !== null ? frozenPanes(xml) : null;
 		if (frozen) sheet.frozen = frozen;
+		const hides = xml !== null ? hiddenByView(xml) : null;
+		if (hides) sheet.hides = hides;
 		if (xml !== null) {
 			const cols = sheetColumns(xml);
 			if (cols.widths.size) sheet.widths = cols.widths;
@@ -454,7 +500,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			if (own) (sheet.autoFilters ??= []).push(own);
 			const sparklines = readSparklines(xml, parseXml, theme);
 			if (sparklines.length) sheet.sparklines = sparklines;
-			const conditions = sheetConditions(xml, parseXml, theme);
+			const conditions = sheetConditions(xml, parseXml, theme, (dxf) => readDxf(dxf, themeColors(themeDoc)));
 			if (conditions.length) sheet.conditions = conditions;
 			const validations = sheetValidations(xml, parseXml);
 			if (validations.length) sheet.validations = validations;
@@ -648,6 +694,8 @@ interface RawCell {
 	r: string | null;
 	t: string | null;
 	s: string | null;
+	/** Its cm attribute, which marks a dynamic array. */
+	cm?: string | null;
 	/** Text of the first <v>, null when there's no <v>. */
 	v: string | null;
 	/** The first <f>: its text and attributes. */
@@ -682,7 +730,7 @@ class SheetBuilder {
 	/** Shared formulas: the first cell holds the text, later cells only an index into this map. */
 	private sharedFormulas = new Map<string, { formula: string; row: number; col: number }>();
 
-	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean, private visible: Set<number>, private each: boolean) {
+	constructor(name: string, private shared: string[], private formats: string[], private date1904: boolean, private visible: Set<number>, private each: boolean, private held: Set<string>) {
 		this.sheet = { name, cells: new Map(), rows: 0, cols: 0 };
 	}
 
@@ -745,7 +793,7 @@ class SheetBuilder {
 			}
 			formula ??= f.text || undefined;
 		}
-		const cell = makeCell(raw, formula, this.shared, this.formats, this.date1904);
+		const cell = makeCell(raw, formula, this.shared, this.formats, this.date1904, this.held);
 		if (!cell) {
 			this.blank(raw.s);
 			return;
@@ -779,6 +827,16 @@ export function sheetMerges(xml: string): { r1: number; c1: number; r2: number; 
 	return out;
 }
 
+/** Whether a sheet's view leaves out its gridlines or its zeros; null when it shows both. */
+export function hiddenByView(xml: string): { grid: boolean; zeros: boolean } | null {
+	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
+	const view = /<(?:\w+:)?sheetView\b([^>]*)>/.exec(end < 0 ? xml : xml.slice(0, end))?.[1];
+	if (!view) return null;
+	const off = (name: string) => new RegExp(`\\b${name}\\s*=\\s*["'](?:0|false)["']`).test(view);
+	const grid = off("showGridLines"), zeros = off("showZeros");
+	return grid || zeros ? { grid, zeros } : null;
+}
+
 export function frozenPanes(xml: string): { rows: number; cols: number } | null {
 	const end = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
 	const head = end < 0 ? xml : xml.slice(0, end);
@@ -806,8 +864,8 @@ export interface InlineRich {
 	theme: string[];
 }
 
-function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich): Sheet {
-	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
+function readSheet(name: string, doc: Document | null, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich, held = new Set<string>()): Sheet {
+	const b = new SheetBuilder(name, shared, formats, date1904, visible, each, held);
 	if (!doc) return b.sheet;
 	const data = all(doc, "sheetData")[0];
 	if (!data) return b.sheet;
@@ -816,7 +874,7 @@ function readSheet(name: string, doc: Document | null, shared: string[], formats
 		for (const c of children(row, "c")) {
 			const v = child(c, "v"), f = child(c, "f"), is = child(c, "is");
 			b.cell({
-				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"),
+				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"), cm: c.getAttribute("cm"),
 				v: v ? text(v) : null,
 				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref"), ...f.getAttribute("t") === "dataTable" ? { table: { dt2D: f.getAttribute("dt2D"), dtr: f.getAttribute("dtr"), r1: f.getAttribute("r1"), r2: f.getAttribute("r2") } } : {} } : null,
 				is: is ? richText(is) : null,
@@ -840,10 +898,10 @@ const local = (name: string) => name.slice(name.indexOf(":") + 1);
  * sheets. Gives exactly what readSheet gives; returns null for anything it isn't sure of (a DOCTYPE, malformed tags),
  * and the document reader takes over.
  */
-export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich): Sheet | null {
+export function scanSheet(name: string, xml: string, shared: string[], formats: string[], date1904: boolean, visible = new Set<number>(), each = false, inline?: InlineRich, held = new Set<string>()): Sheet | null {
 	if (xml.includes("<!DOCTYPE")) return null; // custom entities
 	if (xml.includes("\r")) xml = xml.replace(/\r\n?/g, "\n");
-	const b = new SheetBuilder(name, shared, formats, date1904, visible, each);
+	const b = new SheetBuilder(name, shared, formats, date1904, visible, each, held);
 	/** One attribute's value. The usual form, name="value" after a space, is found directly; anything else is parsed in full. */
 	const attr = (src: string, name: string): string | null => {
 		if (!src) return null;
@@ -951,7 +1009,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 					b.skip(attr(src, "r"), attr(src, "s"));
 					continue;
 				}
-				cell = { r: attr(src, "r"), t, s: attr(src, "s"), v: null, f: null, is: null };
+				cell = { r: attr(src, "r"), t, s: attr(src, "s"), cm: attr(src, "cm"), v: null, f: null, is: null };
 				vText = fText = isText = isXml = "";
 				hasV = hasF = hasIs = isRuns = false;
 				fAttrs = null;
@@ -997,7 +1055,7 @@ function inlineRuns(isXml: string, tag: string, inline: InlineRich): RichRun[] |
 /** The rich runs of a workbook's shared strings, by index, kept beside the strings themselves. */
 const RICH = new WeakMap<string[], (RichRun[] | undefined)[]>();
 
-function makeCell(raw: RawCell, formula: string | undefined, shared: string[], formats: string[], date1904: boolean): Cell | null {
+function makeCell(raw: RawCell, formula: string | undefined, shared: string[], formats: string[], date1904: boolean, held: Set<string>): Cell | null {
 	const t = raw.t ?? "n";
 	const v = raw.v;
 	let value: CellValue = null;
@@ -1040,10 +1098,10 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	else if (typeof value === "boolean") display = boolText(value);
 	else display = value ?? "";
 	const arrayRef = raw.f?.t === "array" ? raw.f.ref : null;
-	const spill = arrayRef && arrayRef.includes(":") ? arrayRef : undefined;
+	const spill = arrayRef || undefined;
 	const style = raw.s && raw.s !== "0" ? Number(raw.s) : undefined;
 	const rich = formula ? undefined : t === "s" && v !== null ? RICH.get(shared)?.[Number(v)] : t === "inlineStr" ? raw.rich : undefined;
-	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(style ? { style } : {}), ...(rich ? { rich } : {}) };
+	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(spill && raw.cm && !held.has(raw.cm) ? { dynamic: true as const } : {}), ...(style ? { style } : {}), ...(rich ? { rich } : {}) };
 }
 
 /** "Budget!B4", quoting sheet names that need it: "'Net Worth'!B7". */

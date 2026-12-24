@@ -4,12 +4,16 @@ import { addContentType, addRel, freePath, relativeTarget } from "./comments";
 import { completeFormula, renameNames, tableRefs, toFileFormula, withTable } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 import { mapRefs, moveFormula, parseRefBody, upperRefs, MAX_COL, MAX_ROW } from "./refs";
-import { insertInOrder, openPackage, save } from "./styles";
+import { ensureStyles, insertInOrder, openPackage, save } from "./styles";
 import type { Pkg, Rect } from "./styles";
 import { originOf } from "./cond";
+import { DrawingError, deleteTableSlicers, tableSlicerCaches } from "./drawings";
+import { hiddenBy } from "./filter";
+import type { AutoFilter } from "./filter";
+import { isDateFormat } from "./format";
 import { sheetPrefix } from "./sheets";
 import { editText, typedValue } from "./typed";
-import { indexToCol, newElement, relsPath, resolveTarget } from "./xlsx";
+import { indexToCol, newElement, readWorkbook, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 
@@ -24,6 +28,11 @@ const SHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "col
 	"drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
 const WORKBOOK_ORDER = ["fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "functionGroups", "externalReferences", "definedNames", "calcPr"];
 const STYLESHEET_ORDER = ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs", "tableStyles", "colors", "extLst"];
+
+const NS_X14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+const NS_XM = "http://schemas.microsoft.com/office/excel/2006/main";
+/** The part of a sheet Excel 2010 and later keep their own formatting rules in. */
+const RULES_URI = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}";
 
 const kids = (el: Element, name?: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (!name || (n as Element).localName === name));
 const overlaps = (a: Rect, b: Rect) => a.r1 <= b.r2 && b.r1 <= a.r2 && a.c1 <= b.c2 && b.c1 <= a.c2;
@@ -167,7 +176,7 @@ async function eachFormula(pkg: Pkg, wb: Document, parseXml: ParseXml, serialize
 	}
 }
 
-async function workbookDoc(pkg: Pkg, parseXml: ParseXml): Promise<Document> {
+export async function workbookDoc(pkg: Pkg, parseXml: ParseXml): Promise<Document> {
 	const xml = await pkg.read(pkg.wbPath);
 	if (!xml) throw new RuleError("Not a valid .xlsx file: the workbook part is missing.");
 	return parseXml(xml);
@@ -424,16 +433,16 @@ export type ConditionSpec =
 	| { kind: "text"; operator: "containsText" | "notContainsText" | "beginsWith" | "endsWith"; text: string }
 	| { kind: "expression"; formula: string }
 	| { kind: "top10"; rank: number; percent: boolean; bottom: boolean }
-	| { kind: "average"; below: boolean }
+	| { kind: "average"; below: boolean; equal?: boolean; stdDev?: number }
 	| { kind: "duplicateValues" | "uniqueValues" | "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" }
 	| { kind: "colorScale"; colors: string[]; stops?: Stop[] }
 	| { kind: "dataBar"; color: string; stops?: Stop[] }
 	| { kind: "timePeriod"; period: string }
-	| { kind: "iconSet"; set: string; reverse: boolean; showValue: boolean; stops: Stop[] };
+	| { kind: "iconSet"; set: string; reverse: boolean; showValue: boolean; stops: Stop[]; icons?: { set: string; id: number }[] };
 
 /** Where a scale's colour, a bar's end or an icon starts: Excel's cfvo, its type (min, max, num, percent, percentile,
  *  formula) and value (a number, or a formula without its "="). */
-export interface Stop { type: string; val?: string }
+export interface Stop { type: string; val?: string; /** An icon's stop: only values above it, not at it. */ gt?: boolean }
 
 /** The format a rule applies: CSS colours "#rrggbb". */
 export interface ConditionLook { fill?: string; color?: string; bold?: boolean; italic?: boolean }
@@ -446,30 +455,97 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 	if (!rects.length) throw new RuleError("Select the cells first.");
 	const pkg = await openPackage(data, parseXml);
 	const { path, doc } = await sheetDoc(pkg, sheetName, parseXml);
-	const ws = doc.documentElement;
 	for (const r of Array.from(doc.getElementsByTagNameNS("*", "cfRule"))) r.setAttribute("priority", String((Number(r.getAttribute("priority")) || 0) + 1));
 	const rule = buildRule(doc, spec, originOf(rects));
-	if (!isScale(spec)) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
+	const sqref = rects.map(rectText).join(" "), there = inX14(spec);
+	if (!there && !isScale(spec)) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
 	rule.setAttribute("priority", "1");
-	// Attributes in the schema's order read best; Excel doesn't mind.
-	const block = newElement(doc, "conditionalFormatting");
-	block.setAttribute("sqref", rects.map(rectText).join(" "));
-	block.appendChild(rule);
-	insertInOrder(ws, block, SHEET_ORDER);
+	if (there) addX14Rule(doc, toX14(doc, rule, isScale(spec) ? null : lookDxf(doc, look)), sqref);
+	else addMainRule(doc, rule, sqref);
 	pkg.zip.file(path, serialize(doc));
 	return save(pkg.zip);
 }
 
 const isScale = (spec: ConditionSpec) => spec.kind === "colorScale" || spec.kind === "dataBar" || spec.kind === "iconSet";
 
+/** Whether a rule goes in Excel 2010's part of the sheet: one with that version's icons or icons of its own, or that reads another sheet. */
+function inX14(spec: ConditionSpec): boolean {
+	if (spec.kind === "iconSet" && (spec.icons || /^(?:3Stars|3Triangles|5Boxes)$/.test(spec.set))) return true;
+	const formulas = spec.kind === "cellIs" ? spec.formulas : spec.kind === "expression" ? [spec.formula] : isScale(spec) && "stops" in spec ? (spec.stops ?? []).map((s) => s.val ?? "") : [];
+	let other = false;
+	for (const f of formulas) mapRefs(f, (t) => { other ||= t.sheet !== undefined; return t.prefix + t.body; });
+	return other;
+}
+
+/** Puts a rule on some cells in the sheet's main list. */
+function addMainRule(doc: Document, rule: Element, sqref: string): void {
+	const block = newElement(doc, "conditionalFormatting");
+	block.setAttribute("sqref", sqref);
+	block.appendChild(rule);
+	insertInOrder(doc.documentElement, block, SHEET_ORDER);
+}
+
+/** A rule as Excel 2010's part of the sheet has it: its formulas in <xm:f>, its format (`dxf`) with it. */
+function toX14(doc: Document, rule: Element, dxf: Element | null): Element {
+	const f = (text: string) => {
+		const el = doc.createElementNS(NS_XM, "xm:f");
+		el.textContent = text;
+		return el;
+	};
+	const copy = (el: Element): Element => {
+		if (el.localName === "formula") return f(el.textContent ?? "");
+		const out = doc.createElementNS(NS_X14, el.localName === "color" && (el.parentNode as Element | null)?.localName === "dataBar" ? "x14:fillColor" : `x14:${el.localName}`);
+		for (const a of Array.from(el.attributes)) if (!a.name.startsWith("xmlns") && a.name !== "dxfId" && !(el.localName === "cfvo" && a.name === "val")) out.setAttribute(a.name, a.value);
+		if (el.localName === "cfvo" && el.hasAttribute("val")) out.appendChild(f(el.getAttribute("val")!));
+		for (const k of kids(el)) out.appendChild(copy(k));
+		return out;
+	};
+	const out = copy(rule);
+	out.setAttribute("id", `{${crypto.randomUUID().toUpperCase()}}`);
+	if (dxf) {
+		const own = doc.createElementNS(NS_X14, "x14:dxf");
+		for (const k of kids(dxf)) own.appendChild(k);
+		out.appendChild(own);
+	}
+	return out;
+}
+
+/** Puts a rule on some cells in Excel 2010's part of the sheet, made if there isn't one. */
+function addX14Rule(doc: Document, rule: Element, sqref: string): void {
+	let list = Array.from(doc.getElementsByTagNameNS(NS_X14, "conditionalFormattings"))[0];
+	if (!list) {
+		const ws = doc.documentElement;
+		let exts = kids(ws, "extLst")[0];
+		if (!exts) {
+			exts = newElement(doc, "extLst");
+			insertInOrder(ws, exts, SHEET_ORDER);
+		}
+		const ext = newElement(doc, "ext");
+		ext.setAttribute("uri", RULES_URI);
+		ext.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:x14", NS_X14);
+		list = doc.createElementNS(NS_X14, "x14:conditionalFormattings");
+		ext.appendChild(list);
+		// Excel wants its rules ahead of the sheet's other extras.
+		exts.insertBefore(ext, exts.firstChild);
+	}
+	const block = doc.createElementNS(NS_X14, "x14:conditionalFormatting");
+	block.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:xm", NS_XM);
+	block.appendChild(rule);
+	const cells = doc.createElementNS(NS_XM, "xm:sqref");
+	cells.textContent = sqref;
+	block.appendChild(cells);
+	list.appendChild(block);
+}
+
 /** A rule's <cfRule> as Excel writes it, without its priority or format, its formulas for the cells from `first`. */
 function buildRule(doc: Document, spec: ConditionSpec, first: { row: number; col: number }): Element {
 	const cell = `${indexToCol(first.col)}${first.row}`;
 	const rule = newElement(doc, "cfRule");
-	const stop = (parent: Element, { type, val }: Stop) => {
+	const stop = (parent: Element, { type, val, gt }: Stop) => {
 		const v = newElement(doc, "cfvo");
 		v.setAttribute("type", type);
 		if (val !== undefined) v.setAttribute("val", val.replace(/^=/, ""));
+		if (gt) v.setAttribute("gte", "0");
 		parent.appendChild(v);
 	};
 	const formula = (text: string) => {
@@ -502,6 +578,8 @@ function buildRule(doc: Document, spec: ConditionSpec, first: { row: number; col
 		case "average":
 			rule.setAttribute("type", "aboveAverage");
 			if (spec.below) rule.setAttribute("aboveAverage", "0");
+			if (spec.equal) rule.setAttribute("equalAverage", "1");
+			else if (spec.stdDev) rule.setAttribute("stdDev", String(spec.stdDev));
 			break;
 		case "containsBlanks": case "notContainsBlanks": case "containsErrors": case "notContainsErrors":
 			rule.setAttribute("type", spec.kind);
@@ -544,7 +622,14 @@ function buildRule(doc: Document, spec: ConditionSpec, first: { row: number; col
 			set.setAttribute("iconSet", spec.set);
 			if (!spec.showValue) set.setAttribute("showValue", "0");
 			if (spec.reverse) set.setAttribute("reverse", "1");
+			if (spec.icons) set.setAttribute("custom", "1");
 			for (const st of spec.stops) stop(set, st);
+			for (const icon of spec.icons ?? []) {
+				const el = newElement(doc, "cfIcon");
+				el.setAttribute("iconSet", icon.set);
+				el.setAttribute("iconId", String(icon.id));
+				set.appendChild(el);
+			}
 			rule.appendChild(set);
 			break;
 		}
@@ -640,7 +725,6 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 		place(rule, sqref);
 		if (partner) place(partner, sqref);
 	} else {
-		if (x14) throw new RuleError("This rule is one of Excel 2010's own kinds, which Ingot can't change. Edit it in Excel.");
 		const block = blockOf(rule);
 		// A data bar Excel 2010 keeps a half of (solid fill, borders, negative bars, axis): only its colour changes.
 		if (partner && change.spec.kind === "dataBar" && rule.getAttribute("type") === "dataBar") {
@@ -680,11 +764,25 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 		// What the rule window doesn't show of a data bar: its lengths, and whether the number shows with it.
 		const oldBar = kids(rule, "dataBar")[0], newBar = kids(fresh, "dataBar")[0];
 		if (oldBar && newBar) for (const a of Array.from(oldBar.attributes)) if (!a.name.startsWith("xmlns")) newBar.setAttribute(a.name, a.value);
-		const was = rule.getAttribute("dxfId");
-		if (!isScale(change.spec)) fresh.setAttribute("dxfId", String(await addDxf(pkg, change.look, parseXml, serialize, was === null ? undefined : Number(was))));
+		const was = rule.getAttribute("dxfId"), own = kids(rule, "dxf")[0];
+		const to14 = inX14(change.spec), sqref = sqrefOf(block);
+		if (!to14 && !isScale(change.spec)) fresh.setAttribute("dxfId", String(await addDxf(pkg, change.look, parseXml, serialize, was === null ? own : Number(was))));
 		fresh.setAttribute("priority", String(priority));
 		if (rule.getAttribute("stopIfTrue")) fresh.setAttribute("stopIfTrue", rule.getAttribute("stopIfTrue")!);
-		block.replaceChild(fresh, rule);
+		if (to14) {
+			const styles = !own && was !== null ? pkg.find("xl/styles.xml") : null;
+			const old = own ?? (styles ? kids(kids(parseXml((await pkg.read(styles)) ?? "").documentElement, "dxfs")[0] ?? doc.createElement("none"), "dxf")[Number(was)] : undefined);
+			const made = toX14(doc, fresh, isScale(change.spec) ? null : lookDxf(doc, change.look, old ? doc.importNode(old, true) : undefined));
+			if (x14) block.replaceChild(made, rule);
+			else {
+				remove(rule);
+				addX14Rule(doc, made, sqref);
+			}
+		} else if (!x14) block.replaceChild(fresh, rule);
+		else {
+			remove(rule);
+			addMainRule(doc, fresh, sqref);
+		}
 		if (partner) remove(partner);
 	}
 	pkg.zip.file(path, serialize(doc));
@@ -706,10 +804,9 @@ function dropBlock(block: Element): void {
 	}
 }
 
-/** Adds a format for conditional formatting (a <dxf>) to the styles and returns its number. */
-async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, serialize: SerializeXml, base?: number): Promise<number> {
-	const stylesPath = pkg.find("xl/styles.xml");
-	if (!stylesPath) throw new RuleError("This file has no styles part, so a rule's format can't be saved.");
+/** Adds a format for conditional formatting (a <dxf>) to the styles and returns its number. `base`: the format it changes, there by number or a rule's own. */
+async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, serialize: SerializeXml, base?: number | Element): Promise<number> {
+	const stylesPath = await ensureStyles(pkg, parseXml, serialize);
 	const doc = parseXml((await pkg.read(stylesPath)) ?? "");
 	const root = doc.documentElement;
 	let dxfs = kids(root, "dxfs")[0];
@@ -717,66 +814,44 @@ async function addDxf(pkg: Pkg, look: ConditionLook, parseXml: ParseXml, seriali
 		dxfs = newElement(doc, "dxfs");
 		insertInOrder(root, dxfs, STYLESHEET_ORDER);
 	}
-	// An edited rule's format keeps what the rule window doesn't show (number format, borders, underline, strikethrough).
-	const old = base === undefined ? undefined : kids(dxfs, "dxf")[base];
-	if (old) {
-		const dxf = old.cloneNode(true) as Element;
-		for (const f of kids(dxf, "fill")) dxf.removeChild(f);
-		let font = kids(dxf, "font")[0];
-		if (font) for (const k of kids(font).filter((e) => ["b", "i", "color"].includes(e.localName))) font.removeChild(k);
-		if ((look.bold || look.italic || look.color) && !font) {
-			font = newElement(doc, "font");
-			dxf.insertBefore(font, dxf.firstChild);
-		}
-		if (font) {
-			if (look.italic) font.insertBefore(newElement(doc, "i"), font.firstChild);
-			if (look.bold) font.insertBefore(newElement(doc, "b"), font.firstChild);
-			if (look.color) {
-				const c = newElement(doc, "color");
-				c.setAttribute("rgb", argb(look.color));
-				font.insertBefore(c, kids(font).find((e) => ["name", "family", "charset", "scheme"].includes(e.localName)) ?? null);
-			}
-			if (!kids(font).length) dxf.removeChild(font);
-		}
-		if (look.fill) {
-			const fill = newElement(doc, "fill"), pattern = newElement(doc, "patternFill"), bg = newElement(doc, "bgColor");
-			bg.setAttribute("rgb", argb(look.fill));
-			pattern.appendChild(bg);
-			fill.appendChild(pattern);
-			// After font and number format, before alignment, protection and border.
-			dxf.insertBefore(fill, kids(dxf).find((e) => ["alignment", "protection", "border", "extLst"].includes(e.localName)) ?? null);
-		}
-		if (!kids(dxf).length) throw new RuleError("Pick a format for the rule to apply: a fill, a text colour, bold or italic.");
-		dxfs.appendChild(dxf);
-		const n = kids(dxfs, "dxf").length;
-		dxfs.setAttribute("count", String(n));
-		pkg.zip.file(stylesPath, serialize(doc));
-		return n - 1;
-	}
+	const old = typeof base === "number" ? kids(dxfs, "dxf")[base]?.cloneNode(true) : base && doc.importNode(base, true);
+	dxfs.appendChild(lookDxf(doc, look, old as Element | undefined));
+	const n = kids(dxfs, "dxf").length;
+	dxfs.setAttribute("count", String(n));
+	pkg.zip.file(stylesPath, serialize(doc));
+	return n - 1;
+}
+
+/** A rule's format as a <dxf>. `old`: a copy of the one it had, which keeps what the rule window doesn't show (number format, borders, underline, strikethrough). */
+function lookDxf(doc: Document, look: ConditionLook, old?: Element): Element {
 	const dxf = newElement(doc, "dxf");
-	if (look.bold || look.italic || look.color) {
-		const font = newElement(doc, "font");
-		if (look.bold) font.appendChild(newElement(doc, "b"));
-		if (look.italic) font.appendChild(newElement(doc, "i"));
+	for (const k of old ? kids(old) : []) if (k.localName !== "fill") dxf.appendChild(k);
+	let font = kids(dxf, "font")[0];
+	if (font) for (const k of kids(font).filter((e) => ["b", "i", "color"].includes(e.localName))) font.removeChild(k);
+	if ((look.bold || look.italic || look.color) && !font) {
+		font = newElement(doc, "font");
+		dxf.insertBefore(font, dxf.firstChild);
+	}
+	if (font) {
+		if (look.italic) font.insertBefore(newElement(doc, "i"), font.firstChild);
+		if (look.bold) font.insertBefore(newElement(doc, "b"), font.firstChild);
 		if (look.color) {
 			const c = newElement(doc, "color");
 			c.setAttribute("rgb", argb(look.color));
-			font.appendChild(c);
+			font.insertBefore(c, kids(font).find((e) => ["name", "family", "charset", "scheme"].includes(e.localName)) ?? null);
 		}
-		dxf.appendChild(font);
+		if (!kids(font).length) dxf.removeChild(font);
 	}
 	if (look.fill) {
 		const fill = newElement(doc, "fill"), pattern = newElement(doc, "patternFill"), bg = newElement(doc, "bgColor");
 		bg.setAttribute("rgb", argb(look.fill));
 		pattern.appendChild(bg);
 		fill.appendChild(pattern);
-		dxf.appendChild(fill);
+		// After font and number format, before alignment, protection and border.
+		dxf.insertBefore(fill, kids(dxf).find((e) => ["alignment", "protection", "border", "extLst"].includes(e.localName)) ?? null);
 	}
-	dxfs.appendChild(dxf);
-	const n = kids(dxfs, "dxf").length;
-	dxfs.setAttribute("count", String(n));
-	pkg.zip.file(stylesPath, serialize(doc));
-	return n - 1;
+	if (old && !kids(dxf).length) throw new RuleError("Pick a format for the rule to apply: a fill, a text colour, bold or italic.");
+	return dxf;
 }
 
 /** Takes the cells (or, with null, the whole sheet) out of every conditional formatting rule, as Excel's Clear Rules. */
@@ -804,8 +879,11 @@ export async function clearConditions(data: ArrayBuffer | Uint8Array, sheetName:
 export function tableHeadings(texts: string[]): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
-	texts.forEach((raw, i) => {
-		let base = raw.replace(/[\r\n]+/g, " ").trim() || `Column${i + 1}`;
+	const given = texts.map((raw) => raw.replace(/[\r\n]+/g, " ").trim());
+	// A blank one takes the first number no heading has.
+	const free = () => { for (let n = 1; ; n++) if (!seen.has(`column${n}`) && !given.some((g) => g.toLowerCase() === `column${n}`)) return `Column${n}`; };
+	given.forEach((raw) => {
+		let base = raw || free();
 		if (base.length > 255) base = base.slice(0, 255);
 		let name = base;
 		for (let n = 2; seen.has(name.toLowerCase()); n++) name = `${base}${n}`;
@@ -926,6 +1004,49 @@ async function eachPivotSource(pkg: Pkg, parseXml: ParseXml, serialize: Serializ
 	}
 }
 
+/** Whether a filter in `el` (a table, or a sheet's own filter) shows only some rows. `on`: only by the columns it's true for, from 0. */
+export const filtersSomething = (el: Element, on: (colId: number) => boolean = () => true): boolean =>
+	Array.from(el.getElementsByTagNameNS("*", "filterColumn")).some((f) => kids(f).length > 0 && on(Number(f.getAttribute("colId"))));
+
+/**
+ * The rows of a sheet to show again when the filters on some of its columns go (`goes`), as Excel shows them. A file
+ * doesn't say whether a filter or Hide hid a row: it's the filter where the filter leaves the row out, as its cells are
+ * now, and no filter that stays does too. A grouped row may be hidden by its group, and stays. With a filter Ingot can't
+ * work out (by colour or icon), every hidden row under its headings counts as its, unless the sheet has rows hidden
+ * outside its filters: then some were hidden by hand, and which can't be told.
+ */
+export async function rowsFreed(data: Uint8Array, sheetName: string, goes: (f: AutoFilter, col: number) => boolean, parseXml: ParseXml): Promise<number[]> {
+	const wb = await readWorkbook(data, parseXml);
+	const sheet = wb.sheets.find((s) => s.name.toLowerCase() === sheetName.toLowerCase());
+	if (!sheet?.hiddenRows?.size) return [];
+	const hides = (f: AutoFilter) => {
+		try {
+			return hiddenBy(sheet, f, wb.date1904, (c) => isDateFormat(wb.styles?.[c.style ?? 0]?.fmt ?? "")).hide;
+		} catch {
+			return null; // Filtered in a way Ingot can't work out.
+		}
+	};
+	const freed = new Set<number>(), stay: Rect[] = [], kept = new Set<number>();
+	const byHand = [...sheet.hiddenRows].some((r) => !sheet.outline?.rows.has(r) && !sheet.autoFilters?.some((f) => r > f.range.r1 && r <= f.range.r2));
+	for (const f of sheet.autoFilters ?? []) {
+		const left = { ...f, columns: new Map([...f.columns].filter(([col]) => !goes(f, col))) };
+		const still = hides(left);
+		if (still) for (const r of still) kept.add(r);
+		else stay.push(f.range);
+		if (left.columns.size === f.columns.size) continue;
+		const all = hides(f);
+		for (const r of all ?? (byHand ? [] : sheet.hiddenRows)) if (sheet.hiddenRows.has(r) && r > f.range.r1 && r <= f.range.r2) freed.add(r);
+	}
+	return [...freed].filter((r) => !kept.has(r) && !sheet.outline?.rows.has(r) && !stay.some((s) => r > s.r1 && r <= s.r2));
+}
+
+/** Shows hidden rows again. */
+export function showRows(sheet: Document, rows: number[]): void {
+	if (!rows.length) return;
+	const again = new Set(rows);
+	for (const r of Array.from(sheet.getElementsByTagNameNS("*", "row"))) if (again.has(Number(r.getAttribute("r")))) r.removeAttribute("hidden");
+}
+
 /**
  * Turns a table back into plain cells (Convert to Range): formulas that read it by name read its cells instead, and its
  * filter buttons go. The cells keep what they hold.
@@ -941,14 +1062,17 @@ export async function convertTable(data: ArrayBuffer | Uint8Array, name: string,
 	const totals = Number(root.getAttribute("totalsRowCount") ?? 0);
 	const columns = Array.from(t.doc.getElementsByTagNameNS("*", "tableColumn")).map((c) => c.getAttribute("name") ?? "");
 	const place: TablePlace = { name: t.name, sheet: t.sheet, ...t.rect, columns, headerRows: header, totalsRows: totals };
-	// A slicer on the table needs it; Excel removes the slicer first.
-	const id = root.getAttribute("id");
-	const slicers: string[] = [];
-	pkg.zip.forEach((n) => { if (/^xl\/slicerCaches\/[^/]+\.xml$/i.test(n)) slicers.push(n); });
-	for (const n of slicers) {
-		const xml = await pkg.zip.file(n)!.async("string");
-		if (id !== null && new RegExp(`<(?:\\w+:)?tableSlicerCache\\b[^>]*\\btableId="${id}"`).test(xml)) throw new RuleError(`A slicer filters ${t.name}. Remove the slicer in Excel first, then convert the table.`);
+	// Its slicers go with it, as in Excel.
+	const id = root.getAttribute("id"), bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+	if (id !== null) {
+		const without = await deleteTableSlicers(bytes, id, null, parseXml, serialize).catch((e: unknown) => {
+			throw e instanceof DrawingError ? new RuleError(e.message) : e;
+		});
+		if (without !== bytes) return convertTable(without, name, parseXml, serialize);
+		// One that couldn't be found on any sheet would be left filtering a table that's gone.
+		if ((await tableSlicerCaches(pkg, id, null, parseXml)).size) throw new RuleError(`Ingot can't remove a slicer that filters ${t.name}. Remove it in Excel first, then convert the table.`);
 	}
+	const again = filtersSomething(root) ? await rowsFreed(bytes, t.sheet, (f) => f.table?.toLowerCase() === t.name.toLowerCase(), parseXml) : [];
 	// Pivot tables that read it by name read its cells instead.
 	await eachPivotSource(pkg, parseXml, serialize, t.name, (src) => {
 		src.removeAttribute("name");
@@ -970,6 +1094,7 @@ export async function convertTable(data: ArrayBuffer | Uint8Array, name: string,
 		if (!kids(parts, "tablePart").length) parts.parentNode!.removeChild(parts);
 		else parts.setAttribute("count", String(kids(parts, "tablePart").length));
 	}
+	showRows(sheet, again);
 	pkg.zip.file(t.sheetPath, serialize(sheet));
 	const ctName = pkg.find("[Content_Types].xml");
 	const ct = await pkg.read("[Content_Types].xml");
@@ -981,4 +1106,34 @@ export async function convertTable(data: ArrayBuffer | Uint8Array, name: string,
 	calcOnLoad(wb);
 	pkg.zip.file(pkg.find(pkg.wbPath) ?? pkg.wbPath, serialize(wb));
 	return save(pkg.zip);
+}
+
+/** Stops as saved: a number for a number or percent, a formula as Excel keeps it; or why one can't be. */
+export function savedStops(list: Stop[], toFormula: (typed: string) => string | null, asNumber: (typed: string) => number | null): Stop[] | string {
+	const out: Stop[] = [];
+	for (const st of list) {
+		if (st.type === "min" || st.type === "max") { out.push({ type: st.type }); continue; }
+		const typed = (st.val ?? "").trim();
+		if (!typed) return "Fill in a value for each stop.";
+		if (st.type === "formula") {
+			const f = toFormula(typed.startsWith("=") ? typed : `=${typed}`);
+			if (f === null) return `${typed} isn't a formula Ingot can read.`;
+			out.push({ type: "formula", val: f.replace(/^=/, "") });
+			continue;
+		}
+		// "50%" is 50 percent here, not a half.
+		const share = st.type === "percent" || st.type === "percentile";
+		const n = asNumber(share ? typed.replace(/\s*%$/, "") : typed);
+		// A number can be a cell's, which Excel keeps as it is.
+		const cell = n === null && st.type === "num" ? toFormula(typed.startsWith("=") ? typed : `=${typed}`)?.replace(/^=/, "") : undefined;
+		if (cell && /^(?:(?:'(?:[^']|'')+'|[^'!]+)!)?\$[A-Z]{1,3}\$\d+$/i.test(cell)) {
+			out.push({ type: "num", val: cell });
+			continue;
+		}
+		if (n === null) return `${typed} isn't a number.`;
+		if (share && (n < 0 || n > 100)) return "Percents and percentiles go from 0 to 100.";
+		out.push({ type: st.type, val: String(n) });
+	}
+	list.forEach((st, i) => { if (st.gt) out[i]!.gt = true; });
+	return out;
 }

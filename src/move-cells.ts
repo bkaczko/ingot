@@ -1,14 +1,14 @@
 // Cutting cells and pasting them elsewhere, as Excel moves them: every reference to a cell that was cut follows it (in
-// formulas on any sheet, names, checks, conditional formats, charts and what pivot tables read), and its note, links, checks and
-// conditional formats go with it. A reference to only part of what was cut stays as it is.
+// formulas on any sheet, names, checks, conditional formats, charts and what pivot tables read), and its note or comments,
+// links, sparkline, checks, conditional formats and merged cells go with it. A reference to only part of what was cut stays as it is.
 import { MAX_COL, MAX_ROW, type RefParts, mapAttrRefs, mapRefs, mapVmlRefs, moveFormula, parseRefBody, refBodyText } from "./refs";
 import { originOf } from "./cond";
-import { SHEET_ORDER, addRel, setComment } from "./comments";
+import { SHEET_ORDER, addRel, addThread, setComment } from "./comments";
 import { rectMinus, rectText } from "./rules";
 import { sheetPrefix } from "./sheets";
 import { type Pkg, type Rect, openPackage, save } from "./styles";
 import { type ParseXml, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
-import { type CellEdit, type SerializeXml, WORKBOOK_ORDER, applyEdits, insertInOrder } from "./xlsx-write";
+import { type CellEdit, type SerializeXml, WORKBOOK_ORDER, applyEdits, insertInOrder, nameCells } from "./xlsx-write";
 import { standardVmlPrefixes } from "./xml";
 
 export interface CellMove {
@@ -27,10 +27,13 @@ const NS_X14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 /** Where a sheet keeps Excel 2010's own kinds of rules and checks. */
 const EXT_URI: Record<string, string> = { conditionalFormattings: "{78C0D931-6437-407d-A8EE-F0AAD7539E65}", dataValidations: "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" };
 
+const SPARKLINES_URI = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}";
+
 const kids = (el: Element, name?: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (!name || (n as Element).localName === name));
 const all = (el: Document | Element, name: string): Element[] => Array.from(el.getElementsByTagNameNS("*", name));
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const inside = (a: Rect, b: Rect) => a.r1 >= b.r1 && a.r2 <= b.r2 && a.c1 >= b.c1 && a.c2 <= b.c2;
+const overlaps = (a: Rect, b: Rect) => !!common(a, b);
 const common = (a: Rect, b: Rect): Rect | null => {
 	const r = { r1: Math.max(a.r1, b.r1), c1: Math.max(a.c1, b.c1), r2: Math.min(a.r2, b.r2), c2: Math.min(a.c2, b.c2) };
 	return r.r1 <= r.r2 && r.c1 <= r.c2 ? r : null;
@@ -109,23 +112,25 @@ export function movedFrom(move: CellMove): (sheet: string, ref: string) => strin
 
 /**
  * Moves cells: `cells` are what was cut, by where they were, with their formulas and values. `rules`: whether checks and
- * conditional formats move too (an .ods file can't have those changed).
+ * conditional formats move too. `under`: cells there already that whole columns
+ * or rows land on where they had nothing, which go.
  */
-export async function moveCells(data: Uint8Array, move: CellMove, cells: CellEdit[], parseXml: ParseXml, serialize: SerializeXml, { rules = true } = {}): Promise<Uint8Array> {
+export async function moveCells(data: Uint8Array, move: CellMove, cells: CellEdit[], parseXml: ParseXml, serialize: SerializeXml, { rules = true, under = [] as string[] } = {}): Promise<Uint8Array> {
 	const m = new Mover(move);
 	if (!m.across && !m.dRow && !m.dCol) return data;
 	if (m.to.r2 > MAX_ROW || m.to.c2 > MAX_COL) throw new Error("There isn't room there for what was cut.");
 	const spills = await spillsIn(data, move, parseXml);
-	const landing: CellEdit[] = [], left: CellEdit[] = [];
+	data = await moveTables(data, m, parseXml, serialize);
+	const landing: CellEdit[] = under.map((ref) => ({ sheet: move.toSheet, ref, value: null, style: 0 })), left: CellEdit[] = [];
 	for (const c of cells) {
 		const p = parseA1(c.ref)!;
 		landing.push({ ...c, sheet: move.toSheet, ref: `${indexToCol(p.col + m.dCol)}${p.row + m.dRow}` });
-		if (m.across || !inside({ r1: p.row, c1: p.col, r2: p.row, c2: p.col }, m.to)) left.push({ sheet: move.sheet, ref: c.ref, value: null });
+		if (m.across || !inside({ r1: p.row, c1: p.col, r2: p.row, c2: p.col }, m.to)) left.push({ sheet: move.sheet, ref: c.ref, value: null, style: 0 });
 	}
 	// Emptying a formula that spills clears where it spilled, so that's done before anything lands there. What it had
 	// spilled goes in before the formula itself, which would otherwise find its way blocked.
 	landing.sort((a, b) => Number(!!a.formula) - Number(!!b.formula));
-	const emptied = spills.length ? await applyEdits(data, cells.map((c) => ({ sheet: move.sheet, ref: c.ref, value: null })), parseXml, serialize) : data;
+	const emptied = spills.length ? await applyEdits(data, cells.map((c) => ({ sheet: move.sheet, ref: c.ref, value: null, style: 0 })), parseXml, serialize) : data;
 	const placed = await applyEdits(emptied, spills.length ? landing : [...left, ...landing], parseXml, serialize);
 	return new Follow(await openPackage(placed, parseXml), m, parseXml, serialize).run(spills, rules);
 }
@@ -138,10 +143,78 @@ async function spillsIn(data: Uint8Array, move: CellMove, parseXml: ParseXml): P
 	return all(parseXml(xml), "f").filter((f) => f.getAttribute("t") === "array").map((f) => rectOf(f.getAttribute("ref") ?? "")).filter((r): r is Rect => !!r && inside(r, move.from));
 }
 
+/**
+ * Tables cut whole go with their cells, as in Excel, keeping their names and columns. It's done before the cells move, so
+ * that emptying their headings doesn't rename their columns.
+ */
+async function moveTables(data: Uint8Array, m: Mover, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const source = await pkg.sheetPath(m.m.sheet), target = await pkg.sheetPath(m.m.toSheet);
+	const on = async (sheet: string) => {
+		const xml = await pkg.read(relsPath(sheet)), rels = xml ? parseXml(xml) : null;
+		const out: { rel: Element; rels: Document; path: string; doc: Document; rect: Rect }[] = [];
+		for (const rel of rels ? all(rels, "Relationship") : []) {
+			if (!(rel.getAttribute("Type") ?? "").endsWith("/table")) continue;
+			const path = resolveTarget(sheet, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/")), text = await pkg.read(path);
+			const doc = text ? parseXml(text) : null, rect = rectOf(doc?.documentElement.getAttribute("ref") ?? "");
+			if (doc && rect) out.push({ rel, rels: rels!, path, doc, rect });
+		}
+		return out;
+	};
+	const here = await on(source), cut = here.filter((t) => inside(t.rect, m.m.from));
+	if (!cut.length) return data;
+	const others = m.across ? await on(target) : here.filter((t) => !cut.includes(t));
+	const put = (path: string, doc: Document) => pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
+	for (const t of cut) {
+		const name = t.doc.documentElement.getAttribute("displayName") ?? "The table";
+		if (all(t.doc, "filterColumn").length) throw new Error(`${name} is filtered. Clear its filter first, then move it.`);
+		if (others.some((o) => overlaps(o.rect, m.shifted(t.rect)))) throw new Error("A table can't be put over part of another table.");
+		for (const el of [t.doc.documentElement, ...["autoFilter", "sortState", "sortCondition"].flatMap((n) => all(t.doc, n))]) {
+			const r = rectOf(el.getAttribute("ref") ?? "");
+			if (r) el.setAttribute("ref", rectText(m.shifted(r)));
+		}
+		put(t.path, t.doc);
+	}
+	if (m.across) {
+		const from = parseXml((await pkg.read(source))!), to = parseXml((await pkg.read(target))!);
+		const relsXml = await pkg.read(relsPath(target));
+		const rels = parseXml(relsXml ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
+		let parts = kids(to.documentElement, "tableParts")[0];
+		if (!parts) {
+			parts = newElement(to, "tableParts");
+			insertInOrder(to.documentElement, parts, SHEET_ORDER);
+		}
+		for (const t of cut) {
+			const id = t.rel.getAttribute("Id");
+			t.rel.parentNode!.removeChild(t.rel);
+			for (const el of all(from, "tablePart")) if (relId(el) === id) el.parentNode!.removeChild(el);
+			const part = newElement(to, "tablePart");
+			part.setAttributeNS(NS_REL, "r:id", addRel(rels, `${NS_REL}/table`, `/${t.path}`));
+			parts.appendChild(part);
+		}
+		parts.setAttribute("count", String(kids(parts, "tablePart").length));
+		for (const list of all(from, "tableParts")) {
+			if (kids(list).length) list.setAttribute("count", String(kids(list).length));
+			else list.parentNode!.removeChild(list);
+		}
+		// All of a sheet's come from the one document.
+		put(relsPath(source), cut[0]!.rels);
+		put(relsPath(target), rels);
+		put(source, from);
+		put(target, to);
+	}
+	return save(pkg.zip);
+}
+
+/** A note on a cell that went to another sheet, and the threaded comment it's the copy of, if it is one. */
+interface CutNote { ref: string; body: string; plain: string; author: string; thread?: Element[] }
+
 /** Everything that follows the cells once they've been moved. */
 class Follow {
 	/** Parts read so far, by path in lower case, with the path as it's written. */
 	private docs = new Map<string, Document>();
+	/** The sheet's filter went with what was cut. */
+	private filterMoved = false;
 	private paths = new Map<string, string>();
 
 	constructor(private pkg: Pkg, private m: Mover, private parseXml: ParseXml, private serialize: SerializeXml) {}
@@ -159,6 +232,17 @@ class Follow {
 		if (!source || !target) throw new Error("The sheet isn't there any more.");
 		const from = (await this.load(source.path))!, to = (await this.load(target.path))!;
 		const notes = m.across ? await this.notesCut(source.path) : [];
+		const drawn = m.across ? this.sparklinesCut(from) : [];
+		await this.merges(from, to, target.path);
+		// A filter on what was cut goes with it on the same sheet, as in Excel, unless it hides some of the rows.
+		const filter = m.across ? undefined : kids(from.documentElement, "autoFilter")[0], filtered = rectOf(filter?.getAttribute("ref") ?? "");
+		if (filter && filtered && inside(filtered, m.m.from) && !kids(filter, "filterColumn").length) {
+			for (const el of [filter, ...all(filter, "sortState"), ...all(filter, "sortCondition")]) {
+				const r = rectOf(el.getAttribute("ref") ?? "");
+				if (r) el.setAttribute("ref", rectText(m.shifted(r)));
+			}
+			this.filterMoved = true;
+		}
 
 		for (const s of sheets) {
 			const doc = await this.load(s.path);
@@ -179,6 +263,7 @@ class Follow {
 				}
 			}
 		}
+		if (drawn.length) this.addSparklines(to, drawn);
 		// The sheet the cells left comes last: what it hands over has to stay on the cells that landed on the other.
 		if (rules) for (const s of [...sheets.filter((x) => x !== source), source]) {
 			const doc = await this.load(s.path);
@@ -224,6 +309,7 @@ class Follow {
 		const { m } = this;
 		const landed = same(sheet, m.m.toSheet);
 		const shared = new Map<string, { text: string; row: number; col: number }>();
+		for (const data of all(doc, "sheetData")) nameCells(data);
 		for (const f of all(doc, "f")) {
 			const cell = f.parentNode as Element;
 			if (cell.localName !== "c") continue;
@@ -262,8 +348,94 @@ class Follow {
 			else if (same(sheet, this.m.m.toSheet) && inside(rect, this.m.to)) line.parentNode!.removeChild(line);
 		}
 		for (const list of all(doc, "sparklines")) {
-			const group = list.parentNode as Element;
-			if (!kids(list).length && kids(group.parentNode as Element, "sparklineGroup").length > 1) group.parentNode!.removeChild(group);
+			if (!kids(list).length) this.dropGroup(list.parentNode as Element);
+		}
+	}
+
+	/** The sparklines in cells that went to another sheet, taken off this one: each in a group of its own look. */
+	private sparklinesCut(doc: Document): Element[] {
+		const out: Element[] = [];
+		for (const group of all(doc, "sparklineGroup")) {
+			const cut = all(group, "sparkline").filter((line) => {
+				const r = rectOf(kids(line, "sqref")[0]?.textContent ?? "");
+				return r && inside(r, this.m.m.from);
+			});
+			if (!cut.length) continue;
+			const copy = group.cloneNode(true) as Element;
+			const list = kids(copy, "sparklines")[0]!;
+			for (const line of kids(list)) list.removeChild(line);
+			for (const line of cut) {
+				const at = kids(line, "sqref")[0]!;
+				at.textContent = rectText(this.m.shifted(rectOf(at.textContent ?? "")!));
+				list.appendChild(line);
+			}
+			// The date axis it goes by, and what it draws, are read from the sheet it was on.
+			for (const f of all(copy, "f")) this.follow(f, this.m.m.sheet, this.m.m.toSheet);
+			for (const a of Array.from(copy.attributes)) if (a.localName === "uid" || a.name.endsWith(":uid")) copy.setAttribute(a.name, `{${crypto.randomUUID().toUpperCase()}}`);
+			out.push(copy);
+			if (all(group, "sparkline").length) continue;
+			this.dropGroup(group);
+		}
+		return out;
+	}
+
+	/** Takes out a group of sparklines left with none, and what held it if that's empty too. */
+	private dropGroup(group: Element): void {
+		let gone = group, parent = group.parentNode as Element;
+		parent.removeChild(gone);
+		while (["sparklineGroups", "ext", "extLst"].includes(parent.localName) && !kids(parent).length) {
+			gone = parent;
+			parent = gone.parentNode as Element;
+			parent.removeChild(gone);
+		}
+	}
+
+	/** Puts groups of sparklines on the sheet the cells went to. */
+	private addSparklines(doc: Document, groups: Element[]): void {
+		let list = all(doc, "sparklineGroups")[0];
+		if (!list) {
+			const ws = doc.documentElement;
+			let exts = kids(ws, "extLst")[0];
+			if (!exts) {
+				exts = newElement(doc, "extLst");
+				insertInOrder(ws, exts, SHEET_ORDER);
+			}
+			const ext = newElement(doc, "ext");
+			ext.setAttribute("uri", SPARKLINES_URI);
+			ext.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:x14", NS_X14);
+			list = doc.createElementNS(NS_X14, "x14:sparklineGroups");
+			ext.appendChild(list);
+			exts.appendChild(ext);
+		}
+		for (const g of groups) list.appendChild(doc.importNode(g, true));
+	}
+
+	/** Merged cells that were cut go with them, and any they land on, even in part, come apart, as in Excel. */
+	private async merges(from: Document, to: Document, toPath: string): Promise<void> {
+		const { m } = this;
+		const cells = (doc: Document) => kids(doc.documentElement, "mergeCells").flatMap((l) => kids(l, "mergeCell")).map((el) => ({ el, rect: rectOf(el.getAttribute("ref") ?? "") }));
+		const cut = cells(from).filter((x) => x.rect && inside(x.rect, m.m.from));
+		for (const x of cut) x.el.parentNode!.removeChild(x.el);
+		for (const x of cells(to)) if (x.rect && overlaps(x.rect, m.to)) x.el.parentNode!.removeChild(x.el);
+		if (cut.length) {
+			for (const r of (await this.rels(toPath)).filter((x) => x.type.endsWith("/table"))) {
+				const t = rectOf((await this.load(r.target))?.documentElement.getAttribute("ref") ?? "");
+				if (t && cut.some((x) => overlaps(t, m.shifted(x.rect!)))) throw new Error("A table can't hold merged cells. Unmerge them first.");
+			}
+			let list = kids(to.documentElement, "mergeCells")[0];
+			if (!list) {
+				list = newElement(to, "mergeCells");
+				insertInOrder(to.documentElement, list, SHEET_ORDER);
+			}
+			for (const x of cut) {
+				const el = newElement(to, "mergeCell");
+				el.setAttribute("ref", rectText(m.shifted(x.rect!)));
+				list.appendChild(el);
+			}
+		}
+		for (const doc of new Set([from, to])) for (const list of kids(doc.documentElement, "mergeCells")) {
+			if (kids(list).length) list.setAttribute("count", String(kids(list).length));
+			else list.parentNode!.removeChild(list);
 		}
 	}
 
@@ -408,7 +580,7 @@ class Follow {
 		for (const el of all(wb, "definedName")) {
 			const name = el.getAttribute("name") ?? "";
 			// A sheet's filter and print settings are that sheet's.
-			if (name === "_xlnm._FilterDatabase" || (this.m.across && name.startsWith("_xlnm."))) continue;
+			if ((name === "_xlnm._FilterDatabase" && !this.filterMoved) || (this.m.across && name.startsWith("_xlnm."))) continue;
 			// A name with a relative reference means another cell from each cell that uses it.
 			if (!relative(el.textContent ?? "")) this.follow(el, only);
 		}
@@ -531,24 +703,34 @@ class Follow {
 		}
 	}
 
-	/** The notes on cells that went to another sheet, with their text as the file has it. Threaded comments stay behind. */
-	private async notesCut(path: string): Promise<{ ref: string; body: string; plain: string; author: string }[]> {
+	/** The notes on cells that went to another sheet, with their text as the file has it; threaded comments, taken off this sheet, go with the note that's their copy. */
+	private async notesCut(path: string): Promise<CutNote[]> {
 		const rels = await this.rels(path);
-		const threads = new Set<string>();
-		for (const r of rels.filter((x) => x.type.endsWith("/threadedComment"))) for (const c of all((await this.load(r.target)) ?? this.parseXml("<a/>"), "threadedComment")) threads.add((c.getAttribute("ref") ?? "").toUpperCase());
 		const doc = await this.load(rels.find((r) => r.type.endsWith("/comments"))?.target ?? "");
 		if (!doc) return [];
+		// One without a note, which isn't how Excel saves them, stays where it is rather than getting lost.
+		const noted = new Set(all(doc, "comment").map((c) => (c.getAttribute("ref") ?? "").toUpperCase()));
+		const threads = new Map<string, Element[]>();
+		for (const r of rels.filter((x) => x.type.endsWith("/threadedComment"))) {
+			const part = await this.load(r.target);
+			for (const c of part ? all(part, "threadedComment") : []) {
+				const ref = (c.getAttribute("ref") ?? "").toUpperCase(), at = rectOf(ref);
+				if (!at || !inside(at, this.m.m.from) || !noted.has(ref)) continue;
+				threads.set(ref, [...(threads.get(ref) ?? []), c]);
+				c.parentNode!.removeChild(c);
+			}
+		}
 		const authors = all(doc, "author").map((a) => a.textContent ?? "");
-		return all(doc, "comment").filter((c) => { const r = rectOf(c.getAttribute("ref") ?? ""); return r && inside(r, this.m.m.from) && !threads.has((c.getAttribute("ref") ?? "").toUpperCase()); }).map((c) => {
+		return all(doc, "comment").filter((c) => { const r = rectOf(c.getAttribute("ref") ?? ""); return r && inside(r, this.m.m.from); }).map((c) => {
 			const text = kids(c, "text")[0];
 			const holder = this.parseXml(`<text xmlns="${doc.documentElement.namespaceURI ?? ""}"/>`);
 			for (const n of text ? Array.from(text.childNodes) : []) holder.documentElement.appendChild(holder.importNode(n, true));
-			return { ref: c.getAttribute("ref")!, body: this.serialize(holder), plain: text ? all(text, "t").map((t) => t.textContent ?? "").join("") : "", author: authors[Number(c.getAttribute("authorId") ?? 0)] ?? "" };
+			return { ref: c.getAttribute("ref")!, body: this.serialize(holder), plain: text ? all(text, "t").map((t) => t.textContent ?? "").join("") : "", author: authors[Number(c.getAttribute("authorId") ?? 0)] ?? "", thread: threads.get((c.getAttribute("ref") ?? "").toUpperCase()) };
 		});
 	}
 
 	/** Moves one note to the other sheet, keeping how its text looks and who wrote it. */
-	private async noteAcross(data: Uint8Array, n: { ref: string; body: string; plain: string; author: string }): Promise<Uint8Array> {
+	private async noteAcross(data: Uint8Array, n: CutNote): Promise<Uint8Array> {
 		const { m, parseXml, serialize } = this;
 		const to = rectText(m.shifted(rectOf(n.ref)!));
 		const placed = await setComment(await setComment(data, m.m.sheet, n.ref, null, parseXml, serialize), m.m.toSheet, to, n.plain, parseXml, serialize);
@@ -569,8 +751,10 @@ class Follow {
 			}
 			comment.setAttribute("authorId", String(i));
 		}
+		if (n.thread) comment.setAttribute("shapeId", "0");
 		pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
-		return save(pkg.zip);
+		const out = await save(pkg.zip);
+		return n.thread ? addThread(out, m.m.toSheet, to, n.thread, parseXml, serialize) : out;
 	}
 
 	/** Excel lists formula cells in a chain, which it makes again when it's gone, and works everything out on opening. */

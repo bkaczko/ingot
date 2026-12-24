@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
+- In `.ods` files, data validation and conditional formatting can be added, changed and removed and follow cut cells, pictures can be inserted, pictures and charts can be moved, resized and deleted, and sheets can be duplicated.
+- Fixed: in `.ods` files, hiding a row or column with its own size didn't hide it or lost the size, deleting the row or column a picture or chart starts in deleted it, deleting the first row of a rule's or check's cells broke its formula, inserting a column could narrow its neighbours, and renaming or moving sheets could miss sparklines and scenarios.
 - Fixed: GETPIVOTDATA found an empty heading instead of a total when the pivot table shows its values as the outer row field.
 - Renaming a sheet now updates calls to a LAMBDA name kept on it ('My Sheet'!Twice(3)).
 - Deleting a sheet keeps its names that formulas still use for the whole workbook, as Excel does, instead of turning them into #REF!, and Ingot works out formulas that use them. Hyperlinks to the deleted sheet stay as they were, as in Excel.
@@ -10,7 +12,10 @@
 - Conditional formatting's formulas now use names kept on their sheet, and 1904 dates, as cell formulas do.
 - Typing reads more as Excel does: dates with a month's name or without a year (`Jan 5`, `5-Jan-26`, `January 5, 2026`, `1/2`), fractions (`1 1/2`) and negatives in brackets (`(100)`).
 - Conditional formatting can add and edit icon sets, "a date occurring" rules (like last week), and colour scales and data bars that start or end at a number, percent, percentile or formula of your own.
-- Charts: scatter charts can be made and changed, column, bar, line and area charts can be stacked or stacked to 100%, and straight trendlines can be added, as in Excel.
+- Charts: scatter charts can be made and changed, column, bar, line and area charts can be stacked or stacked to 100%, combo charts with a second axis and stock charts can be made, every kind of trendline can be added, and two or more columns of labels show a level each, as in Excel.
+- Refreshing a pivot table adds rows and columns for new items and takes out those that are gone, as Excel does, and a slicer on a row or column field filters it. A pivot table that would grow over other cells is left as it was, saying which cell.
+- Pivot tables can be made and changed in outline and tabular form, with grand totals and subtotals on or off, and values as a % of a total, a difference, a running total or a rank. Those with blank rows, repeated labels, renamed or hidden items, or a table or name as their source can have their fields changed.
+- Fixed: a pivot table with dates or blanks in its rows or columns couldn't be refreshed or changed from the cell menu.
 - Pivot tables: a pivot table's fields can be changed (**Change pivot table fields** in the cell menu), a new one can have more than one column field, and values can be summarised by all of Excel's functions (product, count numbers, standard deviation and variance too).
 - Cells can be inserted or deleted with the rest shifting down, right, up or left, as in Excel (in `.xlsx` files): formulas, formatting rules, notes and pictures move with them as Excel moves them. Cells across a whole table add or delete table rows or columns.
 - Changing a pivot table's fields keeps its values' number formats, renamed fields, its own headings, banded rows and columns and Excel 2010's options for it.
@@ -32,6 +37,62 @@
 - Dropdowns can take their list from whole columns, table columns and INDIRECT, picking an item saves the cell's exact value, and dates and times are checked as they're typed.
 - In German, French, Italian, Spanish or UK English, amounts with a currency, brackets or a percent sign, and dates with dashes or month names, are read as typed, and Find searches formulas as they're shown.
 - Changing a pivot table's fields keeps its options and the order you gave its items, and changing a chart's kind keeps its colours, labels and axis settings.
+- Cutting cells takes their merged cells along, and to another sheet their comment threads and sparklines too. Cut cells no longer leave their formatting behind, and copying merged cells pastes them merged, as in Excel.
+- Typing right under a table, or beside it, adds a row or column to it as in Excel: its column formulas fill in, and formulas, names, charts and rules that read the whole column take in the new row.
+- Dropdowns whose list a formula works out (OFFSET, INDEX, INDIRECT, IF, CHOOSE) show their arrow, and those and limits that are formulas are checked as you type.
+- Printing: long text goes on to the next page instead of being cut off at the page's edge, and cells set to Shrink to fit are shrunk.
+- The fill handle goes by what's beside a lone number, as Excel does.
+- A table's blank headings are named from Column1 on, as in Excel.
+- Fixed: a photo taken with the phone or camera turned went in squashed or on its side, and pictures turned or mirrored in Excel were shown and printed unturned.
+- Fixed: a picture placed past the cells in use wasn't shown.
+- Fixed: changing a pivot table's fields cleared cells beside its filters.
+- Fixed: pivot tables mixed up long numbers that differ only in their last digits (order numbers, say), and Refresh missed small changes to large totals.
+- Fixed: Refresh emptied a pivot table's row for a date with a fraction of a second, like a pasted NOW().
+- Fixed: a new pivot table made from a table with a totals row counted the totals too.
+- Fixed: a difference from the previous or next item showed #N/A when the item beside it was no longer in the data.
+- Fixed: Refresh left out new items when a pivot table's filter is set to include them.
+- Fixed: two columns whose headings differ only by a space were read as one in pivot tables.
+- Fixed: pivot tables counted rows twice when they had both empty cells and cells with empty text, Count left out cells with empty text, and an error was mixed up with text that reads the same.
+- Pivot charts follow their pivot table after a refresh, a slicer or timeline pick, or a change of fields. Ingot says so when it has to leave one as it was.
+- Fixed: slicers and timelines could change pivot tables on a protected sheet.
+- Fixed: a pivot table made or changed in a Strict Open XML workbook was saved in the ordinary form.
+- Fixed: shifting cells left or right under a filtered list changed or dropped its filter.
+- In a cell formatted as a fraction, `1/2` is a half, as in Excel.
+- A validation's formula that uses ROW() or COLUMN() goes by the cell being checked.
+- Fixed: in `.ods` files, deleting a sheet could delete another sheet's dropdowns, inserted rows or columns could leave a dropdown reading the wrong cells, and deleting a chart's column was refused or doubled another chart.
+- Fixed: when a whole column or row has a fill, borders or another format, its empty cells now show it.
+- Fixed: in `.xls` and `.xlsb` files, a formula that reads another workbook could show an error or read one of the workbook's own sheets. Converted, it now keeps its last value.
+- Fixed: links to a sheet with & or an apostrophe in its name didn't work in some files.
+- A formula that fills several cells (SORT, FILTER, UNIQUE, SEQUENCE, GROUPBY) shows all its results as soon as it's typed, and they grow, shrink or show #SPILL! as in Excel. Before, only the first showed until Excel opened the file.
+- What you were typing when Obsidian was force-quit is offered back when you open the file again.
+- Custom checks (data validation by a formula) are checked as you type.
+- Conditional formatting can add and change icons of your own choosing, the stars, triangles and boxes icons, rules above or below a number of standard deviations, and rules that read another sheet.
+- Formatting a whole column or row covers all of it, so cells filled in later have it too.
+- Cells set to Shrink to fit are made smaller on screen too.
+- BAHTTEXT is calculated.
+- Cutting a whole table moves the table, inserted rows and columns look like the ones before them, whole columns and rows pasted replace what was there, and a table grows when you fill cells down under it, as in Excel.
+- An error value typed, copied, sorted or filled (#N/A) stays an error rather than text.
+- Comments that @mention someone can be edited; the mentions stay on their names.
+- Array formulas can be copied, and cleared or typed over all at once.
+- SUBTOTAL(9) and the like leave out rows a filter hides, and count those hidden by hand.
+- Links in notes to `.ods` and the other files Ingot opens follow renamed sheets.
+- In a `.csv`, fields you didn't change keep the quotes and capitals they had.
+- Printing: a chart or picture over a page's edge carries on to the next page, and one whose first row is hidden, or that starts outside the print area, is printed.
+- Fixed: a tall chart or picture under the data could be cut off in print, and blank rows printed too thin.
+- Chart sheets print with their own paper, margins, headers and footers, and can be duplicated.
+- Rows, columns or cells that hold a whole table can be deleted, and the table goes with them.
+- Cells can be merged over the first cell of a formula Excel fills down.
+- Fixed: a sheet whose cells don't say where they are (as some programs write them) could be saved with cells out of place.
+- Fixed: cells could be merged on a protected sheet.
+- Fixed: a formula with XNPV and only two arguments stopped the whole workbook from recalculating.
+- Duplicating a sheet copies its slicers, which filter the copy. Turning a table into a range, or deleting a column a slicer filters, removes the slicer, as in Excel.
+- Sheets whose gridlines or zeros are turned off in Excel show without them.
+- Fixed: Excel repaired some workbooks converted from `.xls` or `.xlsb`: ones whose author's name had a space around it, with references to deleted sheets, a print area for the whole workbook, very wide columns, a sheet called S2 or 2024, or names with spaces or that read as cells.
+- Fixed: some damaged `.xls` and `.xlsb` files could freeze Obsidian.
+- Fixed: converting an `.xls` or `.xlsb` file lost its frozen panes, page setup, headers and footers, page breaks, tab colours and formatting on part of a cell's text, and an `.xls` file's links on empty cells.
+- **Print…** and **Convert to .xlsx** follow an `.ods` file's page setup: paper, margins, scale, headers and footers, print ranges, repeated rows and columns, and page breaks.
+- In `.ods` files, formatting on part of a cell's text is shown, and stays when the cell is moved or copied. Resizing a row or column keeps its page break.
+- Fixed: a conditional formatting rule couldn't be added to a workbook with no styles in it, as some programs write them.
 
 ## 0.3.1
 
@@ -59,6 +120,20 @@
 - **Duplicate** in a tab's menu copies a sheet of an `.xlsx` file with its tables, charts, pivot tables, notes, comments, rules and names, as Excel's Move or Copy does (not yet a sheet with slicers or timelines).
 - **Manage rules** in the cell menu lists a sheet's conditional formatting rules, each to edit, delete or apply to other cells. **Design** (a table's name) in the cell menu resizes the table and changes its totals row, banding and style.
 - **New comment** starts a threaded comment Excel shows in its Comments pane; **New note** is the old kind.
+- **Insert sparklines** makes line, column and win/loss sparklines, with their points, colours, line width and axis limits; **Edit sparklines** changes a group's data and look, and they can be cleared one by one or by group.
+- **Insert slicer** adds slicers for a table's columns, or for a pivot table's fields.
+- Timelines can be deleted, which clears the dates they picked.
+- A chart grouped with shapes is drawn in its own place in the group, and can be moved, resized or deleted alone. A chart whose cells aren't one block can be given new cells.
+- Fixed: in `.ods` files, rows and columns could be inserted or deleted through a pivot table on a sheet with a space in its name, conditional formatting didn't show on a sheet with a dot in its name, and a chart whose cells were all deleted disappeared.
+- Fixed: an array formula (Ctrl+Shift+Enter) could update only some of its cells, or none, when its result was a different size from its range. The whole range now updates, as in Excel.
+- Fixed: duplicating a sheet could give its table a name Excel doesn't allow, like Tax3, which is also a cell. It's now Tax_3.
+- Fixed: a cell whose whole text had its own font (all of it bold and red, say) didn't show it, and lost it when moved or copied.
+- Fixed: changing a whole cell's font, size, colour, bold, italic, underline or strikethrough left words with their own look as they were. They now change too, as in Excel, also when you paste only formats.
+- Fixed: charts drew areas over columns, and didn't show data labels on lines and areas without markers.
+- Fixed: changing a chart to one of Excel's newer kinds could leave a file from some apps for Excel to repair.
+- Fixed: a right-to-left sparkline coloured its first and last points the wrong way round.
+- Turning a filtered table into a range, or deleting a column with a filter, shows the rows the filter hid.
+- Fixed: sparklines drew cells in hidden rows and columns, which Excel leaves out, and a slicer could read the wrong column of a table whose columns had been moved.
 - Each shape of a treemap or sunburst can have its own colour. On a map chart, the legend, data labels, map labels and colour scale can change.
 - In `.ods` files: a password can be set, changed or removed, kept as LibreOffice 24.2 and later keep it; existing charts can change; filters by colour and by date groups save; and rows and columns can be inserted or deleted in files with scenarios, consolidation, label ranges, sparklines, detective arrows or links to other files.
 - Filters by a date period (today, this week, last month, a quarter and the rest), by cell or font colour, and by icon, as in Excel; a column Excel filtered one of these ways no longer stops the others from changing.

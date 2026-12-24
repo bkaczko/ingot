@@ -245,14 +245,16 @@ test("a Strict file takes a picture, moves it and deletes it, and stays Strict",
 	assert.doesNotMatch((await text(gone, "xl/worksheets/sheet1.xml"))!, /drawing/);
 });
 
-test("a chart in a group isn't moved or deleted alone, which would change the whole group", async () => {
+test("a chart in a group that doesn't say where its parts are isn't moved alone, and is deleted without the rest", async () => {
 	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/openpyxl-budget.xlsx"));
 	const xml = await zip.file("xl/drawings/drawing1.xml")!.async("string");
 	zip.file("xl/drawings/drawing1.xml", xml.replace(/<graphicFrame>[\s\S]*<\/graphicFrame>/, (g) => `<grpSp><nvGrpSpPr><cNvPr id="2" name="Group 1"/><cNvGrpSpPr/></nvGrpSpPr><grpSpPr/>${g}<sp><nvSpPr><cNvPr id="3" name="Box"/><cNvSpPr txBox="1"/></nvSpPr><spPr/></sp></grpSp>`));
 	const grouped = await zip.generateAsync({ type: "uint8array" });
 	const chart = { sheet: "Budget", chart: "xl/charts/chart1.xml" };
-	await assert.rejects(deleteDrawing(grouped, chart, parseXml, serialize), DrawingError);
-	await assert.rejects(placeDrawing(grouped, chart, { from: { col: 1, row: 1, x: 0, y: 0 }, size: [100, 100] } as never, parseXml, serialize), DrawingError);
+	const left = (await text(await deleteDrawing(grouped, chart, parseXml, serialize), "xl/drawings/drawing1.xml"))!;
+	assert.match(left, /name="Box"/);
+	assert.doesNotMatch(left, /graphicFrame/);
+	await assert.rejects(placeDrawing(grouped, chart, { dx: 5, dy: 5, dw: 0, dh: 0 }, parseXml, serialize), DrawingError);
 });
 
 test("a picture is found again by what it draws after another is deleted, as a stale view still names it", async () => {
@@ -267,4 +269,24 @@ test("a picture is found again by what it draws after another is deleted, as a s
 	const none = await deleteDrawing(noA, target(b), parseXml, serialize);
 	assert.deepEqual((await readPictures(none, parseXml)).filter((p) => p.drawing).map((p) => p.name), []);
 	assert.deepEqual((await readPictures(noA, parseXml)).filter((p) => p.drawing).map((p) => p.name), ["b.png"]);
+});
+
+test("a photo that says it was taken turned is turned in its place, as Excel does, and moves and resizes in its box", async () => {
+	const photo = new Uint8Array(readFileSync("tests/fixtures/photo-turned.jpg"));
+	const says = (n: number) => { const b = photo.slice(); b[b.indexOf(0x45, 0) + 25] = n; return b; };
+	const drawing = async (b: Uint8Array) => (await text(b, "xl/drawings/drawing1.xml"))!;
+	const after = await insertPicture(await plain(), "Data", { row: 1, col: 1 }, photo, "photo.jpg", parseXml, serialize);
+	// 300 by 150 as saved, and so 150 by 300 on the sheet, its own box about the same middle.
+	assert.match(await drawing(after), new RegExp(`<a:xfrm rot="5400000"><a:off x="0" y="${75 * 9525}"/><a:ext cx="${300 * 9525}" cy="${150 * 9525}"/>`));
+	const [pic] = await readPictures(after, parseXml);
+	assert.deepEqual([pic!.width, pic!.height, pic!.turn], [150, 300, { rot: 90, flipH: false, flipV: false, width: 300, height: 150 }]);
+	// What the photo said is reset, and nothing else in it changes.
+	assert.deepEqual(pic!.data, says(1));
+	const placed = await placeDrawing(after, { sheet: "Data", drawing: pic!.drawing!, index: 0 }, { dx: 0, dy: 0, dw: 50, dh: 0 }, parseXml, serialize);
+	const [wider] = await readPictures(placed, parseXml);
+	assert.deepEqual([wider!.width, wider!.height, wider!.turn!.width, wider!.turn!.height], [200, 300, 300, 200]);
+	for (const [n, attrs] of [[1, ""], [2, ' flipH="1"'], [3, ' rot="10800000"'], [4, ' flipV="1"'], [5, ' rot="16200000" flipH="1"'], [7, ' rot="5400000" flipH="1"'], [8, ' rot="16200000"']] as const) {
+		const one = await insertPicture(await plain(), "Data", { row: 1, col: 1 }, says(n), "photo.jpg", parseXml, serialize);
+		assert.ok((await drawing(one)).includes(`<a:xfrm${attrs}><a:off`), `orientation ${n}`);
+	}
 });

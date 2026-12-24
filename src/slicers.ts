@@ -1,8 +1,9 @@
 // Slicers (Insert › Slicer): a box of buttons, one per value of a pivot table's or table's column, the picked ones
 // shaded. Drawn as Excel's default slicer style from the slicer's cache: a pivot slicer's values come from the pivot
 // cache, a table slicer's from the table's column and its filter. Clicking a table slicer's button filters the table;
-// a pivot table's slicer is drawn only, as Ingot doesn't recalculate pivot tables.
+// clicking a pivot table's keeps its picked items and refreshes it.
 import type JSZip from "jszip";
+import { hiddenBy } from "./filter";
 import { unescapeText } from "./xlsx";
 import type { ParseXml, Workbook } from "./xlsx";
 
@@ -62,10 +63,12 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 		if (tabular.getAttribute("sortOrder") === "descending") items.reverse();
 	} else if (tableCache && workbook) {
 		// Values from the table's column, picked by the table's filter.
-		const tableId = tableCache.getAttribute("tableId"), col = Number(tableCache.getAttribute("column") ?? 0);
+		const tableId = tableCache.getAttribute("tableId"), id = tableCache.getAttribute("column") ?? "";
 		const part = (await partsUnder(zip, /^xl\/tables\/[^/]+\.xml$/i, parseXml)).map((d) => d.documentElement).find((t) => t.getAttribute("id") === tableId);
 		const table = workbook.tables?.find((t) => t.name === part?.getAttribute("name"));
 		const sheet = table && workbook.sheets.find((s) => s.name === table.sheet);
+		// It names its column by the column's id, which stays its own as others are added, removed or moved.
+		const col = part ? els(part, "tableColumn").findIndex((c) => c.getAttribute("id") === id) + 1 : 0;
 		if (!table || !sheet || !col) return null;
 		const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(table.ref.replace(/\$/g, ""));
 		if (!m) return null;
@@ -74,8 +77,14 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 		const abs = colNum(m[1]!) + col - 1;
 		target = { name: table.name, sheet: sheet.name, col: abs };
 		const seen = new Map<string, boolean>();
-		const filter = sheet.autoFilters?.find((f) => f.table === table.name)?.columns.get(abs);
-		const hidden = sheet.hiddenRows;
+		const own = sheet.autoFilters?.find((f) => f.table === table.name), filter = own?.columns.get(abs);
+		// Rows the table's other columns filter out; when that can't be worked out here, whichever are hidden.
+		let hidden = sheet.hiddenRows;
+		try {
+			if (own) hidden = new Set(hiddenBy(sheet, { ...own, columns: new Map([...own.columns].filter(([c]) => c !== abs)) }, workbook.date1904).hide);
+		} catch {
+			// a filter by colour or icon, or one Ingot doesn't know
+		}
 		for (let r = +m[2]! + table.headerRows; r <= +m[4]! - table.totalsRows; r++) {
 			const cell = sheet.cells.get(`${letters(abs)}${r}`);
 			const text = cell?.text ?? "";
@@ -85,8 +94,11 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 		}
 		const picked = (v: string) => !filter || (!("values" in filter) ? true : v === "(blank)" ? filter.blank : filter.values.some((x) => x.toLowerCase() === v.toLowerCase()));
 		const sorted = [...seen.keys()].sort((a, b) => (a === "(blank)" ? 1 : b === "(blank)" ? -1 : Number(a) - Number(b) || a.localeCompare(b)));
-		items = sorted.map((text) => ({ text, picked: picked(text), noData: !seen.get(text) }));
-		if (tableCache.getAttribute("sortOrder") === "descending") items.reverse();
+		if (tableCache.getAttribute("sortOrder") === "descending") sorted.reverse();
+		// Values with no data go last, unless the slicer keeps them in their place or doesn't tell them apart.
+		const cross = tableCache.getAttribute("crossFilter") ?? "showItemsWithDataAtTop";
+		items = sorted.map((text) => ({ text, picked: picked(text), noData: cross !== "none" && !seen.get(text) }));
+		if (cross === "showItemsWithDataAtTop") items = [...items.filter((i) => !i.noData), ...items.filter((i) => i.noData)];
 	} else return null;
 	// No item picked means none is filtered out.
 	if (!items.some((i) => i.picked)) items = items.map((i) => ({ ...i, picked: true }));

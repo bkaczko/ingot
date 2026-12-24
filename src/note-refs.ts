@@ -1,7 +1,7 @@
 import { TFile } from "obsidian";
 import { indexToCol, parseTarget } from "./xlsx";
 import type IngotPlugin from "./main";
-import { isSheetFile } from "./files";
+import { LINKED, isSheetFile } from "./files";
 
 /** A note pointing at a cell: `[[Budget.xlsx#Budget!E10]]`, `![[...]]` or `` `cell: Budget.xlsx#Budget!E10` ``. */
 export interface NoteRef {
@@ -44,7 +44,7 @@ export class NoteRefIndex {
 		};
 		const content = text ?? await vault.cachedRead(file);
 		// Links to non-markdown files must include the extension, so a note without ".xlsx" or ".csv" can't point at a cell.
-		if (/\.(xlsx|xlsm|csv|tsv)/i.test(content)) {
+		if (LINKED.test(content)) {
 			const cache = metadataCache.getFileCache(file);
 			for (const l of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) add(l.link);
 			for (const m of content.replace(FENCED, "").matchAll(CELL_CODE)) if (m[1]) add(m[1]);

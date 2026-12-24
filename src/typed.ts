@@ -10,6 +10,8 @@ export interface TypedContext {
 	csv?: boolean;
 	/** The cell is formatted as Text. */
 	text?: boolean;
+	/** The cell is formatted as a fraction: "1/2" is a half there, not a date. */
+	fraction?: boolean;
 	/** The workbook counts days from 1904. */
 	date1904?: boolean;
 	/** Today, for a date typed without its year ("Jan 5"); the clock's when not given. */
@@ -20,6 +22,8 @@ export interface Typed {
 	value: CellValue;
 	/** The number to calculate with, when the value is saved as the text it was typed as ("1.50" in a .csv file). */
 	calc?: CellValue;
+	/** `value` is an error value, like #N/A. */
+	error?: boolean;
 	/** The number format that shows it as typed, for a cell that has none yet. */
 	numFmt?: string;
 }
@@ -40,7 +44,8 @@ export function typedValue(input: string, ctx: TypedContext = {}): Typed {
 	if (s.startsWith("'")) return { value: input.trimStart().slice(1) };
 	if (ctx.text) return { value: input };
 	if (/^(true|false)$/i.test(s)) return { value: s.toLowerCase() === "true" };
-	return number(s) ?? negative(s) ?? fraction(s) ?? date(s, !!ctx.date1904) ?? worded(s, !!ctx.date1904, (ctx.today ?? new Date()).getFullYear()) ?? { value: input };
+	if (/^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A)$/i.test(s)) return { value: s.toUpperCase(), error: true };
+	return number(s) ?? negative(s) ?? fraction(s) ?? (ctx.fraction ? division(s) : null) ?? date(s, !!ctx.date1904) ?? worded(s, !!ctx.date1904, (ctx.today ?? new Date()).getFullYear()) ?? { value: input };
 }
 
 function number(s: string): Typed | null {
@@ -71,6 +76,17 @@ function fraction(s: string): Typed | null {
 	const n = Number(m[2]) + Number(m[3]) / Number(m[4]);
 	return { value: m[1] === "-" ? -n : n, numFmt: m[4]!.length > 1 ? "# ??/??" : "# ?/?" };
 }
+
+/** "1/2" where fractions are shown, as Excel reads it in a cell formatted as one. */
+function division(s: string): Typed | null {
+	const m = /^([+-]?)(\d+)\/(\d+)$/.exec(s);
+	if (!m || Number(m[3]) === 0) return null;
+	const n = Number(m[2]) / Number(m[3]);
+	return { value: m[1] === "-" ? -n : n };
+}
+
+/** Whether a number format shows fractions ("# ?/?", "# ??/16"). */
+export const isFractionFormat = (fmt = "General"): boolean => !isDateFormat(fmt) && /[#?0]\s*\/\s*[?#\d]/.test(fmt.replace(/"[^"]*"|\\./g, ""));
 
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 

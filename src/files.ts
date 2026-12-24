@@ -35,6 +35,9 @@ export function isSheetFile(f: TAbstractFile | null | undefined): f is TFile {
 	return f instanceof TFile && SHEET_EXTENSIONS.includes(f.extension.toLowerCase());
 }
 
+/** Text that names a spreadsheet file, which a link to a cell in one always does. */
+export const LINKED = new RegExp(`\\.(?:${SHEET_EXTENSIONS.join("|")})\\b`, "i");
+
 export const isSheetPath = (path: string): boolean => SHEET_EXTENSIONS.includes(path.slice(path.lastIndexOf(".") + 1).toLowerCase());
 
 export const isCsv = (file: TFile): boolean => CSV_EXTENSIONS.includes(file.extension.toLowerCase());
@@ -308,7 +311,8 @@ export async function writeSheetFile(vault: Vault, file: TFile, bytes: Uint8Arra
 	}
 	const { dialect, encoding } = style ?? await csvStyle(vault, file);
 	const widths = await csvWidths(bytes, parseXml);
-	const csv = saveCsv(await readWorkbook(bytes, parseXml), dialect, file.extension, fit ? fit(widths) : widths);
+	const was = decodeCsv(new Uint8Array(await vault.readBinary(file))).text;
+	const csv = saveCsv(await readWorkbook(bytes, parseXml), dialect, file.extension, fit ? fit(widths) : widths, was);
 	let out: Uint8Array;
 	try {
 		out = encodeCsv(csv, encoding);

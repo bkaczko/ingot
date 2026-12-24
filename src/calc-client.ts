@@ -1,10 +1,10 @@
 import code from "worker:./calc-worker";
-import type { Recalculated } from "./calc";
+import type { ArrayResult, Recalculated } from "./calc";
 import type { PivotData } from "./pivot-data";
 import type { CellValue, DataTable, DefinedName, LinkedBook, TableDef, Workbook } from "./xlsx";
 
 type Request =
-	| { type: "load"; frozen?: number; timeZone: string; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
+	| { type: "load"; frozen?: number; timeZone: string; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; merges?: { r1: number; c1: number; r2: number; c2: number }[]; dataTables?: DataTable[]; cells: [string, CellValue, string | null, string | null, boolean][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
 	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
 	| { type: "evaluate"; formulas: string[]; sheet?: string }
 	| { type: "thaw" }
@@ -19,6 +19,8 @@ export interface CalcResponse {
 	/** Each set cell's new value, in the order given. */
 	values?: { value: CellValue; isError: boolean }[];
 	changed?: Recalculated[];
+	/** Formulas whose results fill other cells than they did. */
+	arrays?: ArrayResult[];
 	/** Each formula's result, for "evaluate"; null for an error. */
 	results?: CellValue[];
 }
@@ -68,7 +70,7 @@ export class CalcClient {
 			pivots: wb.pivots,
 			tables: wb.tables,
 			// The range a formula's results fill goes too: the calculator reads dynamic arrays (GROUPBY's too) by it.
-			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], filters: s.filters, dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null, string | null] => [ref, c.value, c.formula ?? null, c.spill ?? null]) })),
+			sheets: wb.sheets.map((s) => ({ name: s.name, hiddenRows: [...s.hiddenRows ?? []], filters: s.filters, merges: s.merges, dataTables: s.dataTables, cells: [...s.cells].map(([ref, c]): [string, CellValue, string | null, string | null, boolean] => [ref, c.value, c.formula ?? null, c.spill ?? null, !!c.dynamic]) })),
 		});
 	}
 

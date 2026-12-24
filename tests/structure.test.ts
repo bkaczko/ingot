@@ -8,6 +8,7 @@ import { parseTsv, toTsv } from "../src/clipboard";
 import { dropColumnRefs, reanchor, shiftStructure, StructureError } from "../src/structure";
 import { readWorkbook } from "../src/xlsx";
 import { NS, TABLE_PART, linkedBook, linkedRefs, rowsXml, salesTable, smallBook } from "./small-book";
+import { strictly, tableSlicerBook } from "./slicer-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -454,4 +455,81 @@ test("a rule over several ranges keeps its formula written for the top left of t
 	assert.equal(reanchor("B1>5", "B3:C6 F1:G2", rows(3, 1), "S"), "B1>5");
 	// The top range deleted: B3:C6 is now B1:C4, and its own cells are still what it reads.
 	assert.equal(reanchor("B1>5", "B3:C6 F1:G2", rows(1, -2), "S"), "B1>5");
+});
+
+test("deleting a table's column takes its slicer along, as in Excel", async () => {
+	const out = await shiftStructure(await tableSlicerBook(), { sheet: "S", axis: "col", at: 1, count: -1 }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(out);
+	assert.ok(!Object.keys(zip.files).some((n) => /(slicer|drawing).*\.xml/i.test(n)));
+	assert.match(await zip.file("xl/tables/table1.xml")!.async("string"), /<tableColumns count="1">/);
+	const other = await JSZip.loadAsync(await shiftStructure(await tableSlicerBook(), { sheet: "S", axis: "col", at: 2, count: -1 }, parseXml, serialize));
+	assert.ok(other.file("xl/slicers/slicer1.xml"));
+});
+
+/** The rows of a file's first sheet that are hidden. */
+const hiddenRows = async (bytes: Uint8Array) => [...(await JSZip.loadAsync(bytes).then((z) => z.file("xl/worksheets/sheet1.xml")!.async("string"))).matchAll(/<row\b[^>]*>/g)].filter((m) => /\bhidden="1"/.test(m[0])).map((m) => Number(/\br="(\d+)"/.exec(m[0])![1]));
+const patched = async (bytes: Uint8Array, path: string, fn: (xml: string) => string) => {
+	const zip = await JSZip.loadAsync(bytes);
+	const xml = await zip.file(path)!.async("string"), out = fn(xml);
+	assert.notEqual(out, xml);
+	zip.file(path, out);
+	return zip.generateAsync({ type: "uint8array" });
+};
+const SHEET1 = "xl/worksheets/sheet1.xml", TABLE1 = "xl/tables/table1.xml";
+const dropCol = (bytes: Uint8Array, at: number, options = {}) => shiftStructure(bytes, { sheet: "S", axis: "col", at, count: -1 }, parseXml, serialize, options);
+
+test("deleting a filtered column shows the rows only its filter hid", async () => {
+	const book = await tableSlicerBook();
+	assert.deepEqual(await hiddenRows(book), [3, 5]);
+	assert.deepEqual(await hiddenRows(await dropCol(book, 1)), []);
+	// The column beside it isn't the filtered one.
+	assert.deepEqual(await hiddenRows(await dropCol(book, 2)), [3, 5]);
+	// A row the filter shows was hidden by hand, and one in a group may be hidden by the group.
+	const byHand = await patched(book, SHEET1, (x) => x.replace('<row r="4"', '<row r="4" hidden="1"').replace('<row r="5"', '<row r="5" outlineLevel="1"'));
+	assert.deepEqual(await hiddenRows(await dropCol(byHand, 1)), [4, 5]);
+	// One it should hide that's showing (a cell changed since the filter was set) doesn't keep the others hidden.
+	const stale = await patched(book, SHEET1, (x) => x.replace('<row r="5" hidden="1"', '<row r="5"'));
+	assert.deepEqual(await hiddenRows(await dropCol(stale, 1)), []);
+	// A filter that stays still hides its own: Qty over 2 leaves rows 2 and 3 out.
+	const both = await patched(await patched(book, TABLE1, (x) => x.replace("</filterColumn>", '</filterColumn><filterColumn colId="1"><customFilters><customFilter operator="greaterThan" val="2"/></customFilters></filterColumn>')), SHEET1, (x) => x.replace('<row r="2"', '<row r="2" hidden="1"'));
+	assert.deepEqual(await hiddenRows(await dropCol(both, 1)), [2, 3]);
+	// One of a kind Ingot can't work out might.
+	const other = await patched(book, TABLE1, (x) => x.replace("</filterColumn>", '</filterColumn><filterColumn colId="1"><colorFilter dxfId="0"/></filterColumn>'));
+	assert.deepEqual(await hiddenRows(await dropCol(other, 1)), [3, 5]);
+	// Going with its own column, it gives back every hidden row under it, unless rows are hidden outside the filter too.
+	const color = await patched(book, TABLE1, (x) => x.replace(/<filters>.*<\/filters>/, '<colorFilter dxfId="0"/>'));
+	assert.deepEqual(await hiddenRows(await dropCol(color, 1)), []);
+	assert.deepEqual(await hiddenRows(await dropCol(await patched(color, SHEET1, (x) => x.replace('<row r="5"', '<row r="5" outlineLevel="1"')), 1)), [5]);
+	const outside = await patched(color, SHEET1, (x) => x.replace("</sheetData>", '<row r="9" hidden="1"/></sheetData>'));
+	assert.deepEqual(await hiddenRows(await dropCol(outside, 1)), [3, 5, 9]);
+});
+
+test("the sheet's own filter gives its rows back too, in a chain of shifts and when its cells alone go", async () => {
+	const own = await patched(await tableSlicerBook(), SHEET1, (x) => x.replace(/<drawing\b.*(?=<\/worksheet>)/, "").replace("</sheetData>", '</sheetData><autoFilter ref="A1:B5"><filterColumn colId="0"><filters><filter val="Apple"/></filters></filterColumn></autoFilter>'));
+	const zip = await JSZip.loadAsync(own);
+	for (const f of ["xl/tables/table1.xml", "xl/worksheets/_rels/sheet1.xml.rels", "xl/slicers/slicer1.xml", "xl/slicerCaches/slicerCache1.xml", "xl/drawings/drawing1.xml"]) zip.remove(f);
+	const plain = await zip.generateAsync({ type: "uint8array" });
+	assert.deepEqual(await hiddenRows(await dropCol(plain, 1)), []);
+	assert.deepEqual(await hiddenRows(await dropCol(plain, 2)), [3, 5]);
+	const chain = await shiftStructure(plain, [{ sheet: "S", axis: "row", at: 1, count: 2 }, { sheet: "S", axis: "col", at: 1, count: -1 }], parseXml, serialize);
+	assert.deepEqual(await hiddenRows(chain), []);
+	assert.deepEqual(await hiddenRows(await shiftStructure(plain, [{ sheet: "S", axis: "row", at: 1, count: 2 }], parseXml, serialize)), [5, 7]);
+});
+
+test("in a Strict workbook a deleted table column takes its slicer along, and the file stays Strict", async () => {
+	const strict = await strictly(await tableSlicerBook());
+	for (const out of [await dropCol(strict, 1), await shiftStructure(strict, { sheet: "S", axis: "col", at: 1, count: -2 }, parseXml, serialize, { tables: true })]) {
+		const zip = await JSZip.loadAsync(out);
+		assert.ok(!Object.keys(zip.files).some((n) => /slicer.*\.xml/i.test(n)));
+		const wb = await zip.file("xl/workbook.xml")!.async("string");
+		assert.match(wb, /purl\.oclc\.org\/ooxml\/spreadsheetml\/main/);
+		assert.doesNotMatch(wb, /slicer|schemas\.openxmlformats\.org\/spreadsheetml/i);
+	}
+});
+
+test("a table column isn't deleted when its slicer is on a sheet protected against changing objects", async () => {
+	const lock = (objects: string) => async () => patched(await tableSlicerBook(), SHEET1, (x) => x.replace("</sheetData>", `</sheetData><sheetProtection sheet="1"${objects}/>`));
+	await assert.rejects(dropCol(await lock(' objects="1"')(), 1), (e: Error) => e instanceof StructureError && /is on S, which is protected\. Unprotect S first/.test(e.message));
+	const out = await JSZip.loadAsync(await dropCol(await lock("")(), 1));
+	assert.ok(!out.file("xl/slicers/slicer1.xml"));
 });

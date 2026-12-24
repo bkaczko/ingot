@@ -1,5 +1,5 @@
 // What GETPIVOTDATA reads: the values a pivot table shows, each with the field items and value field it shows them for.
-// Ingot doesn't refresh pivot tables, so they show what Excel last saved, and GETPIVOTDATA answers from those cells.
+// GETPIVOTDATA answers from the cells as they are, so it changes when the pivot table is refreshed.
 
 import { unescapeText } from "./xlsx";
 
@@ -27,7 +27,7 @@ const kids = (el: El | undefined, name: string): El[] => (el ? Array.from(el.chi
 const kid = (el: El | undefined, name: string): El | undefined => kids(el, name)[0];
 const num = (v: string | null, d = 0) => (v === null || v === "" ? d : Number(v));
 
-/** An item of a cache field as GETPIVOTDATA's text would match it, or null for a blank or one Ingot can't match (a date). */
+/** An item of a cache field as GETPIVOTDATA's text would match it, or null for one Ingot can't match (a date). */
 function itemText(el: El | undefined): string | null {
 	if (!el) return null;
 	const v = el.getAttribute("v");
@@ -36,13 +36,15 @@ function itemText(el: El | undefined): string | null {
 		// As IronCalc joins a number to text, so an item typed as a number finds it.
 		case "n": return v === null ? null : String(Number(v));
 		case "b": return v === "1" || v === "true" ? "TRUE" : "FALSE";
-		default: return null; // m (blank), d (date)
+		case "m": return "(blank)";
+		default: return null; // d (date)
 	}
 }
 
 /**
- * A pivot table's answers, from its definition, its cache's definition and the cells of the sheet it's on. null when
- * its layout can't be followed (a date field, a field from another cache, an item list that doesn't match).
+ * A pivot table's answers, from its definition and its cache's. A field with items Ingot can't match (dates) can't be
+ * asked about, and one whose layout can't be followed (an item list that doesn't match) has no answers: a formula that
+ * asks keeps the value it has. null when it has no place or no values.
  */
 export function pivotData(sheet: string, def: Document, cache: Document): PivotData | null {
 	const root = def.documentElement;
@@ -73,6 +75,8 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 	const dataFields = kids(kid(root, "dataFields"), "dataField").map((d) => ({ name: unescapeText(d.getAttribute("name") ?? ""), fld: num(d.getAttribute("fld")) }));
 	if (!dataFields.length) return null;
 
+	/** Fields with items that can't be matched. */
+	const unasked = new Set<string>();
 	const axis = (fieldsName: string, itemsName: string) => {
 		const fields = kids(kid(root, fieldsName), "field").map((f) => num(f.getAttribute("x")));
 		const lines: { pairs: [string, string][]; data: number }[] = [];
@@ -101,7 +105,8 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 				if (f === undefined) break;
 				if (f === -2) { data = now[k]!; continue; } // the values themselves, when they're a row or column
 				const text = items[f]?.[now[k]!];
-				if (text === null || text === undefined) return null;
+				if (text === undefined) return null;
+				if (text === null) { unasked.add(names[f]!.toLowerCase()); data = -1; break; }
 				pairs.push([names[f]!, text]);
 			}
 			lines.push({ pairs, data });
@@ -109,7 +114,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 		return lines.length ? lines : [{ pairs: [] as [string, string][], data: 0 }];
 	};
 	const rows = axis("rowFields", "rowItems"), cols = axis("colFields", "colItems");
-	if (!rows || !cols) return null;
+	if (!rows || !cols) return { sheet, ref: ref!, values: [], fields: [], cells: [] };
 
 	const cells: [string, string][] = [];
 	rows.forEach((r, ri) => cols.forEach((c, ci) => {
@@ -119,7 +124,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 		for (const v of [data.name, names[data.fld] ?? ""]) if (v) cells.push([pivotKey(v, [...r.pairs, ...c.pairs]), ref]);
 	}));
 	const values = dataFields.flatMap((d) => [[d.name.toLowerCase(), d.name], [(names[d.fld] ?? "").toLowerCase(), d.name]] as [string, string][]).filter(([k]) => k);
-	const fields = [...new Set([...kids(kid(root, "rowFields"), "field"), ...kids(kid(root, "colFields"), "field")].map((f) => num(f.getAttribute("x"))).filter((x) => x >= 0).map((x) => names[x]!.toLowerCase()))];
+	const fields = [...new Set([...kids(kid(root, "rowFields"), "field"), ...kids(kid(root, "colFields"), "field")].map((f) => num(f.getAttribute("x"))).filter((x) => x >= 0).map((x) => names[x]!.toLowerCase()))].filter((f) => !unasked.has(f));
 	// The same value under two names (a value field named as its source field) keeps the first.
 	const seen = new Set<string>();
 	return { sheet, ref: ref!, values, fields, cells: cells.filter(([k]) => !seen.has(k) && !!seen.add(k)) };

@@ -68,3 +68,31 @@ test("a formula's move says which source it's from, so rows a filter hides can b
 	const out = fillValues([{ value: 1, formula: "A2" }, { value: 1, formula: "A5" }], 2, (f, steps, from) => `${f}+${rows[from + steps]! - rows[from]!}`);
 	assert.deepEqual(out.map((o) => o.input), ["=A2+5", "=A5+5"]);
 });
+
+test("cells of a kind next to each other are a series, and the rest go round, as Excel fills them", () => {
+	const v = (...xs: (number | string)[]) => vals(xs.map((value) => ({ value })), 6);
+	assert.deepEqual(v(5, "abc", 7), [6, "abc", 8, 7, "abc", 9]);
+	assert.deepEqual(v(1, 2, "abc"), [3, 4, "abc", 5, 6, "abc"]);
+	assert.deepEqual(v("Item 1", "abc", "Item 5"), ["Item 2", "abc", "Item 6", "Item 3", "abc", "Item 7"]);
+	assert.deepEqual(v(5, "Item 1", 6), [6, "Item 2", 7, 7, "Item 3", 8]);
+	assert.deepEqual(v("Mon", "abc", 3), ["Tue", "abc", 4, "Wed", "abc", 5]);
+	assert.deepEqual(v(5, 9, "Q1"), [13, 17, "Q2", 21, 25, "Q3"]);
+	assert.deepEqual(v("Item 1", "Step 1", "abc"), ["Item 2", "Step 2", "abc", "Item 3", "Step 3", "abc"]);
+	assert.deepEqual(vals([{ value: 5 }, { value: null }], 4), [6, null, 7, null]);
+	assert.deepEqual(fillValues([{ value: 5 }, { value: "x" }], 2, move, { back: true }).map((o) => o.value), [4, "x"]);
+});
+
+test("a number counts on beside something else, and two of a kind side by side repeat, as in Excel", () => {
+	const beside = (s: Parameters<typeof fillValues>[0][0], ...b: Parameters<typeof fillValues>[0]) => fillValues([s], 2, move, { beside: b }).map((o) => o.value);
+	assert.deepEqual(beside({ value: 5 }, { value: "abc" }), [6, 7]);
+	assert.deepEqual(beside({ value: 5 }, { value: null }), [6, 7]);
+	assert.deepEqual(beside({ value: 5 }, { value: 2, formula: "1+1" }), [6, 7]);
+	assert.deepEqual(beside({ value: 5 }, { value: 46000, fmt: "yyyy-mm-dd" }), [6, 7]);
+	assert.deepEqual(beside({ value: 5 }, { value: 7 }), [5, 5]);
+	assert.deepEqual(beside({ value: 1.5 }, { value: 5 }, { value: "Q1" }), [1.5, 1.5]);
+	assert.deepEqual(beside({ value: "Item 1" }, { value: "Item 5" }), ["Item 1", "Item 1"]);
+	assert.deepEqual(beside({ value: "Item 1" }, { value: "Step 5" }), ["Item 2", "Item 3"]);
+	assert.deepEqual(beside({ value: "Mon" }, { value: "Tue" }), ["Mon", "Mon"]);
+	assert.deepEqual(beside({ value: "Mon" }, { value: "Jan" }), ["Tue", "Wed"]);
+	assert.deepEqual(beside({ value: 46000, fmt: "yyyy-mm-dd" }, { value: 46010, fmt: "yyyy-mm-dd" }), [46000, 46000]);
+});

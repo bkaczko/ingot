@@ -238,7 +238,11 @@ test("other kinds of chart: cells change in place, kind by making the chart agai
 	assert.equal(facts.kind, null);
 	assert.equal(facts.current, "Combined");
 	assert.equal(facts.why, undefined);
-	assert.throws(() => editChartXml(xml, { kind: "pie" }, wb, parseXml, serialize), ChartEditError);
+	assert.equal(facts.mixed, "combo");
+	// Made another kind in place: all its series become that kind, on one pair of axes.
+	const pied = editChartXml(xml, { kind: "pie" }, wb, parseXml, serialize);
+	valid(pied);
+	assert.equal(chartFacts(pied, parseXml).kind, "pie");
 	const both = parseXml(editChartXml(xml, { data: "Budget!A1:D4" }, wb, parseXml, serialize));
 	const groupSeries = (d: Document, tag: string) => Array.from(d.getElementsByTagNameNS("*", tag)).flatMap((g) => Array.from(g.getElementsByTagNameNS("*", "ser")).map((s) => s.getElementsByTagNameNS("*", "f")[0]?.textContent));
 	assert.deepEqual(groupSeries(both, "barChart"), ["Budget!$B$1"]);
@@ -306,12 +310,25 @@ test("scatter, bubble and stock charts: X values first, sizes by turns, and pric
 	// A stock chart's prices stay three.
 	const stock = plot(`<stockChart>${["B", "C", "D"].map((c, i) => `<ser><idx val="${i}"/><order val="${i}"/><cat><strRef><f>Budget!$A$2:$A$4</f></strRef></cat><val><numRef><f>Budget!$${c}$2:$${c}$4</f></numRef></val></ser>`).join("")}<hiLowLines/><axId val="10"/><axId val="100"/></stockChart>`);
 	assert.equal(chartFacts(stock, parseXml).current, "Stock");
+	assert.equal(chartFacts(stock, parseXml).mixed, "stockHlc");
 	validOther(editChartXml(stock, { data: "Budget!A1:D4" }, wb, parseXml, serialize));
 	assert.throws(() => editChartXml(stock, { data: "Budget!A1:C4" }, wb, parseXml, serialize), /3 columns of prices/);
 	// Series with labels of their own (two scatters, each with its X values) aren't one block, as in Excel.
 	const two = plot('<scatterChart><scatterStyle val="lineMarker"/><varyColors val="0"/><ser><idx val="0"/><order val="0"/><xVal><numRef><f>Budget!$A$2:$A$4</f></numRef></xVal><yVal><numRef><f>Budget!$B$2:$B$4</f></numRef></yVal></ser><ser><idx val="1"/><order val="1"/><xVal><numRef><f>Budget!$C$2:$C$4</f></numRef></xVal><yVal><numRef><f>Budget!$D$2:$D$4</f></numRef></yVal></ser><axId val="10"/><axId val="100"/></scatterChart>');
 	assert.equal(chartFacts(two, parseXml).data, "");
-	assert.match(chartFacts(two, parseXml).why!, /one block/);
+	assert.equal(chartFacts(two, parseXml).loose, true);
+	// A block typed for it takes the place of all its series, and lets it be another kind.
+	const one = editChartXml(two, { data: "Budget!B1:D4" }, wb, parseXml, serialize);
+	validOther(one);
+	assert.equal(chartFacts(one, parseXml).data, "Budget!B1:D4");
+	assert.equal(chartFacts(one, parseXml).loose, undefined);
+	zip.file(PART, two);
+	const loose = await zip.generateAsync({ type: "uint8array" });
+	await assert.rejects(editChart(loose, PART, { kind: "column" }, wb, parseXml, serialize), /Type the cells to chart in Data/);
+	const remade = await editChart(loose, PART, { kind: "column", data: "Budget!A1:C4" }, wb, parseXml, serialize);
+	const part = Object.keys((await JSZip.loadAsync(remade)).files).find((n) => /charts\/chart\d+\.xml$/.test(n))!;
+	const facts = await chartFactsIn(remade, part, parseXml);
+	assert.deepEqual([facts.kind, facts.data], ["column", "Budget!A1:C4"]);
 });
 
 test("the rest of the file is kept as it was", async () => {

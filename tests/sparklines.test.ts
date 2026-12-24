@@ -46,3 +46,9 @@ test("columns from zero, negatives in their colour; win/loss as up and down", ()
 	assert.equal((wl.match(/<rect/g) ?? []).length, 3);
 	assert.deepEqual(groupScale(group({ min: { type: "custom", value: 0 }, max: { type: "group" } }), [[1, 4], [9, null]]), { min: 0, max: 9 });
 });
+
+test("drawn right to left, the first point is the one at the right", () => {
+	const dots = (rightToLeft: boolean) => Array.from(sparklineSvg(group({ type: "line", rightToLeft, show: { ...group().show, first: true, last: true, high: false, low: false, negative: false, markers: false }, colors: { ...group().colors, first: "#111111", last: "#222222" } }), [1, 5, 2], 100, 20).matchAll(/<circle cx="([\d.]+)"[^>]*fill="([^"]+)"/g), (m) => [Number(m[1]) > 50, m[2]]);
+	assert.deepEqual(dots(false), [[false, "#111111"], [true, "#222222"]]);
+	assert.deepEqual(dots(true), [[false, "#222222"], [true, "#111111"]]);
+});

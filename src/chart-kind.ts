@@ -128,7 +128,7 @@ export async function remakeChart(bytes: Uint8Array, part: string, kind: AnyKind
 	const names = await chartNames(zip, parseXml);
 	const facts = chartFacts(oldXml, parseXml);
 	const data = opts.data ?? (wasNewer ? blockOf(chartExRefs(oldDoc).map((f) => names.get(f.toLowerCase())?.textContent?.trim() ?? f)) : facts.data);
-	if (!data) throw new ChartEditError("This chart's cells aren't one block, so its kind can't be changed in Ingot.");
+	if (!data) throw new ChartEditError("This chart's cells aren't one block. Type the cells to chart in Data to change its kind.");
 	const title = opts.title ?? facts.title;
 
 	// The new part.
@@ -245,6 +245,13 @@ async function contentTypes(zip: JSZip, parseXml: ParseXml, serialize: Serialize
 	const doc = parseXml(await zip.file(name)!.async("string"));
 	const overrides = () => Array.from(doc.getElementsByTagNameNS("*", "Override"));
 	for (const r of remove) for (const o of overrides()) if (o.getAttribute("PartName")?.toLowerCase() === `/${r}`.toLowerCase()) o.parentNode?.removeChild(o);
+	// Some apps list each list of links by name, which leaves out the one a new part brings.
+	if (add.length && !Array.from(doc.getElementsByTagNameNS("*", "Default")).some((d) => d.getAttribute("Extension")?.toLowerCase() === "rels")) {
+		const d = doc.createElementNS(NS_CT, "Default");
+		d.setAttribute("Extension", "rels");
+		d.setAttribute("ContentType", "application/vnd.openxmlformats-package.relationships+xml");
+		doc.documentElement.insertBefore(d, doc.documentElement.firstChild);
+	}
 	for (const [path, type] of add) {
 		if (overrides().some((o) => o.getAttribute("PartName")?.toLowerCase() === `/${path}`.toLowerCase())) continue;
 		const o = doc.createElementNS(NS_CT, "Override");

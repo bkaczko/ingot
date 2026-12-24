@@ -14,6 +14,8 @@ export interface SparklineGroup {
 	min: { type: "individual" | "group" | "custom"; value?: number };
 	max: { type: "individual" | "group" | "custom"; value?: number };
 	rightToLeft: boolean;
+	/** Draws what's in hidden rows and columns too, which Excel leaves out unless told. */
+	showHidden?: boolean;
 	/** Each sparkline: the cell it's drawn in, and the cells it shows ("Sheet1!B2:G2"). */
 	lines: { cell: string; data: string }[];
 }
@@ -51,10 +53,12 @@ export function readSparklines(xml: string, parseXml: ParseXml, theme: string[])
 					high: truthy(g.getAttribute("high")), low: truthy(g.getAttribute("low")), negative: truthy(g.getAttribute("negative")), axis: truthy(g.getAttribute("displayXAxis")),
 				},
 				weight: Number(g.getAttribute("lineWeight") ?? 0.75),
-				empty: g.getAttribute("displayEmptyCellsAs") === "zero" ? "zero" : g.getAttribute("displayEmptyCellsAs") === "span" ? "span" : "gap",
+				// Excel leaves the setting out for zero, and writes "gap" when it's gaps.
+				empty: g.getAttribute("displayEmptyCellsAs") === "gap" ? "gap" : g.getAttribute("displayEmptyCellsAs") === "span" ? "span" : "zero",
 				min: { type: minType === "custom" ? "custom" : minType === "group" ? "group" : "individual", ...(g.getAttribute("manualMin") ? { value: Number(g.getAttribute("manualMin")) } : {}) },
 				max: { type: maxType === "custom" ? "custom" : maxType === "group" ? "group" : "individual", ...(g.getAttribute("manualMax") ? { value: Number(g.getAttribute("manualMax")) } : {}) },
 				rightToLeft: truthy(g.getAttribute("rightToLeft")),
+				...(truthy(g.getAttribute("displayHidden")) ? { showHidden: true } : {}),
 				lines,
 			});
 		}
@@ -62,8 +66,9 @@ export function readSparklines(xml: string, parseXml: ParseXml, theme: string[])
 	return out;
 }
 
-/** The numbers a sparkline shows, in order (null for an empty or non-number cell), from its range in the workbook. */
-export function sparklineValues(data: string, sheets: Sheet[], here: Sheet): (number | null)[] {
+/** The numbers a sparkline shows, in order (null for an empty or non-number cell), from its range in the workbook. Those
+ *  in hidden rows and columns are left out, as in Excel, unless `showHidden`. */
+export function sparklineValues(data: string, sheets: Sheet[], here: Sheet, showHidden = false): (number | null)[] {
 	const bang = data.lastIndexOf("!");
 	const name = bang >= 0 ? data.slice(0, bang).replace(/^'(.*)'$/, "$1").replace(/''/g, "'") : here.name;
 	const sheet = sheets.find((s) => s.name.toLowerCase() === name.toLowerCase());
@@ -75,7 +80,9 @@ export function sparklineValues(data: string, sheets: Sheet[], here: Sheet): (nu
 	const out: (number | null)[] = [];
 	// A row of cells, or a column.
 	for (let r = Math.min(r1, r2); r <= Math.max(r1, r2); r++) {
+		if (!showHidden && sheet.hiddenRows?.has(r)) continue;
 		for (let c = Math.min(c1, c2); c <= Math.max(c1, c2); c++) {
+			if (!showHidden && sheet.hiddenCols?.has(c)) continue;
 			const v = sheet.cells.get(`${letters(c)}${r}`)?.value;
 			out.push(typeof v === "number" ? v : null);
 		}
@@ -100,7 +107,8 @@ export function sparklineSvg(g: SparklineGroup, values: (number | null)[], w: nu
 	const r = (v: number) => Math.round(v * 100) / 100;
 	const parts: string[] = [];
 	const hiV = present.reduce((a, b) => Math.max(a, b), -Infinity), loV = present.reduce((a, b) => Math.min(a, b), Infinity);
-	const firstI = nums.findIndex((v) => v !== null), lastI = n - 1 - [...nums].reverse().findIndex((v) => v !== null);
+	const leftI = nums.findIndex((v) => v !== null), rightI = n - 1 - [...nums].reverse().findIndex((v) => v !== null);
+	const [firstI, lastI] = g.rightToLeft ? [rightI, leftI] : [leftI, rightI];
 	const special = (v: number, i: number, normal: string) =>
 		g.show.high && v === hiV ? g.colors.high : g.show.low && v === loV ? g.colors.low : g.show.first && i === firstI ? g.colors.first : g.show.last && i === lastI ? g.colors.last : g.show.negative && v < 0 ? g.colors.negative : normal;
 	if (g.type === "line") {

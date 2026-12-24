@@ -7,6 +7,7 @@ import { shiftStructure, StructureError } from "../src/structure";
 import { readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
 import { shiftSqref } from "../src/refs";
+import { rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -101,4 +102,13 @@ test("shifting a spilled array's formula away empties its results outside the ce
 	const cells = Object.fromEntries([...y.matchAll(/<c r="([BC][4-7])"[^>]*?(?:\/>|>(.*?)<\/c>)/g)].map((m) => [m[1], m[2] ?? ""]));
 	assert.equal(cells.C5, "");
 	assert.equal(cells.C6, "");
+});
+
+test("cells shifting sideways in rows under a filter leave what it filters alone", async () => {
+	const book = await smallBook({ S: `${rowsXml({ 1: { A: "Name", B: "City", C: "Qty" }, 2: { A: "x", B: "Rome", C: 1 }, 20: { A: "p", B: "q", C: "r" } })}<autoFilter ref="A1:C2"><filterColumn colId="1"><filters><filter val="Rome"/></filters></filterColumn></autoFilter>` });
+	const filter = async (at: number, count: number, band: [number, number]) => /<autoFilter.*<\/autoFilter>/.exec(await (await JSZip.loadAsync(await shiftStructure(book, { sheet: "S", axis: "col", at, count, band }, parseXml, serialize))).file("xl/worksheets/sheet1.xml")!.async("string"))?.[0];
+	const same = '<autoFilter ref="A1:C2"><filterColumn colId="1"><filters><filter val="Rome"/></filters></filterColumn></autoFilter>';
+	for (const [at, count] of [[2, -1], [1, -1], [2, 2], [3, 2]] as const) assert.equal(await filter(at, count, [20, 20]), same);
+	// In its own rows it moves whole.
+	assert.equal(await filter(1, 1, [1, 2]), same.replace("A1:C2", "B1:D2"));
 });

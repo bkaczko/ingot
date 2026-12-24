@@ -186,3 +186,24 @@ export function spill(need: number, room: number, align: "left" | "center" | "ri
 	const left = Math.min(wants[0]!, before), right = Math.min(wants[1]!, after);
 	return left || right ? { left, right, start: left - wants[0]! } : null;
 }
+
+/**
+ * The parts of text that print on one page: `from` to `to` is where it runs across the sheet, in pixels, `lefts` where
+ * a column starts and `cols` the page's columns. Columns side by side on the page make one part, drawn in the first of
+ * them it reaches (`home`, its own column, where that's on the page), from `x` pixels past where that column starts and
+ * `skip` pixels into the text's run.
+ */
+export function pieces(from: number, to: number, home: number, cols: number[], left: (c: number) => number, width: (c: number) => number): { col: number; x: number; width: number; skip: number }[] {
+	const out: { col: number; x: number; width: number; skip: number }[] = [];
+	for (let i = 0; i < cols.length;) {
+		let j = i + 1;
+		// The next column on the sheet, past any hidden ones, starts where this one ends.
+		while (j < cols.length && cols[j]! > cols[j - 1]! && left(cols[j]!) === left(cols[j - 1]!) + width(cols[j - 1]!)) j++;
+		const run = cols.slice(i, j);
+		const a = Math.max(from, left(run[0]!)), b = Math.min(to, left(run.at(-1)!) + width(run.at(-1)!));
+		const col = run.includes(home) ? home : run.find((c) => left(c) + width(c) > a);
+		if (b > a && col !== undefined) out.push({ col, x: a - left(col), width: b - a, skip: a - from });
+		i = j;
+	}
+	return out;
+}

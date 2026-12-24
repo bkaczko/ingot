@@ -46,7 +46,7 @@ class ChartConverter {
   size: [number, number] = [600, 360]; // Ingot: chart size in px, for Excel's default bubble size
   axes = new Map<string | null, [string, El]>(); dispBlanks = "gap"; option: Obj = {}; xaxes: Obj[] = []; yaxes: Obj[] = [];
   axmap = new Map<string | null, [string, number]>(); pieLike = false; surface = 0; usedFormulaFallback = false;
-  errPending: [Obj, Obj | null][] = []; tipFmt = new Map<Obj, string | [string, string]>(); autoAxes: [string, number, number | null, number | null, number | null][] = []; dateAxes = new Map<string, string>(); autoNames = new Set<string>(); trendPending: Obj[] = []; barDim = new Map<Obj, string>();
+  errPending: [Obj, Obj | null][] = []; tipFmt = new Map<Obj, string | [string, string]>(); autoAxes: [string, number, number | null, number | null, number | null][] = []; dateAxes = new Map<string, string>(); autoNames = new Set<string>(); trendPending: Obj[] = []; levelAxes = new Map<string, { inner: string[]; outer: string[][] }>(); barDim = new Map<Obj, string>();
   constructor(public wb: Workbook, public part: string, public excelCompat = true) {
     this.root = wb.xml(part); this.theme = wb.theme; this.chartEl = this.root.find(C + "chart")!;
     const raw = wb.raw(part);
@@ -89,6 +89,9 @@ class ChartConverter {
     for (const kind of ["numRef", "strRef", "multiLvlStrRef", "numLit", "strLit"]) {
       const src = el.find(C + kind);
       if (!src) continue;
+      // Ingot: labels in several columns or rows, read from their cells, each outer one going on until the next.
+      const deep = kind === "multiLvlStrRef" ? this.levels(el) : null;
+      if (deep) return [deep.inner.map((t, i) => [...[...deep.outer].reverse().map((o) => o[i]), t].filter((x) => x).join(" ")), null, true];
       // Ingot: a chart reads its cells, as Excel redraws it, so it shows edits. The values saved with the chart are kept
       // when its cells can't all be read as saved: another workbook, a name that's gone, a block of labels in several
       // rows and columns, or formulas with no value saved (Ingot shows those as Excel last saved them, too).
@@ -111,16 +114,6 @@ class ChartConverter {
       }
       const cache = kind.endsWith("Ref") ? src.find(C + ({ numRef: "numCache", strRef: "strCache", multiLvlStrRef: "multiLvlStrCache" } as Obj)[kind]) : src;
       let fmt: string | null = null; let vals: Val[] = [];
-      if (cache && kind === "multiLvlStrRef") {
-        const lvls = cache.findall(C + "lvl"); const n = Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS);
-        if (lvls.length && n) {
-          const levels = lvls.map((lvl) => { const arr: (string | null)[] = new Array(n).fill(null); for (const pt of lvl.findall(C + "pt")) { const i = parseInt(pt.get("idx")!, 10); if (i < n) arr[i] = pt.findtext(C + "v"); } return arr; });
-          const outer = levels.slice(1);
-          for (const o of outer) { let last: string | null = null; for (let i = 0; i < n; i++) { if (o[i] === null) o[i] = last; last = o[i]; } }
-          vals = []; for (let i = 0; i < n; i++) vals.push([...[...outer].reverse().map((o) => o[i]), levels[0][i]].filter((x) => x).join(" "));
-          return [vals, null, true];
-        }
-      }
       if (cache && (cache.find(C + "ptCount") || cache.findall(C + "pt").length)) {
         let n = Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS);
         const pts = cache.findall(C + "pt");
@@ -146,6 +139,42 @@ class ChartConverter {
       return [vals, fmt, !(kind === "numRef" || kind === "numLit")];
     }
     return [[], null, false];
+  }
+  /** Ingot: labels in several levels (columns, or rows across), each level's texts with the innermost first; the outer
+   *  ones filled in down to the next. From the cells when they can be read, else as saved with the chart. */
+  levels(el: El | null): { inner: string[]; outer: string[][] } | null {
+    const src = el?.find(C + "multiLvlStrRef") ?? el?.find(C + "strRef");
+    if (!src) return null;
+    const cache = src.find(C + "multiLvlStrCache"), saved = cache?.findall(C + "lvl") ?? [];
+    const n = cache ? Math.min(_v(cache, C + "ptCount", 0, "int"), MAX_POINTS) : 0;
+    let lvls: string[][] | null = null;
+    const f = src.findtext(C + "f");
+    let sp: ReturnType<typeof splitRef> | null = null;
+    if (f && this.parts(f).length === 1) { try { sp = splitRef(this.parts(f)[0].trim()); } catch (e) { if (!(e instanceof FormulaError)) throw e; } }
+    const sheet = sp && sp[0] !== null ? this.wb.sheet(sp[0]) : undefined;
+    // A pivot chart draws its pivot table as saved with it.
+    if (sp && sheet?.kind === "worksheet" && (!saved.length || (this.wb.preferCells && !this.root.find(C + "pivotSource")))) {
+      const [, r1, c1, r2, c2] = sp, rows = r2 - r1 + 1, cols = c2 - c1 + 1;
+      if (rows * cols <= 100000 && (rows > 1 && cols > 1 || saved.length > 1)) {
+        // Which way the levels run: as saved, else the long way holds the points.
+        const down = saved.length ? saved.length === cols && (rows !== cols || n === rows) : rows >= cols;
+        const visibleOnly = _bool(this.chartEl, C + "plotVisOnly", true);
+        const points: number[] = [], level: number[] = [];
+        for (let k = down ? r1 : c1; k <= (down ? r2 : c2); k++) if (!visibleOnly || !(down ? sheet.hiddenRows : sheet.hiddenCols).has(k)) points.push(k);
+        for (let k = down ? c2 : r2; k >= (down ? c1 : r1); k--) level.push(k);
+        const text = (k: number, l: number) => {
+          const r = down ? k : l, c = down ? l : k, v = this.wb.value(sheet.name, r, c);
+          return sheet.errors.get(`${r},${c}`) ?? (v === null ? "" : typeof v === "number" ? formatNumber(v, this.wb.style(sheet.name, r, c), this.wb.date1904) : jstr(v));
+        };
+        const all = level.map((l) => points.map((k) => text(k, l)));
+        if (all.some((l) => l.some((t) => t))) lvls = all;
+      }
+    }
+    if (!lvls && saved.length && n) lvls = saved.map((lvl) => { const arr: string[] = new Array(n).fill(""); for (const pt of lvl.findall(C + "pt")) { const i = parseInt(pt.get("idx")!, 10); if (i < n) arr[i] = pt.findtext(C + "v") ?? ""; } return arr; });
+    if (!lvls || !lvls.length) return null;
+    const [inner, ...outer] = lvls;
+    for (const o of outer) for (let i = 1; i < o.length; i++) if (!o[i]) o[i] = o[i - 1];
+    return { inner, outer };
   }
   parts(f: string): string[] {
     f = f.trim();
@@ -272,6 +301,7 @@ class ChartConverter {
       if (Array.isArray(code)) this.formats.push({ path: `series.${i}.tooltip`, formatCode: code[1], tooltip: true, date: true, serial: this.wb.date1904 ? 1904 : 1900 });
       else if (code) this.formats.push({ path: `series.${i}.tooltip`, formatCode: code, tooltip: true });
     });
+    if (!groups.some((g) => local(g.tag).endsWith("3DChart"))) this.drawLevels();
     if (this.xaxes.length) this.option.xAxis = this.xaxes.length > 1 ? this.xaxes : this.xaxes[0];
     if (this.yaxes.length) this.option.yAxis = this.yaxes.length > 1 ? this.yaxes : this.yaxes[0];
     if (this.xaxes.length || this.yaxes.length) {
@@ -292,6 +322,49 @@ class ChartConverter {
     if ("legend" in this.option) delete this.option.legend._pos;
     if (this.formats.length) this.option["x-numFmt"] = this.formats;
     return { types, option: this.option, warnings: this.warnings };
+  }
+  /** Ingot: notes that an axis's categories have several levels, for drawLevels. */
+  noteLevels(sers: El[], catId: string | null, dim: "x" | "y", idx: number) {
+    const ax = this.axes.get(catId)?.[1] ?? null;
+    if (this.levelAxes.has(`${dim}${idx}`) || _bool(ax, C + "noMultiLvlLbl")) return;
+    const cat = sers.map((s) => s.find(C + "cat")).find((c) => c);
+    const deep = cat ? this.levels(cat) : null;
+    if (deep?.outer.length) this.levelAxes.set(`${dim}${idx}`, deep);
+  }
+  /** Ingot: categories in several levels, as Excel draws them: the innermost along the axis, and each outer one in a row of
+   *  its own past it, once for all the categories it covers, with lines between them. Each row is an axis of its own,
+   *  with no series; `prepare` gives it its places and texts. Turned labels, and an axis at the top or right, keep each
+   *  category's levels in one text. */
+  drawLevels() {
+    for (const [key, { inner, outer }] of this.levelAxes) {
+      const dim = key[0] as "x" | "y", lst = dim === "x" ? this.xaxes : this.yaxes, ax = lst[Number(key.slice(1))];
+      const n = ax?.data?.length ?? 0;
+      if (!ax || ax.type !== "category" || !n || !ax.axisLabel.show || ax.axisLabel.rotate || ax.position === "top" || ax.position === "right") continue;
+      ax["x-inner"] = Array.from({ length: n }, (_, i) => inner[i] ?? "");
+      const size = ax.axisLabel.fontSize, row = pyRound(size * 1.3 + 6, 1);
+      let offset = dim === "x" ? row + 4 : pyRound(maxOf(inner.map((t) => t.length), 1) * size * 0.6 + 14, 1);
+      // Bars stand between the axis's ends; an area's first and last points are on them.
+      const span = ax.boundaryGap === false ? [0, Math.max(n - 1, 1)] : [0, n], half = ax.boundaryGap === false ? 0.5 : 0;
+      let last = ax;
+      outer.forEach((texts, level) => {
+        const groups: [number, number, string][] = [];
+        // A new one starts where its text changes, or where one further out does.
+        const same = (a: number, b: number) => outer.slice(level).every((o) => o[a] === o[b]);
+        for (let i = 0; i < n; i++) {
+          if (i && same(i, i - 1)) groups[groups.length - 1][1] = i + 1;
+          else groups.push([i, i + 1, texts[i] ?? ""]);
+        }
+        const at = (v: number) => Math.min(Math.max(v - half, span[0]), span[1]);
+        last = { type: "value", min: span[0], max: span[1], position: dim === "x" ? "bottom" : "left", offset, silent: true, ...(ax.inverse ? { inverse: true } : {}),
+          axisLine: { show: false }, splitLine: { show: false }, axisTick: { show: true, length: dim === "x" ? row : pyRound(size * 1.6, 1), lineStyle: { color: ax.axisLine.lineStyle.color } },
+          axisLabel: { show: true, color: ax.axisLabel.color, fontSize: size, margin: 4, hideOverlap: true, ...(dim === "y" ? { rotate: 90 } : {}) },
+          "x-groups": groups.map(([a, b, t]) => [at(a), at(b), t]) };
+        lst.push(last);
+        offset = pyRound(offset + row, 1);
+      });
+      // The axis's title goes past them all.
+      for (const k of ["name", "nameLocation", "nameTextStyle", "nameGap", "nameMoveOverlap"]) if (k in ax) { last[k] = ax[k]; delete ax[k]; }
+    }
   }
   chartBg() { const sp = this.root.find(C + "spPr"); if (noFill(sp)) return "transparent"; return fillColor(sp, this.theme) || "#FFFFFF"; }
   autoColor(i: number): string {
@@ -314,6 +387,10 @@ class ChartConverter {
     const nm = `Series${_v(ser, C + "idx", i, "int") + 1}`;
     this.autoNames.add(nm);
     return nm;
+  }
+  // Ingot: ECharts hangs a line's labels on its point symbols, so a line or area with no markers keeps tiny ones.
+  labelPoints(e: Obj) {
+    if (e.symbol === "none") Object.assign(e, { symbol: "circle", symbolSize: 0.1, showSymbol: true, showAllSymbol: true });
   }
   tip(e: Obj, lab: Obj | null, fmt: string | null, axisFmt: string | null, skip: boolean) {
     if (skip) return;
@@ -356,7 +433,7 @@ class ChartConverter {
       const skip = _v(ax, C + "tickLblSkip", null, "int");
       if (skip) e.axisLabel.interval = skip - 1; else if (o.categories && o.categories.length && !rot) e.axisLabel.interval = "auto";
     } else if (kind === "time") {
-      e.type = "time"; e.boundaryGap = false;
+      e.type = "time"; e.boundaryGap = false; e.axisLabel.hideOverlap = true;
       if (o.catFmt) this.fmtHook(`${dim}Axis.${lst.length}.axisLabel`, o.catFmt, true);
     } else {
       e.type = "value";
@@ -591,6 +668,7 @@ class ChartConverter {
     const valFmt = valsAll.find(([, f]) => f)?.[1] ?? null;
     const percent = grouping === "percentStacked";
     const ci = this.axisFor(catId, cdim, "category", { categories: labels });
+    this.noteLevels(sers, catId, cdim, ci);
     const vi = this.axisFor(valId, vdim, "value", { valFmt, percent });
     const gap = _v(g, C + "gapWidth", 150, "int") / 100;
     const stacked = grouping === "stacked" || grouping === "percentStacked";
@@ -714,6 +792,7 @@ class ChartConverter {
         this.xaxes[ci].max = isoLocal(serialToDate(maxOf(ds) + half, this.wb.date1904));
       }
     } else ci = this.axisFor(catId, "x", "category", { categories: labels, boundaryGap: between });
+    this.noteLevels(sers, catId, "x", ci);
     const vi = this.axisFor(valId, "y", "value", { valFmt, percent });
     const groupMarker = area ? false : _bool(g, C + "marker", !area);
     const stacked = grouping === "stacked" || grouping === "percentStacked";
@@ -732,6 +811,8 @@ class ChartConverter {
         e.areaStyle = { color, opacity: 1 };
         e.lineStyle = { width: nol || !lc ? 0 : w || 1, color: lc || color };
         e.itemStyle = { color }; e.showSymbol = false; e.symbol = "none";
+        // Ingot: Excel draws areas behind columns and lines, but what's on the second axis over what's on the first.
+        if (!vi) e.z = 1;
       } else {
         const [color, w, nol, dash] = this.seriesLine(s);
         e.itemStyle = { color };
@@ -747,6 +828,7 @@ class ChartConverter {
       if (stacked) e.stack = stackId;
       if (this.dispBlanks === "span") e.connectNulls = true;
       const lab = this.labels(g, s, "line", fmt);
+      if (lab) this.labelPoints(e);
       this.tip(e, lab, fmt, valFmt, percent);
       if (lab) { if (useTime) { const tcode = lab._fmt; delete lab._fmt; lab.formatter = lab.formatter.split("{c}").join("{@[1]}"); if (tcode) this.fmtHook(`series.${this.option.series.length}.label`, tcode); } e.label = lab; if (percent && !useTime) this.percentLabels(e, lab, orig, fmt); this.rangeLabels(e, lab); }
       if (drop) e.markLine = { silent: true, symbol: "none", data: [] };
@@ -847,6 +929,7 @@ class ChartConverter {
       }
       const lab = this.labels(g, s, "scatter", fmt);
       if (lab) {
+        this.labelPoints(e);
         e.label = lab; this.rangeLabels(e, lab);
       }
       const xcode = this.dateAxes.get(`x${xi}`);
@@ -1202,6 +1285,46 @@ function anchor(sheet: Sheet, anc: El): [string | null, number, number] {
 }
 
 const MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}";
+
+/** Ingot: a chart grouped with shapes has a part of its group's box, by the group's own coordinates: where that is and its
+ *  size, in fractions of the box. Null for a chart that isn't in a group (or whose group doesn't say). */
+function inGroup(anc: El, chart: El): { x: number; y: number; w: number; h: number } | null {
+  const path: El[] = [];
+  const seek = (el: El): boolean => el === chart || el.children.some((c) => seek(c) && path.push(c) > 0);
+  seek(anc);
+  const box = (xfrm: El | null, off: string, ext: string) => {
+    const num = (el: El | null | undefined, k: string) => parseInt(el?.get(k) ?? "", 10);
+    const o = xfrm?.find(A + off), e = xfrm?.find(A + ext);
+    const b = { x: num(o, "x"), y: num(o, "y"), w: num(e, "cx"), h: num(e, "cy") };
+    return Number.isFinite(b.x + b.y + b.w + b.h) && b.w > 0 && b.h > 0 ? b : null;
+  };
+  // From the chart out, each group's box placing what's in it.
+  const groups = path.filter((e) => e.tag === XDR + "grpSp");
+  let at = box(path.find((e) => e.tag === XDR + "graphicFrame")?.find(XDR + "xfrm") ?? null, "off", "ext");
+  for (const [i, g] of groups.entries()) {
+    const xfrm = g.find(`${XDR}grpSpPr/${A}xfrm`), space = box(xfrm, "chOff", "chExt"), own = box(xfrm, "off", "ext");
+    if (!at || !space) return null;
+    const f: { x: number; y: number; w: number; h: number } = { x: (at.x - space.x) / space.w, y: (at.y - space.y) / space.h, w: at.w / space.w, h: at.h / space.h };
+    if (i === groups.length - 1) return f;
+    at = own && { x: own.x + f.x * own.w, y: own.y + f.y * own.h, w: f.w * own.w, h: f.h * own.h };
+  }
+  return null;
+}
+
+/** Ingot: a chart's corner and size on its sheet, from its anchor or its part of its group's. */
+function placed(sheet: Sheet, anc: El, chart: El, w: number, h: number): { w: number; h: number; at: { from?: AnchorCorner; to?: AnchorCorner } } {
+  const at = corners(anc), g = at.from ? inGroup(anc, chart) : null;
+  if (!g) return { w, h, at };
+  // The cell that far into the group, and how far into it: its corner may be cells away from the group's.
+  const walk = (n: number, off: number, size: (n: number) => number, last: number) => {
+    while (off < 0 && n > 1) off += size(--n);
+    while (n < last && off >= size(n)) off -= size(n++);
+    return [n, Math.max(0, off)] as const;
+  };
+  const [col, x] = walk(at.from!.col, at.from!.x + g.x * w, (c) => sheet.colPx(c), 16384), [row, y] = walk(at.from!.row, at.from!.y + g.y * h, (r) => sheet.rowPx(r), 1048576);
+  return { w: pyRound(g.w * w), h: pyRound(g.h * h), at: { from: { col, row, x, y } } };
+}
+
 /** drawing anchors; anchors wrapped in mc:AlternateContent use the mc:Choice branch */
 function anchors(droot: El): El[] {
   const out: El[] = [];
@@ -1252,7 +1375,8 @@ export async function convertXlsx(src: Input, opts: { excelCompat?: boolean; geo
           let a: string | null, w: number, h: number;
           if (sh.kind === "chartsheet") { a = null; w = 900; h = 560; }
           else { if (sh.kind === "worksheet") sh.cells; [a, w, h] = anchor(sh, anc); }
-          charts.push({ ...one(wb, cpart, sh.name, a, w, h, nameEl ? nameEl.get("name") ?? null : null, excelCompat), ...(sh.kind === "chartsheet" ? {} : corners(anc)) });
+          const p = sh.kind === "chartsheet" ? { w, h, at: {} } : placed(sh, anc, gf, w, h);
+          charts.push({ ...one(wb, cpart, sh.name, a, p.w, p.h, nameEl ? nameEl.get("name") ?? null : null, excelCompat), ...p.at });
         }
         for (const gf of anc.iter(`{${CXNS}}chart`)) {
           const crid = gf.get(R_ID)!;
@@ -1262,7 +1386,8 @@ export async function convertXlsx(src: Input, opts: { excelCompat?: boolean; geo
           let a: string | null, w: number, h: number;
           if (sh.kind === "chartsheet") { a = null; w = 900; h = 560; }
           else { if (sh.kind === "worksheet") sh.cells; [a, w, h] = anchor(sh, anc); }
-          charts.push({ ...one(wb, cpart, sh.name, a, w, h, nameEl ? nameEl.get("name") ?? null : null, excelCompat, true), ...(sh.kind === "chartsheet" ? {} : corners(anc)) });
+          const p = sh.kind === "chartsheet" ? { w, h, at: {} } : placed(sh, anc, gf, w, h);
+          charts.push({ ...one(wb, cpart, sh.name, a, p.w, p.h, nameEl ? nameEl.get("name") ?? null : null, excelCompat, true), ...p.at });
         }
       }
     }

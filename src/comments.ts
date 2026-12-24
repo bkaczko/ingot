@@ -2,7 +2,7 @@
 // comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
 // new threads, replies, edits, deletes and resolving (newThread, replyToThread, changeThread). Every other part of the
 // file is copied as it was.
-import { escapeText, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { escapeText, parseA1, relsPath, resolveTarget, unescapeText } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { insertInOrder, openPackage, save } from "./styles";
@@ -334,11 +334,26 @@ export async function changeThread(data: ArrayBuffer | Uint8Array, sheetName: st
 		if (!change.text.trim()) throw new Error("A comment needs some text.");
 		if (isDone(t.top)) throw new Error("This thread is resolved. Reopen it to edit it.");
 		const c = byId(change.edit);
-		// An @mention is stored as a position in the text, which new text would break.
-		if (children(c, "mentions").length) throw new Error("This comment @mentions someone. Edit it in Excel.");
+		const now = lines(change.text), was = unescapeText(children(c, "text")[0]?.textContent ?? "");
+		// An @mention is a place in the text: it moves to where its name is in the new text, and goes if that's gone.
+		let from = 0;
+		for (const list of children(c, "mentions")) {
+			const each = children(list, "mention").sort((a, b) => Number(a.getAttribute("startIndex")) - Number(b.getAttribute("startIndex")));
+			for (const m of each) {
+				const start = Number(m.getAttribute("startIndex")), name = was.slice(start, start + Number(m.getAttribute("length")));
+				const at = name ? now.indexOf(name, from) : -1;
+				if (at < 0) {
+					list.removeChild(m);
+					continue;
+				}
+				m.setAttribute("startIndex", String(at));
+				from = at + name.length;
+			}
+			if (!children(list, "mention").length) c.removeChild(list);
+		}
 		for (const old of children(c, "text")) c.removeChild(old);
 		const body = t.doc.createElementNS(t.top.namespaceURI ?? NS_THREADED, "text");
-		body.textContent = escapeText(lines(change.text));
+		body.textContent = escapeText(now);
 		c.insertBefore(body, c.firstChild);
 		t.pkg.zip.file(t.pkg.find(t.path) ?? t.path, serialize(t.doc));
 		await rewriteNote(t, ref, parseXml, serialize);
@@ -394,6 +409,35 @@ function guid(): string {
 const REL_THREADED = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
 const CT_THREADED = "application/vnd.ms-excel.threadedcomments+xml";
 
+/** A sheet's threaded comments, the part for them made if it has none. The sheet has a note already, so its relationships are there. */
+async function threadPart(pkg: Pkg, sheetPart: string, parseXml: ParseXml, serialize: SerializeXml): Promise<{ rels: Document; path: string; doc: Document }> {
+	const relsName = relsPath(sheetPart);
+	const rels = parseXml((await pkg.read(relsName))!);
+	const rel = Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => (r.getAttribute("Type") ?? "").endsWith("/threadedComment"));
+	const path = rel ? resolveTarget(sheetPart, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/")) : freePath(pkg, "xl/threadedComments/threadedComment", ".xml");
+	const doc = parseXml((rel ? await pkg.read(path) : null) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<ThreadedComments xmlns="${NS_THREADED}" xmlns:x="${NS_MAIN}"/>`);
+	if (!rel) {
+		addRel(rels, REL_THREADED, relativeTarget(sheetPart, path));
+		pkg.zip.file(pkg.find(relsName) ?? relsName, serialize(rels));
+		await addContentType(pkg, parseXml, serialize, path, CT_THREADED);
+	}
+	return { rels, path, doc };
+}
+
+/** Puts a threaded comment from another sheet, with its replies, on a cell whose note is already its copy. */
+export async function addThread(data: Uint8Array, sheetName: string, ref: string, thread: Element[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const { path, doc } = await threadPart(pkg, (await pkg.sheetPath(sheetName)).replace(/\\/g, "/").replace(/^\//, ""), parseXml, serialize);
+	const root = doc.documentElement;
+	for (const c of thread) {
+		const copy = doc.importNode(c, true);
+		copy.setAttribute("ref", ref);
+		root.insertBefore(copy, child(root, "extLst") ?? null);
+	}
+	pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
+	return save(pkg.zip);
+}
+
 /** Starts a threaded comment (Excel 365's New Comment) on a cell, by `author`. As Excel does, it goes in the sheet's
  *  threaded comments (made if the sheet has none), its author in the workbook's list of people, and a note copy for
  *  older Excel versions in the sheet's notes, with the box they draw for it. */
@@ -422,15 +466,7 @@ export async function newThread(data: ArrayBuffer | Uint8Array, sheetName: strin
 	// The note copy and its box first, as a note; then the thread, and the note made the thread's copy.
 	pkg = await openPackage(await setComment(data, sheetName, ref, "x", parseXml, serialize), parseXml);
 	const id = guid();
-	const rels = parseXml((await pkg.read(relsName))!);
-	const tcRel = Array.from(rels.getElementsByTagNameNS("*", "Relationship")).find((r) => (r.getAttribute("Type") ?? "").endsWith("/threadedComment"));
-	const path = tcRel ? target(tcRel) : freePath(pkg, "xl/threadedComments/threadedComment", ".xml");
-	const doc = parseXml((tcRel ? await pkg.read(path) : null) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<ThreadedComments xmlns="${NS_THREADED}" xmlns:x="${NS_MAIN}"/>`);
-	if (!tcRel) {
-		addRel(rels, REL_THREADED, relativeTarget(sheetPart, path));
-		pkg.zip.file(pkg.find(relsName) ?? relsName, serialize(rels));
-		await addContentType(pkg, parseXml, serialize, path, CT_THREADED);
-	}
+	const { rels, path, doc } = await threadPart(pkg, sheetPart, parseXml, serialize);
 	const root = doc.documentElement;
 	const c = doc.createElementNS(root.namespaceURI ?? NS_THREADED, "threadedComment");
 	c.setAttribute("ref", ref);

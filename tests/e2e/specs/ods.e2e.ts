@@ -266,4 +266,71 @@ describe(".ods files", function () {
 		expect(r).toMatchObject({ offered: true, locked: true, shows: true, changed: true, removed: true, button: true, colours: false, closed: true, retitled: true });
 		expect(r.notice).not.toContain("Couldn't");
 	});
+
+	it("adds a dropdown and a formatting rule, deletes a picture and copies the sheet in an .ods file", async function () {
+		const book = readFileSync("tests/fixtures/libreoffice-pictures-charts.ods").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("Rules.ods", bytes.buffer);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const idle = () => (plugins as any).ingot.editor.idle();
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any;
+			await until(() => view.contentEl.querySelector("td[data-ref=A2]")?.innerText.trim() === "Jan");
+			const setInput = (input: HTMLInputElement | HTMLSelectElement, v: string) => {
+				input.value = v;
+				input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+			};
+			const save = async (modal: HTMLElement) => {
+				Array.from(modal.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent === "Save")!.click();
+				const closed = await until(() => !document.querySelector(".modal"));
+				await idle();
+				return closed;
+			};
+			// A rule: B2:B4 over 1, as the window first offers it (red fill and text).
+			view.newCondition(view.workbook.sheets[0], { r1: 2, c1: 2, r2: 4, c2: 2 });
+			let modal = (await until(() => document.querySelector<HTMLElement>(".modal")))!;
+			setInput(modal.querySelector<HTMLInputElement>("input[aria-label=Value]")!, "1");
+			const ruled = await save(modal);
+			// A check: a dropdown of Yes and No, in D2:D4.
+			view.editValidation(view.workbook.sheets[0], { r1: 2, c1: 4, r2: 4, c2: 4 });
+			modal = (await until(() => document.querySelector<HTMLElement>(".modal")))!;
+			setInput(modal.querySelector<HTMLSelectElement>("select")!, "list");
+			setInput((await until(() => document.querySelector<HTMLInputElement>(".modal input[aria-label=Source]")))!, "Yes,No");
+			const checked = await save(modal);
+			// A picture deleted.
+			const pictures = () => view.chartsShown.filter((x: any) => x.kind === "picture");
+			const count = (await until(() => pictures().length)) as number;
+			view.deleteObject(pictures()[0]);
+			await idle();
+			const fewer = await until(() => pictures().length === count - 1);
+			// A copy of the sheet, with its rule and check.
+			const first = view.workbook.sheets[0].name;
+			await view.duplicateSheet(first);
+			await idle();
+			const again = app.workspace.getLeaf("split");
+			await again.openFile(file);
+			const wb = await until(() => (again.view as any).workbook);
+			const sheets = wb.sheets.filter((s: any) => s.name.startsWith(first));
+			const notice = Array.from(document.querySelectorAll(".notice")).map((n) => n.textContent).join(" ");
+			return {
+				ruled, checked, fewer, notice, names: sheets.map((s: any) => s.name.slice(first.length)),
+				rules: sheets.map((s: any) => (s.conditions ?? []).filter((c: any) => c.rules.some((x: any) => x.type === "cellIs" && x.operator === "greaterThan" && x.formulas[0] === "1")).length),
+				lists: sheets.map((s: any) => (s.validations ?? []).filter((v: any) => v.type === "list" && v.formula1 === '"Yes,No"').length),
+				errors: (window as any).__ingotErrors,
+			};
+		}, book);
+		expect(r.errors).toEqual([]);
+		expect(r).toMatchObject({ ruled: true, checked: true, fewer: true, names: ["", " (2)"], rules: [1, 1], lists: [1, 1] });
+		expect(r.notice).not.toContain("can't");
+		expect(r.notice).not.toContain("Couldn't");
+	});
 });

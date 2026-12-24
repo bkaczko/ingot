@@ -13,7 +13,7 @@ function revive(wb: CalcRequest & { type: "load" }): Workbook {
 		...wb.links ? { links: wb.links } : {},
 		...wb.pivots ? { pivots: wb.pivots } : {},
 		...wb.tables ? { tables: wb.tables } : {},
-		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.filters?.length ? { filters: s.filters } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula, spill]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined, ...(spill ? { spill } : {}) }])) })),
+		sheets: wb.sheets.map((s): Sheet => ({ name: s.name, rows: 0, cols: 0, ...s.hiddenRows?.length ? { hiddenRows: new Set(s.hiddenRows) } : {}, ...s.filters?.length ? { filters: s.filters } : {}, ...s.merges?.length ? { merges: s.merges } : {}, ...s.dataTables?.length ? { dataTables: s.dataTables } : {}, cells: new Map(s.cells.map(([ref, value, formula, spill, dynamic]): [string, Cell] => [ref, { value, text: "", formula: formula ?? undefined, ...(spill ? { spill } : {}), ...(dynamic ? { dynamic } : {}) }])) })),
 	};
 }
 
@@ -33,12 +33,13 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 			reply({ ok: true, changed: calc.thaw() });
 		} else if (req.type === "results") {
 			if (!calc) throw new Error("No workbook loaded.");
-			reply({ ok: true, changed: calc.results(req.values) });
+			reply({ ok: true, arrays: req.values ? calc.arrays() : undefined, changed: calc.results(req.values) });
 		} else if (req.type === "set") {
 			if (!calc) throw new Error("No workbook loaded.");
 			calc.setMany(req.sheet, req.inputs);
 			const values = req.inputs.map(({ ref }) => ({ value: calc!.value(req.sheet, ref), isError: calc!.isError(req.sheet, ref) }));
-			reply({ ok: true, values, changed: calc.changedFormulaCells() });
+			const arrays = calc.arrays();
+			reply({ ok: true, values, arrays, changed: calc.changedFormulaCells() });
 		}
 	} catch (e) {
 		reply({ ok: false, error: (e as Error).message });

@@ -12,6 +12,9 @@ export interface ColumnRename {
 
 const children = (el: Element, name: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (n as Element).localName === name);
 
+/** A column's name as Excel writes it in an attribute: a line break as _x000a_, a tab as _x0009_. */
+export const columnAttr = (name: string): string => escapeText(name).replace(/[\n\t]/g, (c) => `_x000${c === "\n" ? "a" : "9"}_`);
+
 /**
  * Renames a table's columns for edits to its headings. A heading is always text, and unlike the others: the edits
  * returned are the ones given, with headings made so as Excel does (an emptied one becomes "Column1").
@@ -37,7 +40,7 @@ export function nameColumns(doc: Document, edits: CellEdit[]): { edits: CellEdit
 		for (let n = base ? 2 : 1; !name || taken.has(name.toLowerCase()); n++) name = `${base || "Column"}${n}`;
 		if (name !== names[i]) {
 			names[i] = name;
-			cols[i]!.setAttribute("name", escapeText(name).replace(/[\n\t]/g, (c) => `_x000${c === "\n" ? "a" : "9"}_`));
+			cols[i]!.setAttribute("name", columnAttr(name));
 		}
 		return { sheet: e.sheet, ref: e.ref, value: name, ...(e.style !== undefined ? { style: e.style } : {}) };
 	});

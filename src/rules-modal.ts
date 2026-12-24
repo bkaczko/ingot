@@ -1,10 +1,10 @@
 // Windows for names, data validation, conditional formatting and table names.
 import { App, Modal, Setting } from "obsidian";
-import type { ConditionLook, ConditionSpec, Stop, ValidationSpec } from "./rules";
+import { savedStops, type ConditionLook, type ConditionSpec, type Stop, type ValidationSpec } from "./rules";
 import { ICON_SETS, PERIODS, STOP_KINDS, iconStops, type ConditionDraft, type RuleKind } from "./rules-draft";
-import { PIVOT_FNS, type PivotFn } from "./pivot-create";
+import { PIVOT_FNS, PIVOT_SHOWS, type PivotFn, type PivotForm, type PivotSubtotals, type PivotValue } from "./pivot-create";
 export { conditionDraft, type ConditionDraft } from "./rules-draft";
-import type { CondRule } from "./cond";
+import { iconsOf, type CondRule } from "./cond";
 
 function buttons(el: HTMLElement, close: () => void, save: () => void, extra?: { text: string; run: () => void }): void {
 	const s = new Setting(el);
@@ -242,6 +242,9 @@ export class ConditionModal extends Modal {
 	private iconSet = "3TrafficLights1";
 	private reverse = false;
 	private iconOnly = false;
+	private edge = "";
+	/** The icon picked for each stop, lowest first; null for the set's own. */
+	private iconPicks: ({ set: string; id: number } | null)[] = [];
 	private scaleStops: Stop[] = [{ type: "min" }, { type: "percentile", val: "50" }, { type: "max" }];
 	private barStops: Stop[] = [{ type: "min" }, { type: "max" }];
 	private iconStopsNow: Stop[] = iconStops("3TrafficLights1");
@@ -262,6 +265,8 @@ export class ConditionModal extends Modal {
 		if (draft.iconSet) this.iconSet = draft.iconSet;
 		this.reverse = !!draft.reverse;
 		this.iconOnly = !!draft.iconOnly;
+		this.edge = draft.edge ?? "";
+		this.iconPicks = draft.icons ? [...draft.icons] : [];
 		if (draft.stops) {
 			if (draft.kind === "dataBar") this.barStops = draft.stops.map((x) => ({ ...x }));
 			else if (draft.kind === "iconSet") this.iconStopsNow = draft.stops.map((x) => ({ ...x }));
@@ -310,6 +315,13 @@ export class ConditionModal extends Modal {
 				for (const [k, v] of PERIODS) dd.addOption(k, v);
 				dd.setValue(this.period).onChange((v) => { this.period = v; });
 			});
+		} else if (this.kind === "above" || this.kind === "below") {
+			const above = this.kind === "above";
+			new Setting(el).setName("By").addDropdown((dd) => {
+				dd.addOption("", "Any amount").addOption("equal", `Any amount, or equal to it`);
+				for (const n of new Set(["1", "2", "3", ...(/^\d+$/.test(this.edge) ? [this.edge] : [])])) dd.addOption(n, `${n} standard deviation${n === "1" ? "" : "s"} ${above ? "above" : "below"}`);
+				dd.setValue(this.edge).onChange((v) => { this.edge = v; });
+			});
 		} else if (this.kind === "top" || this.kind === "bottom") {
 			textInput(new Setting(el).setName("How many"), this.rank, "How many", (v) => { this.rank = v; clear(); });
 			new Setting(el).setName("As a percentage").addToggle((t) => t.setValue(this.percent).onChange((v) => { this.percent = v; }));
@@ -319,7 +331,7 @@ export class ConditionModal extends Modal {
 			(c as unknown as { colorPickerEl?: HTMLInputElement }).colorPickerEl?.setAttr("aria-label", label);
 		});
 		/** A stop: its kind, and its value when the kind has one. `ends` keeps the lowest or highest value on offer. */
-		const stopSetting = (name: string, st: Stop, ends: "min" | "max" | null, then?: (s: Setting) => void) => {
+		const stopSetting = (name: string, st: Stop, ends: string | null, then?: (s: Setting) => void) => {
 			const s = new Setting(el).setName(name).addDropdown((dd) => {
 				for (const [k, v] of STOP_KINDS) if ((k !== "min" && k !== "max") || k === ends) dd.addOption(k, v);
 				dd.setValue(st.type).onChange((v) => {
@@ -345,14 +357,36 @@ export class ConditionModal extends Modal {
 				for (const [k, v] of ICON_SETS) dd.addOption(k, v);
 				dd.setValue(this.iconSet).onChange((v) => {
 					if (v[0] !== this.iconSet[0]) this.iconStopsNow = iconStops(v);
+					this.iconPicks = [];
 					this.iconSet = v;
 					this.draw();
 				});
 			});
-			new Setting(el).setName("Reverse the icons").addToggle((t) => t.setValue(this.reverse).onChange((v) => { this.reverse = v; }));
+			new Setting(el).setName("Reverse the icons").addToggle((t) => t.setValue(this.reverse).onChange((v) => { this.reverse = v; this.iconPicks = []; this.draw(); }));
 			new Setting(el).setName("Show the icon only").addToggle((t) => t.setValue(this.iconOnly).onChange((v) => { this.iconOnly = v; }));
 			const n = this.iconStopsNow.length;
-			for (let k = n - 1; k >= 1; k--) stopSetting(`Icon ${n - k} (highest first) from`, this.iconStopsNow[k]!, null);
+			// As in Excel, each icon can be any set's, or none.
+			const pick = (s: Setting, k: number) => s.addDropdown((dd) => {
+				const own = this.iconAt(k);
+				for (const [set, name] of ICON_SETS) iconsOf(set).forEach((icon, id) => { dd.addOption(`${set}|${id}`, `${icon.glyph} ${name}`); });
+				dd.addOption("NoIcons|0", "No icon").setValue(`${own.set}|${own.id}`).onChange((v) => {
+					const [set, id] = v.split("|");
+					this.iconPicks[k] = { set: set!, id: Number(id) };
+				});
+				dd.selectEl.addClass("ingot-icon-pick");
+				dd.selectEl.setAttr("aria-label", `Icon ${n - k}`);
+			});
+			for (let k = n - 1; k >= 1; k--) {
+				const st = this.iconStopsNow[k]!;
+				stopSetting(`Icon ${n - k} (highest first)`, st, st.type === "min" || st.type === "max" ? st.type : null, (s) => {
+					s.addDropdown((dd) => {
+						dd.addOption("", "or more").addOption("gt", "and not equal").setValue(st.gt ? "gt" : "").onChange((v) => { st.gt = v === "gt"; });
+						dd.selectEl.setAttr("aria-label", `Icon ${n - k} compares`);
+					});
+					pick(s, k);
+				});
+			}
+			pick(new Setting(el).setName(`Icon ${n}, for the rest`), 0);
 		} else {
 			const fill = new Setting(el).setName("Fill").addToggle((t) => t.setValue(this.look.useFill).onChange((v) => { this.look.useFill = v; }));
 			color(fill, this.look.fill, "Fill colour", (v) => { this.look.fill = v; });
@@ -412,7 +446,7 @@ export class ConditionModal extends Modal {
 				return { spec: { kind: "top10", rank: n, percent: this.percent, bottom: this.kind === "bottom" }, scale: false };
 			}
 			case "above": case "below":
-				return { spec: { kind: "average", below: this.kind === "below" }, scale: false };
+				return { spec: { kind: "average", below: this.kind === "below", ...(this.edge === "equal" ? { equal: true } : this.edge ? { stdDev: Number(this.edge) } : {}) }, scale: false };
 			case "colorScale2": case "colorScale3": {
 				const st = this.stops(this.kind === "colorScale3" ? this.scaleStops : [this.scaleStops[0]!, this.scaleStops[2]!]);
 				if (typeof st === "string") return st;
@@ -426,32 +460,23 @@ export class ConditionModal extends Modal {
 				return { spec: { kind: "timePeriod", period: this.period }, scale: false };
 			case "iconSet": {
 				const st = this.stops(this.iconStopsNow);
-				return typeof st === "string" ? st : { spec: { kind: "iconSet", set: this.iconSet, reverse: this.reverse, showValue: !this.iconOnly, stops: st }, scale: true };
+				if (typeof st === "string") return st;
+				const icons = st.map((_, k) => this.iconAt(k)), set = this.iconSet, n = st.length;
+				const own = icons.every((x, k) => x.set === set && x.id === (this.reverse ? n - 1 - k : k));
+				return { spec: { kind: "iconSet", set, reverse: this.reverse && own, showValue: !this.iconOnly, stops: st, ...(own ? {} : { icons }) }, scale: true };
 			}
 			default:
 				return { spec: { kind: this.kind }, scale: false };
 		}
 	}
 
-	/** Stops as saved: a number for a number or percent, a formula as Excel keeps it; or why one can't be. */
+	/** The icon at a stop, counted from the lowest: the one picked, or the set's. */
+	private iconAt(k: number): { set: string; id: number } {
+		return this.iconPicks[k] ?? { set: this.iconSet, id: this.reverse ? this.iconStopsNow.length - 1 - k : k };
+	}
+
 	private stops(list: Stop[]): Stop[] | string {
-		const out: Stop[] = [];
-		for (const st of list) {
-			if (st.type === "min" || st.type === "max") { out.push({ type: st.type }); continue; }
-			const typed = (st.val ?? "").trim();
-			if (!typed) return "Fill in a value for each stop.";
-			if (st.type === "formula") {
-				const f = this.toFormula(typed.startsWith("=") ? typed : `=${typed}`);
-				if (f === null) return `${typed} isn't a formula Ingot can read.`;
-				out.push({ type: "formula", val: f.replace(/^=/, "") });
-				continue;
-			}
-			const n = this.asNumber(typed);
-			if (n === null) return `${typed} isn't a number.`;
-			if ((st.type === "percent" || st.type === "percentile") && (n < 0 || n > 100)) return "Percents and percentiles go from 0 to 100.";
-			out.push({ type: st.type, val: String(n) });
-		}
-		return out;
+		return savedStops(list, this.toFormula, this.asNumber);
 	}
 
 	onClose(): void {
@@ -459,10 +484,20 @@ export class ConditionModal extends Modal {
 	}
 }
 
-export interface PivotDraft { rows: number[]; cols: number[]; values: { field: number; fn: PivotFn }[]; filters: number[] }
+export interface PivotDraft {
+	rows: number[];
+	cols: number[];
+	values: PivotValue[];
+	filters: number[];
+	/** Its layout; no `subtotals` when its fields each have them their own way. */
+	layout: PivotForm;
+	subtotals?: PivotSubtotals;
+	grandRow: boolean;
+	grandCol: boolean;
+}
 
 /** Insert › PivotTable: fields for the rows (nested, outer first), for the columns if wanted, the values to
- *  summarise, and fields to filter by. */
+ *  summarise and how they're shown, fields to filter by, and its layout and totals. */
 export class PivotModal extends Modal {
 	private saved = false;
 
@@ -513,6 +548,22 @@ export class PivotModal extends Modal {
 			});
 			pick(s, v.field, null, (x) => { v.field = x; });
 			if (d.values.length > 1) remove(s, "value", d.values, i);
+			// Excel's Show Values As, and the row or column field it goes along.
+			const as = v.show?.as ?? "normal", along = (x: string) => !!PIVOT_SHOWS.find((k) => k.as === x)?.along;
+			const how = new Setting(el).setName("Shown as").addDropdown((dd) => {
+				for (const k of PIVOT_SHOWS) dd.addOption(k.as, k.label);
+				if (!PIVOT_SHOWS.some((k) => k.as === as)) dd.addOption(as, "As set in Excel");
+				dd.setValue(as).onChange((x) => {
+					v.show = x === "normal" ? undefined : along(x) ? { as: x, base: v.show?.base ?? d.rows[0] } : { as: x };
+					this.draw();
+				});
+			});
+			if (along(as)) how.addDropdown((dd) => {
+				const placed = [...d.rows, ...d.cols];
+				for (const f of placed) dd.addOption(String(f), `along ${this.fields[f] ?? ""}`);
+				if (!placed.includes(v.show?.base ?? -1)) dd.addOption("-1", "along…");
+				dd.setValue(String(placed.includes(v.show?.base ?? -1) ? v.show!.base : -1)).onChange((x) => { v.show = { as, base: Number(x) }; });
+			});
 		});
 		add("Add value", () => d.values.push({ field: d.values.at(-1)?.field ?? 0, fn: "count" }));
 		d.filters.forEach((f, i) => {
@@ -521,6 +572,13 @@ export class PivotModal extends Modal {
 			remove(s, "filter", d.filters, i);
 		});
 		add("Add filter", () => d.filters.push(free()));
+		new Setting(el).setName("Layout").addDropdown((dd) => dd.addOption("compact", "Compact").addOption("outline", "Outline").addOption("tabular", "Tabular").setValue(d.layout).onChange((v) => { d.layout = v as PivotForm; }));
+		new Setting(el).setName("Subtotals").addDropdown((dd) => {
+			if (!d.subtotals) dd.addOption("", "As each field has them");
+			dd.addOption("top", "At the top").addOption("bottom", "At the bottom").addOption("off", "None").setValue(d.subtotals ?? "").onChange((v) => { d.subtotals = (v || undefined) as PivotSubtotals | undefined; });
+		});
+		new Setting(el).setName("Grand total row").addToggle((t) => t.setValue(d.grandRow).onChange((v) => { d.grandRow = v; }));
+		new Setting(el).setName("Grand total column").addToggle((t) => t.setValue(d.grandCol).onChange((v) => { d.grandCol = v; }));
 		const error = el.createDiv({ cls: "ingot-sheet-error mod-warning" });
 		buttons(el, () => this.close(), () => {
 			if (this.saved) return;

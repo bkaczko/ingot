@@ -1,3 +1,4 @@
+import { dropUnsaved, renameUnsaved } from "./unsaved";
 import { App, MarkdownView, Notice, Platform, Plugin, PluginSettingTab, Setting, SettingDefinitionItem, TAbstractFile, TFile, TFolder, TextFileView, WorkspaceLeaf, addIcon, debounce } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import { Workbook, readWorkbook } from "./xlsx";
@@ -15,7 +16,7 @@ import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
 import { settle } from "./newest";
-import { CSV_EXTENSIONS, Locked, ODS_EXTENSIONS, READ_ONLY_EXTENSIONS, SHEET_EXTENSIONS, UNLOCKED, convertToXlsx, hasPassword, isCsv, isOdsFile, isReadOnly, isSheetFile, isSheetPath, readSheetFile } from "./files";
+import { CSV_EXTENSIONS, Locked, ODS_EXTENSIONS, READ_ONLY_EXTENSIONS, LINKED, SHEET_EXTENSIONS, UNLOCKED, convertToXlsx, hasPassword, isCsv, isOdsFile, isReadOnly, isSheetFile, isSheetPath, readSheetFile } from "./files";
 import { PasswordModal } from "./password-modal";
 import { parseXml } from "./xml";
 import { revokeWorkerUrl } from "./calc-client";
@@ -339,6 +340,7 @@ export default class IngotPlugin extends Plugin {
 			this.workbooks.forget(oldPath);
 			if (isSheetPath(oldPath)) {
 				this.editor.rename(oldPath, f.path);
+				renameUnsaved(this.app, oldPath, f.path);
 				this.links.remove(oldPath);
 				rescanNotes();
 			}
@@ -350,6 +352,7 @@ export default class IngotPlugin extends Plugin {
 			if (isSheetPath(f.path)) {
 				this.workbooks.forget(f.path);
 				this.editor.drop(f.path);
+				dropUnsaved(this.app, f.path);
 				this.links.remove(f.path);
 				rescanNotes();
 			}
@@ -398,7 +401,7 @@ export default class IngotPlugin extends Plugin {
 			const { view } = leaf;
 			if (!(view instanceof TextFileView) || !["markdown", "canvas"].includes(view.getViewType())) continue;
 			// A note can also show a spreadsheet through another note it embeds.
-			if (!/!\[\[|\.(xlsx|xlsm|csv|tsv)\b/i.test(view.getViewData()) && view.getViewType() === "markdown") continue;
+			if (!(view.getViewData().includes("![[") || LINKED.test(view.getViewData())) && view.getViewType() === "markdown") continue;
 			try {
 				await view.save();
 				await (leaf as unknown as { rebuildView?: () => Promise<void> }).rebuildView?.();

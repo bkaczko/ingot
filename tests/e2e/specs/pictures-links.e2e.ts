@@ -139,13 +139,18 @@ describe("pictures and hyperlinks", function () {
 			const leaf = () => view.contentEl as HTMLElement;
 			const buttons = () => [...leaf().querySelectorAll<HTMLButtonElement>("[data-slicer-cache=Slicer_Team] .ingot-slicer-item")];
 			await until(() => buttons().length);
-			out.totalBefore = await until(() => text(view, "B11"));
+			// The first pivot table's total, wherever its rows now put it.
+			const total = () => {
+				for (let r = 4; r < 20; r++) if (text(view, `A${r}`) === "Grand Total") return text(view, `B${r}`);
+				return "";
+			};
+			out.totalBefore = await until(total);
 			const pressed = () => buttons().filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.getAttribute("aria-label"));
 			out.pressedBefore = pressed();
 			const other = buttons().find((b) => b.getAttribute("aria-pressed") !== "true" && !b.disabled)!;
 			other.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true, metaKey: true }));
 			await (plugins as any).ingot.editor.idle();
-			out.totalAfter = await until(() => (text(view, "B11") !== out.totalBefore ? text(view, "B11") : null)) ?? text(view, "B11");
+			out.totalAfter = await until(() => (total() && total() !== out.totalBefore ? total() : null)) ?? total();
 			// The slicer is drawn again once the pivot table is; its buttons can lag its total.
 			out.pressedAfter = await until(() => (pressed().length > (out.pressedBefore as string[]).length ? pressed() : null)) ?? pressed();
 			out.errors = (window as any).__ingotErrors ?? [];

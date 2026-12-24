@@ -1,5 +1,5 @@
 import { Notice, TFile } from "obsidian";
-import { RANDOM, type Recalculated, VOLATILE, withTable, completeFormula, inputFor, isEngineGap, movedEdits, resultEdits, roundsDifferently, toFileFormula } from "./calc";
+import { type ArrayResult, RANDOM, type Recalculated, VOLATILE, withTable, completeFormula, inputFor, isEngineGap, isOwnError, movedEdits, resultEdits, roundsDifferently, toFileFormula } from "./calc";
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { ChangedMeanwhile, fingerprint, guarded, onNewest } from "./newest";
 import { CellEdit, applyEdits, stampSaved } from "./xlsx-write";
@@ -11,8 +11,8 @@ import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv"
 import { Shift, parseRefBody, upperRefs } from "./refs";
 import { saveResults } from "./structure";
 import { boolText, formatNumber } from "./format";
-import { applyNumberFormats, textCells, type RichRun } from "./styles";
-import { Typed, typedValue } from "./typed";
+import { applyNumberFormats, cellFormats, type RichRun } from "./styles";
+import { Typed, isFractionFormat, typedValue } from "./typed";
 
 /** Saves kept per workbook for undo, as many as Excel keeps. */
 const UNDO_DEPTH = 100;
@@ -27,6 +27,12 @@ interface Step {
 	/** Putting it back moves rows or columns. */
 	moves?: boolean;
 }
+
+/** Looks at what a cell just typed in comes to, `evaluate` working formulas out with it there: why it isn't saved, or null. */
+export type Judge = (value: CellValue, isError: boolean, evaluate: (formulas: string[]) => Promise<CellValue[] | null>) => Promise<string | null>;
+
+/** What's typed isn't saved, as the cell's own check doesn't let it in. */
+export class Refused extends Error {}
 
 /**
  * Applies cell edits to .xlsx (and .csv) files: recalculates with IronCalc in a worker, then saves only the changed cells. Edits to
@@ -55,18 +61,19 @@ export class WorkbookEditor {
 	constructor(private plugin: IngotPlugin) {}
 
 	/** Sets a cell as if typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear it. */
-	edit(file: TFile, sheet: string, ref: string, input: string): Promise<void> {
-		return this.editMany(file, sheet, [{ ref, input }]);
+	edit(file: TFile, sheet: string, ref: string, input: string, judge?: Judge): Promise<void> {
+		return this.enqueue(() => this.apply(file, sheet, [{ ref, input }], undefined, undefined, judge));
 	}
 
 	/**
 	 * Works out formulas (conditional formatting's) in the workbook's calculator, starting it if need be. Null when it
-	 * can't: the workbook is too slow to calculate, or the engine failed.
+	 * can't: the workbook is too slow to calculate, the engine failed, or `wb`, read when the file was saved at `mtime`,
+	 * isn't what's in the file any more (the calculator would go on from it, and the next edit's results be wrong).
 	 */
-	async evaluate(file: TFile, wb: Workbook, formulas: string[], sheet?: string): Promise<CellValue[] | null> {
-		if (this.tooSlow.has(file.path) || !formulas.length) return null;
+	async evaluate(file: TFile, wb: Workbook, mtime: number, formulas: string[], sheet?: string): Promise<CellValue[] | null> {
+		if (this.tooSlow.has(file.path) || !formulas.length || mtime !== file.stat.mtime) return null;
+		let entry = this.calcs.get(file.path);
 		try {
-			let entry = this.calcs.get(file.path);
 			if (!entry || entry.mtime !== file.stat.mtime || entry.client.dead) {
 				this.forget(file.path);
 				entry = { mtime: file.stat.mtime, client: new CalcClient() };
@@ -75,7 +82,8 @@ export class WorkbookEditor {
 			}
 			return (await entry.client.evaluate(formulas, sheet)).results ?? null;
 		} catch {
-			this.forget(file.path);
+			// An edit may have stopped this calculator and started its own meanwhile, which stays.
+			if (this.calcs.get(file.path) === entry) this.forget(file.path);
 			return null;
 		}
 	}
@@ -268,7 +276,11 @@ export class WorkbookEditor {
 			]);
 			const [a, b] = await Promise.all([was.results(false), is.results(true)]);
 			const edits = movedEdits(a.changed ?? [], b.changed ?? [], now, from);
-			return edits.length ? await saveResults(after, edits, parseXml, serialize) : after;
+			const out = edits.length ? await saveResults(after, edits, parseXml, serialize) : after;
+			// Array formulas that fill more or fewer cells now, unless Ingot and Excel didn't agree on them before.
+			const trusted = new Map((a.changed ?? []).map((c) => [`${c.sheet}!${c.ref}`, c.trusted]));
+			const arrays = (b.arrays ?? []).filter((x) => { if (x.big) return false; const was = from(x.sheet, x.ref); return was === null ? x.trusted : trusted.get(was) !== false; });
+			return arrays.length ? await applyEdits(out, [], parseXml, serialize, { arrays }) : out;
 		} catch (e) {
 			if (file && e instanceof CalcTimeout) {
 				this.tooSlow.add(file.path);
@@ -289,6 +301,7 @@ export class WorkbookEditor {
 			const undo = await this.snapshot(file, before);
 			this.changing = { file, before };
 			const after = await make(before).finally(() => { this.changing = null; });
+			if (after === before) return; // nothing to change, so no step to undo either
 			this.forget(file.path);
 			const own = shift?.axis === "col" && isCsv(file) ? await csvWidths(before, parseXml) : null;
 			landing?.();
@@ -444,11 +457,11 @@ export class WorkbookEditor {
 
 	/** `check` sees the workbook once every earlier save is done, and throws to stop this one. */
 	/** `also` changes the file further in the same save, e.g. moving notes along with sorted cells. */
-	private apply(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>): Promise<void> {
-		return this.onNewest(file, (was) => this.applyTo(file, was, sheet, inputs, check, also));
+	private apply(file: TFile, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>, judge?: Judge): Promise<void> {
+		return this.onNewest(file, (was) => this.applyTo(file, was, sheet, inputs, check, also, judge));
 	}
 
-	private async applyTo(file: TFile, was: number, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>): Promise<void> {
+	private async applyTo(file: TFile, was: number, sheet: string, inputs: CellInput[], check?: (wb: Workbook) => void, also?: (bytes: Uint8Array) => Promise<Uint8Array>, judge?: Judge): Promise<void> {
 		for (const { ref } of inputs) if (!parseA1(ref)) throw new Error(`"${ref}" isn't a cell reference.`);
 		const { vault } = this.plugin.app;
 		const before = await readSheetFile(vault, file);
@@ -460,10 +473,10 @@ export class WorkbookEditor {
 		// Clearing a cell that's already empty changes nothing.
 		const csv = isCsv(file);
 		const literal = inputs.filter((i) => i.value === undefined).map((i) => i.ref);
-		const asText = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@") ? await textCells(before, target.name, literal, wb.styles, parseXml) : new Set<string>();
+		const formats = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@" || isFractionFormat(s.fmt)) ? await cellFormats(before, target.name, literal, wb.styles, parseXml) : new Map<string, string>();
 		const notFormulas: string[] = [];
 		const todo = inputs.map((i): Todo => {
-			const base = { ref: i.ref, style: i.style, ...(i.legacy ? { legacy: true } : {}) };
+			const base = { ref: i.ref, style: i.style, ...(i.legacy ? { legacy: true } : {}), ...(i.array ? { array: true } : {}) };
 			// A table's headings are text, as typed or shown.
 			if (isHeading(wb, target.name, i.ref)) {
 				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
@@ -478,7 +491,7 @@ export class WorkbookEditor {
 				notFormulas.push(i.ref);
 				return { ...base, formula: "", value: input };
 			}
-			return { ...base, formula: "", ...typedValue(i.input, { csv, text: asText.has(i.ref), date1904: wb.date1904 }) };
+			return { ...base, formula: "", ...typedValue(i.input, { csv, text: formats.get(i.ref) === "@", fraction: isFractionFormat(formats.get(i.ref)), date1904: wb.date1904 }) };
 		}).filter((t) => t.formula || t.value !== null || target.cells.has(t.ref) || !!t.style);
 		if (!todo.length) return;
 		if (notFormulas[0]) new Notice(`What's typed in ${notFormulas[0]} isn't a formula Excel can read, so it's kept as text.`);
@@ -490,6 +503,7 @@ export class WorkbookEditor {
 		};
 
 		const edits: CellEdit[] = [];
+		let arrays: ArrayResult[] = [];
 		let recalculated = false;
 		let stale = false;
 		// Saved with the moment TODAY() and NOW() were worked out at, which the file's save time tells the next opening.
@@ -508,8 +522,17 @@ export class WorkbookEditor {
 					await (entry.ready = loadCalc(entry, wb));
 				}
 				const r = await entry.client.set(target.name, todo.map((t) => ({ ref: t.ref, input: t.formula || (inputFor(t.calc ?? t.value) ?? "") })));
+				const first = r.values?.[0];
+				const why = judge && first ? await judge(first.value, first.isError, async (list) => (await entry.client.evaluate(list, target.name)).results ?? null) : null;
+				if (why) throw new Refused(why);
 				let unknown = false;
+				// A .csv file has nowhere to say which cells a formula fills; an old formula fills only its own.
+				const old = new Set(todo.filter((t) => t.legacy).map((t) => t.ref));
+				if (!csv) arrays = (r.arrays ?? []).filter((x) => x.trusted && !(x.sheet === target.name && old.has(x.ref)));
+				if (!csv && r.arrays?.some((x) => x.big && x.sheet === target.name && typed.has(x.ref))) new Notice("This formula fills more cells than Ingot shows, so only its first result is here. Your spreadsheet app fills in the rest when it opens the file.");
+				const filling = new Set(arrays.filter((x) => x.sheet === target.name).map((x) => x.ref));
 				todo.forEach((t, i) => {
+					if (t.formula && filling.has(t.ref)) t.array = true;
 					const v = r.values?.[i];
 					const e = { ...editFor(target.name, t, v?.value ?? null, !!v?.isError), ...styleFor(t) };
 					unknown ||= e.formula !== undefined && e.value === null && !!v?.isError;
@@ -532,7 +555,9 @@ export class WorkbookEditor {
 				dated = !!entry.thawed;
 			} catch (e) {
 				this.forget(file.path);
+				if (e instanceof Refused) throw e;
 				edits.length = 0;
+				arrays = [];
 				if (e instanceof CalcTimeout) {
 					this.tooSlow.add(file.path);
 					new Notice(`${file.basename} is too heavy for Ingot to recalculate. Your edits are saved; totals here may be out of date until the file is opened in a spreadsheet app.`, 12000);
@@ -549,6 +574,7 @@ export class WorkbookEditor {
 		let after: Uint8Array;
 		try {
 			after = await applyEdits(before, edits, parseXml, serialize, {
+				arrays,
 				// IronCalc counts days from 1900, so in a workbook that counts from 1904 the spreadsheet app has the last word.
 				recalcOnOpen: !recalculated || stale || todo.some((t) => roundsDifferently(t.formula)) || (wb.date1904 && todo.some((t) => t.formula)),
 			});
@@ -582,6 +608,8 @@ export interface CellInput {
 	rich?: RichRun[];
 	/** A formula moved or copied from a cell that didn't spill, kept as Excel had it (an old formula, read with @). */
 	legacy?: boolean;
+	/** A formula moved or copied from an array formula, worked out over whole ranges as it was. */
+	array?: boolean;
 	/** `value` is an error (#N/A and the like) to keep as one: Paste special › Values of a cell showing an error. */
 	error?: boolean;
 }
@@ -593,6 +621,7 @@ interface Todo extends Typed {
 	formula: string;
 	rich?: RichRun[];
 	legacy?: boolean;
+	array?: boolean;
 	error?: boolean;
 }
 
@@ -677,6 +706,6 @@ function heldAt(wb: Workbook): number | null {
 /** The edit for the typed cell itself. `result` is what its formula came to. */
 function editFor(sheet: string, t: Todo, result: CellValue, isError: boolean): CellEdit {
 	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}), ...(t.error ? { error: true } : {}) };
-	const unknown = isError && isEngineGap(result, null);
-	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result, ...(t.legacy ? { legacy: true } : {}) };
+	const unknown = isError && isEngineGap(result, null) && !isOwnError(t.formula, result);
+	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result, ...(t.legacy ? { legacy: true } : {}), ...(t.array ? { array: true } : {}) };
 }

@@ -8,7 +8,7 @@ import { ConfirmModal, SheetNameModal, pickLinkedFile } from "./sheet-modal";
 import { linkFileName, resolveLink, updateLinks } from "./link-update";
 import type { LinkReport } from "./link-update";
 import { ColorModal, NumberFormatModal } from "./format-modal";
-import { MergeError, setMerge } from "./merge";
+import { MergeError, pasteMerges, setMerge } from "./merge";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy, tableBlock } from "./sort";
 import { SortLevel, SortModal } from "./sort-modal";
 import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter } from "./filter";
@@ -16,40 +16,46 @@ import { FilterModal } from "./filter-modal";
 import { fillValues, runsOf } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
 import { SparklineGroup, groupScale, sparklineSvg, sparklineValues } from "./sparklines";
-import { Cell, CellComment, CellValue, Hyperlink, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, colToIndex, findSheet, indexToCol, labelText, parseA1, parseTarget } from "./xlsx";
-import { CheckBook, CondLook, checkAllows, conditionalLooks, formulaJobs, listChoices, onSheet, originOf, pickedInput, sqrefRects, validationAt } from "./cond";
+import { Cell, CellComment, CellValue, Hyperlink, PageSetup, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, colToIndex, findSheet, indexToCol, labelText, parseA1, parseTarget, styleIndex } from "./xlsx";
+import { CheckBook, CondLook, ListChoice, Validation, WorkedCheck, checkAllows, conditionalLooks, customAllows, formulaJobs, listChoices, onSheet, originOf, pickedInput, sqrefRects, validationAt, workOutCheck } from "./cond";
 import { formatNumber, isDateFormat } from "./format";
-import { Picture, readPictures } from "./pictures";
+import { Picture, isQuarter, readPictures } from "./pictures";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
-import type { CellInput } from "./editing";
-import { fitNumber, headerFor, headerParts, paperSize, partRuns, spill } from "./print-page";
-import { MAX_COL, MAX_ROW, Shift, moveFormula, shiftedFrom, transposeFormula, withoutHidden } from "./refs";
+import { type CellInput, type Judge, Refused } from "./editing";
+import { fitNumber, headerFor, headerParts, paperSize, partRuns, pieces, spill } from "./print-page";
+import { MAX_COL, MAX_ROW, Shift, moveFormula, parseRefBody, shiftedFrom, transposeFormula, withoutHidden } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
 import { FindBar, FindOptions, Match, replaceAll, replaceRuns } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
-import { Locked, SHEET_EXTENSIONS, UNLOCKED, isCsv, isOdsFile, isReadOnly, isSheetFile, readSheetFile, unlockSheetFile } from "./files";
+import { Locked, SHEET_EXTENSIONS, UNLOCKED, hasPassword, isCsv, isOdsFile, isReadOnly, isSheetFile, readSheetFile, unlockSheetFile } from "./files";
 import { WrongPassword } from "./crypt/office";
 import { changeThread, newThread, replyToThread, setComment } from "./comments";
 import type { ThreadChange } from "./comments";
 import { CommentModal, ReplyModal } from "./comment-modal";
-import { Allowance, checkablePassword, emptyCellStyle, sheetPasswordMatches, wholeLineUnlocked } from "./protection";
+import { Allowance, checkablePassword, sheetPasswordMatches, wholeLineUnlocked } from "./protection";
 import { SheetPasswordModal } from "./password-modal";
 import { LinkError, protectSheet, setCellStyles, setHyperlink, setTabColor } from "./sheet-props";
 import { LinkModal, ProtectSheetModal } from "./sheet-props-modal";
+import { dropUnsaved, keepUnsaved, leftUnsaved } from "./unsaved";
 import { fillDownTo, jump } from "./jump";
-import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun, adjustDecimals, applyCellFormats, applyFormat, setColumnWidths, setHidden, setOutline, setRowHeights, unprotectSheet } from "./styles";
+import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun, adjustDecimals, applyCellFormats, applyFormat, clearPartFonts, setColumnWidths, setHidden, setOutline, setRowHeights, unprotectSheet } from "./styles";
 import { MAX_OUTLINE, OutlineGroup, groupBySummary, outlineGroups, summaryButton, toggleGroup } from "./outline";
 import { parseXml, serializeXml as serialize } from "./xml";
-import { TypedContext, editText, typedValue } from "./typed";
+import { TypedContext, editText, isFractionFormat, typedValue } from "./typed";
 import { chartShapes, drawChart } from "./charts";
 import type { ChartResult } from "./chart-read";
 import { readChartsInWorker } from "./chart-client";
 import { hasCharts } from "./chart-detect";
 import { ChartEditError, chartFactsIn, editChart } from "./chart-edit";
 import { insertChart } from "./chart-insert";
-import { headingOf, pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
+import { SlicerError, insertPivotSlicers, insertTableSlicers, pivotSlicerFields } from "./slicer-insert";
+import { SlicerModal } from "./slicer-modal";
+import { SparklineChange, SparklineError, beside, changeSparklines, clearSparklines, insertSparklines, newLook, sparklineBlock, sparklinesIn } from "./sparkline-edit";
+import { SparklineModal } from "./sparkline-modal";
+import { deleteTimeline } from "./timeline-delete";
+import { headingOf, lockedPivots, pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
 import { DrawingError, deleteDrawing, insertPicture, orderDrawing, placeDrawing } from "./drawings";
@@ -58,10 +64,10 @@ import { PicturePickModal } from "./picture-modal";
 import { RuleError, addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectText, renameTable, setValidation, tableHeadings, typedFormula } from "./rules";
 import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
 import { ConditionModal, NameModal, NamesModal, PivotModal, RulesModal, TableStyleModal, TextModal, ValidationModal, conditionDraft, describeRule } from "./rules-modal";
-import { TABLE_STYLES, changeTable, styleSwatch, typedRange } from "./table-design";
+import { TABLE_STYLES, changeTable, growTable, styleSwatch, tableToGrow, typedRange } from "./table-design";
 import type { TableChange, TableOption } from "./table-design";
 import type { ManagedRule, NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
-import { PivotError, badPivot, createPivot } from "./pivot-create";
+import { PivotError, badPivot, createPivot, tableSource } from "./pivot-create";
 import { changePivot, pivotFieldsAt } from "./pivot-change";
 import { fromFileFormula, toFileFormula } from "./file-formula";
 import { LOCALES, Locale, englishFormula, englishInput, isPlain, localFormula, localInput } from "./locale";
@@ -209,12 +215,16 @@ const READS_SHEETS = /:[^,()]*!|\b(?:SHEETS?|INDIRECT|CELL)\s*\(/i;
 /** Whether a filter hides the row, rather than Hide. */
 const filteredOut = (sheet: Sheet, row: number) => !!sheet.hiddenRows?.has(row) && !!sheet.filters?.some(([a, b]) => row > a && row <= b);
 
+/** What a notice says of pivot tables whose charts were left alone. */
+const chartsLeft = (names: string[]) => `The chart of ${names.slice(0, 3).join(", ")}${names.length > 3 ? "…" : ""} still shows what it did. Excel draws it again when it opens the file.`;
+
 export class XlsxView extends FileView {
 	private workbook: Workbook | null = null;
 	/** Files picked for links to other workbooks when several have the name, by workbook and the link's target. */
 	private linkPicks = new Map<string, string>();
 	/** The offer to update links shown after a linked workbook changed. */
 	private linkNotice: Notice | null = null;
+	private unsavedNotice: Notice | null = null;
 	private sheetIndex = 0;
 	/** The sheet to show once the file is read again after a sheet was added, renamed, moved, hidden or deleted. */
 	private pendingSheet: string | null = null;
@@ -274,8 +284,12 @@ export class XlsxView extends FileView {
 	private find: FindBar | null = null;
 	/** Matches of the open find on the sheet on screen. */
 	private matched = new Set<string>();
+	/** What the calculation engine worked out for the selected cell's check. */
+	private worked: { wb: Workbook; file: string; sheet: string; ref: string; check: WorkedCheck } | null = null;
+	/** Tables growing in saves still under way, or only just done, which the workbook on screen may not show yet. */
+	private growing: { file: string; name: string; ref: string; until: number; reading: number }[] = [];
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
-	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; values: PastedValue[][]; cut: boolean; whole: { rows: boolean; cols: boolean } } | null = null;
+	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; values: PastedValue[][]; cut: boolean; whole: { rows: boolean; cols: boolean }; /** The merges copied, counted from its first cell. */ merges: Rect[] } | null = null;
 	/** The file's charts, as last read, and the reading they're from. */
 	private charts: { reading: number; list: ChartResult[] } = { reading: 0, list: [] };
 	/** Frees the charts on screen. */
@@ -382,7 +396,31 @@ export class XlsxView extends FileView {
 	async onLoadFile(file: TFile): Promise<void> {
 		this.reloading = this.reload(file);
 		await this.reloading;
+		this.offerUnsaved(file);
 		void offerGraphAttachments(this.plugin);
+	}
+
+	/** Offers back what was being typed in this file when Obsidian last closed without saving it. */
+	private offerUnsaved(file: TFile): void {
+		const left = leftUnsaved(this.app, file.path);
+		if (!left || !this.workbook || isReadOnly(file) || this.file !== file || this.unsavedNotice?.containerEl.isConnected) return;
+		const sheet = this.workbook.sheets.find((s) => s.name === left.sheet);
+		// Its sheet is gone, or it was saved after all.
+		if (!sheet || this.shownForEdit(sheet.cells.get(left.ref)) === left.text) return dropUnsaved(this.app, file.path);
+		const done = () => {
+			dropUnsaved(this.app, file.path, left);
+			this.unsavedNotice?.hide();
+		};
+		this.unsavedNotice = new Notice(createFragment((d) => {
+			d.appendText(`Obsidian closed before “${left.text.length > 60 ? `${left.text.slice(0, 60)}…` : left.text}” was saved in ${left.sheet}!${left.ref}. `);
+			d.createEl("button", { text: "Put it back" }).onclick = () => {
+				const now = this.file === file ? this.workbook?.sheets.find((s) => s.name === left.sheet) : undefined;
+				if (!now) return;
+				done();
+				this.save(file, now, left.ref, this.fromShown(now, left.ref, left.text), left.text);
+			};
+			d.createEl("button", { text: "Discard" }).onclick = done;
+		}), 0);
 	}
 
 	async onUnloadFile(file: TFile): Promise<void> {
@@ -404,6 +442,7 @@ export class XlsxView extends FileView {
 		this.chartSheetWidth = 0;
 		this.chartsTried = 0;
 		this.drafts.clear();
+		this.unsavedNotice?.hide();
 		this.freeCharts();
 		this.charts = { reading: 0, list: [] };
 		this.contentEl.empty();
@@ -443,6 +482,8 @@ export class XlsxView extends FileView {
 			// Another file may have been opened in this tab while that one was being read, or a newer copy of this one read first.
 			if (this.file !== file || now.reading < this.shown.reading) return;
 			this.shown = now;
+			// What was read since a table grew has it as it is now.
+			this.growing = this.growing.filter((g) => g.file !== file.path || g.reading >= now.reading);
 			const were = this.workbook?.sheets;
 			this.workbook = wb;
 			this.applyCsvLayout(file);
@@ -564,6 +605,8 @@ export class XlsxView extends FileView {
 		if (widthKey(sheet) !== this.widthKey) return false;
 		// A filter or Hide changed which rows show.
 		if (hiddenKey(sheet) !== this.hiddenKey) return false;
+		// Gridlines another app turned off or on.
+		grid.querySelector<HTMLElement>("table.ingot-grid")?.toggleClass("is-plain", !!sheet.hides?.grid);
 		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!)));
 		if (this.window) this.window.sheet = sheet;
 		this.fill(); // rows scrolled to while a cell was being typed in
@@ -734,7 +777,7 @@ export class XlsxView extends FileView {
 
 	/** What the tabs show: each sheet's name and whether it's hidden, chart sheets, and the one showing. */
 	private tabsFor(wb: Workbook): string {
-		return JSON.stringify([wb.sheets.map((s) => [s.name, !!s.hidden, s.tabColor ?? ""]), wb.chartSheets ?? [], this.sheetIndex, this.chartSheet]);
+		return JSON.stringify([wb.sheets.map((s) => [s.name, !!s.hidden, s.tabColor ?? ""]), wb.chartSheets?.map((c) => [c.name, c.at]) ?? [], this.sheetIndex, this.chartSheet]);
 	}
 
 	/** The sheet tabs, chart sheets among them in the file's order. */
@@ -827,8 +870,8 @@ export class XlsxView extends FileView {
 				void this.changeSheet({ kind: "add", name: n, after: name }, n);
 			}));
 			menu.addItem((i) => i.setTitle("Rename…").setIcon("pencil").onClick(rename));
-			// Excel's Move or Copy › Create a copy, for a worksheet in an Excel workbook.
-			if (sheet && this.file && !isOdsFile(this.file)) menu.addItem((i) => i.setTitle("Duplicate").setIcon("copy").onClick(() => void this.duplicateSheet(name)));
+			// Excel's Move or Copy › Create a copy, in an Excel workbook.
+			if (this.file) menu.addItem((i) => i.setTitle("Duplicate").setIcon("copy").onClick(() => void this.duplicateSheet(name)));
 			if (at > 0) menu.addItem((i) => i.setTitle("Move left").setIcon("arrow-left").onClick(() => void this.changeSheet({ kind: "move", sheet: name, to: at - 1 }, name)));
 			if (at < order.length - 1) menu.addItem((i) => i.setTitle("Move right").setIcon("arrow-right").onClick(() => void this.changeSheet({ kind: "move", sheet: name, to: at + 1 }, name)));
 			if (sheet && !sheet.hidden && visible > 1) {
@@ -889,9 +932,9 @@ export class XlsxView extends FileView {
 		}
 	}
 
-	/** Copies a worksheet, as Excel's Move or Copy › Create a copy, and shows the copy. */
+	/** Copies a sheet, as Excel's Move or Copy › Create a copy, and shows the copy. */
 	private async duplicateSheet(name: string): Promise<void> {
-		if (!this.file || this.cantChange("sheet copies")) return;
+		if (!this.file || this.cantChange()) return;
 		const file = this.file;
 		try {
 			this.pendingSheet = copyName(name, this.workbook ? this.sheetOrder(this.workbook) : []);
@@ -987,10 +1030,82 @@ export class XlsxView extends FileView {
 		}, true).open();
 	}
 
+	/** Whether a sheet can't take changes to its sparklines (said in a notice): Excel has none changed on any protected sheet. */
+	private refuseSparklines(sheet: Sheet): boolean {
+		if (!this.file || !this.canFormat() || this.cantChange("sparklines")) return true;
+		if (sheet.protection) new Notice("This sheet is protected. Unprotect it to change its sparklines.");
+		return !!sheet.protection;
+	}
+
+	/** Insert sparklines, small charts in cells: of the cells selected, in the column beside them until others are typed. */
+	private newSparklines(sheet: Sheet, sel: Rect): void {
+		const file = this.file;
+		if (!file || this.refuseSparklines(sheet)) return;
+		const used = this.clipped(sel), many = used.r1 !== used.r2 || used.c1 !== used.c2;
+		const data = many ? `${indexToCol(used.c1)}${used.r1}:${indexToCol(used.c2)}${used.r2}` : "";
+		new SparklineModal(this.app, { data, at: many ? beside(used) : `${indexToCol(used.c1)}${used.r1}`, look: newLook() }, (change) =>
+			this.saveSparklines(file, sheet, change, (b, wb) => insertSparklines(b, sheet.name, { ...change, data: change.data ?? "", at: change.at ?? "" }, wb.sheets, parseXml, serialize)), true).open();
+	}
+
+	/** Edit sparklines: the group of the first one selected. */
+	private editSparklines(sheet: Sheet, sel: Rect): void {
+		const file = this.file, first = sparklinesIn(sheet.sparklines, sel)[0];
+		if (!file || !first || this.refuseSparklines(sheet)) return;
+		const { lines: _, ...look } = first.group;
+		new SparklineModal(this.app, { ...sparklineBlock(first.group, sheet.name, this.workbook?.sheets ?? [sheet]), look }, (change) =>
+			this.saveSparklines(file, sheet, change, (b, wb) => changeSparklines(b, sheet.name, first.cell, change, wb.sheets, parseXml, serialize))).open();
+	}
+
+	/** Saves what the sparklines window picked, as one undo step; answers with why it couldn't be. */
+	private async saveSparklines(file: TFile, sheet: Sheet, change: SparklineChange, make: (before: Uint8Array, wb: Workbook) => Promise<Uint8Array>): Promise<string | null> {
+		if (this.file !== file) return "The workbook isn't open here anymore.";
+		if (!Object.keys(change).length) return null;
+		try {
+			await this.plugin.editor.replace(file, async (before) => make(before, await readWorkbook(before, parseXml)));
+			return null;
+		} catch (e) {
+			return e instanceof SparklineError ? e.message : `Couldn't save the sparklines: ${(e as Error).message}`;
+		}
+	}
+
+	/** Clears the sparklines selected, or the whole groups they're in. */
+	private dropSparklines(sheet: Sheet, sel: Rect, groups: boolean): void {
+		const file = this.file;
+		if (!file || this.refuseSparklines(sheet)) return;
+		this.plugin.editor.replace(file, (before) => clearSparklines(before, sheet.name, sel, groups, parseXml, serialize))
+			.catch((e: Error) => new Notice(e instanceof SparklineError ? e.message : `Couldn't clear the sparklines: ${e.message}`));
+	}
+
+	/** Insert slicer: buttons to filter the table, or the pivot table, at the selected cell by. */
+	private async newSlicers(sheet: Sheet, sel: Rect): Promise<void> {
+		const file = this.file;
+		if (!file || !this.canFormat() || this.cantChange("slicers")) return;
+		if (this.refuseProtected(sheet, "objects", "insert slicers")) return;
+		const save = (make: (before: Uint8Array, fields: number[]) => Promise<Uint8Array>) => async (fields: number[]) => {
+			if (this.file !== file) return "The workbook isn't open here anymore.";
+			try {
+				await this.plugin.editor.replace(file, (before) => make(before, fields));
+				return null;
+			} catch (e) {
+				return e instanceof SlicerError ? e.message : `Couldn't insert the slicer: ${(e as Error).message}`;
+			}
+		};
+		if (this.pivotAt(sheet, sel.r1, sel.c1)) {
+			const got = await pivotSlicerFields(await readSheetFile(this.app.vault, file), sheet.name, sel.r1, sel.c1, parseXml).catch((e: Error) => e.message);
+			if (typeof got === "string") new Notice(got);
+			else new SlicerModal(this.app, got.name, got.fields, new Set(), save((b, fields) => insertPivotSlicers(b, sheet.name, sel.r1, sel.c1, fields, parseXml, serialize))).open();
+			return;
+		}
+		const name = this.tableAt(sheet, sel)?.name, table = this.workbook?.tables?.find((t) => t.name === name), at = table && parseTarget(table.ref);
+		if (!table || !at) return;
+		const here = sel.c1 - at.start.col;
+		new SlicerModal(this.app, table.name, table.columns.map((c, field) => ({ field, name: c })), new Set(here >= 0 && here < table.columns.length ? [here] : []), save((b, fields) => insertTableSlicers(b, table.name, fields, parseXml, serialize))).open();
+	}
+
 	/** Insert picture: a picture from the vault, placed with its top left at the selected cell. */
 	private newPicture(sheet: Sheet, sel: Rect): void {
 		const file = this.file;
-		if (!file || !this.canFormat() || this.cantChange("pictures")) return;
+		if (!file || !this.canFormat() || this.cantChange()) return;
 		if (this.refuseProtected(sheet, "objects", "insert pictures")) return;
 		new PicturePickModal(this.app, (picture) => {
 			void (async () => {
@@ -1081,7 +1196,18 @@ export class XlsxView extends FileView {
 
 	private deleteObject(shown: Shown): void {
 		const target = shown.target;
-		if (target) this.changeObject(shown, "delete it", (b) => deleteDrawing(b, target, parseXml, serialize), false);
+		if (!target) return;
+		const { timeline } = shown;
+		if (!timeline) {
+			this.changeObject(shown, "delete it", (b) => deleteDrawing(b, target, parseXml, serialize), false);
+			return;
+		}
+		// The dates it picked are let go, and its pivot tables and what reads them follow.
+		this.changeObject(shown, "delete it", async (b) => {
+			const { bytes, report } = await deleteTimeline(b, target, timeline, parseXml, serialize);
+			if (report?.skipped.length) new Notice(`Left as they were: ${report.skipped.slice(0, 3).join("; ")}`, 10000);
+			return report ? this.plugin.editor.recalculated(b, bytes) : bytes;
+		}, false);
 	}
 
 	/**
@@ -1133,6 +1259,7 @@ export class XlsxView extends FileView {
 			}
 			place = { dx: Math.round(l - left0), dy: Math.round(t - top0), dw: Math.round(w - w0), dh: Math.round(h - h0) };
 			el.setCssStyles({ marginLeft: `${left0 + place.dx}px`, marginTop: `${top0 + place.dy}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
+			this.fitTurned(shown);
 		};
 		const end = () => {
 			grip.removeEventListener("pointermove", move);
@@ -1162,7 +1289,15 @@ export class XlsxView extends FileView {
 	private putBack(shown: Shown): void {
 		shown.held = false;
 		shown.el.setCssStyles({ width: `${shown.chart.width}px`, height: `${shown.chart.height}px` });
+		this.fitTurned(shown);
 		this.placeCharts();
+	}
+
+	/** Fits a picture turned a quarter to its box, as wide as the box is tall. */
+	private fitTurned(shown: Shown): void {
+		const img = shown.el.querySelector<HTMLElement>("img.is-quarter");
+		const w = parseFloat(shown.el.style.width), h = parseFloat(shown.el.style.height);
+		img?.setCssStyles({ left: `${(w - h) / 2}px`, top: `${(h - w) / 2}px`, width: `${h}px`, height: `${w}px` });
 	}
 
 	/**
@@ -1172,7 +1307,7 @@ export class XlsxView extends FileView {
 	private changeObject(shown: Shown, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, keep: boolean): void {
 		const file = this.file, sheet = this.currentSheet();
 		if (!file || !sheet || !shown.target) return;
-		if (this.cantChange("changes to pictures and charts") || this.refuseProtected(sheet, "objects", "change its pictures and charts")) {
+		if (this.cantChange() || this.refuseProtected(sheet, "objects", "change its pictures and charts")) {
 			this.putBack(shown);
 			return;
 		}
@@ -1185,12 +1320,17 @@ export class XlsxView extends FileView {
 		});
 	}
 
+	/** Whether a pivot table is on a sheet whose protection keeps it as it is, after saying so. */
+	private pivotsLocked(doing: string): boolean {
+		const locked = this.workbook ? lockedPivots(this.workbook) : undefined;
+		return !!locked && this.refuseProtected(locked, "pivotTables", doing);
+	}
+
 	/** Excel's Refresh All for pivot tables: each one's values worked out again from the cells it summarises. */
 	private refreshPivotTables(): void {
 		const file = this.file;
 		if (!file || this.cantChange()) return;
-		const locked = this.workbook?.sheets.find((s) => s.protection && !s.protection.allowed.has("pivotTables") && this.workbook?.pivots?.some((p) => p.sheet === s.name));
-		if (locked && this.refuseProtected(locked, "pivotTables", "refresh its pivot tables")) return;
+		if (this.pivotsLocked("refresh its pivot tables")) return;
 		let report: RefreshReport | null = null;
 		this.plugin.editor.replace(file, async (before) => {
 			const r = await refreshPivots(before, parseXml, serialize);
@@ -1200,11 +1340,13 @@ export class XlsxView extends FileView {
 		}).then(() => {
 			const r = report;
 			if (!r) return;
-			const parts = [r.changed ? `Refreshed: ${r.changed} ${r.changed === 1 ? "value" : "values"} changed.` : "Refreshed: the pivot tables were up to date."];
+			const parts = [r.changed ? `Refreshed: ${r.changed} ${r.changed === 1 ? "value" : "values"} changed.` : r.relaid.length ? "Refreshed." : r.skipped.length ? "Not all the pivot tables were refreshed." : "Refreshed: the pivot tables were up to date."];
+			if (r.relaid.length) parts.push(`Laid out again for the items there are now: ${r.relaid.slice(0, 3).join(", ")}${r.relaid.length > 3 ? "…" : ""}`);
 			if (r.newItems.length) parts.push(`New items need rows or columns of their own, which Excel adds when it refreshes: ${r.newItems.slice(0, 3).join(", ")}${r.newItems.length > 3 ? "…" : ""}`);
 			if (r.refiltered.length) parts.push(`Value filters now pick other items, which Excel lays out when it refreshes: ${r.refiltered.slice(0, 3).join(", ")}${r.refiltered.length > 3 ? "…" : ""}`);
 			if (r.skipped.length) parts.push(`Left as they were: ${r.skipped.slice(0, 3).join("; ")}${r.skipped.length > 3 ? "…" : ""}`);
-			new Notice(parts.join("\n"), r.newItems.length || r.skipped.length || r.refiltered.length ? 10000 : undefined);
+			if (r.charts.length) parts.push(chartsLeft(r.charts));
+			new Notice(parts.join("\n"), r.newItems.length || r.skipped.length || r.refiltered.length || r.charts.length ? 10000 : undefined);
 		}, (e: Error) => new Notice(`Couldn't refresh the pivot tables: ${e.message}`));
 	}
 
@@ -1338,7 +1480,7 @@ export class XlsxView extends FileView {
 		return wrap;
 	}
 
-	/** How many rows and columns the grid shows: the sheet's, a margin past them to type into, and the cells its charts cover. */
+	/** How many rows and columns the grid shows: the sheet's, a margin past them to type into, and the cells its charts and pictures cover. */
 	private gridSize(sheet: Sheet): { rows: number; cols: number } {
 		let rows = Math.max(sheet.rows + 20, 40), cols = Math.max(sheet.cols + 4, 12);
 		// A link can point past the data and its margin: the grid takes in the cell it opens at, with the same margin, so
@@ -1355,6 +1497,14 @@ export class XlsxView extends FileView {
 			if (!end) continue;
 			rows = Math.max(rows, end.row + 1);
 			cols = Math.max(cols, end.col + 1);
+		}
+		for (const p of this.pictures) {
+			if (p.sheet !== sheet.name) continue;
+			let { col, row } = p.from;
+			for (let x = p.from.x + p.width; x > 0 && col < MAX_COLS; col++) x -= sheet.hiddenCols?.has(col) ? 0 : sheet.widths?.get(col) ?? sheet.defaultWidth ?? 64;
+			for (let y = p.from.y + p.height; y > 0 && row < MAX_ROWS; row++) y -= sheet.hiddenRows?.has(row) ? 0 : sheet.heights?.get(row) ?? 20;
+			rows = Math.max(rows, row);
+			cols = Math.max(cols, col);
 		}
 		return { rows: Math.min(rows, MAX_ROWS), cols: Math.min(cols, MAX_COLS) };
 	}
@@ -1428,11 +1578,17 @@ export class XlsxView extends FileView {
 			const el = layer.createDiv({ cls: "ingot-chart ingot-picture" });
 			el.setCssStyles({ width: `${p.width}px`, height: `${p.height}px` });
 			const url = URL.createObjectURL(new Blob([p.data as Uint8Array<ArrayBuffer>], { type: p.mime }));
-			el.createEl("img", { attr: { src: url, alt: p.name ?? "Picture", draggable: "false" } });
+			const img = el.createEl("img", { attr: { src: url, alt: p.name ?? "Picture", draggable: "false" } });
+			// Turned about the middle of its box, which a quarter turn has made as wide as it was tall.
+			if (p.turn) {
+				img.addClass("is-turned");
+				if (isQuarter(p.turn.rot)) img.addClass("is-quarter");
+				img.setCssStyles({ left: `${50 * (1 - p.turn.width / p.width)}%`, top: `${50 * (1 - p.turn.height / p.height)}%`, width: `${100 * p.turn.width / p.width}%`, height: `${100 * p.turn.height / p.height}%`, transform: `rotate(${p.turn.rot}deg) scale(${p.turn.flipH ? -1 : 1}, ${p.turn.flipV ? -1 : 1})` });
+			}
 			if (p.slicer) this.slicerButtons(el, p.slicer);
 			const stand: ChartResult = { part: "", sheet: p.sheet, anchor: null, from: p.from, name: p.name ?? null, title: null, width: p.width, height: p.height, types: [], warnings: [], option: null };
 			const target: DrawingTarget | undefined = p.drawing !== undefined && p.index !== undefined ? { sheet: p.sheet, drawing: p.drawing, index: p.index, ...(p.key !== undefined ? { key: p.key } : {}) } : undefined;
-			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture" });
+			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture", ...(p.slicer?.timeline ? { timeline: p.slicer.timeline } : {}) });
 		}
 		for (const chart of charts) {
 			const el = layer.createDiv({ cls: "ingot-chart", attr: { "aria-label": chart.title ?? chart.name ?? "Chart" } });
@@ -1469,7 +1625,7 @@ export class XlsxView extends FileView {
 				const sheet = this.workbook?.sheets.find((s) => s.name === slicer.sheet);
 				const f = sheet?.autoFilters?.find((x) => x.table === slicer.table);
 				if (!sheet || !f) {
-					new Notice("This slicer's table has no filter buttons. Turn them on in Excel to filter it from the slicer.");
+					new Notice("This slicer's table has no filter buttons. Turn them on (Add filters in the table's cell menu) to filter it from the slicer.");
 					return;
 				}
 				const all = slicer.buttons.map((x) => x.text);
@@ -1491,7 +1647,7 @@ export class XlsxView extends FileView {
 	 *  picked to it), and are refreshed, as in Excel. */
 	private pickPeriod(slicer: NonNullable<Picture["slicer"]>, b: NonNullable<Picture["slicer"]>["buttons"][number], extending: boolean): void {
 		const file = this.file;
-		if (!file || !b.start || !b.end || this.cantChange()) return;
+		if (!file || !b.start || !b.end || this.cantChange() || this.pivotsLocked("change its pivot tables")) return;
 		let start = b.start, end = b.end;
 		const on = slicer.buttons.filter((x) => x.picked && x.start && x.end);
 		if (extending && on.length && on.length < slicer.buttons.length) {
@@ -1506,13 +1662,14 @@ export class XlsxView extends FileView {
 		}).then(() => {
 			const r = report;
 			if (r?.skipped.length) new Notice(`Left as they were: ${r.skipped.slice(0, 3).join("; ")}`, 10000);
+			if (r?.charts.length) new Notice(chartsLeft(r.charts), 10000);
 		}).catch((e: Error) => new Notice(`Couldn't filter with the timeline: ${e.message}`));
 	}
 
 	/** A click on a pivot table's slicer: its pivot tables keep only the picked items, and are refreshed, as in Excel. */
 	private pickPivot(slicer: NonNullable<Picture["slicer"]>, b: NonNullable<Picture["slicer"]>["buttons"][number], adding: boolean): void {
 		const file = this.file;
-		if (!file || b.item === undefined || this.cantChange()) return;
+		if (!file || b.item === undefined || this.cantChange() || this.pivotsLocked("change its pivot tables")) return;
 		let picked = new Set(slicer.buttons.filter((x) => x.picked && x.item !== undefined).map((x) => x.item!));
 		if (adding) {
 			if (picked.has(b.item)) picked.delete(b.item);
@@ -1528,6 +1685,7 @@ export class XlsxView extends FileView {
 			const r = report;
 			if (r?.newItems.length) new Notice(`Some picked items aren't rows or columns of the pivot table yet; Excel adds them when it refreshes: ${r.newItems.slice(0, 3).join(", ")}${r.newItems.length > 3 ? "…" : ""}`, 10000);
 			if (r?.skipped.length) new Notice(`Left as they were: ${r.skipped.slice(0, 3).join("; ")}`, 10000);
+			if (r?.charts.length) new Notice(chartsLeft(r.charts), 10000);
 		}).catch((e: Error) => new Notice(`Couldn't filter with the slicer: ${e.message}`));
 	}
 
@@ -1614,6 +1772,7 @@ export class XlsxView extends FileView {
 		const windowed = wide || rows > (Platform.isMobile ? WINDOW_AT_MOBILE : WINDOW_AT);
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
 		if (windowed) table.addClass("is-windowed");
+		table.toggleClass("is-plain", !!sheet.hides?.grid);
 		this.widthKey = widthKey(sheet);
 		this.hiddenKey = hiddenKey(sheet);
 		// Rows of a long sheet come and go as the grid scrolls, so its columns get fixed widths instead of fitting the
@@ -1735,6 +1894,7 @@ export class XlsxView extends FileView {
 		if (hyperlink && !comment) td.setAttr("title", `${hyperlink.tooltip ?? hyperlink.url ?? hyperlink.location}\n${Platform.isMacOS ? "⌘" : "Ctrl"}-click to open`);
 		if (!cell) {
 			this.filterButton(td, sheet, ref);
+			this.sparkline(td, sheet, ref);
 			if (ref === this.fillCorner()) this.addFillHandle(td);
 			return;
 		}
@@ -1753,13 +1913,41 @@ export class XlsxView extends FileView {
 		if (typeof cell.value === "number") td.addClass("ingot-num");
 		if (cell.error) td.addClass("ingot-err");
 		if (look?.fmt && typeof cell.value === "number" && !look.hideValue) td.setText(formatNumber(cell.value, look.fmt, this.workbook?.date1904));
-		if (look?.hideValue) td.empty();
+		if (look?.hideValue || (sheet.hides?.zeros && cell.value === 0)) td.empty();
 		if (look?.icon) td.prepend(createSpan({ cls: "ingot-cf-icon", text: look.icon.glyph, attr: { style: `color: ${look.icon.color}` } }));
-		turnText(td, this.styleOf(sheet, ref, cell)?.rotate);
+		const own = this.styleOf(sheet, ref, cell);
+		turnText(td, own?.rotate);
+		if (own?.shrink && !own.wrap && !own.rotate) this.shrinkText(td);
 		if (merge) this.mergeBox(td, merge);
 		this.filterButton(td, sheet, ref);
 		this.sparkline(td, sheet, ref);
 		if (ref === this.fillCorner()) this.addFillHandle(td);
+	}
+
+	/** Cells set to Shrink to fit that are waiting to be measured, all at once when the grid next draws. */
+	private shrinking = new Set<HTMLElement>();
+
+	/** Makes a cell's text small enough to fit its width, as Excel does with Shrink to fit. */
+	private shrinkText(td: HTMLElement): void {
+		this.shrinking.add(td);
+		if (this.shrinking.size > 1) return;
+		// Merged cells' boxes are given their size as the grid draws, so theirs are measured just after.
+		window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+			const cells = [...this.shrinking].filter((el) => el.isConnected);
+			this.shrinking.clear();
+			const sizes = cells.map((el) => {
+				const box = el.querySelector<HTMLElement>(".ingot-merge-box") ?? el, host = el.querySelector<HTMLElement>(".ingot-merge-text") ?? el;
+				const shown = Array.from(host.childNodes).filter((n) => !(n.instanceOf(HTMLElement) && n.matches(".ingot-fill-handle, .ingot-filter-btn")));
+				if (!shown.length) return null;
+				const range = el.doc.createRange(), style = getComputedStyle(box);
+				range.setStartBefore(shown[0]!);
+				range.setEndAfter(shown.at(-1)!);
+				const need = range.getBoundingClientRect().width;
+				const room = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+				return need > room + 0.5 && room > 0 ? Math.floor(parseFloat(getComputedStyle(el).fontSize) * Math.max(0.05, room / need) * 100) / 100 : null;
+			});
+			cells.forEach((el, i) => { if (sizes[i] !== null) el.setCssStyles({ fontSize: `${sizes[i]!}px` }); });
+		}));
 	}
 
 	/** Sparklines on the sheet showing, by cell, with the scale each group's settings fix; made again when it changes. */
@@ -1775,7 +1963,7 @@ export class XlsxView extends FileView {
 			const cells = new Map<string, { group: SparklineGroup; data: string; scale: { min?: number; max?: number } }>();
 			const sheets = this.workbook?.sheets ?? [sheet];
 			for (const group of sheet.sparklines) {
-				const scale = groupScale(group, group.min.type === "group" || group.max.type === "group" ? group.lines.map((l) => sparklineValues(l.data, sheets, sheet)) : []);
+				const scale = groupScale(group, group.min.type === "group" || group.max.type === "group" ? group.lines.map((l) => sparklineValues(l.data, sheets, sheet, group.showHidden)) : []);
 				for (const l of group.lines) cells.set(l.cell.toUpperCase(), { group, data: l.data, scale });
 			}
 			this.sparks = { sheet, cells };
@@ -1786,7 +1974,7 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const w = Math.max(20, td.offsetWidth || sheet.widths?.get(parseA1(ref)!.col) || sheet.defaultWidth || 64), h = Math.max(12, td.offsetHeight || 20);
-		const svg = sparklineSvg(spark.group, sparklineValues(spark.data, this.workbook?.sheets ?? [sheet], sheet), w, h, spark.scale);
+		const svg = sparklineSvg(spark.group, sparklineValues(spark.data, this.workbook?.sheets ?? [sheet], sheet, spark.group.showHidden), w, h, spark.scale);
 		td.addClass("ingot-sparkline");
 		td.setCssProps({ "--ingot-sparkline": `url("data:image/svg+xml,${encodeURIComponent(svg)}")` });
 	}
@@ -1906,24 +2094,19 @@ export class XlsxView extends FileView {
 	/** Data validation, conditional formatting, tables and names: Excel's Data and Formulas tabs, in the cell menu. */
 	private ruleItems(menu: Menu, sheet: Sheet, sel: Rect, evt: MouseEvent): void {
 		const item = (title: string, icon: string, run: (s: Sheet) => void) => menu.addItem((i) => i.setTitle(title).setIcon(icon).onClick(() => this.whenFresh(sheet, run)));
-		// An .ods file keeps names; the rest is for .xlsx.
-		if (this.file && isOdsFile(this.file)) {
-			item("Define name…", "tag", (s) => this.editName(undefined, s, sel));
-			item("Names…", "tags", () => this.manageNames());
-			return;
-		}
 		item("Data validation…", "list-checks", (s) => this.editValidation(s, sel));
 		item("Conditional formatting…", "palette", (s) => this.newCondition(s, sel));
 		const rules = (sheet.conditions ?? []).some((b) => b.ranges.some((r) => r.r1 <= sel.r2 && sel.r1 <= r.r2 && r.c1 <= sel.c2 && sel.c1 <= r.c2));
 		if (sheet.conditions?.length) item("Manage rules…", "list-ordered", (s) => this.manageRules(s, sel));
 		if (rules) item("Clear formatting rules", "eraser", (s) => void this.saveRules(s, "clear the rules", (b) => clearConditions(b, s.name, [this.ruleRect(sel)], parseXml, serialize)));
-		const table = this.tableAt(sheet, sel);
+		// An .ods file has no tables or pivot tables Ingot can save.
+		const ods = !!this.file && isOdsFile(this.file), table = ods ? undefined : this.tableAt(sheet, sel);
 		if (table) {
 			item(`Rename table ${table.name}…`, "pencil", () => this.renameTableAsk(table.name));
 			item(`Design ${table.name}…`, "layout-template", (s) => this.tableDesign(s, table.name, evt));
 			item(`Convert ${table.name} to range`, "table-2", (s) => void this.saveRules(s, "convert the table", (b) => convertTable(b, table.name, parseXml, serialize), true));
-		} else item("Format as table", "table", (s) => this.formatAsTable(s, sel));
-		item("Insert pivot table…", "table-properties", (s) => this.newPivot(s, sel));
+		} else if (!ods) item("Format as table", "table", (s) => this.formatAsTable(s, sel));
+		if (!ods) item("Insert pivot table…", "table-properties", (s) => this.newPivot(s, sel));
 		item("Define name…", "tag", (s) => this.editName(undefined, s, sel));
 		item("Names…", "tags", () => this.manageNames());
 	}
@@ -1948,8 +2131,8 @@ export class XlsxView extends FileView {
 	}
 
 	/** Saves a change to names, rules or tables as one undo step. `recalc` works the formulas out again after. */
-	private async saveRules(sheet: Sheet | null, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, recalc = false, names = false): Promise<void> {
-		if (!this.file || this.cantChange(names ? undefined : "rules and tables")) return;
+	private async saveRules(sheet: Sheet | null, doing: string, make: (before: Uint8Array) => Promise<Uint8Array>, recalc = false): Promise<void> {
+		if (!this.file || this.cantChange()) return;
 		if (sheet && this.refuseProtected(sheet, "formatCells", doing)) return;
 		this.refocus = true;
 		try {
@@ -1983,7 +2166,7 @@ export class XlsxView extends FileView {
 	}
 
 	private editValidation(sheet: Sheet, sel: Rect): void {
-		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "change data validation")) return;
+		if (this.cantChange() || this.refuseProtected(sheet, "formatCells", "change data validation")) return;
 		const rect = this.ruleRect(sel);
 		const found = validationAt(sheet, `${indexToCol(rect.c1)}${rect.r1}`);
 		// Its formulas are written for its own top left: shown, and saved again, as they read for the cells picked.
@@ -2080,7 +2263,7 @@ export class XlsxView extends FileView {
 	};
 
 	private newCondition(sheet: Sheet, sel: Rect): void {
-		if (this.cantChange("names, rules and tables") || this.refuseProtected(sheet, "formatCells", "add a formatting rule")) return;
+		if (this.cantChange() || this.refuseProtected(sheet, "formatCells", "add a formatting rule")) return;
 		const rect = this.ruleRect(sel);
 		new ConditionModal(this.app, (typed) => this.storedFormula(typed), (spec: ConditionSpec, look: ConditionLook) => {
 			void this.saveRules(sheet, "add the rule", (b) => addCondition(b, sheet.name, [rect], spec, look, parseXml, serialize));
@@ -2089,7 +2272,7 @@ export class XlsxView extends FileView {
 
 	/** Excel's Conditional Formatting Rules Manager: the rules on the selection or the sheet, to edit, move or delete. */
 	private manageRules(sheet: Sheet, sel: Rect): void {
-		if (this.cantChange("names, rules and tables")) return;
+		if (this.cantChange()) return;
 		const at = this.ruleRect(sel);
 		const dxfs = this.workbook?.dxfs ?? [];
 		const toFormula = (typed: string) => this.storedFormula(typed);
@@ -2111,7 +2294,7 @@ export class XlsxView extends FileView {
 					// Excel 2010's half of a data bar has no place in the order; its rule in the sheet's main list does.
 					if (rule.priority >= 1e9) continue;
 					const p = rule.priority;
-					const d = rule.dxf !== undefined ? dxfs[rule.dxf] : undefined;
+					const d = rule.look ?? (rule.dxf !== undefined ? dxfs[rule.dxf] : undefined);
 					const look: ConditionLook | undefined = d ? { ...(d.fill ? { fill: d.fill } : {}), ...(d.color ? { color: d.color } : {}), ...(d.bold ? { bold: true } : {}), ...(d.italic ? { italic: true } : {}) } : undefined;
 					const found = conditionDraft(rule, look, typed, (t) => (/^-?\d+(?:\.\d+)?(?:E[+-]?\d+)?$/i.test(t) ? this.dialogNumber(t) : t));
 					const draft = found && d && (d.border || d.underline || d.strike || (d.fmt && d.fmt !== "General")) ? { ...found, keepsFormat: true } : found;
@@ -2199,7 +2382,9 @@ export class XlsxView extends FileView {
 	/** Insert › PivotTable over the selection, or the block around the cell, its first row the headings. */
 	private newPivot(sheet: Sheet, sel: Rect): void {
 		const single = sel.r1 === sel.r2 && sel.c1 === sel.c2;
-		const rect = single ? currentRegion(sheet, sel.r1, sel.c1) : this.usedPart(sheet, sel);
+		// From a cell of a table, or all of one: the table by name, without its totals, as Excel does.
+		const table = tableSource(this.workbook?.tables, sheet.name, sel);
+		const rect = table ? table.rect : single ? currentRegion(sheet, sel.r1, sel.c1) : this.usedPart(sheet, sel);
 		if (!rect || rect.r2 <= rect.r1) {
 			new Notice("Select the cells to summarise, a row of headings at the top.");
 			return;
@@ -2212,8 +2397,8 @@ export class XlsxView extends FileView {
 		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
-		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [] };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters });
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2247,13 +2432,18 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])] };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const r = spec.rect;
 		const where = `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
 			if (this.file !== file) return;
-			void this.plugin.editor.replace(file, async (before) => (await changePivot(before, sheet.name, sel.r1, sel.c1, next(d), parseXml, serialize)).bytes).catch((e: Error) => {
+			let charts: string[] = [];
+			void this.plugin.editor.replace(file, async (before) => {
+				const r = await changePivot(before, sheet.name, sel.r1, sel.c1, next(d), parseXml, serialize);
+				charts = r.charts;
+				return this.plugin.editor.recalculated(before, r.bytes);
+			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
 				new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 			});
 		}, got.name).open();
@@ -2276,7 +2466,7 @@ export class XlsxView extends FileView {
 		}, (d) => {
 			const formula = onItsSheet(this.storedFormula(d.formula, true)!, (sheet ?? this.currentSheet())?.name ?? sheets[0]!);
 			const next = { name: d.name, ...(d.scope ? { scope: d.scope } : {}), formula, ...(d.comment ? { comment: d.comment } : {}) };
-			void this.saveRules(null, "save the name", (b) => changeName(b, { ...(old ? { old: { name: old.name, ...(old.scope !== undefined ? { scope: scopeOf(old) } : {}) } } : {}), next }, parseXml, serialize), true, true);
+			void this.saveRules(null, "save the name", (b) => changeName(b, { ...(old ? { old: { name: old.name, ...(old.scope !== undefined ? { scope: scopeOf(old) } : {}) } } : {}), next }, parseXml, serialize), true);
 		}).open();
 	}
 
@@ -2289,7 +2479,7 @@ export class XlsxView extends FileView {
 		new NamesModal(this.app, list, () => this.editName(undefined), (k) => this.editName(shown[k]!.i), (k) => {
 			const n = shown[k]!.n;
 			new ConfirmModal(this.app, `Delete ${n.name}?`, "Formulas that use it will show #NAME?. Undo brings it back.", "Delete", () => {
-				void this.saveRules(null, "delete the name", (b) => changeName(b, { old: { name: n.name, ...(list[k]!.scope ? { scope: list[k]!.scope } : {}) } }, parseXml, serialize), true, true);
+				void this.saveRules(null, "delete the name", (b) => changeName(b, { old: { name: n.name, ...(list[k]!.scope ? { scope: list[k]!.scope } : {}) } }, parseXml, serialize), true);
 			}).open();
 		}).open();
 	}
@@ -2360,7 +2550,7 @@ export class XlsxView extends FileView {
 		const jobs = formulaJobs(sheet);
 		const file = this.file;
 		if (!jobs.length || !file || !wb) return;
-		now.done = this.plugin.editor.evaluate(file, wb, jobs.map((j) => onSheet(j.formula, j.sheet)), sheet.name).then((results) => {
+		now.done = this.plugin.editor.evaluate(file, wb, this.shown.mtime, jobs.map((j) => onSheet(j.formula, j.sheet)), sheet.name).then((results) => {
 			if (!results || this.cond !== now) return;
 			this.cond = { sheet, looks: conditionalLooks(sheet, dxfs, date1904, new Map(jobs.map((j, k) => [j.key, results[k] ?? null]))) };
 			this.gridEl?.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => {
@@ -2708,6 +2898,7 @@ export class XlsxView extends FileView {
 		if (!file) return;
 		this.editing?.finish();
 		this.refocus = true;
+		this.growing = this.growing.filter((g) => g.file !== file.path);
 		void (redo ? this.plugin.editor.redo(file) : this.plugin.editor.undo(file)).then((done) => {
 			if (!done) new Notice(redo ? "Nothing to redo." : "Nothing to undo.");
 		}, (e: Error) => new Notice(`Ingot couldn't ${redo ? "redo" : "undo"}: ${e.message}`));
@@ -2878,6 +3069,10 @@ export class XlsxView extends FileView {
 		}
 
 		const finish = (save: boolean, dRow = 0, dCol = 0) => {
+			const after = () => {
+				this.gridEl?.focus({ preventScroll: true });
+				if (dRow || dCol) this.move(sheet, dRow, dCol);
+			};
 			if (this.editing?.input !== input) return;
 			this.editing = null;
 			this.typing(false);
@@ -2890,12 +3085,19 @@ export class XlsxView extends FileView {
 				// Only another tab on this file can have done that meanwhile.
 				if (this.plugin.editor.layout(file.path) !== layout) {
 					new Notice(`Rows or columns moved while you were typing, so “${input.value}” wasn't saved.`);
+					dropUnsaved(this.app, file.path);
 					this.render();
 					return;
 				}
 				td.setText(input.value); // shown until the saved file re-renders the grid
-				this.save(file, sheet, ref, this.fromShown(sheet, ref, input.value), input.value);
-			} else if (this.drawn !== this.sheetIndex || !this.patch()) {
+				// Kept until it's in the file, and still kept if that fails.
+				const kept = { sheet: sheet.name, ref, text: input.value };
+				if (!hasPassword(file)) keepUnsaved(this.app, file.path, kept);
+				this.save(file, sheet, ref, this.fromShown(sheet, ref, input.value), input.value, () => dropUnsaved(this.app, file.path, kept));
+				return after();
+			}
+			dropUnsaved(this.app, file.path);
+			if (this.drawn !== this.sheetIndex || !this.patch()) {
 				this.render();
 			} else if (this.chartsWaiting) {
 				// Charts read while typing; the grid may need to grow to hold them.
@@ -2903,8 +3105,7 @@ export class XlsxView extends FileView {
 				if (now && size && (size.rows !== this.size.rows || size.cols !== this.size.cols)) this.render();
 				else if (now) this.drawCharts(now);
 			}
-			this.gridEl?.focus({ preventScroll: true });
-			if (dRow || dCol) this.move(sheet, dRow, dCol);
+			after();
 		};
 		// Safari sends the Enter that ends a composition just after it, as if it were any other.
 		let composed = -Infinity;
@@ -2927,7 +3128,10 @@ export class XlsxView extends FileView {
 				finish(false);
 			}
 		});
-		input.addEventListener("input", () => { typed = true; });
+		input.addEventListener("input", () => {
+			typed = true;
+			if (!hasPassword(file)) keepUnsaved(this.app, file.path, { sheet: sheet.name, ref, text: input.value });
+		});
 		input.addEventListener("blur", () => finish(true));
 	}
 
@@ -2949,8 +3153,9 @@ export class XlsxView extends FileView {
 
 	/** What's typed or picked in a cell, in the locale's way, as Ingot reads typing; a cell formatted as text keeps it as it is, unless it's a formula. */
 	private fromShown(sheet: Sheet, ref: string, text: string): string {
-		const asText = this.typedContext(sheet.cells.get(ref)).text && !text.trim().startsWith("=");
-		return asText ? text : englishInput(text, this.inputLocale(), this.nameWords());
+		const { text: asText, fraction } = this.typedAt(sheet, ref);
+		const kept = (asText && !text.trim().startsWith("=")) || (fraction && /^[+-]?\d+\/\d+$/.test(text.trim()));
+		return kept ? text : englishInput(text, this.inputLocale(), this.nameWords());
 	}
 
 	/** A cell's content as it's edited. */
@@ -2959,38 +3164,110 @@ export class XlsxView extends FileView {
 		return editText(cell, wb?.styles?.[cell?.style ?? 0]?.fmt, this.typedContext(cell));
 	}
 
-	private typedContext(cell: Cell | undefined): TypedContext {
-		const wb = this.workbook;
-		return { csv: !!this.file && isCsv(this.file), date1904: wb?.date1904, text: wb?.styles?.[cell?.style ?? 0]?.fmt === "@" };
+	private typedContext(cell: Cell | undefined, style = cell?.style ?? 0): TypedContext {
+		const wb = this.workbook, fmt = wb?.styles?.[style]?.fmt;
+		return { csv: !!this.file && isCsv(this.file), date1904: wb?.date1904, text: fmt === "@", fraction: isFractionFormat(fmt) };
+	}
+
+	/** What typing in a cell goes by, which an empty one's format counts for too. */
+	private typedAt(sheet: Sheet, ref: string): TypedContext {
+		const cell = sheet.cells.get(ref);
+		return this.typedContext(cell, cell ? cell.style : this.emptyStyle(sheet, ref));
 	}
 
 	/** `shown` is what was typed or picked, in the locale's way, when `input` is it read into Ingot's. */
-	private save(file: TFile, sheet: Sheet, ref: string, input: string, shown = input): void {
+	private save(file: TFile, sheet: Sheet, ref: string, input: string, shown = input, settled?: () => void): void {
 		if (this.cantChange() || this.refuseLocked(sheet, [ref]) || this.refuseInvalid(sheet, ref, input, shown)) {
+			settled?.();
 			this.render();
 			return;
 		}
 		this.refocus = true;
-		const done = this.keepDrafts(sheet, [{ ref, input }]);
-		this.plugin.editor.edit(file, sheet.name, ref, input).catch((e: Error) => {
-			new Notice(`Couldn't save ${sheet.name}!${ref}: ${e.message}`);
+		const draft = { ref, input }, key = `${sheet.name}!${ref}`;
+		const done = this.keepDrafts(sheet, [draft]);
+		const judge = this.judge(sheet, ref, input);
+		let refused = false;
+		this.plugin.editor.edit(file, sheet.name, ref, input, judge && (async (...a) => {
+			const why = await judge(...a);
+			refused = why !== null;
+			return why;
+		})).then(() => settled?.()).catch((e: Error) => {
+			if (e instanceof Refused) settled?.();
+			new Notice(e instanceof Refused ? e.message : `Couldn't save ${sheet.name}!${ref}: ${e.message}`);
+			if (this.drafts.get(key) === draft) this.drafts.delete(key);
 			this.render();
 		}).finally(done);
+		const at = parseA1(ref);
+		if (at && input.trim() && !sheet.cells.get(ref)?.text) this.growTable(file, sheet, { r1: at.row, c1: at.col, r2: at.row, c2: at.col }, input.trim().startsWith("="), () => refused);
+	}
+
+	/**
+	 * Takes cells being filled in right under a table, or right beside it, into it once they're saved, as Excel does; an
+	 * undo step of its own, so that undoing once leaves them outside it. A formula under a table is most often its total,
+	 * so that stays out.
+	 */
+	private growTable(file: TFile, sheet: Sheet, block: Rect, formula: boolean, refused = () => false): void {
+		const wb = this.workbook;
+		if (!wb?.tables?.length || isCsv(file) || isOdsFile(file) || sheet.protection || !this.canFormat()) return;
+		// The row typed just before may still be on its way into the table.
+		this.growing = this.growing.filter((g) => g.until > Date.now());
+		const latest = (t: { name: string; ref: string }) => this.growing.filter((g) => g.file === file.path && g.name === t.name).at(-1)?.ref ?? t.ref;
+		const grow = tableToGrow({ ...wb, tables: wb.tables.map((t) => ({ ...t, ref: latest(t) })) }, sheet.name, block);
+		if (!grow || (formula && grow.to.r2 > grow.from.r2)) return;
+		const coming = { file: file.path, name: grow.name, ref: rectText(grow.to), until: Infinity, reading: Infinity };
+		this.growing.push(coming);
+		// Right behind the save, ahead of whatever's typed next.
+		void this.plugin.editor.replace(file, async (before) => {
+			// What was typed there wasn't saved: its own check didn't let it in.
+			if (refused()) throw new RuleError("Not saved.");
+			const after = await growTable(before, sheet.name, block, parseXml, serialize);
+			return after === before ? before : this.plugin.editor.recalculated(before, after);
+		}).catch((e: Error) => {
+			if (!(e instanceof RuleError)) new Notice(`Couldn't add to the table: ${e.message}`);
+			this.growing.remove(coming);
+		}).finally(() => {
+			coming.until = Date.now() + 3000;
+			coming.reading = this.readings;
+		});
 	}
 
 	/**
 	 * Checks what's typed against the cell's data validation, as Excel does: a "stop" check refuses it, a warning or
-	 * note only says so. Formulas typed aren't checked, nor is anything Ingot can't work out the check for.
+	 * note only says so. Formulas, and checks that are formulas, are for `judge`; anything Ingot can't work out goes in.
 	 */
 	private refuseInvalid(sheet: Sheet, ref: string, input: string, shown = input): boolean {
 		const v = validationAt(sheet, ref);
 		if (!v || v.errorStyle === "none" || input === "" || input.startsWith("=")) return false;
 		const at = parseA1(ref);
-		const ok = !at || checkAllows(v, sheet, this.checkBook(), { row: at.row, col: at.col }, input, shown, this.typedContext(sheet.cells.get(ref))) !== false;
+		const ok = !at || checkAllows(v, sheet, this.checkBook(), { row: at.row, col: at.col }, input, shown, this.typedAt(sheet, ref), this.worked?.wb === this.workbook && this.worked?.sheet === sheet.name && this.worked.ref === ref ? this.worked.check : null) !== false;
 		if (ok) return false;
-		const message = v.error || (v.type === "list" ? "That isn't one of this cell's choices." : "That value doesn't match the limits set on this cell.");
-		new Notice(v.errorStyle === "stop" ? message : `${message} It's saved anyway.`);
-		return v.errorStyle === "stop";
+		const why = this.invalid(v);
+		if (why) new Notice(why);
+		return !!why;
+	}
+
+	/** Says that a cell's check doesn't let in what's typed: returns why when that stops it, else tells the user it's saved anyway. */
+	private invalid(v: Validation): string | null {
+		const message = v.error || (v.type === "list" ? "That isn't one of this cell's choices." : v.type === "custom" ? "That doesn't pass the check set on this cell." : "That value doesn't match the limits set on this cell.");
+		if (v.errorStyle === "stop") return message;
+		new Notice(`${message} It's saved anyway.`);
+		return null;
+	}
+
+	/** Checks a cell once it's worked out, for what can't be told before: what a formula typed comes to, and a check that's a formula of its own. */
+	private judge(sheet: Sheet, ref: string, input: string): Judge | undefined {
+		const v = validationAt(sheet, ref), at = parseA1(ref);
+		const formula = input.trim().startsWith("=");
+		if (!v || !at || v.errorStyle === "none" || input === "" || (v.type !== "custom" && !formula)) return undefined;
+		const book = this.checkBook(), ctx = this.typedContext(undefined, 0);
+		const worked = this.worked?.wb === this.workbook && this.worked?.sheet === sheet.name && this.worked.ref === ref ? this.worked.check : null;
+		return async (value, isError, evaluate) => {
+			// An error may only be a function Ingot can't work out.
+			if (isError || (formula && value === null)) return null;
+			const shown = typeof value === "boolean" ? String(value).toUpperCase() : String(value ?? "");
+			const ok = v.type === "custom" ? await customAllows(v, sheet, book, at, evaluate) : checkAllows(v, sheet, book, at, typeof value === "string" ? `'${value}` : shown, shown, ctx, worked);
+			return ok === false ? this.invalid(v) : null;
+		};
 	}
 
 	private checkBook(): CheckBook {
@@ -3012,7 +3289,27 @@ export class XlsxView extends FileView {
 		if (!v || v.type !== "list" || v.noArrow || !file || isReadOnly(file)) return;
 		const at = parseA1(ref);
 		const items = listChoices(v, sheet, this.checkBook(), at ? { row: at.row, col: at.col } : undefined);
-		if (!items.length) return;
+		if (items.length) this.dropdownArrow(sheet, ref, td, file, items);
+		else if (this.worked?.sheet === sheet.name && this.worked.ref === ref && this.worked.check?.choices?.length) this.dropdownArrow(sheet, ref, td, file, this.worked.check.choices);
+	}
+
+	/** Works out in the calculation engine what the selected cell's check needs it for: a dropdown's cells (OFFSET…), or its limits. */
+	private async workOutCheck(sheet: Sheet, ref: string): Promise<void> {
+		const v = validationAt(sheet, ref), at = parseA1(ref), file = this.file, wb = this.workbook;
+		// While a newer copy of the file is being read, this waits for it: the cell is selected again then.
+		const { mtime } = this.shown;
+		if (!v || !at || !file || !wb || isReadOnly(file) || file.stat.mtime !== mtime) return;
+		const check = await workOutCheck(v, sheet, this.checkBook(), { row: at.row, col: at.col }, (list) => this.plugin.editor.evaluate(file, wb, mtime, list, sheet.name)).catch(() => null);
+		// Another cell, sheet or file by now, or a newer copy of this one, which works it out again.
+		if (this.highlight !== ref || this.workbook !== wb || this.live(sheet) !== sheet || file.stat.mtime !== mtime) return;
+		const had = this.worked;
+		this.worked = check && { wb, file: file.path, sheet: sheet.name, ref, check };
+		const td = this.cellEl(ref);
+		// Its list may have changed since it was last worked out, or no longer be one.
+		if (td && (check?.choices || had?.check.choices)) this.dropdown(sheet, ref, td);
+	}
+
+	private dropdownArrow(sheet: Sheet, ref: string, td: HTMLElement, file: TFile, items: ListChoice[]): void {
 		const button = td.createEl("button", { cls: "ingot-dropdown clickable-icon", attr: { "aria-label": "Choose from the list" } });
 		setIcon(button, "chevron-down");
 		td.addClass("ingot-has-dropdown");
@@ -3025,7 +3322,7 @@ export class XlsxView extends FileView {
 			for (const item of items.slice(0, 500)) menu.addItem((i) => i.setTitle(item.text).setChecked(item.cell ? cell?.value === item.cell.value : cell?.text === item.text).onClick(() => {
 				const now = this.live(sheet);
 				// What the source cell holds, not what it shows: 0.125 for "13%".
-				const got = pickedInput(item, item.cell && this.workbook?.styles?.[item.cell.style ?? 0]?.fmt, this.typedContext(now.cells.get(ref)));
+				const got = pickedInput(item, item.cell && this.workbook?.styles?.[item.cell.style ?? 0]?.fmt, this.typedAt(now, ref));
 				if (got && "value" in got) void this.saveMany(now, [{ ref, input: "", ...got }]);
 				else this.save(file, now, ref, got ? got.typed : this.fromShown(now, ref, item.text), item.text);
 			}));
@@ -3055,8 +3352,11 @@ export class XlsxView extends FileView {
 		this.gridEl?.querySelectorAll(".is-highlighted").forEach((el) => el.removeClass("is-highlighted"));
 		td.addClass("is-highlighted");
 		this.highlight = ref;
-		if (sheet.validations) this.dropdown(sheet, ref, td);
-		else this.dropAll();
+		if (this.worked?.file !== this.file?.path || this.worked?.sheet !== sheet.name || this.worked.ref !== ref) this.worked = null;
+		if (sheet.validations) {
+			this.dropdown(sheet, ref, td);
+			void this.workOutCheck(sheet, ref);
+		} else this.dropAll();
 		if (!keepRange) this.extent = null;
 		this.paintRange();
 		if (this.extent) {
@@ -3154,7 +3454,11 @@ export class XlsxView extends FileView {
 		const a = this.highlight ? parseA1(this.highlight) : null;
 		const b = this.extent ? parseA1(this.extent) : null;
 		if (!a || !b) return null;
-		return { r1: Math.min(a.row, b.row), c1: Math.min(a.col, b.col), r2: Math.max(a.row, b.row), c2: Math.max(a.col, b.col) };
+		const r = { r1: Math.min(a.row, b.row), c1: Math.min(a.col, b.col), r2: Math.max(a.row, b.row), c2: Math.max(a.col, b.col) };
+		// It takes in all of every merge it touches, as in Excel; whole columns and rows picked by their headings stay as they are.
+		const sheet = this.currentSheet();
+		const whole = (r.r1 === 1 && r.r2 >= this.size.rows) || (r.c1 === 1 && r.c2 >= this.size.cols);
+		return sheet && !whole ? this.wholeMerges(sheet, r) : r;
 	}
 
 	/** The selection as a range, one cell or more. */
@@ -3335,25 +3639,32 @@ export class XlsxView extends FileView {
 			to.reverse();
 		}
 		const places = [...at, ...to];
-		for (const line of list(lines[0]!, lines[1]!, !vertical)) {
-			const refOf = (n: number) => (vertical ? `${indexToCol(line)}${n}` : `${indexToCol(n)}${line}`);
-			const sources = at.map((n) => {
-				const ref = refOf(n);
-				const c = this.contents(sheet, ref);
-				const cell = sheet.cells.get(ref);
-				return { value: c.value ?? null, formula: cell?.formula ? c.input.slice(1) : undefined, fmt: styles[c.style ?? 0]?.fmt, style: c.style };
-			});
+		const source = (ref: string) => {
+			const c = this.contents(sheet, ref);
+			return { value: c.value ?? null, error: c.error, formula: sheet.cells.get(ref)?.formula ? c.input.slice(1) : undefined, fmt: styles[c.style ?? 0]?.fmt, style: c.style };
+		};
+		const across = list(lines[0]!, lines[1]!, !vertical);
+		for (const [i, line] of across.entries()) {
+			const place = (n: number, l: number) => (vertical ? `${indexToCol(l)}${n}` : `${indexToCol(n)}${l}`);
+			const refOf = (n: number) => place(n, line);
+			const sources = at.map((n) => source(refOf(n)));
+			const beside = at.length === 1 && across.length > 1 ? [across[i - 1], across[i + 1]].flatMap((l) => (l === undefined ? [] : [source(place(at[0]!, l))])) : undefined;
 			const out = fillValues(sources, to.length, (f, steps, from) => {
 				const by = places[from + steps]! - places[from]!;
 				return moveFormula(f, vertical ? by : 0, vertical ? 0 : by);
-			}, { back: backward, date1904: !!this.workbook?.date1904 });
-			// A formula filled from one that doesn't spill stays the old kind, as in Excel.
+			}, { back: backward, date1904: !!this.workbook?.date1904, beside });
+			const errors = new Set(sources.filter((x) => x.error).map((x) => x.value));
+			// A formula filled from one that doesn't spill stays the old kind, as in Excel, and an array formula stays one.
+			const array = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !!c.spill; });
 			const legacy = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !c.spill; });
 			out.forEach((o, k) => {
-				inputs.push({ ref: refOf(to[k]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(legacy && o.input.startsWith("=") ? { legacy: true } : {}) });
+				inputs.push({ ref: refOf(to[k]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(o.input.startsWith("=") ? { ...(legacy ? { legacy: true } : {}), ...(array ? { array: true } : {}) } : errors.has(o.value ?? null) ? { error: true } : {}) });
 			});
 		}
-		if (!(await this.saveMany(sheet, inputs))) return;
+		const saving = this.saveMany(sheet, inputs);
+		// Filled on past a table's end, it takes the new rows in.
+		if (this.file) this.growTable(this.file, sheet, target, false);
+		if (!(await saving)) return;
 		const all = { r1: Math.min(sel.r1, target.r1), c1: Math.min(sel.c1, target.c1), r2: Math.max(sel.r2, target.r2), c2: Math.max(sel.c2, target.c2) };
 		this.selectRect(this.live(sheet), all);
 	}
@@ -3406,7 +3717,22 @@ export class XlsxView extends FileView {
 		const cell = sheet.cells.get(ref);
 		const style = cell?.style ?? this.emptyStyle(sheet, ref);
 		// A formula that doesn't spill goes on as the old kind wherever it's moved or copied, as Excel keeps it.
-		return cell?.formula ? { input: this.editText(cell), style, ...(cell.spill ? {} : { legacy: true }) } : { input: "", value: cell?.value ?? null, style, ...(cell?.rich ? { rich: cell.rich } : {}) };
+		return cell?.formula ? { input: this.editText(cell), style, ...(cell.spill ? { array: true } : { legacy: true }) } : { input: "", value: cell?.value ?? null, style, ...(cell?.rich ? { rich: cell.rich } : {}), ...(cell?.error ? { error: true } : {}) };
+	}
+
+	/** A range grown to take in all of every merge it touches, as Excel's selections do. */
+	private wholeMerges(sheet: Sheet, r: Rect): Rect {
+		let out = r;
+		for (let again = true; again;) {
+			again = false;
+			for (const m of sheet.merges ?? []) {
+				if (m.r1 > out.r2 || m.r2 < out.r1 || m.c1 > out.c2 || m.c2 < out.c1) continue;
+				if (m.r1 >= out.r1 && m.r2 <= out.r2 && m.c1 >= out.c1 && m.c2 <= out.c2) continue;
+				out = { r1: Math.min(out.r1, m.r1), c1: Math.min(out.c1, m.c1), r2: Math.max(out.r2, m.r2), c2: Math.max(out.c2, m.c2) };
+				again = true;
+			}
+		}
+		return out;
 	}
 
 	/** The used part of a selection: a whole column selected copies down to the last row with data, not the margin. */
@@ -3416,11 +3742,30 @@ export class XlsxView extends FileView {
 
 	private copyText(sheet: Sheet, cut: boolean, sel = this.selection()): { text: string; html: string } | null {
 		if (!sel) return null;
-		const r = this.usedPart(sheet, sel);
+		const used = this.usedPart(sheet, sel), wide = this.wholeMerges(sheet, used);
+		const whole = { rows: sel.r1 === 1 && sel.r2 >= this.size.rows, cols: sel.c1 === 1 && sel.c2 >= this.size.cols };
+		// Whole columns or rows picked by their headings are copied as they are, without those a merge across them reaches.
+		const across = whole.rows !== whole.cols && (whole.rows ? wide.c1 < used.c1 || wide.c2 > used.c2 : wide.r1 < used.r1 || wide.r2 > used.r2);
+		if (across && cut) {
+			new Notice(`Merged cells reach past ${whole.rows ? "these columns" : "these rows"}. Select all of them, or unmerge them first.`);
+			return null;
+		}
+		const r = across ? used : wide;
 		// Rows a filter hides aren't copied, as in Excel. A cut takes everything, so that nothing's left behind unseen.
 		const { shown, cells } = this.rangeContents(sheet, r, true, cut ? undefined : (row) => filteredOut(sheet, row));
 		if (!cells.length) return null;
+		// An array formula copied whole fills its results in again where it's pasted, and values there would block it.
+		if (!cut) for (const row of cells) for (const c of row) {
+			const from = c.array ? parseRefBody(sheet.cells.get(c.ref)?.spill ?? "") : null;
+			if (!from) continue;
+			for (const line of cells) for (const x of line) {
+				const p = parseA1(x.ref);
+				if (x !== c && p && !x.input && p.row >= from.r1! && p.row <= from.r2! && p.col >= from.c1! && p.col <= from.c2!) x.value = null;
+			}
+		}
 		const text = toTsv(shown);
+		// Merges go along unless a filter hid some of the rows, which are then not where they were.
+		const merges = cells.length <= r.r2 - r.r1 ? [] : (sheet.merges ?? []).filter((m) => m.r1 >= r.r1 && m.r2 <= r.r2 && m.c1 >= r.c1 && m.c2 <= r.c2).map((m) => ({ r1: m.r1 - r.r1, c1: m.c1 - r.c1, r2: m.r2 - r.r1, c2: m.c2 - r.c1 }));
 		// What each cell shows, for Paste special › Values: its result (an error kept as one), or, for one still being
 		// saved or not worked out yet, what it shows.
 		const values = cells.map((row, i) => row.map((c, k): PastedValue => {
@@ -3429,7 +3774,7 @@ export class XlsxView extends FileView {
 			if (cell?.formula && cell.value === null) return { value: cell.text || null };
 			return cell?.error ? { value: cell.value, error: true } : { value: cell?.value ?? null };
 		}));
-		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: parseA1(cells[0]![0]!.ref)!.row, c1: r.c1, cells, values, cut, whole: { rows: sel.r1 === 1 && sel.r2 >= this.size.rows, cols: sel.c1 === 1 && sel.c2 >= this.size.cols } };
+		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: parseA1(cells[0]![0]!.ref)!.row, c1: r.c1, cells, values, cut, whole, merges };
 		return { text, html: toHtml(shown) };
 	}
 
@@ -3559,6 +3904,26 @@ export class XlsxView extends FileView {
 				pasted.set(ref, mode === "formulas" || mode === "values" ? { ...rest, ref, input: v } : { ...rest, ...(style !== undefined ? { style } : {}), ref, input: v });
 			}
 		}
+		// Whole columns or rows take the place of all that was there, not only of as much as they hold.
+		const across = own?.whole && mode === "all" && !tile && (own.whole.rows ? sel.r1 === 1 : own.whole.cols && sel.c1 === 1);
+		if (own && !own.cut && across) {
+			const rest = { r1: sel.r1, c1: sel.c1, r2: own.whole.rows ? MAX_ROW : sel.r1 + rows - 1, c2: own.whole.cols ? MAX_COL : sel.c1 + cols - 1 };
+			for (const ref of this.under(sheet, rest, (r) => pasted.has(r) || filteredOut(sheet, parseA1(r)!.row))) pasted.set(ref, { ref, input: "", value: null });
+		}
+		if (own && !own.cut && (mode === "all" || mode === "transpose" || mode === "formats") && !isCsv(file)) {
+			for (let r = sel.r1; r < sel.r1 + rows; r += h) {
+				if (tile && h === 1 && filteredOut(sheet, r)) continue;
+				for (let c = sel.c1; c < sel.c1 + cols; c += w) for (const m of own.merges) {
+					merges.push(mode === "transpose" ? { r1: r + m.c1, c1: c + m.r1, r2: r + m.c2, c2: c + m.r2 } : { r1: r + m.r1, c1: c + m.c1, r2: r + m.r2, c2: c + m.c2 });
+				}
+			}
+		}
+		// A merge that would cut through one that's there can't go in, and pasting only its cells would empty the other's.
+		const cuts = merges.map((m) => (sheet.merges ?? []).find((x) => x.r1 <= m.r2 && x.r2 >= m.r1 && x.c1 <= m.c2 && x.c2 >= m.c1 && (x.r1 < m.r1 || x.r2 > m.r2 || x.c1 < m.c1 || x.c2 > m.c2))).find((x) => x);
+		if (cuts) {
+			new Notice(`Pasting here would cut through the merged cells ${rectText(cuts)}. Unmerge them first, or paste somewhere else.`);
+			return false;
+		}
 		if (own?.cut) {
 			this.selectRect(sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 });
 			return (await this.moveCut(sheet, own, sel, pasted, check)) || changed;
@@ -3566,20 +3931,15 @@ export class XlsxView extends FileView {
 		this.selectRect(sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 });
 		// Formats and merged cells pasted from another app go in with the values, as one step.
 		const also = formats.size || merges.length ? async (bytes: Uint8Array) => {
-			let out = await applyCellFormats(bytes, sheet.name, formats, parseXml, serialize);
-			for (const m of merges) {
-				try {
-					out = (await setMerge(out, sheet.name, m, true, parseXml, serialize)).bytes;
-				} catch {
-					// a merge Excel wouldn't make here (across a table, an array formula): its cells stay apart
-				}
-			}
-			return out;
+			const out = await applyCellFormats(bytes, sheet.name, formats, parseXml, serialize);
+			return pasteMerges(out, sheet.name, merges, !!own || mode === "formats", parseXml, serialize);
 		} : undefined;
 		// Formats alone: nothing typed in, only the looks, from this workbook's own formats or another app's.
 		if (mode === "formats") {
-			const own = styles.size ? (bytes: Uint8Array) => setCellStyles(bytes, sheet.name, styles, parseXml, serialize) : null;
-			const make = own ?? also;
+			const make = !styles.size ? also : async (bytes: Uint8Array) => {
+				const out = await clearPartFonts(await setCellStyles(bytes, sheet.name, styles, parseXml, serialize), sheet.name, styles.keys(), parseXml, serialize);
+				return also ? also(out) : out;
+			};
 			if (!make || isCsv(file)) return false;
 			if (this.cantChange() || this.refuseProtected(sheet, "formatCells", "change formats")) return false;
 			this.refocus = true;
@@ -3587,7 +3947,9 @@ export class XlsxView extends FileView {
 			return true;
 		}
 		if (!pasted.size) return false;
-		return this.saveMany(sheet, [...pasted.values()], check, also);
+		const saving = this.saveMany(sheet, [...pasted.values()], check, also);
+		this.growTable(file, sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 }, [...pasted.values()].every((p) => p.input.trim().startsWith("=")));
+		return saving;
 	}
 
 	/**
@@ -3613,9 +3975,10 @@ export class XlsxView extends FileView {
 				const now = wb.sheets.find((s) => s.name === own.sheet)?.cells;
 				const edits = cells.map((c): CellEdit => {
 					const formula = c.input.startsWith("=") ? toFileFormula(c.input.slice(1)) : undefined;
-					return { sheet: own.sheet, ref: c.ref, value: now?.get(c.ref)?.value ?? null, style: c.style, ...(formula ? { formula } : {}), ...(c.rich ? { rich: c.rich } : {}), ...(c.legacy ? { legacy: true } : {}), ...(now?.get(c.ref)?.error ? { error: true } : {}) };
+					return { sheet: own.sheet, ref: c.ref, value: now?.get(c.ref)?.value ?? null, style: c.style, ...(formula ? { formula } : {}), ...(c.rich ? { rich: c.rich } : {}), ...(c.legacy ? { legacy: true } : {}), ...(c.array ? { array: true } : {}), ...(now?.get(c.ref)?.error ? { error: true } : {}) };
 				});
-				const after = await moveCells(before, move, edits, parseXml, serialize, { rules: !isOdsFile(file) });
+				const under = this.under(wb.sheets.find((s) => s.name === sheet.name), { r1: sel.r1, c1: sel.c1, r2: sel.r1 + r2 - own.r1, c2: sel.c1 + c2 - own.c1 }, (ref) => pasted.has(ref));
+				const after = await moveCells(before, move, edits, parseXml, serialize, { under });
 				return after === before ? after : editor.reworked(before, after, movedFrom(move));
 			});
 			return true;
@@ -3626,6 +3989,14 @@ export class XlsxView extends FileView {
 		} finally {
 			done();
 		}
+	}
+
+	/** The cells with something in them in `r`, but for some. */
+	private under(sheet: Sheet | undefined, r: Rect, but: (ref: string) => boolean): string[] {
+		return [...(sheet?.cells ?? [])].flatMap(([ref, c]) => {
+			const p = parseA1(ref);
+			return p && (c.value !== null || c.formula) && p.row >= r.r1 && p.row <= r.r2 && p.col >= r.c1 && p.col <= r.c2 && !but(ref) ? [ref] : [];
+		});
 	}
 
 	private async pasteFromClipboard(sheet: Sheet, mode: PasteMode = "all"): Promise<void> {
@@ -3692,12 +4063,13 @@ export class XlsxView extends FileView {
 			}
 		}
 		void this.saveMany(sheet, inputs);
+		// Filled down past a table's end, it takes the new rows in.
+		if (this.file && inputs.length) this.growTable(this.file, sheet, down ? { r1: (above ? r : { r1: fromR + 1 }).r1, c1: r.c1, r2: above ? r.r2 : sel.r2, c2: above ? r.c2 : sel.c2 } : { r1: r.r1, c1: above ? r.c1 : fromC + 1, r2: above ? r.r2 : sel.r2, c2: above ? r.c2 : sel.c2 }, false);
 	}
 
 	/** The format of a cell with nothing in it. */
 	private emptyStyle(sheet: Sheet, ref: string): number {
-		const pos = parseA1(ref);
-		return sheet.blank?.get(ref) ?? (sheet.protection && pos ? emptyCellStyle(sheet.protection, pos.row, pos.col) : 0);
+		return styleIndex(sheet, ref, undefined);
 	}
 
 	/** On a protected sheet, the first locked cell among `refs`, which Excel wouldn't let anyone change. */
@@ -3777,6 +4149,15 @@ export class XlsxView extends FileView {
 			else item("Add filters", "filter", () => this.whenFresh(sheet, (s) => this.addFilter(s, sel)));
 			if (this.file) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
 			if (this.file) item("Insert picture", "image-plus", () => this.whenFresh(sheet, (s) => this.newPicture(s, sel)));
+			if (this.file && !isOdsFile(this.file)) {
+				item("Insert sparklines…", "activity", () => this.whenFresh(sheet, (s) => this.newSparklines(s, sel)));
+				if (sparklinesIn(sheet.sparklines, sel).length) {
+					item("Edit sparklines…", "activity", () => this.whenFresh(sheet, (s) => this.editSparklines(s, sel)));
+					item("Clear sparklines", "eraser", () => this.whenFresh(sheet, (s) => this.dropSparklines(s, sel, false)));
+					item("Clear sparkline group", "eraser", () => this.whenFresh(sheet, (s) => this.dropSparklines(s, sel, true)));
+				}
+				if (this.tableAt(sheet, sel) || this.pivotAt(sheet, sel.r1, sel.c1)) item("Insert slicer…", "list-filter", () => this.whenFresh(sheet, (s) => void this.newSlicers(s, sel)));
+			}
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
 			if (this.file && !isOdsFile(this.file) && this.pivotAt(sheet, sel.r1, sel.c1)) item("Change pivot table fields…", "table-properties", () => this.whenFresh(sheet, (s) => void this.changePivotFields(s, sel)));
 			if (this.canUpdateLinks()) item("Update links", "link", () => void this.updateLinks());
@@ -3861,8 +4242,8 @@ export class XlsxView extends FileView {
 			item(`Insert ${n(cols, "column", "columns")} left`, "between-vertical-start", { axis: "col", at: sel.c1, count: cols });
 			item(`Insert ${n(cols, "column", "columns")} right`, "between-vertical-end", { axis: "col", at: sel.c2 + 1, count: cols });
 		}
-		if (!wholeCols) item(rows === 1 ? `Delete row ${sel.r1}` : `Delete rows ${sel.r1}–${sel.r2}`, "trash-2", { axis: "row", at: sel.r1, count: -Math.min(rows, Math.max(1, sheet.rows - sel.r1 + 1)) });
-		if (!wholeRows) item(cols === 1 ? `Delete column ${indexToCol(sel.c1)}` : `Delete columns ${indexToCol(sel.c1)}–${indexToCol(sel.c2)}`, "trash-2", { axis: "col", at: sel.c1, count: -Math.min(cols, Math.max(1, sheet.cols - sel.c1 + 1)) });
+		if (!wholeCols) item(rows === 1 ? `Delete row ${sel.r1}` : `Delete rows ${sel.r1}–${sel.r2}`, "trash-2", { axis: "row", at: sel.r1, count: -rows });
+		if (!wholeRows) item(cols === 1 ? `Delete column ${indexToCol(sel.c1)}` : `Delete columns ${indexToCol(sel.c1)}–${indexToCol(sel.c2)}`, "trash-2", { axis: "col", at: sel.c1, count: -cols });
 		// Insert and delete cells that push the rest down or right (or pull it up or left), as Excel's Shift cells. An
 		// .ods or .csv file saves whole rows and columns only.
 		if (!wholeCols && !wholeRows && this.file && !isCsv(this.file) && !isOdsFile(this.file)) {
@@ -4151,7 +4532,7 @@ export class XlsxView extends FileView {
 		const clip = this.clip;
 		try {
 			const { editor } = this.plugin, file = this.file;
-			const run = (list: Shift[]) => editor.replace(file, async (before) => editor.reworked(before, await shiftStructure(before, list, parseXml, serialize), shiftedFrom(list)), list[0]);
+			const run = (list: Shift[]) => editor.replace(file, async (before) => editor.reworked(before, await shiftStructure(before, list.length === 1 ? list[0]! : list, parseXml, serialize, { formats: !isCsv(file), tables: !isOdsFile(file) }), shiftedFrom(list)), list[0]);
 			if (!isOdsFile(file)) await run(shifts);
 			// An .ods file is saved one move at a time; the saves make one undo step.
 			else for (const [i, one] of shifts.entries()) {
@@ -4175,13 +4556,17 @@ export class XlsxView extends FileView {
 
 	/** A cell's format from the workbook's style list. */
 	private styleOf(sheet: Sheet, ref: string, cell?: Cell): CellStyle | undefined {
-		const s = (cell ?? sheet.cells.get(ref))?.style ?? sheet.blank?.get(ref);
-		return s === undefined ? undefined : this.workbook?.styles?.[s];
+		const s = styleIndex(sheet, ref, cell);
+		return s || cell || sheet.cells.has(ref) ? this.workbook?.styles?.[s] : undefined;
 	}
 
-	/** The selected cells to format. A whole row or column is formatted as far as the sheet's data goes. */
+	/** The selected cells to format. Whole rows and columns are formatted whole, but as far as the sheet's data in an .ods file, or with a filter on. */
 	private formatRect(sheet: Sheet, sel = this.selection()): Rect | null {
 		if (!sel) return null;
+		if (this.file && !isOdsFile(this.file) && ![...sheet.hiddenRows ?? []].some((row) => filteredOut(sheet, row))) {
+			if (sel.r1 === 1 && sel.r2 >= this.size.rows) return { r1: 1, c1: sel.c1, r2: MAX_ROW, c2: sel.c1 === 1 && sel.c2 >= this.size.cols ? MAX_COL : sel.c2 };
+			if (sel.c1 === 1 && sel.c2 >= this.size.cols) return { r1: sel.r1, c1: 1, r2: sel.r2, c2: MAX_COL };
+		}
 		const r2 = sel.r1 === 1 && sel.r2 >= this.size.rows ? Math.max(sheet.rows, 1) : sel.r2;
 		const c2 = sel.c1 === 1 && sel.c2 >= this.size.cols ? Math.max(sheet.cols, 1) : sel.c2;
 		return { r1: sel.r1, c1: sel.c1, r2: Math.max(r2, sel.r1), c2: Math.max(c2, sel.c1) };
@@ -4201,7 +4586,12 @@ export class XlsxView extends FileView {
 	 * step. Merging keeps only the top-left cell's contents, so it asks first when others have some, as Excel does.
 	 */
 	private async mergeCells(sheet: Sheet, sel: { r1: number; c1: number; r2: number; c2: number }, merge: boolean, center: boolean): Promise<void> {
-		if (!this.file || this.cantChange() || this.refuseProtected(sheet, "formatCells", "merge cells")) return;
+		if (!this.file || this.cantChange()) return;
+		// Not on a protected sheet, as in Excel, even one that lets cells be formatted.
+		if (sheet.protection) {
+			new Notice("This sheet is protected. Unprotect it to merge cells.");
+			return;
+		}
 		const file = this.file;
 		const rect = { r1: sel.r1, c1: sel.c1, r2: Math.min(sel.r2, this.size.rows), c2: Math.min(sel.c2, this.size.cols) };
 		const run = async () => {
@@ -4339,7 +4729,7 @@ export class XlsxView extends FileView {
 
 	/** Adds a reply to a cell's threaded comment, and remembers the name it was signed with. */
 	private async reply(sheet: Sheet, ref: string, text: string, author: string): Promise<void> {
-		if (!this.file || this.cantChange("comments")) return;
+		if (!this.file || this.cantChange("comment threads")) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -4352,7 +4742,7 @@ export class XlsxView extends FileView {
 
 	/** Starts a threaded comment on a cell, and remembers the name it was signed with. */
 	private async startThread(sheet: Sheet, ref: string, text: string, author: string): Promise<void> {
-		if (!this.file || this.cantChange("comments")) return;
+		if (!this.file || this.cantChange("comment threads")) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -4365,7 +4755,7 @@ export class XlsxView extends FileView {
 
 	/** Edits, deletes or resolves a cell's threaded comment. */
 	private async changeThread(sheet: Sheet, ref: string, change: ThreadChange): Promise<void> {
-		if (!this.file || this.cantChange("comments")) return;
+		if (!this.file || this.cantChange("comment threads")) return;
 		if (this.refuseProtected(sheet, "objects", "change comments")) return;
 		this.refocus = true;
 		try {
@@ -4722,7 +5112,10 @@ export class XlsxView extends FileView {
 				let c = from.col, w = width(c) - from.x;
 				while (w < chart.width && c < from.col + 200) w += width(++c);
 				let r = from.row, h = (sheet.heights?.get(r) ?? 20) - from.y;
-				while (h < chart.height && r < from.row + 500) h += sheet.heights?.get(++r) ?? 20;
+				while (h < chart.height && r < from.row + 500) {
+					r++;
+					h += sheet.hiddenRows?.has(r) ? 0 : sheet.heights?.get(r) ?? 20;
+				}
 				area = { r1: Math.min(area.r1, from.row), c1: Math.min(area.c1, from.col), r2: Math.max(area.r2, r), c2: Math.max(area.c2, c) };
 			}
 			if (!Number.isFinite(area.r1)) {
@@ -4776,43 +5169,87 @@ export class XlsxView extends FileView {
 		// How wide each cell's text is, once it's been laid out to measure the rows.
 		const wide = new Map<string, number>();
 		let narrower = 1;
-		const lastCol = whole ? areas[0]!.c2 : 0;
-		/** Room for text in the empty cells beside one on its page, up to the next cell that holds something. */
-		const empties = (r: number, c: number, step: 1 | -1, cols: number[]): number => {
+		// Where each column starts across the sheet, hidden ones taking no room.
+		const starts = [0, 0];
+		const shownWidth = (c: number) => (sheet.hiddenCols?.has(c) ? 0 : width(c));
+		const leftOf = (c: number): number => {
+			while (starts.length <= c) starts.push(starts.at(-1)! + shownWidth(starts.length - 1));
+			return starts[c]!;
+		};
+		// The last column that can hold anything, and the last that shows: every column past the data may be hidden.
+		const lastUsed = Math.max(sheet.cols, ...(sheet.merges ?? []).slice(0, 10000).map((m) => m.c2));
+		let lastShown = MAX_COL;
+		while (lastShown > lastUsed && sheet.hiddenCols?.has(lastShown)) lastShown--;
+		/** Room for text in the empty cells beside one, up to the next cell that holds something, or `enough`. */
+		const empties = (r: number, c: number, step: 1 | -1, enough: number): number => {
 			let room = 4; // the cell's own padding
-			for (let k = c + step; k > 0; k += step) {
-				// Past the last cell in use there's only paper.
-				if (whole && k > lastCol) return 5000;
-				if (!cols.includes(k) && !sheet.hiddenCols?.has(k)) break;
+			for (let k = c + step; k > 0 && k <= lastShown && room < Math.min(8000, enough); k += step) {
 				const ref = `${indexToCol(k)}${r}`, cell = sheet.cells.get(ref);
 				if ((cell && (cell.value !== null || cell.formula)) || mergeOf(sheet, ref)) break;
-				if (!sheet.hiddenCols?.has(k)) room += width(k);
+				room += shownWidth(k);
 			}
 			return room;
 		};
-		/** Fits a cell's text once measured: a number that's too wide prints as ####, and text runs over empty cells. */
-		const fitText = (td: HTMLElement, cell: Cell, r: number, c: number, cols: number[], own: CellStyle | undefined, merge: Merge | undefined, general: boolean) => {
+		/** The texts that may run over the cells beside them, and, once measured, where each does (`from` to `to` across the sheet, the text starting `start` from there), by row. */
+		interface Spilling { cell: Cell; r: number; c: number; own: CellStyle | undefined; look: CondLook | undefined; from: number; to: number; start: number }
+		const texts = new Map<string, Spilling>(), spilling = new Map<number, Spilling[]>(), smaller = new Map<string, number>();
+		const indentOf = (own: CellStyle | undefined) => (own?.indent && own.align !== "center" ? own.indent * 9 : 0);
+		const startPad = (own: CellStyle | undefined) => 4 + (own?.align === "right" ? 0 : indentOf(own));
+		const findSpills = () => {
+			for (const [ref, t] of texts) {
+				const room = width(t.c) - 8 - indentOf(t.own), need = wide.get(ref) ?? 0;
+				// In the last column in use, text that would have fitted in the workbook's own font is made smaller rather than given a column more.
+				if (whole && t.c === areas[0]!.c2 && need > room && need * narrower <= room) {
+					smaller.set(ref, room / need);
+					continue;
+				}
+				const over = spill(need, room, t.own?.align, empties(t.r, t.c, -1, need), empties(t.r, t.c, 1, need));
+				if (!over) continue;
+				const at = leftOf(t.c) + startPad(t.own);
+				spilling.set(t.r, [...(spilling.get(t.r) ?? []), { ...t, from: at - over.left, to: at + room + over.right, start: over.start }]);
+			}
+		};
+		/** Draws the part of a text that runs over other cells which falls on this page, in the first cell it reaches there. */
+		const drawSpill = (td: HTMLElement, s: Spilling, part: { x: number; width: number; skip: number }, own: CellStyle | undefined, home: boolean) => {
+			const box = createDiv({ cls: "ingot-print-spill" }), text = box.createSpan();
+			if (home) while (td.firstChild) text.appendChild(td.firstChild);
+			else {
+				// Carried on from another page: in its own cell's look, not this one's.
+				const from = page.createElement("td");
+				paintStyle(from, withLook(s.own, s.look));
+				if (s.cell.rich) paintRuns(from, s.cell.rich, s.own, s.own?.size ?? s.own?.baseSize ?? baseSize);
+				else from.setText(s.cell.text);
+				while (from.firstChild) text.appendChild(from.firstChild);
+				const { fontWeight, fontStyle, textDecoration, color, fontSize, fontFamily, verticalAlign } = from.style;
+				box.setCssStyles({ fontWeight, fontStyle, textDecoration, color, fontSize, fontFamily });
+				td.setCssStyles({ fontSize: "", verticalAlign });
+			}
+			box.setCssStyles({ width: `${part.width}px`, marginLeft: `${part.x - startPad(own)}px` });
+			text.setCssStyles({ marginLeft: `${s.start - part.skip}px` });
+			td.appendChild(box);
+			td.addClass("is-spilling");
+		};
+		/** Fits a cell's contents once measured: Shrink to fit makes them smaller, and a number that's too wide prints as ####. */
+		const fitText = (td: HTMLElement, cell: Cell, c: number, cols: number[], own: CellStyle | undefined, merge: Merge | undefined, general: boolean) => {
 			const need = wide.get(td.dataset.ref!);
 			if (need === undefined || own?.rotate) return;
 			const across = merge ? cols.filter((k) => k >= merge.c1 && k <= merge.c2) : [c];
-			const room = across.reduce((sum, k) => sum + width(k), 0) - (own?.indent && own.align !== "center" ? own.indent * 9 : 0);
+			const room = across.reduce((sum, k) => sum + width(k), 0) - indentOf(own);
+			const resize = (size: number) => td.setCssStyles({ fontSize: `${Math.floor(size * (own?.size ? own.size / own.baseSize : 1) * 1000) / 1000}em` });
+			const size = smaller.get(td.dataset.ref!);
+			if (size) resize(size);
+			if (own?.shrink) {
+				const space = room - (td.hasClass("ingot-print-whole") ? 4 : 8);
+				if (need > space) resize(Math.max(0.05, space / need));
+				return;
+			}
 			if (td.hasClass("ingot-print-whole")) {
 				// Its padding on one side can go, as Excel leaves less.
 				const text = td.textContent ?? "";
 				const fit = fitNumber(text, need, room - 4, typeof cell.value === "number" ? cell.value : undefined, general, narrower);
 				if (fit.text !== text) td.setText(fit.text);
-				if (fit.size) td.setCssStyles({ fontSize: `${Math.floor(fit.size * (own?.size ? own.size / own.baseSize : 1) * 1000) / 1000}em` });
-				return;
+				if (fit.size) resize(fit.size);
 			}
-			if (own?.wrap || merge) return;
-			const over = spill(need, room - 8, own?.align, empties(r, c, -1, cols), empties(r, c, 1, cols));
-			if (!over) return;
-			const box = createDiv({ cls: "ingot-print-spill" }), text = box.createSpan();
-			while (td.firstChild) text.appendChild(td.firstChild);
-			box.setCssStyles({ width: `${room - 8 + over.left + over.right}px`, marginLeft: `${-over.left}px` });
-			text.setCssStyles({ marginLeft: `${over.start}px` });
-			td.appendChild(box);
-			td.addClass("is-spilling");
 		};
 		const fill = (section: HTMLElement, list: number[], cols: number[]) => {
 			const shown = (r: number, c: number) => list.includes(r) && cols.includes(c);
@@ -4820,9 +5257,10 @@ export class XlsxView extends FileView {
 			for (const r of list) {
 				const tr = section.createEl("tr");
 				tr.dataset.row = String(r);
-				const h = sheet.heights?.get(r);
-				if (h) tr.setCssStyles({ height: `${h}px` });
+				// A row with nothing in it is as tall as a line of the workbook's font, as in Excel.
+				tr.setCssStyles({ height: `${sheet.heights?.get(r) ?? Math.round((baseSize * 20) / 11)}px` });
 				if (setup.headings) tr.createEl("th", { cls: "ingot-print-head", text: String(r) });
+				const parts = new Map((spilling.get(r) ?? []).flatMap((s) => pieces(s.from, s.to, s.c, cols, leftOf, shownWidth).map((part) => [part.col, { s, part }] as const)));
 				for (const c of cols) {
 					const ref = `${indexToCol(c)}${r}`;
 					const merge = mergeOf(sheet, ref);
@@ -4841,18 +5279,27 @@ export class XlsxView extends FileView {
 						td.addClass("ingot-cf-bar");
 						td.setCssProps({ "--ingot-bar": look.bar.color, "--ingot-bar-to": `${Math.round(look.bar.to * 100)}%` });
 					}
+					const over = parts.get(c);
+					// Only empty cells are run over, though they may have a format of their own.
+					if (over && over.s.c !== c) {
+						drawSpill(td, over.s, over.part, own, false);
+						continue;
+					}
 					if (!cell) continue;
 					if (cell.value === null && cell.formula) td.setText(`=${cell.formula}`);
 					else if (cell.rich) paintRuns(td, cell.rich, own, own?.size ?? own?.baseSize ?? baseSize);
 					else td.setText(cell.text);
 					if (typeof cell.value === "number") td.addClass("ingot-num");
 					if (look?.fmt && typeof cell.value === "number" && !look.hideValue) td.setText(formatNumber(cell.value, look.fmt, this.workbook!.date1904));
-					if (look?.hideValue) td.empty();
+					if (look?.hideValue || (sheet.hides?.zeros && cell.value === 0)) td.empty();
 					if (look?.icon) td.prepend(createSpan({ cls: "ingot-cf-icon", text: look.icon.glyph, attr: { style: `color: ${look.icon.color}` } }));
 					turnText(td, own?.rotate);
 					td.dataset.ref = ref;
 					if (typeof cell.value === "number" || typeof cell.value === "boolean" || cell.error) td.addClass("ingot-print-whole");
-					if (!look?.icon) fitText(td, cell, r, c, cols, own, merge, !look?.fmt && (own?.fmt ?? "General") === "General");
+					if (look?.icon) continue;
+					fitText(td, cell, c, cols, own, merge, !look?.fmt && (own?.fmt ?? "General") === "General");
+					if (over?.s.c === c) drawSpill(td, over.s, over.part, own, true);
+					else if (!merge && !own?.wrap && !own?.shrink && !own?.rotate && td.textContent && !td.hasClass("ingot-print-whole")) texts.set(ref, { cell, r, c, own, look, from: 0, to: 0, start: 0 });
 				}
 			}
 		};
@@ -4881,7 +5328,7 @@ export class XlsxView extends FileView {
 
 		// The paper in inches, and the room inside its margins in pixels.
 		const [paperW, paperH] = paperSize(setup.paper, setup.landscape);
-		const m = setup.margins ?? { left: 0.7, right: 0.7, top: 0.75, bottom: 0.75 };
+		const m = setup.margins ?? USUAL_MARGINS;
 		const printable = (paperW - m.left - m.right) * 96;
 		const printableTall = (paperH - m.top - m.bottom) * 96;
 
@@ -4914,6 +5361,12 @@ export class XlsxView extends FileView {
 			headingsH = Math.max(headingsH, wrap.querySelector<HTMLElement>("tr.ingot-print-headings")?.getBoundingClientRect().height ?? 0);
 		}
 		measured.remove();
+		findSpills();
+		if (whole) {
+			// Text that runs past the last column in use prints too, over the empty columns after it, as in Excel.
+			const { cols, rows } = blocks[0]!, end = [...spilling.values()].flat().reduce((most, s) => Math.max(most, s.to), 0);
+			for (let c = areas[0]!.c2 + 1; c <= lastShown && leftOf(c) < end && (cols.length + 1) * rows.length <= MAX * 4; c++) if (!sheet.hiddenCols?.has(c)) cols.push(c);
+		}
 		const height = (r: number) => heights.get(r) ?? 20;
 
 		// Pages: each part split at its manual page breaks (which fitting to pages ignores, as in Excel), then where the
@@ -4955,8 +5408,10 @@ export class XlsxView extends FileView {
 					across: colSets.length,
 					down: rowSets.length,
 				});
-				if (setup.overThenDown) for (const r of rowSets) for (const c of colSets) out.push(one(r, c));
-				else for (const c of colSets) for (const r of rowSets) out.push(one(r, c));
+				// Columns printed only for text running over them: a page of them that no text reaches is left out, as in Excel.
+				const blank = (rs: number[], cs: number[]) => whole && cs[0]! > areas[0]!.c2 && !rs.some((r) => spilling.get(r)?.some((s) => pieces(s.from, s.to, s.c, cs, leftOf, shownWidth).length));
+				const order = setup.overThenDown ? rowSets.flatMap((r) => colSets.map((c) => [r, c] as const)) : colSets.flatMap((c) => rowSets.map((r) => [r, c] as const));
+				for (const [r, c] of order) if (!blank(r, c)) out.push(one(r, c));
 			}
 			return out;
 		};
@@ -4978,24 +5433,7 @@ export class XlsxView extends FileView {
 		}
 
 		// The pages: each the paper's size, its cells inside the margins, its header and footer in them.
-		const now = new Date();
-		const names = {
-			sheet: sheet.name,
-			file: this.file?.name ?? "",
-			folder: this.file?.parent && !this.file.parent.isRoot() ? `${this.file.parent.path}/` : "",
-			date: now.toLocaleDateString(),
-			time: now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
-		};
-		const hf = setup.headerFooter;
-		// Excel makes headers and footers smaller or larger with the sheet unless they're set to keep their size.
-		const hfScale = hf?.fixedSize ? 1 : zoom;
-		const urls: string[] = [];
-		const pictures = new Map<string, string>();
-		for (const [key, pic] of Object.entries(hf?.pictures ?? {})) {
-			const url = URL.createObjectURL(new Blob([pic.data as BlobPart], { type: pic.type }));
-			urls.push(url);
-			pictures.set(key, url);
-		}
+		const bands = this.printBands(setup, sheet.name, baseSize, zoom);
 		const holder = page.body.createDiv({ cls: "ingot-print-pages" });
 		const total = printed.length;
 		const firstNumber = setup.firstNumber ?? 1;
@@ -5007,9 +5445,91 @@ export class XlsxView extends FileView {
 			if (setup.centerV) area.addClass("is-middle");
 			const wrap = tableOf(area, head, rows, cols);
 			if (zoom < 0.999 || zoom > 1.001) wrap.style.setProperty("zoom", String(Math.round(zoom * 1000) / 1000));
+			bands.draw(sheetEl, i + 1, firstNumber + i, total);
+		});
+		// Nodes in the frame's document are of its own window, without Obsidian's helpers: they're made here and copied over.
+		const copy = doc.importNode(holder, true);
+		doc.body.appendChild(copy);
+		const wraps = Array.from(copy.querySelectorAll<HTMLElement>(".ingot-print-wrap"));
+
+		// Charts and pictures over the cells, where they sit on the sheet, on every page they reach: each shows its part.
+		/** Where columns or rows start on the sheet, counted from the first, by their size there. */
+		const along = (hidden: { has(n: number): boolean } | undefined, size: (n: number) => number) => {
+			const starts = [0, 0];
+			return (n: number) => {
+				while (starts.length <= n) starts.push(starts.at(-1)! + (hidden?.has(starts.length - 1) ? 0 : size(starts.length - 1)));
+				return starts[n]!;
+			};
+		};
+		const leftAt = along(sheet.hiddenCols, width), topAt = along(sheet.hiddenRows, (r) => heights.get(r) ?? sheet.heights?.get(r) ?? 20);
+		const waits: Promise<unknown>[] = [];
+		for (const img of Array.from(copy.querySelectorAll("img"))) waits.push(img.decode().catch(() => undefined));
+		for (const shown of this.chartsShown) {
+			const { chart } = shown;
+			const from = fromOf(chart);
+			if (!from) continue;
+			const x = leftAt(from.col) + (sheet.hiddenCols?.has(from.col) ? 0 : Math.min(from.x, width(from.col))), y = topAt(from.row) + (sheet.hiddenRows?.has(from.row) ? 0 : Math.min(from.y, height(from.row)));
+			const box = page.createElement("div");
+			box.className = "ingot-print-object";
+			const svg = shown.el.querySelector("svg"), img = shown.el.querySelector("img"), canvas = shown.el.querySelector("canvas");
+			if (img) {
+				const { left, top, width, height, transform } = img.style;
+				box.createEl("img", { cls: img.hasClass("is-turned") ? "is-turned" : "", attr: { src: img.src } }).setCssStyles({ left, top, width, height, transform });
+			}
+			else if (svg) box.appendChild(page.importNode(svg, true));
+			else if (canvas) box.createEl("img", { attr: { src: canvas.toDataURL() } });
+			else continue;
+			for (const [n, p] of printed.entries()) {
+				// The title rows and columns a page repeats show what's over them, as the rest of it does.
+				const own = p.cols.filter((c) => !titleCols.includes(c) || c >= (p.cols.find((k) => !titleCols.includes(k)) ?? c));
+				for (const [rs, isHead] of [[p.head, true], [p.rows, false]] as const) for (const cs of own.length === p.cols.length ? [p.cols] : [p.cols.filter((c) => !own.includes(c)), own]) {
+					const r1 = rs[0], c1 = cs[0], wrap = wraps[n];
+					if (r1 === undefined || c1 === undefined || !wrap) continue;
+					const l = leftAt(c1), t = topAt(r1), r = leftAt(cs.at(-1)! + 1), b = topAt(rs.at(-1)! + 1);
+					if (x >= r || y >= b || x + chart.width <= l || y + chart.height <= t) continue;
+					const first = wrap.querySelector<HTMLElement>(`${isHead ? "thead " : ""}tr[data-row="${r1}"]`), last = wrap.querySelector<HTMLElement>(`tr[data-row="${rs.at(-1)!}"]`);
+					if (!first || !last) continue;
+					const left = HEAD_W + p.cols.slice(0, p.cols.indexOf(c1)).reduce((sum, c) => sum + width(c), 0);
+					// On the last page it reaches in a direction it may run on over empty paper, as over empty cells.
+					const more = (at: readonly number[], k: "rows" | "cols") => printed.some((q) => q[k].some((v) => v > at.at(-1)!));
+					const w = more(cs, "cols") ? r - l : Infinity, h = isHead || more(rs, "rows") ? last.offsetTop + last.offsetHeight - first.offsetTop : Infinity;
+					const at = { x: x - l, y: y - t };
+					const part = box.cloneNode(true) as HTMLElement;
+					part.setCssStyles({
+						left: `${left + at.x}px`, top: `${first.offsetTop + at.y}px`, width: `${chart.width}px`, height: `${chart.height}px`,
+						...(at.x < 0 || at.y < 0 || at.x + chart.width > w || at.y + chart.height > h ? { clipPath: `inset(${[Math.max(0, -at.y), Math.max(0, at.x + chart.width - w), Math.max(0, at.y + chart.height - h), Math.max(0, -at.x)].map((v) => `${v}px`).join(" ")})` } : {}),
+					});
+					const pic = wrap.appendChild(doc.importNode(part, true)).querySelector("img");
+					if (pic) waits.push(pic.decode().catch(() => undefined));
+				}
+			}
+		}
+		this.printOut(frame, waits, bands.urls);
+	}
+
+	/** A sheet's headers and footers, drawn on a page by its place, its number and how many there are. `urls`: the pictures' addresses, to let go of. */
+	private printBands(setup: PageSetup, sheetName: string, baseSize: number, zoom: number): { urls: string[]; draw(sheetEl: HTMLElement, place: number, number: number, total: number): void } {
+		const now = new Date();
+		const names = {
+			sheet: sheetName,
+			file: this.file?.name ?? "",
+			folder: this.file?.parent && !this.file.parent.isRoot() ? `${this.file.parent.path}/` : "",
+			date: now.toLocaleDateString(),
+			time: now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+		};
+		const hf = setup.headerFooter, m = setup.margins ?? USUAL_MARGINS;
+		// Excel makes headers and footers smaller or larger with the sheet unless they're set to keep their size.
+		const hfScale = hf?.fixedSize ? 1 : zoom;
+		const urls: string[] = [];
+		const pictures = new Map<string, string>();
+		for (const [key, pic] of Object.entries(hf?.pictures ?? {})) {
+			const url = URL.createObjectURL(new Blob([pic.data as BlobPart], { type: pic.type }));
+			urls.push(url);
+			pictures.set(key, url);
+		}
+		return { urls, draw: (sheetEl, place, number, total) => {
 			if (!hf) return;
-			const number = firstNumber + i;
-			const which = headerFor(hf, i + 1, number);
+			const which = headerFor(hf, place, number);
 			for (const [code, edge] of [[which.header, "H"], [which.footer, "F"]] as const) {
 				if (!code) continue;
 				const band = sheetEl.createDiv({ cls: `ingot-print-hf ${edge === "H" ? "is-header" : "is-footer"}` });
@@ -5039,40 +5559,7 @@ export class XlsxView extends FileView {
 					}
 				}
 			}
-		});
-		// Nodes in the frame's document are of its own window, without Obsidian's helpers: they're made here and copied over.
-		const copy = doc.importNode(holder, true);
-		doc.body.appendChild(copy);
-		const wraps = Array.from(copy.querySelectorAll<HTMLElement>(".ingot-print-wrap"));
-
-		// Charts and pictures over the cells, where they sit on the sheet, on the first page with their top-left cell.
-		const waits: Promise<unknown>[] = [];
-		for (const img of Array.from(copy.querySelectorAll("img"))) waits.push(img.decode().catch(() => undefined));
-		for (const shown of this.chartsShown) {
-			const { chart } = shown;
-			const from = fromOf(chart);
-			if (!from) continue;
-			const n = printed.findIndex((p) => p.cols.includes(from.col) && (p.rows.includes(from.row) || p.head.includes(from.row)));
-			const tr = n < 0 ? null : wraps[n]?.querySelector<HTMLElement>(`tr[data-row="${from.row}"]`);
-			if (!tr) continue;
-			let left = HEAD_W;
-			for (const c of printed[n]!.cols) {
-				if (c === from.col) break;
-				left += width(c);
-			}
-			const box = page.createElement("div");
-			box.className = "ingot-print-object";
-			box.setCssStyles({ left: `${left + Math.min(from.x, width(from.col))}px`, top: `${tr.offsetTop + Math.min(from.y, tr.offsetHeight)}px`, width: `${chart.width}px`, height: `${chart.height}px` });
-			const svg = shown.el.querySelector("svg"), img = shown.el.querySelector("img"), canvas = shown.el.querySelector("canvas");
-			if (img) box.createEl("img", { attr: { src: img.src } });
-			else if (svg) box.appendChild(page.importNode(svg, true));
-			else if (canvas) box.createEl("img", { attr: { src: canvas.toDataURL() } });
-			else continue;
-			const placed = wraps[n]!.appendChild(doc.importNode(box, true));
-			const pic = placed.querySelector("img");
-			if (pic) waits.push(pic.decode().catch(() => undefined));
-		}
-		this.printOut(frame, waits, urls);
+		} };
 	}
 
 	/** A hidden frame to print from, with the print styles, for paper this size in inches. */
@@ -5113,7 +5600,7 @@ export class XlsxView extends FileView {
 		window.setTimeout(() => { if (frame.isConnected) cleanup(); }, 60000);
 	}
 
-	/** Prints a chart sheet: its chart filling a page on its side, as Excel's chart sheets print unless set otherwise. */
+	/** Prints a chart sheet: its chart filling a page by the sheet's page setup, on its side unless that says otherwise, as in Excel. */
 	private printChartSheet(name: string): void {
 		const shown = this.chartsShown.find((s) => s.chart.sheet === name && !s.chart.anchor);
 		const svg = shown?.el.querySelector<SVGSVGElement>("svg:not(.svg-icon)"), img = shown?.el.querySelector("img"), canvas = shown?.el.querySelector("canvas");
@@ -5121,12 +5608,16 @@ export class XlsxView extends FileView {
 			new Notice("There's no chart to print here yet.");
 			return;
 		}
-		const [paperW, paperH] = paperSize(this.workbook?.sheets[0]?.page?.paper, true);
+		const setup = this.workbook?.chartSheets?.find((c) => c.name === name)?.page ?? { landscape: true };
+		const [paperW, paperH] = paperSize(setup.paper ?? this.workbook?.sheets[0]?.page?.paper, setup.landscape), m = setup.margins ?? USUAL_MARGINS;
 		const frame = this.printFrame(name, paperW, paperH);
 		const doc = frame?.contentDocument;
 		if (!frame || !doc) return;
 		// Put together outside the frame, whose elements don't have Obsidian's helpers.
 		const sheetEl = createDiv({ cls: "ingot-print-page" }), box = sheetEl.createDiv({ cls: "ingot-print-chart" });
+		box.setCssStyles({ top: `${m.top}in`, left: `${m.left}in`, right: `${m.right}in`, bottom: `${m.bottom}in` });
+		const bands = this.printBands(setup, name, this.workbook?.styles?.[0]?.baseSize ?? 11, 1);
+		bands.draw(sheetEl, 1, setup.firstNumber ?? 1, 1);
 		sheetEl.setCssStyles({ width: `${paperW}in`, height: `${Math.round((paperH - 0.02) * 100) / 100}in` });
 		const waits: Promise<unknown>[] = [];
 		if (svg && !img && !canvas) {
@@ -5137,7 +5628,7 @@ export class XlsxView extends FileView {
 		} else box.createEl("img", { attr: { src: img ? img.src : canvas!.toDataURL() } });
 		const placed = doc.body.appendChild(doc.importNode(sheetEl, true));
 		for (const pic of Array.from(placed.querySelectorAll("img"))) waits.push(pic.decode().catch(() => undefined));
-		this.printOut(frame, waits);
+		this.printOut(frame, waits, bands.urls);
 	}
 
 	selectedCell(): { sheet: string; ref: string } | null {
@@ -5347,6 +5838,9 @@ function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 }
 
 /** How a printed sheet looks: the grid's cell formats without the grid, in black on white as Excel prints. */
+/** Excel's own page margins, in inches, for a sheet that sets none. */
+const USUAL_MARGINS = { left: 0.7, right: 0.7, top: 0.75, bottom: 0.75 };
+
 const PRINT_CSS = `
 :root { --font-text: Calibri, Carlito, Arial, sans-serif; --text-normal: #000; }
 body { margin: 0; color: #000; background: #fff; font-family: var(--font-text); font-size: 11pt; }
@@ -5371,9 +5865,11 @@ table.ingot-print { border-collapse: collapse; table-layout: fixed; }
 .ingot-print-object { position: absolute; z-index: 2; }
 .ingot-print td.is-spilling { overflow: visible; z-index: 1; }
 .ingot-print-spill { overflow: hidden; text-align: left; }
-.ingot-print-chart { position: absolute; inset: 0.75in 0.7in; }
+.ingot-print-chart { position: absolute; }
 .ingot-print-chart > * { position: absolute; width: 100% !important; height: 100% !important; object-fit: contain; }
 .ingot-print-object > img, .ingot-print-object > svg { width: 100%; height: 100%; display: block; }
+.ingot-print-object > img.is-turned { position: absolute; }
+img { image-orientation: none; }
 .ingot-print td.ingot-num { text-align: right; }
 .ingot-print td.ingot-wrap { white-space: normal; overflow-wrap: anywhere; }
 .ingot-print td.ingot-print-whole { white-space: nowrap; }
@@ -5453,6 +5949,8 @@ interface Shown {
 	/** Where it is in the file, for moving, resizing and deleting it; none for one Ingot can't change. */
 	target?: DrawingTarget;
 	kind?: "chart" | "picture" | "shape";
+	/** A timeline's cache, when it's one. */
+	timeline?: string;
 	/** Dragged, or dropped and being saved: placeCharts leaves it where it is. */
 	held?: boolean;
 }

@@ -5,10 +5,10 @@ import JSZip from "jszip";
 import { type CellMove, moveCells, movedFrom } from "../src/move-cells";
 import { type Workbook, indexToCol, readWorkbook } from "../src/xlsx";
 import type { CellEdit } from "../src/xlsx-write";
-import { setComment } from "../src/comments";
+import { newThread, replyToThread, setComment } from "../src/comments";
 import { setHyperlink } from "../src/sheet-props";
 import { type Rect } from "../src/styles";
-import { rowsXml, smallBook } from "./small-book";
+import { TABLE_PART, rowsXml, salesTable, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (n: Node) => new XMLSerializer().serializeToString(n as unknown as Parameters<XMLSerializer["serializeToString"]>[0]);
@@ -165,5 +165,97 @@ test("a formula that spills moves with what it spilled, and an old array formula
 	const sheet = await xml("xl/worksheets/sheet1.xml");
 	assert.match(sheet, /<c r="E4"[^>]*><f[^>]*ref="E4:E5"[^>]*>[^<]*SORT\(A1:A2\)<\/f><v>1<\/v><\/c>/);
 	assert.match(sheet, /<c r="E5"[^>]*><v>2<\/v><\/c>/);
-	await assert.rejects(cut(await smallBook({ S: cells("") }), { sheet: "S", from: rect(1, 3, 2, 3), toSheet: "S", row: 4, col: 5 }), /array formula/);
+	await assert.rejects(cut(await smallBook({ S: cells("") }), { sheet: "S", from: rect(1, 3, 1, 3), toSheet: "S", row: 4, col: 5 }), /array formula/);
+	// All of it can, as in Excel.
+	const whole = await cut(await smallBook({ S: cells("") }), { sheet: "S", from: rect(1, 3, 2, 3), toSheet: "S", row: 4, col: 5 });
+	assert.match(await whole.xml("xl/worksheets/sheet1.xml"), /<c r="E4"[^>]*><f[^>]*t="array"[^>]*ref="E4:E5"[^>]*>[^<]*SORT\(A1:A2\)<\/f><v>1<\/v><\/c>/);
+});
+
+test("merged cells go with a cut, and any it lands on, even in part, come apart, as in Excel", async () => {
+	const merges = (...refs: string[]) => `<mergeCells count="${refs.length}">${refs.map((r) => `<mergeCell ref="${r}"/>`).join("")}</mergeCells>`;
+	const refs = (xml: string) => [...xml.matchAll(/<mergeCell ref="([^"]+)"/g)].map((m) => m[1]);
+	const rows = rowsXml({ 2: { A: "one", E: "same", H: "other" }, 12: { A: "x", B: "y" } });
+	const book = await smallBook({ S: rows + merges("A2:B3", "E2:F3", "H2:I2"), T: rowsXml({ 1: { A: 1 } }) });
+	const near = await cut(book, { sheet: "S", from: rect(2, 1, 3, 2), toSheet: "S", row: 2, col: 5 });
+	assert.deepEqual(refs(await near.xml("xl/worksheets/sheet1.xml")), ["H2:I2", "E2:F3"]);
+	assert.match(await near.xml("xl/worksheets/sheet1.xml"), /<mergeCells count="2">/);
+	assert.equal(near.wb.sheets[0]!.cells.get("E2")?.value, "one");
+	// One it only partly covers.
+	const part = await cut(book, { sheet: "S", from: rect(12, 1, 12, 2), toSheet: "S", row: 2, col: 4 });
+	assert.deepEqual(refs(await part.xml("xl/worksheets/sheet1.xml")), ["A2:B3", "H2:I2"]);
+	const far = await cut(book, { sheet: "S", from: rect(2, 1, 3, 6), toSheet: "T", row: 1, col: 1 });
+	assert.deepEqual(refs(await far.xml("xl/worksheets/sheet1.xml")), ["H2:I2"]);
+	assert.deepEqual(refs(await far.xml("xl/worksheets/sheet2.xml")), ["A1:B2", "E1:F2"]);
+	const over = await cut(book, { sheet: "S", from: rect(2, 1, 3, 2), toSheet: "S", row: 3, col: 1 });
+	assert.deepEqual(refs(await over.xml("xl/worksheets/sheet1.xml")), ["E2:F3", "H2:I2", "A3:B4"]);
+});
+
+test("merged cells aren't cut into a table", async () => {
+	const book = await smallBook({ S: `${rowsXml({ 1: { A: "Item" }, 2: { A: 1 } })}${TABLE_PART}`, T: `${rowsXml({ 1: { A: "m" } })}<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>` }, salesTable("A1:A2", ["Item"]));
+	await assert.rejects(cut(book, { sheet: "T", from: rect(1, 1, 1, 2), toSheet: "S", row: 2, col: 1 }), /table can't hold merged cells/);
+});
+
+test("a comment and its replies go to another sheet with their cell", async () => {
+	const book = await smallBook({ S: rowsXml({ 1: { A: 1 }, 2: { A: 2 } }), T: rowsXml({ 1: { A: 9 } }) });
+	let bytes = await newThread(book, "S", "A1", "Is this right?", "Ana", parseXml, serialize);
+	bytes = await replyToThread(bytes, "S", "A1", "Yes", "Ben", parseXml, serialize);
+	bytes = await newThread(bytes, "S", "A2", "Stays", "Ana", parseXml, serialize);
+	const was = (await readWorkbook(bytes, parseXml)).sheets[0]!.comments!;
+	const { wb, xml } = await cut(bytes, { sheet: "S", from: rect(1, 1, 1, 1), toSheet: "T", row: 4, col: 3 });
+	assert.deepEqual(wb.sheets[1]!.comments?.get("C4")?.thread, was.get("A1")?.thread);
+	assert.deepEqual([...wb.sheets[0]!.comments!.keys()], ["A2"]);
+	assert.deepEqual(wb.sheets[0]!.comments!.get("A2"), was.get("A2"));
+	const id = /<threadedComment\b[^>]*\bid="([^"]+)"/.exec(await xml("xl/threadedComments/threadedComment2.xml"))![1]!;
+	assert.ok((await xml("xl/comments2.xml")).includes(`tc=${id}`));
+	assert.match(await xml("[Content_Types].xml"), /threadedComment2\.xml/);
+});
+
+test("a sparkline goes to another sheet with its cell and its look, still drawing the same cells", async () => {
+	const line = (f: string, at: string) => `<x14:sparkline><xm:f>${f}</xm:f><xm:sqref>${at}</xm:sqref></x14:sparkline>`;
+	const ext = (lines: string) => `<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup type="column" high="1"><x14:colorSeries rgb="FF376092"/><x14:sparklines>${lines}</x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>`;
+	const rows = rowsXml({ 1: { A: 1, B: 2, C: 3, D: 0 }, 2: { A: 4, B: 5, C: 6, D: 0 } });
+	const book = await smallBook({ S: rows + ext(line("S!A1:C1", "D1") + line("S!A2:C2", "D2")), T: rowsXml({ 1: { A: 1 } }) });
+	const one = await cut(book, { sheet: "S", from: rect(1, 4, 1, 4), toSheet: "T", row: 5, col: 2 });
+	assert.equal(one.wb.sheets[0]!.sparklines![0]!.lines.length, 1);
+	const there = one.wb.sheets[1]!.sparklines!;
+	assert.equal(there.length, 1);
+	assert.equal(there[0]!.type, "column");
+	assert.match(await one.xml("xl/worksheets/sheet2.xml"), /S!A1:C1<\/xm:f><xm:sqref[^>]*>B5</);
+	// Taken with what it draws, it draws that there; the sheet it left has none.
+	const all = await cut(one.bytes, { sheet: "S", from: rect(2, 1, 2, 4), toSheet: "T", row: 8, col: 1 });
+	assert.doesNotMatch(await all.xml("xl/worksheets/sheet1.xml"), /sparkline|extLst/);
+	assert.match(await all.xml("xl/worksheets/sheet2.xml"), /T!A8:C8<\/xm:f><xm:sqref[^>]*>D8</);
+	assert.equal(all.wb.sheets[1]!.sparklines!.length, 2);
+});
+
+test("cells that were cut leave no format behind, as in Excel", async () => {
+	const book = await smallBook({ S: '<sheetData><row r="1"><c r="A1" s="1"><v>5</v></c></row></sheetData>' });
+	const { xml } = await cut(book, { sheet: "S", from: rect(1, 1, 1, 1), toSheet: "S", row: 3, col: 1 });
+	assert.doesNotMatch(await xml("xl/worksheets/sheet1.xml"), /r="A1"[^>]*s="1"/);
+});
+
+test("a sparkline cut on to another sheet's only one leaves no empty group", async () => {
+	const ext = (sheet: string) => `<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup><x14:sparklines><x14:sparkline><xm:f>${sheet}!A1:B1</xm:f><xm:sqref>D1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>`;
+	const rows = rowsXml({ 1: { A: 1, B: 2, D: 0 } });
+	const book = await smallBook({ S: rows + ext("S"), T: rows + ext("T") });
+	const over = await cut(book, { sheet: "S", from: rect(1, 4, 1, 4), toSheet: "T", row: 1, col: 4 });
+	assert.deepEqual(over.wb.sheets[1]!.sparklines!.map((g) => g.lines.length), [1]);
+	assert.equal((await over.xml("xl/worksheets/sheet2.xml")).match(/<x14:sparklineGroup[ >]/g)?.length, 1);
+	const blank = await cut(book, { sheet: "S", from: rect(5, 4, 5, 4), toSheet: "T", row: 1, col: 4 });
+	assert.doesNotMatch(await blank.xml("xl/worksheets/sheet2.xml"), /sparkline|extLst/);
+});
+
+test("a table cut whole moves with its name and columns, to another sheet too, but not onto another table or while filtered", async () => {
+	const at = rowsXml({ 1: { A: "Item" }, 2: { A: 1 }, 3: { A: 2 } });
+	const book = await smallBook({ S: `${at}${TABLE_PART}`, T: rowsXml({ 1: { A: 9 } }) }, salesTable("A1:A3", ["Item"]));
+	const near = await cut(book, { sheet: "S", from: rect(1, 1, 3, 1), toSheet: "S", row: 2, col: 1 });
+	assert.deepEqual(near.wb.tables?.map((t) => [t.sheet, t.ref, t.columns]), [["S", "A2:A4", ["Item"]]]);
+	assert.equal(near.wb.sheets[0]!.cells.get("A2")?.value, "Item");
+	const far = await cut(book, { sheet: "S", from: rect(1, 1, 3, 2), toSheet: "T", row: 5, col: 3 });
+	assert.deepEqual(far.wb.tables?.map((t) => [t.sheet, t.ref, t.columns]), [["T", "C5:C7", ["Item"]]]);
+	assert.doesNotMatch(await far.xml("xl/worksheets/sheet1.xml"), /tablePart/);
+	assert.match(await far.xml("xl/worksheets/sheet2.xml"), /<tableParts count="1"><tablePart r:id="[^"]+"\/><\/tableParts>/);
+	const zip = await JSZip.loadAsync(book), path = Object.keys(zip.files).find((n) => /tables\/table\d*\.xml$/.test(n))!;
+	zip.file(path, (await zip.file(path)!.async("string")).replace("<tableColumns", '<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter><tableColumns'));
+	await assert.rejects(cut(await zip.generateAsync({ type: "uint8array" }), { sheet: "S", from: rect(1, 1, 3, 1), toSheet: "S", row: 9, col: 1 }), /filtered/);
 });

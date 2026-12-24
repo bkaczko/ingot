@@ -6,10 +6,14 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { copyName, duplicateSheet } from "../src/sheet-copy";
 import { SheetError } from "../src/sheets";
 import { newThread } from "../src/comments";
-import { addCondition, addTable, changeName, setValidation } from "../src/rules";
+import { addCondition, addTable, changeName, convertTable, setValidation } from "../src/rules";
+import { readPictures } from "../src/pictures";
+import { strictly, tableSlicerBook } from "./slicer-book";
 import { applyEdits } from "../src/xlsx-write";
 import { readWorkbook } from "../src/xlsx";
-import { linkedBook, linkedRefs, rowsXml, smallBook } from "./small-book";
+import { chartKindsBook } from "./chart-kinds";
+import { readCharts } from "../src/chart-read";
+import { TABLE_PART, linkedBook, linkedRefs, rowsXml, salesTable, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -110,7 +114,7 @@ test("duplicates a sheet with everything it owns, after it, as Excel's Create a 
 	assert.equal(new Set(wb3.tables!.map((x) => x.name.toLowerCase())).size, 3);
 });
 
-test("a pivot table's copy shares its cache; slicers and chart sheets are refused", async () => {
+test("a pivot table's copy shares its cache", async () => {
 	const pivot = new Uint8Array(readFileSync("tests/fixtures/poi-getpivotdata.xlsx"));
 	const wb = await readWorkbook(pivot, parseXml);
 	const sheet = wb.pivots![0]!.sheet;
@@ -122,8 +126,6 @@ test("a pivot table's copy shares its cache; slicers and chart sheets are refuse
 	assert.equal(caches[0], caches[1]);
 	assert.equal([...p.keys()].filter((k) => /pivotCacheDefinition\d*\.xml$/.test(k)).length, 1);
 	assert.ok((await readWorkbook(bytes, parseXml)).sheets.some((s) => s.name === name));
-	const slicer = new Uint8Array(readFileSync("tests/fixtures/pivot-slicer.xlsx"));
-	await assert.rejects(duplicateSheet(slicer, "Pie Charts", parseXml, serialize), (e) => e instanceof SheetError && /slicer/.test(e.message));
 	await assert.rejects(duplicateSheet(pivot, "Nope", parseXml, serialize), SheetError);
 });
 
@@ -180,4 +182,85 @@ test("a copy's scale ends, text boxes, form controls and filtered charts read th
 	const refs = (s: string) => ({ bar: `${s}!$A$5`, scenario: "A5", textBox: `${s}!$A$5`, control: `${s}!$A$5`, vml: `${s}!$A$5`, chart: `${s}!$A$1:$A$5` });
 	assert.deepEqual(await linkedRefs(out), refs("S"));
 	assert.deepEqual(await linkedRefs(out, 2, 3), refs("'S (2)'"));
+});
+
+test("a chart sheet is copied with its chart, after it", async () => {
+	const book = await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")));
+	const { bytes, name } = await duplicateSheet(book, "Chart1", parseXml, serialize);
+	const wb = await readWorkbook(bytes, parseXml);
+	assert.deepEqual(wb.chartSheets?.map((c) => [c.name, c.at]), [["Chart1", 1], [name, 1]]);
+	const charts = (await readCharts(bytes)).filter((c) => c.anchor === null);
+	assert.deepEqual(charts.map((c) => c.sheet), ["Chart1", name]);
+	const p = await parts(bytes);
+	const own = [...p.keys()].filter((k) => /^xl\/chartsheets\/[^/]+\.xml$/.test(k));
+	assert.equal(own.length, 2);
+	for (const k of own) assert.ok(p.get("[Content_Types].xml")!.includes(`PartName="/${k}"`), k);
+});
+
+test("a copy's lists of links have a content type, in a file that names each of its own", async () => {
+	const zip = await JSZip.loadAsync(await linkedBook());
+	const listed = Object.keys(zip.files).filter((n) => n.endsWith(".rels")).map((n) => `<Override PartName="/${n}" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`).join("");
+	const types = (await zip.file("[Content_Types].xml")!.async("string")).replace(/<Default Extension="rels"[^>]*>/, "").replace("</Types>", `${listed}</Types>`);
+	zip.file("[Content_Types].xml", types);
+	const { bytes } = await duplicateSheet(await zip.generateAsync({ type: "uint8array" }), "S", parseXml, serialize);
+	const after = await (await JSZip.loadAsync(bytes)).file("[Content_Types].xml")!.async("string");
+	assert.equal(after.match(/<Default Extension="rels" ContentType="application\/vnd\.openxmlformats-package\.relationships\+xml"\/>/g)?.length, 1);
+	// One that has it isn't given another.
+	const again = await duplicateSheet(await linkedBook(), "S", parseXml, serialize);
+	assert.equal((await (await JSZip.loadAsync(again.bytes)).file("[Content_Types].xml")!.async("string")).match(/Extension="rels"/g)?.length, 1);
+});
+
+test("a copied sheet's slicers filter the copy's own table or pivot table", async () => {
+	const { bytes, name } = await duplicateSheet(await tableSlicerBook(), "S", parseXml, serialize);
+	const p = await parts(bytes), wb = await readWorkbook(bytes, parseXml);
+	const table = wb.tables!.find((t) => t.sheet === name)!;
+	const pics = (await readPictures(bytes, parseXml, wb)).filter((x) => x.slicer);
+	assert.deepEqual(pics.map((x) => [x.sheet, x.name, x.slicer!.table]), [["S", "Fruit", "T"], [name, "Fruit", table.name]]);
+	assert.match(p.get("xl/slicers/slicer2.xml")!, /<slicer name="Fruit 1" cache="Slicer_Fruit1" caption="Fruit"/);
+	assert.match(p.get("xl/slicerCaches/slicerCache2.xml")!, /name="Slicer_Fruit1".*tableId="8" column="1"/);
+	// Only the copy's goes when its table becomes cells.
+	const plain = await convertTable(bytes, table.name, parseXml, serialize);
+	assert.deepEqual((await readPictures(plain, parseXml, await readWorkbook(plain, parseXml))).filter((x) => x.slicer).map((x) => x.sheet), ["S"]);
+
+	const pivot = new Uint8Array(readFileSync("tests/fixtures/pivot-slicer.xlsx"));
+	const copy = await duplicateSheet(pivot, "Pie Charts", parseXml, serialize), q = await parts(copy.bytes), was = await parts(pivot);
+	const caches = [...q.keys()].filter((k) => /^xl\/slicerCaches\/[^/]+\.xml$/.test(k)), before = [...was.keys()].filter((k) => /^xl\/slicerCaches\/[^/]+\.xml$/.test(k));
+	assert.ok(caches.length > before.length);
+	for (const k of before) assert.equal(q.get(k), was.get(k));
+	const id = /<sheet [^>]*name="Pie Charts \(2\)"[^>]*sheetId="(\d+)"/.exec(q.get("xl/workbook.xml")!)![1];
+	for (const k of caches.filter((c) => !before.includes(c))) {
+		assert.deepEqual([...new Set([...q.get(k)!.matchAll(/tabId="(\d+)"/g)].map((m) => m[1]))], [id]);
+		assert.match(q.get("xl/_rels/workbook.xml.rels")!, new RegExp(k.slice(3)));
+		assert.match(q.get("[Content_Types].xml")!, new RegExp(k));
+	}
+	const names = [...q.entries()].filter(([k]) => /^xl\/(slicers|slicerCaches)\//.test(k) && !k.includes("_rels")).flatMap(([k, x]) => [...x.matchAll(k.includes("Cache") ? /<slicerCacheDefinition\b[^>]*? name="([^"]*)"/g : /<slicer\b[^>]*? name="([^"]*)"/g)].map((m) => `${k.includes("Cache")}${m[1]!.toLowerCase()}`));
+	assert.equal(new Set(names).size, names.length);
+});
+
+test("a sheet with a slicer is copied in a Strict workbook, which stays Strict", async () => {
+	const book = await strictly(await tableSlicerBook()), was = await parts(book);
+	const { bytes, name } = await duplicateSheet(book, "S", parseXml, serialize);
+	assert.equal(name, "S (2)");
+	const q = await parts(bytes), wb = q.get("xl/workbook.xml")!, rels = q.get("xl/_rels/workbook.xml.rels")!;
+	for (const [k, x] of q) assert.doesNotMatch(x, /"http:\/\/schemas\.openxmlformats\.org\/(?:spreadsheetml|drawingml|officeDocument)\//, k);
+	// Each cache is listed once, by an id of its own.
+	const ids = [...wb.matchAll(/<x14:slicerCache [^>]*>/g)].map((m) => [...m[0].matchAll(/:id="([^"]*)"/g)].map((i) => i[1]!));
+	assert.deepEqual(ids.map((i) => i.length), [1, 1]);
+	const target = (id: string) => new RegExp(`Id="${id}"[^>]*Target="([^"]*)"`).exec(rels)?.[1];
+	assert.deepEqual(ids.map((i) => target(i[0]!)), ["slicerCaches/slicerCache1.xml", "slicerCaches/slicerCache2.xml"]);
+	assert.deepEqual([...wb.matchAll(/<sheet [^>]*r:id="([^"]*)"/g)].map((m) => target(m[1]!)), ["worksheets/sheet1.xml", "worksheets/sheet2.xml"]);
+	assert.equal(q.get("xl/slicerCaches/slicerCache1.xml"), was.get("xl/slicerCaches/slicerCache1.xml"));
+	assert.deepEqual((await readWorkbook(bytes, parseXml)).sheets.map((s) => s.name), ["S", "S (2)"]);
+});
+
+test("a copied table's name never reads as a cell", async () => {
+	const named = async (name: string) => {
+		const table = salesTable("A1:A2", ["Qty"]);
+		const book = await smallBook({ S: `${rowsXml({ 1: { A: "Qty" }, 2: { A: 1 }, 3: { C: [`SUM(${name}[Qty])`, 1] } })}${TABLE_PART}` }, { ...table, parts: { "xl/tables/table1.xml": table.parts["xl/tables/table1.xml"].replace(/Sales/g, name) }, types: '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>' });
+		const wb = await readWorkbook((await duplicateSheet(book, "S", parseXml, serialize)).bytes, parseXml);
+		return [wb.tables![1]!.name, wb.sheets[1]!.cells.get("C3")!.formula];
+	};
+	assert.deepEqual(await named("Tax"), ["Tax_3", "SUM(Tax_3[Qty])"]);
+	assert.deepEqual(await named("Sales"), ["Sales3", "SUM(Sales3[Qty])"]);
+	assert.deepEqual(await named("XFE"), ["XFE3", "SUM(XFE3[Qty])"], "past Excel's last column");
 });

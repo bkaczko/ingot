@@ -11,6 +11,7 @@ import { renameSheetRefs } from "./ods";
 import { XlsLooks, addLooks, readXlsLooks } from "./xls-styles";
 import { xlsbLooks, xlsbSheets } from "./xlsb-styles";
 import { addRules, readXlsRules } from "./xls-rules";
+import { SheetPage, addPage, readXlsLinks, readXlsPages, readXlsbPages } from "./xls-page";
 import { XLS_MEDIA_TYPES, readXlsDrawings } from "./xls-drawing";
 import type { CellSizes } from "./xls-drawing";
 
@@ -109,7 +110,7 @@ function checkRecords(bytes: Uint8Array): void {
 			throw damaged();
 		}
 		if (CFB.find(container, "EncryptedPackage")) throw new XlsError("This workbook is password-protected and named .xls. Rename it to .xlsx and Ingot will ask for the password.");
-		const entry = CFB.find(container, "Workbook") ?? CFB.find(container, "Book");
+		const entry = CFB.find(container, "/Workbook") ?? CFB.find(container, "/Book");
 		if (!entry?.content) return; // SheetJS says what's missing.
 		stream = entry.content instanceof Uint8Array ? entry.content : Uint8Array.from(entry.content);
 	} else stream = bytes;
@@ -139,26 +140,37 @@ function checkRecords(bytes: Uint8Array): void {
 	}
 }
 
-/** The workbook stream of an .xls compound file, or null. */
+/** The workbook stream of an .xls compound file, or null. By its full path: a workbook embedded in a sheet has a stream of the same name. */
 function workbookOf(bytes: Uint8Array): Uint8Array | null {
 	try {
 		const container = CFB.read(bytes, { type: "array" });
-		const entry = CFB.find(container, "Workbook") ?? CFB.find(container, "Book");
+		const entry = CFB.find(container, "/Workbook") ?? CFB.find(container, "/Book");
 		return entry?.content ? Uint8Array.from(entry.content) : null;
 	} catch {
 		return null;
 	}
 }
 
-/** The .xlsx SheetJS wrote, with the fonts, fills, borders and alignment of the .xls file's cells added. */
-function withLooks(xlsx: Uint8Array, stream: Uint8Array | null, sheetCount: number): Uint8Array {
-	const looks = stream ? readXlsLooks(stream) : null;
-	return looks ? mergeLooks(xlsx, looks, sheetCount) : xlsx;
+/** What `read` gives, or null if what it reads is damaged. */
+function attempt<T>(read: () => T): T | null {
+	try {
+		return read();
+	} catch {
+		return null;
+	}
 }
 
-function mergeLooks(xlsx: Uint8Array, looks: XlsLooks, sheetCount: number): Uint8Array {
+/** The .xlsx SheetJS wrote, with the fonts, fills, borders and alignment of the .xls file's cells added, and its sheets' view and page setup. */
+function withLooks(xlsx: Uint8Array, stream: Uint8Array | null, looks: XlsLooks | null, sheetCount: number): Uint8Array {
+	return looks ? mergeLooks(xlsx, looks, sheetCount, stream && attempt(() => readXlsPages(stream, looks)), looks.xls?.fonts) : xlsx;
+}
+
+function mergeLooks(xlsx: Uint8Array, looks: XlsLooks | null, sheetCount: number, pages: SheetPage[] | null, fonts: string[] = []): Uint8Array {
 	try {
-		return patchParts(xlsx, sheetCount, (styles, sheets) => addLooks(looks, styles, sheets));
+		return patchParts(xlsx, sheetCount, (styles, sheets) => {
+			const out = (looks && addLooks(looks, styles, sheets)) ?? { styles, sheets };
+			return pages?.length === sheetCount ? { styles: out.styles, sheets: out.sheets.map((xml, i) => addPage(xml, pages[i]!, fonts)) } : out;
+		});
 	} catch {
 		// The look is a nicety: without it the workbook still shows.
 		return xlsx;
@@ -232,18 +244,153 @@ function fixSheetNames(wb: WorkBook): void {
 }
 
 /**
+ * Whether a formula reads another workbook. SheetJS doesn't say which: an .xlsb's gets a made-up sheet name, an .xls's
+ * only its sheet's name (which markLinks has blotted out), and a name in one is "undefined".
+ */
+// eslint-disable-next-line no-control-regex -- the character markLinks writes
+const readsElsewhere = (f: string): boolean => /\u0001|\bSH33TJS(?:SRC|SAME|ERR)\d*\b|\bundefined!|!undefined\b/.test(f.replace(/"[^"]*"/g, '""'));
+
+/** An .xls workbook stream with the sheet names of the workbooks it links to blotted out, so none passes for one of its own; null without links. */
+export function markLinks(stream: Uint8Array): Uint8Array | null {
+	const out = Uint8Array.from(stream), view = new DataView(out.buffer);
+	let found = false;
+	for (let at = 0; at + 4 <= out.length;) {
+		const type = view.getUint16(at, true);
+		let end = at + 4 + view.getUint16(at + 2, true);
+		if (end > out.length || type === 0 && end === at + 4) break;
+		// SupBook: how many sheets, the file's path, and each sheet's name. A long one goes on in Continue records.
+		if (type === 0x01ae && end >= at + 9 && view.getUint16(at + 6, true) >= 1 && view.getUint16(at + 6, true) <= 0xff) {
+			let p = at + 4, stop = end;
+			const next = (): boolean => {
+				while (p >= stop) {
+					if (stop + 4 > out.length || view.getUint16(stop, true) !== 0x3c) return false;
+					p = stop + 4;
+					stop = Math.min(out.length, p + view.getUint16(stop + 2, true));
+				}
+				return true;
+			};
+			const byte = () => (next() ? out[p++]! : 0);
+			// A string cut by a Continue record starts there with its width again.
+			const text = (n: number, blot: boolean) => {
+				let wide = byte() & 1;
+				for (let k = 0; k < n; k++) {
+					if (p >= stop) {
+						if (!next()) return;
+						wide = out[p++]! & 1;
+					}
+					for (let j = 0; j <= wide && p < stop; j++, p++) if (blot) out[p] = j ? 0 : 1;
+				}
+			};
+			p += 2;
+			text(byte() | byte() << 8, false);
+			while (next()) {
+				text(byte() | byte() << 8, true);
+				found = true;
+			}
+			end = stop;
+		}
+		at = end;
+	}
+	return found ? out : null;
+}
+
+/** Whether a name reads as a cell, by its letters and number (TAX2010) or by R1C1. */
+function cellLike(name: string): boolean {
+	const m = /^([A-Z]{1,3})(\d{1,7})$/i.exec(name), at = m && utils.decode_cell(m[1]!.toUpperCase() + m[2]!);
+	return !!at && at.r >= 0 && at.r < MAX_ROWS && at.c < MAX_COLS || /^(?:R\d*)?(?:C\d*)?$/i.test(name);
+}
+
+const DEAD_REF = String.raw`#REF!(?:\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(])`;
+const BARE_SHEET = String.raw`[\p{L}\p{N}_.]+(?::[\p{L}\p{N}_.]+)?!`;
+const REFS = new RegExp(`"[^"]*"|'(?:[^']|'')*'|${DEAD_REF}|${BARE_SHEET}`, "gu");
+
+/**
+ * A formula's references spelled as Excel has them, or it repairs the workbook: those to deleted sheets as #REF! alone
+ * (not "#REF!$G$44"), and a sheet whose name reads as a cell or a number in quotes ('S2'!A1, '2024'!A1).
+ */
+export function spellRefs(f: string): string {
+	return f.includes("!") ? f.replace(REFS, (m) => {
+		if (m.startsWith("#")) return "#REF!";
+		if (/^["']/.test(m)) return m;
+		const sheets = m.slice(0, -1);
+		return sheets !== "REF" && sheets.split(":").some((n) => cellLike(n) || /^(?:[\d.]|(?:true|false)$)/i.test(n)) ? `'${sheets}'!` : m;
+	}) : f;
+}
+
+/** Names Excel accepts, one of each in each scope: other programs save some with a space or other character in them. */
+function fixNameSpelling(wb: WorkBook): void {
+	const names = wb.Workbook?.Names;
+	if (!names) return;
+	const key = (sheet: number | undefined, name: string) => `${sheet ?? -1}\n${name.toLowerCase()}`;
+	// One that .xlsx has as a cell (TAX2010, now that columns go on to XFD) gets an underscore first, as Excel does.
+	const good = (name: string) => /^[\p{L}_\\][\p{L}\p{M}\p{N}_.?\\]*$/u.test(name) && name.length <= 255 && !cellLike(name);
+	const used = new Set(names.filter((n) => good(n.Name)).map((n) => key(n.Sheet, n.Name)));
+	const renamed = new Map<string, string>(), seen = new Set<string>();
+	// A sheet's own print area, titles and filter belong to it: Excel repairs a workbook that has one for all its sheets.
+	const own = (n: { Name: string; Sheet?: number }) => /^_xlnm\.(Print_Area|Print_Titles|_FilterDatabase)$/i.test(n.Name) && n.Sheet === undefined;
+	const taken = new Set(names.filter((n) => n.Sheet !== undefined).map((n) => key(n.Sheet, n.Name)));
+	wb.Workbook!.Names = names.filter((n) => {
+		if (own(n)) {
+			const i = wb.SheetNames.findIndex((s) => [`${s}!`, `'${s.replace(/'/g, "''")}'!`].some((at) => n.Ref.startsWith(at)));
+			if (i < 0 || taken.has(key(i, n.Name))) return false;
+			n.Sheet = i;
+			taken.add(key(i, n.Name));
+		}
+		// Cells without their sheet are the sheet's own, or the only one's; with several sheets nothing says whose.
+		const home = wb.SheetNames[n.Sheet ?? (wb.SheetNames.length === 1 ? 0 : -1)];
+		if (/^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/.test(n.Ref)) n.Ref = home === undefined ? "#REF!" : `'${home.replace(/'/g, "''")}'!${n.Ref}`;
+		if (!good(n.Name)) {
+			const old = n.Name;
+			let base = old.replace(/[^\p{L}\p{M}\p{N}_.?\\]/gu, "_").slice(0, 240);
+			if (!/^[\p{L}_\\]/u.test(base) || cellLike(base)) base = `_${base}`;
+			let name = base;
+			for (let i = 2; used.has(key(n.Sheet, name)); i++) name = `${base}_${i}`;
+			used.add(key(n.Sheet, name));
+			n.Name = name;
+			if (old.trim()) renamed.set(old.toLowerCase(), name);
+		}
+		const k = key(n.Sheet, n.Name);
+		return !seen.has(k) && !!seen.add(k);
+	});
+	if (!renamed.size) return;
+	const escaped = [...renamed.keys()].sort((x, y) => y.length - x.length).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+	const finder = new RegExp(`"[^"]*"|'(?:[^']|'')*'!?|([\\p{L}\\p{N}_.$:]?)(${escaped.join("|")})(?![\\p{L}\\p{N}_.(!:])`, "giu");
+	const follow = (f: string) => f.replace(finder, (all, before: string | undefined, name: string | undefined) => (name && !before ? renamed.get(name.toLowerCase()) ?? all : all));
+	for (const n of wb.Workbook!.Names) if (typeof n.Ref === "string") n.Ref = follow(n.Ref);
+	for (const name of wb.SheetNames) {
+		const sheet = wb.Sheets[name];
+		if (sheet) for (const at of Object.keys(sheet)) {
+			const cell = sheet[at] as { f?: unknown } | undefined;
+			if (at[0] !== "!" && typeof cell?.f === "string") cell.f = follow(cell.f);
+		}
+	}
+}
+
+/**
  * Names' formulas with their newer functions as a file has them, like the cells' (fixSheet). An .xls file lists each
  * such function as a name of its own ("_xlfn.CONCAT"), which SheetJS shows a name's formula calling by its number.
  */
-function fixNames(wb: WorkBook): void {
+export function fixNames(wb: WorkBook): void {
 	const names = wb.Workbook?.Names;
 	if (!names) return;
 	for (const n of names) {
 		if (typeof n.Ref !== "string") continue;
 		const ref = n.Ref.replace(/\bSH33TJSNAME(\d+)/g, (all, i: string) => names[Number(i) - 1]?.Name ?? all);
-		n.Ref = toFileFormula(ref);
+		n.Ref = readsElsewhere(ref) ? "#REF!" : spellRefs(toFileFormula(ref));
 	}
 	wb.Workbook!.Names = names.filter((n) => !/^_xlfn\./i.test(n.Name));
+	fixNameSpelling(wb);
+}
+
+/** The file's title, author and so on without spaces around them: SheetJS marks those to be kept (xml:space), which Excel repairs. */
+function fixProps(wb: WorkBook): void {
+	const props = wb.Props as Record<string, unknown> | undefined;
+	for (const [k, v] of Object.entries(props ?? {})) if (typeof v === "string") {
+		// eslint-disable-next-line no-control-regex -- control characters can't be in XML
+		const text = v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").replace(/\s+/g, " ").trim();
+		if (text) props![k] = text;
+		else delete props![k];
+	}
 }
 
 /** The workbook's theme as text: SheetJS keeps an .xls file's theme as raw bytes, one character each. */
@@ -264,9 +411,28 @@ function fixTheme(wb: WorkBook): void {
 	else delete themes.raw;
 }
 
+/** Most empty cells of a sheet that get their links: a link can be on whole columns. */
+const MAX_EMPTY_LINKS = 1000;
+
+/** The .xls file's links on empty cells, and any other SheetJS passed over. */
+function addEmptyLinks(wb: WorkBook, stream: Uint8Array, starts: number[]): void {
+	const links = attempt(() => readXlsLinks(stream, starts));
+	if (links?.length !== wb.SheetNames.length) return;
+	links.forEach((list, i) => {
+		const sheet = wb.Sheets[wb.SheetNames[i]!];
+		let left = MAX_EMPTY_LINKS;
+		if (sheet) for (const l of list) {
+			for (let r = l.r1; r <= l.r2 && left > 0; r++) for (let c = l.c1; c <= l.c2 && left > 0; c++, left--) {
+				const cell = (sheet[utils.encode_cell({ r, c })] ??= { t: "z" }) as CellObject;
+				cell.l ??= { Target: l.target, ...(l.tip ? { Tooltip: l.tip } : {}) };
+			}
+		}
+	});
+}
+
 /** Drops what Excel can't hold (cells past its last row or column), cuts over-long text, and fixes the sheet's extent and merges. */
 function fixSheet(sheet: WorkSheet): number {
-	let cells = 0, maxR = -1, maxC = -1;
+	let cells = 0, maxR = -1, maxC = -1, emptyLinks = 0;
 	for (const key of Object.keys(sheet)) {
 		if (key[0] === "!") continue;
 		const at = utils.decode_cell(key);
@@ -276,9 +442,23 @@ function fixSheet(sheet: WorkSheet): number {
 		}
 		const cell = sheet[key] as CellObject | undefined;
 		if (cell && typeof cell.v === "string" && cell.v.length > MAX_TEXT) cell.v = cell.v.slice(0, MAX_TEXT);
+		// SheetJS runs a comment's formatting, in bytes, on at the end of its text.
+		for (const c of cell?.c ?? []) if (typeof c.t === "string" && c.t.includes("\0")) c.t = c.t.slice(0, c.t.indexOf("\0"));
 		// SheetJS gives newer functions without the prefix a file has them by (_xlfn.CONCAT); without it Excel shows #NAME?.
-		if (cell && typeof cell.f === "string") cell.f = toFileFormula(cell.f);
+		if (cell && typeof cell.f === "string") {
+			// A data table's formula comes as "undefined". A link to another workbook can't be written without knowing which: the cell keeps its last value, as Excel's Break Links leaves it.
+			if (cell.f === "undefined" || readsElsewhere(cell.f)) {
+				delete cell.f;
+				delete cell.F;
+			} else cell.f = spellRefs(toFileFormula(cell.f));
+		}
 		if (cell && typeof cell.f === "string" && cell.f.length > 8192) delete cell.f;
+		// SheetJS writes an empty cell, and so its link, only if it has a format. The cells a merged one covers go without.
+		if (cell?.t === "z" && cell.l && !cell.z && emptyLinks < MAX_EMPTY_LINKS && !(sheet["!merges"] ?? []).some((m) => at.r >= m.s.r && at.r <= m.e.r && at.c >= m.s.c && at.c <= m.e.c && (at.r > m.s.r || at.c > m.s.c))) {
+			emptyLinks++;
+			cell.z = "General";
+			cell.l = { ...cell.l };
+		}
 		if (cells++ > MAX_CELLS) throw new XlsError("The workbook is too big for Ingot to show.");
 		maxR = Math.max(maxR, at.r);
 		maxC = Math.max(maxC, at.c);
@@ -298,6 +478,12 @@ function fixSheet(sheet: WorkSheet): number {
 	else delete sheet["!ref"];
 	if (sheet["!rows"] && sheet["!rows"].length > maxR + 1) sheet["!rows"].length = maxR + 1;
 	if (sheet["!cols"] && sheet["!cols"].length > MAX_COLS) sheet["!cols"].length = MAX_COLS;
+	// Wider than Excel's widest column, or a taller row than its tallest, and Excel repairs the workbook.
+	for (const c of sheet["!cols"] ?? []) if (c?.width && c.width > 255) c.width = 255;
+	for (const r of sheet["!rows"] ?? []) if (r) {
+		if (r.hpt && r.hpt > 409.5) r.hpt = 409.5;
+		if (r.hpx && r.hpx > 409.5) r.hpx = 409.5;
+	}
 	return cells;
 }
 
@@ -331,6 +517,7 @@ export function xlsbToXlsx(bytes: Uint8Array): Uint8Array {
 	fixSheetNames(wb);
 	fixNames(wb);
 	fixTheme(wb);
+	fixProps(wb);
 	let cells = 0;
 	for (const name of wb.SheetNames) {
 		const sheet = wb.Sheets[name];
@@ -513,7 +700,7 @@ function withXlsbDrawings(xlsx: Uint8Array, xlsb: Uint8Array, sheetNames: string
 	}
 }
 
-/** The .xlsx SheetJS wrote from an .xlsb file, with the fonts, fills, borders and alignment of its cells added. */
+/** The .xlsx SheetJS wrote from an .xlsb file, with the fonts, fills, borders and alignment of its cells added, and its sheets' view and page setup. */
 function withXlsbLooks(xlsx: Uint8Array, xlsb: Uint8Array, sheetCount: number): Uint8Array {
 	try {
 		const book = CFB.read(xlsb, { type: "array" });
@@ -522,13 +709,14 @@ function withXlsbLooks(xlsx: Uint8Array, xlsb: Uint8Array, sheetCount: number): 
 			return e?.content ? Uint8Array.from(e.content) : null;
 		};
 		const stylesBin = part("xl/styles.bin"), workbookBin = part("xl/workbook.bin"), rels = part("xl/_rels/workbook.bin.rels");
-		if (!stylesBin || !workbookBin || !rels) return xlsx;
+		if (!workbookBin || !rels) return xlsx;
 		const sheets = xlsbSheets(workbookBin, new TextDecoder().decode(rels));
 		if (sheets.length !== sheetCount) return xlsx;
 		const bins = sheets.map((s) => part(s.part));
 		if (bins.some((b) => !b)) return xlsx;
-		const looks = xlsbLooks(stylesBin, bins as Uint8Array[]);
-		return looks ? mergeLooks(xlsx, looks, sheetCount) : xlsx;
+		const looks = stylesBin && attempt(() => xlsbLooks(stylesBin, bins as Uint8Array[]));
+		const read = attempt(() => readXlsbPages(bins as Uint8Array[], part("xl/sharedStrings.bin"), stylesBin));
+		return mergeLooks(xlsx, looks, sheetCount, read && read.pages, read?.fonts);
 	} catch {
 		return xlsx;
 	}
@@ -554,6 +742,14 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 	checkRecords(bytes);
 	let wb: WorkBook;
 	try {
+		const plain = compound ? stream ?? workbookOf(bytes) : null, marked = plain && markLinks(plain);
+		if (marked) {
+			const streams = readCompound(bytes), w = workbookStream(streams);
+			if (w) {
+				streams.set(w.name, marked);
+				bytes = writeCompound(streams);
+			}
+		}
 		wb = quietly(() => read(bytes, { type: "array", cellFormula: true, cellNF: true, cellDates: false, cellStyles: true, sheetStubs: false, WTF: false }));
 	} catch (e) {
 		const message = e instanceof Error ? e.message : String(e);
@@ -564,6 +760,9 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 	fixSheetNames(wb);
 	fixNames(wb);
 	fixTheme(wb);
+	fixProps(wb);
+	const book = compound ? stream ?? workbookOf(bytes) : null, looks = book && attempt(() => readXlsLooks(book));
+	if (book && looks?.xls) addEmptyLinks(wb, book, looks.xls.starts);
 	let cells = 0;
 	for (const name of wb.SheetNames) {
 		const sheet = wb.Sheets[name];
@@ -573,8 +772,7 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 	try {
 		const out = new Uint8Array(quietly(() => write(wb, { type: "array", bookType: "xlsx", compression: true, cellStyles: true }) as ArrayBuffer));
 		if (!compound) return out;
-		const book = stream ?? workbookOf(bytes);
-		return withXlsDrawings(withRules(withLooks(out, book, wb.SheetNames.length), book, wb.SheetNames), book, wb.SheetNames);
+		return withXlsDrawings(withRules(withLooks(out, book, looks, wb.SheetNames.length), book, wb.SheetNames), book, wb.SheetNames);
 	} catch {
 		throw damaged();
 	}

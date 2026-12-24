@@ -4,13 +4,17 @@ import { sha1, sha256, sha384, sha512 } from "./crypt/sha";
 /** Changes a protected sheet can allow. */
 export type Allowance = "formatCells" | "formatColumns" | "formatRows" | "insertColumns" | "insertRows" | "deleteColumns" | "deleteRows" | "objects" | "sort" | "autoFilter" | "pivotTables" | "insertHyperlinks";
 
-export interface Protection {
-	/** The changes this sheet allows. */
-	allowed: Set<Allowance>;
+/** The formats a sheet gives whole columns and rows, which their empty cells show and new ones take. */
+export interface LineFormats {
 	/** Column formats (<col style>), as [first, last, format]. */
 	cols: [number, number, number][];
 	/** Row formats (<row s customFormat="1">), by row number. */
 	rows: Map<number, number>;
+}
+
+export interface Protection extends LineFormats {
+	/** The changes this sheet allows. */
+	allowed: Set<Allowance>;
 	/** Its password, to unprotect it. */
 	password: SheetPassword;
 }
@@ -22,8 +26,24 @@ const PROTECTED_BY_DEFAULT: Allowance[] = ["formatCells", "formatColumns", "form
 const attr = (src: string, n: string) => new RegExp(`\\b${n}\\s*=\\s*["']([^"']*)["']`).exec(src)?.[1];
 const truthy = (v: string | undefined) => v === "1" || v === "true";
 
+/** The formats of a sheet's whole columns and rows, from its XML. */
+export function lineFormats(xml: string): LineFormats {
+	const cols: [number, number, number][] = [];
+	const data = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
+	for (const m of (data < 0 ? xml : xml.slice(0, data)).matchAll(/<(?:\w+:)?col\b([^>]*)>/g)) {
+		const min = Number(attr(m[1]!, "min")), max = Number(attr(m[1]!, "max")), style = attr(m[1]!, "style");
+		if (min && max && style !== undefined) cols.push([min, max, Number(style)]);
+	}
+	const rows = new Map<number, number>();
+	if (xml.includes("customFormat")) for (const m of xml.matchAll(/<(?:\w+:)?row\b([^>]*)>/g)) {
+		const r = Number(attr(m[1]!, "r")), s = attr(m[1]!, "s");
+		if (r && s !== undefined && truthy(attr(m[1]!, "customFormat"))) rows.set(r, Number(s));
+	}
+	return { cols, rows };
+}
+
 /** The sheet's protection, or undefined when it isn't protected. */
-export function readProtection(xml: string): Protection | undefined {
+export function readProtection(xml: string, lines: LineFormats = lineFormats(xml)): Protection | undefined {
 	const el = /<(?:\w+:)?sheetProtection\b([^>]*)>/.exec(xml)?.[1];
 	if (el === undefined || !truthy(attr(el, "sheet"))) return undefined;
 	const allowed = new Set<Allowance>();
@@ -32,22 +52,11 @@ export function readProtection(xml: string): Protection | undefined {
 		if (v !== undefined && !truthy(v)) allowed.add(a);
 	}
 	if (!truthy(attr(el, "objects"))) allowed.add("objects");
-	const cols: [number, number, number][] = [];
-	const data = xml.search(/<(?:\w+:)?sheetData[\s>/]/);
-	for (const m of (data < 0 ? xml : xml.slice(0, data)).matchAll(/<(?:\w+:)?col\b([^>]*)>/g)) {
-		const min = Number(attr(m[1]!, "min")), max = Number(attr(m[1]!, "max")), style = attr(m[1]!, "style");
-		if (min && max && style !== undefined) cols.push([min, max, Number(style)]);
-	}
-	const rows = new Map<number, number>();
-	for (const m of xml.matchAll(/<(?:\w+:)?row\b([^>]*)>/g)) {
-		const r = Number(attr(m[1]!, "r")), s = attr(m[1]!, "s");
-		if (r && s !== undefined && truthy(attr(m[1]!, "customFormat"))) rows.set(r, Number(s));
-	}
-	return { allowed, cols, rows, password: sheetPassword(xml) };
+	return { allowed, ...lines, password: sheetPassword(xml) };
 }
 
 /** The format an empty cell takes: its row's, else its column's, else the default. */
-export function emptyCellStyle(p: Protection, row: number, col: number): number {
+export function emptyCellStyle(p: LineFormats, row: number, col: number): number {
 	const r = p.rows.get(row);
 	if (r !== undefined) return r;
 	for (const [min, max, style] of p.cols) if (col >= min && col <= max) return style;

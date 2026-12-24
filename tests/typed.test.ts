@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { editText, typedValue } from "../src/typed";
+import { editText, isFractionFormat, typedValue } from "../src/typed";
 import { formatNumber } from "../src/format";
 import type { Cell } from "../src/xlsx";
 
@@ -83,4 +83,18 @@ test("dates with month names or no year, fractions and negatives in brackets rea
 	}
 	assert.equal(typedValue("Jan 5", { today, date1904: true }).value, 46027 - 1462);
 	assert.equal(editText({ value: "Jan 5", text: "Jan 5" } as never), "'Jan 5", "text that would read as a date keeps its apostrophe");
+});
+
+test("in a cell formatted as a fraction, 1/2 is a half, as in Excel", () => {
+	const ctx = { fraction: true, today: new Date(2026, 11, 22) };
+	assert.deepEqual([typedValue("1/2", ctx), typedValue("-3/4", ctx), typedValue("10/4", ctx), typedValue("1 1/2", ctx).value], [{ value: 0.5 }, { value: -0.75 }, { value: 2.5 }, 1.5]);
+	assert.equal(typedValue("1/2/2026", ctx).value, 46024);
+	assert.deepEqual(["# ?/?", "# ??/??", "# ?/16", "?/?", "m/d/yyyy", "d/m", "0.00", "General", undefined, '0 "a/b"'].map((f) => isFractionFormat(f)), [true, true, true, true, false, false, false, false, false, false]);
+});
+
+test("an error value typed is one, as in Excel, unless the cell is text", () => {
+	assert.deepEqual(typedValue("#n/a"), { value: "#N/A", error: true });
+	assert.deepEqual(typedValue("#DIV/0!"), { value: "#DIV/0!", error: true });
+	assert.deepEqual(typedValue("#N/A", { text: true }), { value: "#N/A" });
+	assert.deepEqual(typedValue("#1"), { value: "#1" });
 });

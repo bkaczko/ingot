@@ -116,6 +116,18 @@ export function prepare(option: any): any {
     if (renderers[r]) s.renderItem = renderers[r](s["x-cfg"] || {});
     delete s["x-renderItem"]; delete s["x-cfg"];
   }
+  // Ingot: categories in several levels: the innermost along their own axis, and each group of an outer one in its middle.
+  for (const ax of [o.xAxis, o.yAxis].flat()) {
+    if (!ax) continue;
+    const inner: string[] | undefined = ax["x-inner"], groups: [number, number, string][] | undefined = ax["x-groups"];
+    delete ax["x-inner"]; delete ax["x-groups"];
+    if (inner) ax.axisLabel.formatter = (v: any, i: number) => inner[i] ?? String(v);
+    if (groups) {
+      ax.axisTick.customValues = [...new Set(groups.flatMap(([a, b]) => [a, b]))];
+      ax.axisLabel.customValues = groups.map(([a, b]) => (a + b) / 2);
+      ax.axisLabel.formatter = (v: any) => groups.find(([a, b]) => Math.abs((a + b) / 2 - v) < 1e-6)?.[2] ?? "";
+    }
+  }
   for (const h of o["x-numFmt"] || []) {
     const tgt = getPath(o, h.path); if (!tgt) continue; const code = h.formatCode;
     const dt = (v: any) => fmtDate(h.serial ? serialToLocal(v, h.serial) : v, code);

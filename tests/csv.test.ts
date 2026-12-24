@@ -162,3 +162,20 @@ test("an edit keeps empty rows at the end, line endings and other cells' formula
 	assert.doesNotMatch(await edited("a,\"=1+\r\n2\"\r\n1,2\r\n", edit), /_x000D_/);
 	assert.equal(await edited("a,\"=\"\"_x0041_\"\"\"\n1,2\n", edit), "a,\"=\"\"_x0041_\"\"\"\n9,2\n");
 });
+
+test("fields nobody changed keep their own quotes and capitals, wherever they've moved", async () => {
+	const { rawFields } = await import("../src/csv");
+	const raw = rawFields('"a",b,"c ""d"""\r\n"x\ny",=norm.dist(1,"",2\r\n"b",7', ",");
+	assert.deepEqual([raw(1, 1, "a"), raw(1, 3, 'c "d"'), raw(2, 1, "x\ny"), raw(2, 2, "=NORM.DIST(1"), raw(2, 3, ""), raw(3, 2, "7")], ['"a"', '"c ""d"""', '"x\ny"', "=norm.dist(1", '""', "7"]);
+	assert.equal(raw(9, 9, "a"), '"a"', "one that moved");
+	assert.equal(raw(9, 9, "b"), undefined, "written two ways: as Ingot writes it");
+	assert.equal(raw(1, 1, "changed"), undefined);
+});
+
+test("a quote never closed doesn't take in what's written after it", async () => {
+	const { rawFields } = await import("../src/csv");
+	const raw = rawFields('a,b\n1,"x', ",");
+	assert.equal(raw(2, 2, "x"), undefined);
+	assert.equal(raw(2, 1, "1"), "1");
+	assert.equal(raw(4, 1, "x"), undefined);
+});

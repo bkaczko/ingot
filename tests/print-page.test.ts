@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
 import JSZip from "jszip";
 import { readWorkbook } from "../src/xlsx";
-import { fitNumber, headerFor, headerParts, paperSize, partRuns, spill } from "../src/print-page";
+import { fitNumber, headerFor, headerParts, paperSize, partRuns, pieces, spill } from "../src/print-page";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const names = { sheet: "Pages", file: "Book.xlsx", folder: "Work/", date: "12/22/2026", time: "9:05 AM" };
@@ -102,4 +102,19 @@ test("paper sizes turn on their side", () => {
 	assert.deepEqual(paperSize(9, false), [8.27, 11.69]);
 	assert.deepEqual(paperSize(undefined, true), [11, 8.5]);
 	assert.deepEqual(paperSize(999, undefined), [8.5, 11]);
+});
+
+test("text that runs past a page's edge goes on where the next page starts", () => {
+	// Columns 50 pixels wide, D hidden.
+	const width = (c: number) => (c === 4 ? 0 : 50), left = (c: number) => (c - 1) * 50 - (c > 4 ? 50 : 0);
+	const on = (cols: number[], from = 4, to = 230, home = 1) => pieces(from, to, home, cols, left, width);
+	assert.deepEqual(on([1, 2, 3, 5, 6, 7]), [{ col: 1, x: 4, width: 226, skip: 0 }]);
+	assert.deepEqual(on([1, 2, 3]), [{ col: 1, x: 4, width: 146, skip: 0 }]);
+	assert.deepEqual(on([5, 6, 7]), [{ col: 5, x: 0, width: 80, skip: 146 }]);
+	assert.deepEqual(on([7, 8]), []);
+	// A title column on the left of each page is apart from the page's own.
+	assert.deepEqual(on([1, 5, 6]), [{ col: 1, x: 4, width: 46, skip: 0 }, { col: 5, x: 0, width: 80, skip: 146 }]);
+	// Aligned right, it runs back over the pages before its own.
+	assert.deepEqual(on([1, 2], 60, 246, 6), [{ col: 2, x: 10, width: 40, skip: 0 }]);
+	assert.deepEqual(on([3, 5, 6], 60, 246, 6), [{ col: 6, x: -100, width: 146, skip: 40 }]);
 });

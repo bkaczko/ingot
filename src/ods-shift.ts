@@ -112,11 +112,8 @@ export function anchorSheet(text: string | null): string | null {
 	return p?.sheet ? sheetOf(p.sheet) : null;
 }
 
-/**
- * A formula ("of:=SUM([.A1:.B9])", a condition "of:cell-content-is-in-list([.A1:.A5])") with its references moved;
- * a reference to cells that were deleted becomes #REF!, as in Excel. Text in quotes is left alone.
- */
-export function shiftOdfFormula(f: string, own: string | null, s: Shift): string {
+/** A formula with each reference in brackets (this file's own) put through `fn`; null makes it #REF!. Text in quotes is left alone. */
+function mapBrackets(f: string, fn: (ref: string) => string | null): string {
 	let out = "";
 	for (let i = 0; i < f.length;) {
 		const ch = f[i]!;
@@ -141,7 +138,7 @@ export function shiftOdfFormula(f: string, own: string | null, s: Shift): string
 			}
 			const inner = f.slice(i + 1, j);
 			// Another file's cells ('file:///…'#$Sheet1.A1) don't move.
-			const moved = split(inner, /#/).length > 1 ? inner : shiftRange(inner, own, s);
+			const moved = split(inner, /#/).length > 1 ? inner : fn(inner);
 			out += moved === null ? "#REF!" : `[${moved}]`;
 			i = j + 1;
 			continue;
@@ -150,4 +147,29 @@ export function shiftOdfFormula(f: string, own: string | null, s: Shift): string
 		i++;
 	}
 	return out;
+}
+
+/**
+ * A formula ("of:=SUM([.A1:.B9])", a condition "of:cell-content-is-in-list([.A1:.A5])") with its references moved;
+ * a reference to cells that were deleted becomes #REF!, as in Excel.
+ */
+export const shiftOdfFormula = (f: string, own: string | null, s: Shift): string => mapBrackets(f, (r) => shiftRange(r, own, s));
+
+/** A formula written for one cell as it reads for the cell `dRow` and `dCol` away: references without $ move along. */
+export function moveOdfFormula(f: string, dRow: number, dCol: number): string {
+	return mapBrackets(f, (ref) => {
+		const points = split(ref, /:/).map((p) => parsePoint(p.trim()));
+		if (points.length > 2 || points.some((p) => !p)) return ref;
+		for (const p of points as Point[]) {
+			if (p.row !== undefined && !p.rowAbs) p.row += dRow;
+			if (p.col !== undefined && !p.colAbs) p.col += dCol;
+			if ((p.row !== undefined && (p.row < 1 || p.row > MAX_ROW)) || (p.col !== undefined && (p.col < 1 || p.col > MAX_COL))) return null;
+		}
+		return (points as Point[]).map(pointText).join(":");
+	});
+}
+
+/** The row or column a single cell address names, or null. */
+export function anchorLine(text: string, axis: "row" | "col"): number | null {
+	return parsePoint(text.trim())?.[axis] ?? null;
 }

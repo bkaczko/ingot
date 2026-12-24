@@ -5,7 +5,7 @@ import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
-import { applyNumberFormats, textCells } from "../src/styles";
+import { applyNumberFormats, cellFormats } from "../src/styles";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -178,8 +178,8 @@ test("finds cells formatted as Text, by cell, row and column", async () => {
 	zip.file(name, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="4" max="5" style="1"/></cols><sheetData><row r="1"><c r="A1" s="1"/><c r="B1"/></row><row r="2" s="1" customFormat="1"><c r="A2" s="0"/></row></sheetData></worksheet>');
 	const bytes = await zip.generateAsync({ type: "uint8array" });
 	const styles = [{ fmt: "General", baseSize: 11 }, { fmt: "@", baseSize: 11 }];
-	const got = await textCells(bytes, "Budget", ["A1", "B1", "C1", "D1", "E9", "F9", "A2", "B2"], styles, parseXml);
-	assert.deepEqual([...got].sort(), ["A1", "B2", "D1", "E9"]);
+	const got = await cellFormats(bytes, "Budget", ["A1", "B1", "C1", "D1", "E9", "F9", "A2", "B2"], styles, parseXml);
+	assert.deepEqual([...got].filter(([, f]) => f === "@").map(([r]) => r).sort(), ["A1", "B2", "D1", "E9"]);
 });
 
 test("rich text moved or copied keeps each run's look, and is saved plain if the text no longer matches", async () => {
@@ -210,7 +210,7 @@ test("a formula that spills is saved as Excel saves a dynamic array, adding the 
 		assert.match(p.get("xl/metadata.xml") ?? "", /fDynamic="1"/, name);
 		assert.match(p.get("xl/_rels/workbook.xml.rels") ?? "", /sheetMetadata/, name);
 		assert.match(p.get("[Content_Types].xml") ?? "", /sheetMetadata\+xml/, name);
-		assert.equal(findSheet(await readWorkbook(after, parseXml), "Budget")!.cells.get("H1")?.spill, undefined);
+		assert.equal(findSheet(await readWorkbook(after, parseXml), "Budget")!.cells.get("H1")?.spill, "H1");
 	}
 });
 

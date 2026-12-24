@@ -165,12 +165,14 @@ test("edits, deletes and resolves a threaded comment, keeping the note copy in s
 	await assert.rejects(changeThread(base, "Budget", "C2", { resolve: true }, parseXml, serialize), /no threaded comment/);
 });
 
-test("a comment that @mentions someone isn't edited, since the mention is a position in its text", async () => {
+test("an edited comment's @mentions stay on their names, and go with them", async () => {
 	const zip = await JSZip.loadAsync(await threaded("Mike"));
 	const path = "xl/threadedComments/threadedComment1.xml";
 	zip.file(path, (await zip.file(path)!.async("string")).replace("<text>Is this right?</text>", '<text>@Mike is this right?</text><mentions><mention mentionpersonId="{4A73A60B-EAFA-41CF-BAF3-B061059D7A5C}" mentionId="{00000000-0000-0000-0000-000000000001}" startIndex="0" length="5"/></mentions>'));
 	const data = await zip.generateAsync({ type: "uint8array" });
-	await assert.rejects(changeThread(data, "Budget", "B2", { edit: "{FB8EA27E-C1B6-4481-B034-193455CC7425}", text: "x" }, parseXml, serialize), /mentions/);
+	const edited = async (text: string) => (await parts(await changeThread(data, "Budget", "B2", { edit: "{FB8EA27E-C1B6-4481-B034-193455CC7425}", text }, parseXml, serialize))).get(path)!;
+	assert.match(await edited("Hi @Mike, right?"), /<text>Hi @Mike, right\?<\/text><mentions><mention [^>]*startIndex="3" length="5"/);
+	assert.doesNotMatch(await edited("Never mind"), /mention/);
 });
 
 test("a note added to a drawing that names its namespaces ns0, ns1, ns2 (openpyxl) uses prefixes the drawing declares", async () => {

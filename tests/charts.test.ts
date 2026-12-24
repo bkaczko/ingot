@@ -194,7 +194,7 @@ test("draws Excel 2016's treemap, sunburst and box charts, and a chart sheet's c
 	assert.deepEqual(values(sheetChart), [1500, 420.5, 200]);
 	const wb = await readWorkbook(book, parseXml);
 	assert.deepEqual(wb.sheets.map((s) => s.name), ["Budget", "Net Worth"]);
-	assert.deepEqual(wb.chartSheets, [{ name: "Chart1", at: 1 }]);
+	assert.deepEqual(wb.chartSheets?.map((c) => [c.name, c.at, c.page?.landscape]), [["Chart1", 1, true]]);
 });
 
 test("a name scoped to a sheet after a chart sheet stays with that sheet; one scoped to a chart sheet is left out", async () => {

@@ -3,6 +3,7 @@
 // part of the file is copied as it was.
 import JSZip from "jszip";
 import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { MAX_COL, MAX_ROW } from "./refs";
 import type { ParseXml } from "./xlsx";
 import { columnStyles, newCellStyle } from "./xlsx-write";
 import type { SerializeXml } from "./xlsx-write";
@@ -23,6 +24,8 @@ export interface CellStyle {
 	/** Up and down in the cell; bottom, Excel's usual, is left out. */
 	valign?: "top" | "center";
 	wrap?: true;
+	/** Shrink to fit: text too wide for its cell is made smaller. */
+	shrink?: true;
 	/** Text turned this many degrees, -90 to 90, counter-clockwise as Excel's Orientation; 255 for letters stacked downward. */
 	rotate?: number;
 	/** Steps of indent from the side the text is aligned to (Excel's Indent, about a character and a half each). */
@@ -173,11 +176,11 @@ export interface RichRun {
 
 /**
  * The runs of a shared or inline string (<si>/<is>) with their own fonts, or undefined when it's plain (no runs, or one
- * run). Phonetic guides (furigana) are left out, as Excel shows them only when asked.
+ * without a font). Phonetic guides (furigana) are left out, as Excel shows them only when asked.
  */
 export function richRuns(si: Element, theme: string[], text: (t: string) => string): RichRun[] | undefined {
 	const runs = children(si, "r");
-	if (runs.length < 2) return undefined;
+	if (!runs.length) return undefined;
 	const out: RichRun[] = [];
 	for (const r of runs) {
 		const run: RichRun = { text: text(children(r, "t").map((t) => t.textContent ?? "").join("")) };
@@ -355,6 +358,7 @@ export function readStyleSheet(doc: Document | null, theme: Document | null): Ce
 		if (h === "left" || h === "right" || h === "center") s.align = h;
 		else if (h === "centerContinuous" || h === "distributed" || h === "justify") s.align = h === "centerContinuous" ? "center" : "left";
 		if (al?.getAttribute("wrapText") === "1" || al?.getAttribute("wrapText") === "true") s.wrap = true;
+		else if (al?.getAttribute("shrinkToFit") === "1" || al?.getAttribute("shrinkToFit") === "true") s.shrink = true;
 		const v = al?.getAttribute("vertical");
 		if (v === "top" || v === "center") s.valign = v;
 		else if (v === "justify" || v === "distributed") s.valign = "center";
@@ -376,49 +380,52 @@ export function readDxfs(doc: Document | null, theme: Document | null): Partial<
 	const dxfs = doc ? children(doc.documentElement, "dxfs")[0] : undefined;
 	if (!dxfs) return [];
 	const colors = themeColors(theme);
-	return children(dxfs, "dxf").map((dxf) => {
-		const out: Partial<CellStyle> = {};
-		const font = children(dxf, "font")[0];
-		if (font) {
-			const flag = (name: string) => {
-				const c = children(font, name)[0];
-				if (!c) return undefined;
-				const v = c.getAttribute("val");
-				return v !== "0" && v !== "false" && v !== "none";
-			};
-			if (flag("b")) out.bold = true;
-			if (flag("i")) out.italic = true;
-			if (flag("u")) out.underline = true;
-			if (flag("strike")) out.strike = true;
-			// Explicitly off, so a rule can take bold away (kept as false and applied as normal weight).
-			if (flag("b") === false) (out as Record<string, unknown>).bold = false;
-			if (flag("i") === false) (out as Record<string, unknown>).italic = false;
-			const color = cssColor(children(font, "color")[0], colors, "text");
-			if (color) out.color = color;
-		}
-		// A rule's solid fill is its background colour (bgColor), unlike a cell's.
-		const p = children(dxf, "fill")[0] ? children(children(dxf, "fill")[0]!, "patternFill")[0] : undefined;
-		if (p && p.getAttribute("patternType") !== "none") {
-			const fill = cssColor(children(p, "bgColor")[0], colors, "fill") ?? cssColor(children(p, "fgColor")[0], colors, "fill");
-			if (fill) out.fill = fill;
-			// A filter by colour saves the colour, a cell's or its text's, as a fill's foreground.
-			const solid = cssColor(children(p, "fgColor")[0], colors, "fill");
-			if (solid) out.solidFill = solid;
-		}
-		const nf = children(dxf, "numFmt")[0]?.getAttribute("formatCode");
-		if (nf) out.fmt = nf;
-		const b = children(dxf, "border")[0];
-		for (const c of b ? children(b) : []) {
-			const side = SIDE_NAMES[c.localName];
-			const style = c.getAttribute("style");
-			if (!side || !style || style === "none") continue;
-			const line: BorderLine = { style };
-			const color = cssColor(children(c, "color")[0], colors, "text");
-			if (color) line.color = color;
-			(out.border ??= {})[side] = line;
-		}
-		return out;
-	});
+	return children(dxfs, "dxf").map((dxf) => readDxf(dxf, colors));
+}
+
+/** What one format of a rule (a <dxf>, or an <x14:dxf> kept with its rule) sets. */
+export function readDxf(dxf: Element, colors: string[]): Partial<CellStyle> {
+	const out: Partial<CellStyle> = {};
+	const font = children(dxf, "font")[0];
+	if (font) {
+		const flag = (name: string) => {
+			const c = children(font, name)[0];
+			if (!c) return undefined;
+			const v = c.getAttribute("val");
+			return v !== "0" && v !== "false" && v !== "none";
+		};
+		if (flag("b")) out.bold = true;
+		if (flag("i")) out.italic = true;
+		if (flag("u")) out.underline = true;
+		if (flag("strike")) out.strike = true;
+		// Explicitly off, so a rule can take bold away (kept as false and applied as normal weight).
+		if (flag("b") === false) (out as Record<string, unknown>).bold = false;
+		if (flag("i") === false) (out as Record<string, unknown>).italic = false;
+		const color = cssColor(children(font, "color")[0], colors, "text");
+		if (color) out.color = color;
+	}
+	// A rule's solid fill is its background colour (bgColor), unlike a cell's.
+	const p = children(dxf, "fill")[0] ? children(children(dxf, "fill")[0]!, "patternFill")[0] : undefined;
+	if (p && p.getAttribute("patternType") !== "none") {
+		const fill = cssColor(children(p, "bgColor")[0], colors, "fill") ?? cssColor(children(p, "fgColor")[0], colors, "fill");
+		if (fill) out.fill = fill;
+		// A filter by colour saves the colour, a cell's or its text's, as a fill's foreground.
+		const solid = cssColor(children(p, "fgColor")[0], colors, "fill");
+		if (solid) out.solidFill = solid;
+	}
+	const nf = children(dxf, "numFmt")[0]?.getAttribute("formatCode");
+	if (nf) out.fmt = nf;
+	const b = children(dxf, "border")[0];
+	for (const c of b ? children(b) : []) {
+		const side = SIDE_NAMES[c.localName];
+		const style = c.getAttribute("style");
+		if (!side || !style || style === "none") continue;
+		const line: BorderLine = { style };
+		const color = cssColor(children(c, "color")[0], colors, "text");
+		if (color) line.color = color;
+		(out.border ??= {})[side] = line;
+	}
+	return out;
 }
 
 const SIDE_NAMES: Record<string, Side> = { left: "left", start: "left", right: "right", end: "right", top: "top", bottom: "bottom" };
@@ -574,7 +581,7 @@ export async function openPackage(data: ArrayBuffer | Uint8Array, parseXml: Pars
 
 export const save = (zip: JSZip) => zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 
-/** Changes the format of a range of cells on one sheet. */
+/** Changes the format of a range of cells on one sheet. Whole columns (every row) or rows (every column) get it themselves, for the cells to come too, as in Excel. */
 export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: string, rect: Rect, change: FormatChange, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const pkg = await openPackage(data, parseXml);
 	const { zip } = pkg;
@@ -592,10 +599,77 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 		if (t === undefined) memo.set(k, (t = book.derive(s, change, sides)));
 		return t;
 	};
-	styleCells(doc, rect, restyle);
+	if (rect.r1 === 1 && rect.r2 >= MAX_ROW) styleColumns(doc, rect, restyle, !!change.borders);
+	else if (rect.c1 === 1 && rect.c2 >= MAX_COL) styleRows(doc, rect, restyle);
+	else styleCells(doc, rect, restyle);
+	if (changesFont(change)) await restyleRuns(pkg, all(doc, "c").flatMap((c): [Element, FormatChange][] => {
+		const p = parseA1(c.getAttribute("r") ?? "");
+		return p && p.row >= rect.r1 && p.row <= rect.r2 && p.col >= rect.c1 && p.col <= rect.c2 ? [[c, change]] : [];
+	}), styles, parseXml);
 	zip.file(sheetZip, serialize(doc));
 	if (book.changed) zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
 	return save(zip);
+}
+
+const changesFont = (c: FormatChange) => !!c.clear || [c.bold, c.italic, c.underline, c.strike, c.color, c.size, c.font].some((x) => x !== undefined);
+
+/**
+ * Makes a change to whole cells' fonts in the parts of their text that have fonts of their own too, as Excel does. A
+ * part without one shows in the cell's already. Text in the shared list may be other cells' as well, so a changed cell
+ * gets its own copy, inline. True when a text changed.
+ */
+async function restyleRuns(pkg: Pkg, cells: [Element, FormatChange][], styles: Document | null, parseXml: ParseXml): Promise<boolean> {
+	const texts = cells.filter(([c]) => ["s", "inlineStr"].includes(c.getAttribute("t") ?? "") && !children(c, "f").length);
+	if (!texts.length) return false;
+	let shared: Element[] = [];
+	if (texts.some(([c]) => c.getAttribute("t") === "s")) {
+		const rels = await pkg.read(relsPath(pkg.wbPath));
+		const rel = rels ? all(parseXml(rels), "Relationship").find((r) => (r.getAttribute("Type") ?? "").endsWith("/sharedStrings")) : undefined;
+		const xml = rel ? await pkg.read(resolveTarget(pkg.wbPath, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/"))) : null;
+		if (xml && /<(?:\w+:)?rPr[\s>/]/.test(xml)) shared = all(parseXml(xml), "si");
+	}
+	const usual = styles ? children(children(styles.documentElement, "fonts")[0] ?? styles.documentElement, "font")[0] : undefined;
+	let any = false;
+	for (const [c, change] of texts) {
+		const inline = c.getAttribute("t") === "inlineStr", doc = c.ownerDocument;
+		const from = inline ? children(c, "is")[0] : shared[Number(children(c, "v")[0]?.textContent ?? NaN)];
+		if (!from || !children(from, "r").some((r) => children(r, "rPr").length)) continue;
+		any = true;
+		let is = from;
+		if (!inline) {
+			is = newElement(doc, "is");
+			for (const k of children(from)) is.appendChild(doc.importNode(k, true));
+			for (const v of children(c, "v")) c.removeChild(v);
+			c.setAttribute("t", "inlineStr");
+			c.insertBefore(is, children(c)[0] ?? null);
+		}
+		for (const r of children(is, "r")) {
+			const pr = children(r, "rPr")[0];
+			if (!pr) continue;
+			if (change.clear) {
+				r.removeChild(pr);
+				continue;
+			}
+			const put = (name: string, val?: string | null, attr = "val") => {
+				for (const old of children(pr, name)) pr.removeChild(old);
+				if (val === null) return;
+				const el = newElement(doc, name);
+				if (val !== undefined) el.setAttribute(attr, val);
+				pr.appendChild(el);
+			};
+			for (const [name, on] of [["b", change.bold], ["i", change.italic], ["strike", change.strike], ["u", change.underline]] as const) if (on !== undefined) put(name, on ? undefined : null);
+			if (change.color !== undefined) put("color", change.color && argb(change.color), "rgb");
+			if (change.size !== undefined) put("sz", String(change.size ?? fontSize(usual) ?? 11));
+			if (change.font !== undefined) {
+				// As for a cell's font, the family and theme font go with the name.
+				const val = (name: string) => (change.font === null && usual ? children(usual, name)[0]?.getAttribute("val") ?? null : null);
+				put("rFont", change.font ?? val("name"));
+				put("family", val("family"));
+				put("scheme", val("scheme"));
+			}
+		}
+	}
+	return any;
 }
 
 /** One cell's new format, and the edges of its border to draw (each a line, or null for none). */
@@ -628,8 +702,24 @@ export async function applyCellFormats(data: ArrayBuffer | Uint8Array, sheetName
 			return t;
 		});
 	}
+	// A fresh format brings its whole font, which the parts of the text there take too.
+	const fonts = new Map([...formats].filter(([, f]) => f.fresh || changesFont(f.change)));
+	if (fonts.size) await restyleRuns(pkg, all(doc, "c").flatMap((c): [Element, FormatChange][] => {
+		const f = fonts.get(c.getAttribute("r") ?? "");
+		return f ? [[c, f.fresh ? { clear: true } : f.change]] : [];
+	}), styles, parseXml);
 	pkg.zip.file(sheetZip, serialize(doc));
 	if (book.changed) pkg.zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
+	return save(pkg.zip);
+}
+
+/** Takes the parts of some cells' texts back to the cell's own font, as Excel does when a whole format is pasted on them. */
+export async function clearPartFonts(data: Uint8Array, sheetName: string, refs: Iterable<string>, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml), path = await pkg.sheetPath(sheetName), want = new Set(refs);
+	const doc = parseXml((await pkg.zip.file(path)!.async("string")).replace(/^\uFEFF/, ""));
+	const cells = all(doc, "c").filter((c) => want.has(c.getAttribute("r") ?? ""));
+	if (!(await restyleRuns(pkg, cells.map((c): [Element, FormatChange] => [c, { clear: true }]), null, parseXml))) return data;
+	pkg.zip.file(path, serialize(doc));
 	return save(pkg.zip);
 }
 
@@ -661,17 +751,17 @@ export async function applyNumberFormats(data: ArrayBuffer | Uint8Array, sheetNa
 }
 
 /** Which of some cells are formatted as Text, where Excel keeps whatever is typed as it is. */
-export async function textCells(data: ArrayBuffer | Uint8Array, sheetName: string, refs: string[], styles: CellStyle[], parseXml: ParseXml): Promise<Set<string>> {
+export async function cellFormats(data: ArrayBuffer | Uint8Array, sheetName: string, refs: string[], styles: CellStyle[], parseXml: ParseXml): Promise<Map<string, string>> {
 	const pkg = await openPackage(data, parseXml);
 	const doc = parseXml((await pkg.zip.file(await pkg.sheetPath(sheetName))!.async("string")).replace(/^\uFEFF/, ""));
 	const cols = columnStyles(doc.documentElement);
 	const cells = new Map(all(doc, "c").map((c) => [c.getAttribute("r") ?? "", c]));
 	const rows = new Map(all(doc, "row").map((r) => [Number(r.getAttribute("r")), r]));
-	return new Set(refs.filter((ref) => {
+	return new Map(refs.flatMap((ref): [string, string][] => {
 		const p = parseA1(ref);
-		if (!p) return false;
+		if (!p) return [];
 		const c = cells.get(ref);
-		return styles[Number((c ? c.getAttribute("s") : newCellStyle(rows.get(p.row) ?? null, p.col, cols)) ?? 0)]?.fmt === "@";
+		return [[ref, styles[Number((c ? c.getAttribute("s") : newCellStyle(rows.get(p.row) ?? null, p.col, cols)) ?? 0)]?.fmt ?? "General"]];
 	}));
 }
 
@@ -1025,8 +1115,148 @@ function styleCells(doc: Document, rect: Rect, restyle: (s: number, r: number, c
 	rows.sort();
 }
 
+type Restyle = (s: number, r: number, c: number) => number;
+
+const setStyle = (el: Element, s: number, attr = "s") => (s ? el.setAttribute(attr, String(s)) : el.removeAttribute(attr));
+
+/** A row's cells by column, each given its reference; `add` makes one that isn't there, and `sort` puts them in order. */
+function rowCells(doc: Document, rowEl: Element, r: number): { get: Map<number, Element>; add: (c: number, s: number) => void; sort: () => void } {
+	const get = new Map<number, Element>();
+	let col = 0, added = false;
+	for (const c of children(rowEl, "c")) {
+		col = parseA1(c.getAttribute("r") ?? "")?.col ?? col + 1;
+		c.setAttribute("r", `${indexToCol(col)}${r}`);
+		get.set(col, c);
+	}
+	return {
+		get,
+		add: (c, s) => {
+			const cell = newElement(doc, "c");
+			cell.setAttribute("r", `${indexToCol(c)}${r}`);
+			setStyle(cell, s);
+			rowEl.appendChild(cell);
+			get.set(c, cell);
+			added = true;
+		},
+		sort: () => {
+			if (!added) return;
+			for (const c of [...get.keys()].sort((a, b) => a - b)) rowEl.appendChild(get.get(c)!);
+			rowEl.removeAttribute("spans"); // only a hint, now out of date
+		},
+	};
+}
+
+/** Formats whole columns: the columns themselves, the cells they have, and cells where a row has a format of its own. */
+function styleColumns(doc: Document, rect: Rect, restyle: Restyle, edges: boolean): void {
+	const ws = doc.documentElement, rows = rowElements(doc);
+	let colsEl = children(ws, "cols")[0];
+	if (!colsEl) {
+		colsEl = newElement(doc, "cols");
+		const after = children(ws).find((c) => !["sheetPr", "dimension", "sheetViews", "sheetFormatPr"].includes(c.localName));
+		ws.insertBefore(colsEl, after ?? null);
+	}
+	const list = colsEl, all = rect.c1 === 1 && rect.c2 >= MAX_COL;
+	const span = (el: Element): [number, number] => [Number(el.getAttribute("min")), Number(el.getAttribute("max"))];
+	/** Splits the <col> that runs across the start of a column, so that one begins there. */
+	const split = (at: number) => {
+		const el = children(list, "col").find((e) => span(e)[0] < at && span(e)[1] >= at);
+		if (!el) return;
+		const after = el.cloneNode(true) as Element;
+		el.setAttribute("max", String(at - 1));
+		after.setAttribute("min", String(at));
+		list.insertBefore(after, el.nextSibling);
+	};
+	// The first and last columns can have edges of their own.
+	const starts = edges && !all ? [...new Set([rect.c1, rect.c1 + 1, rect.c2, rect.c2 + 1])].filter((c) => c <= rect.c2 + 1) : [rect.c1, rect.c2 + 1];
+	starts.sort((a, b) => a - b).forEach(split);
+	const was = children(list, "col").map((el): [number, number, number] => [...span(el), Number(el.getAttribute("style") ?? 0)]);
+	const before = (c: number) => was.find(([a, b]) => c >= a && c <= b)?.[2] ?? 0;
+	for (let i = 0; i + 1 < starts.length; i++) {
+		for (let c = starts[i]!; c < starts[i + 1]!;) {
+			let el = children(list, "col").find((e) => span(e)[0] <= c && span(e)[1] >= c);
+			const next = children(list, "col").find((e) => span(e)[0] > c);
+			const s = restyle(Number(el?.getAttribute("style") ?? 0), 2, c);
+			if (!el) {
+				const end = Math.min(starts[i + 1]! - 1, next ? span(next)[0] - 1 : MAX_COL);
+				if (s) {
+					el = newElement(doc, "col");
+					el.setAttribute("min", String(c));
+					el.setAttribute("max", String(end));
+					el.setAttribute("width", defaultColWidth(ws));
+					list.insertBefore(el, next ?? null);
+				}
+				c = end + 1;
+			} else c = span(el)[1] + 1;
+			if (el) setStyle(el, s, "style");
+		}
+	}
+	if (!children(list, "col").length) ws.removeChild(list);
+	if (edges && !all && !rows.get(1)) for (let c = rect.c1; c <= rect.c2; c++) if (restyle(before(c), 1, c) !== restyle(before(c), 2, c)) { rows.add(1); break; }
+	for (const rowEl of children(children(ws, "sheetData")[0]!, "row")) {
+		const r = Number(rowEl.getAttribute("r")), own = rowEl.getAttribute("customFormat") === "1" ? Number(rowEl.getAttribute("s") ?? 0) : null;
+		const cells = rowCells(doc, rowEl, r);
+		for (const [c, el] of cells.get) if (c >= rect.c1 && c <= rect.c2) setStyle(el, restyle(Number(el.getAttribute("s") ?? 0), r, c));
+		if (all) {
+			if (own !== null) rowEl.setAttribute("s", String(restyle(own, r, 2)));
+			continue;
+		}
+		for (let c = rect.c1; c <= rect.c2; c++) {
+			if (cells.get.has(c)) continue;
+			const s = restyle(own ?? before(c), r, c);
+			if (own !== null || s !== restyle(before(c), 2, c)) cells.add(c, s);
+		}
+		cells.sort();
+	}
+	rows.sort();
+}
+
+/** Formats whole rows: the rows themselves, the cells they have, and cells where a column has a format of its own. */
+function styleRows(doc: Document, rect: Rect, restyle: Restyle): void {
+	const ws = doc.documentElement, rows = rowElements(doc);
+	const cols = children(children(ws, "cols")[0] ?? ws, "col").map((el) => ({ min: Number(el.getAttribute("min")), max: Number(el.getAttribute("max")), s: Number(el.getAttribute("style") ?? 0) })).filter((c) => c.s);
+	// A row takes one format: what most of its columns have changes with it, and the others get cells of their own.
+	const wide = new Map<number, number>([[0, MAX_COL - cols.reduce((n, c) => n + c.max - c.min + 1, 0)]]);
+	for (const c of cols) wide.set(c.s, (wide.get(c.s) ?? 0) + c.max - c.min + 1);
+	const most = [...wide].sort((a, b) => b[1] - a[1])[0]![0];
+	for (let r = rect.r1; r <= rect.r2; r++) {
+		const rowEl = rows.get(r) ?? rows.add(r);
+		const own = rowEl.getAttribute("customFormat") === "1" ? Number(rowEl.getAttribute("s") ?? 0) : null;
+		const cells = rowCells(doc, rowEl, r), base = own ?? most;
+		const at = (c: number) => own ?? cols.find((x) => c >= x.min && c <= x.max)?.s ?? 0;
+		for (const [c, el] of cells.get) setStyle(el, restyle(Number(el.getAttribute("s") ?? 0), r, c));
+		const s = restyle(base, r, 2);
+		// Its left edge, for a border round it.
+		if (!cells.get.has(1) && restyle(at(1), r, 1) !== s) cells.add(1, restyle(at(1), r, 1));
+		if (own === null) {
+			const other = [...cols.filter((x) => x.s !== most), ...(most ? gaps(cols) : [])];
+			for (const x of other) for (let c = x.min; c <= Math.min(x.max, x.min + 1999); c++) if (!cells.get.has(c)) cells.add(c, restyle(x.s, r, c));
+		}
+		cells.sort();
+		if (s || cols.length) {
+			rowEl.setAttribute("s", String(s));
+			rowEl.setAttribute("customFormat", "1");
+		} else {
+			rowEl.removeAttribute("s");
+			rowEl.removeAttribute("customFormat");
+		}
+	}
+	rows.sort();
+}
+
+/** The columns no format covers, between those that `cols` do. */
+function gaps(cols: { min: number; max: number }[]): { min: number; max: number; s: number }[] {
+	const out: { min: number; max: number; s: number }[] = [];
+	let next = 1;
+	for (const c of [...cols].sort((a, b) => a.min - b.min)) {
+		if (c.min > next) out.push({ min: next, max: c.min - 1, s: 0 });
+		next = Math.max(next, c.max + 1);
+	}
+	if (next <= MAX_COL) out.push({ min: next, max: MAX_COL, s: 0 });
+	return out;
+}
+
 /** Makes sure the workbook has a style list, adding a minimal one if it has none. Returns its path. */
-async function ensureStyles(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml): Promise<string> {
+export async function ensureStyles(pkg: Pkg, parseXml: ParseXml, serialize: SerializeXml): Promise<string> {
 	const relsName = relsPath(pkg.wbPath);
 	const relsXml = await pkg.read(relsName);
 	const rels = relsXml ? parseXml(relsXml) : null;

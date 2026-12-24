@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser } from "@xmldom/xmldom";
-import { conditionalLooks, checkAllows, formulaJobs, listChoices, onSheet, originOf, pickedInput, sheetConditions, sheetValidations, validationAt } from "../src/cond";
+import { conditionalLooks, checkAllows, customAllows, formulaJobs, listChoices, onSheet, originOf, pickedInput, sheetConditions, sheetValidations, validationAt, workOutCheck } from "../src/cond";
 import { Calculator } from "../src/calc";
 import { findSheet, readWorkbook } from "../src/xlsx";
 import type { CheckBook, Validation } from "../src/cond";
@@ -145,7 +145,7 @@ test("an .ods file with conditional formats and validity lists saves an edit and
 	wb = await readWorkbook(await odsToXlsx(inserted, parseXml), parseXml);
 	s = findSheet(wb, "Budget")!;
 	assert.equal(conditionalLooks(s, wb.dxfs!, false).get("B3")?.fill, "#ffc7ce", "the rule moved down with its cells");
-	assert.deepEqual(s.validations?.[0]?.ranges.map((r) => r.r1), [3, 4, 5]);
+	assert.deepEqual(s.validations?.[0]?.ranges.flatMap((r) => Array.from({ length: r.r2 - r.r1 + 1 }, (_, i) => r.r1 + i)), [3, 4, 5]);
 });
 
 test("a rule over several ranges is written for their top left together, as Excel saves it", () => {
@@ -206,4 +206,76 @@ test("a choice picked is its cell's value, not what the cell shows", () => {
 	assert.deepEqual(pick("007", "007"), { typed: "'007" });
 	assert.deepEqual(pick(5, "5", undefined, true), { value: 5 });
 	assert.equal(pickedInput({ text: "Yes" }, undefined, {}), null);
+});
+
+test("a dropdown whose list a formula works out has its choices, and limits that are formulas are checked", async () => {
+	const sheet = { ...sheetOf({ A1: 2, B1: "Item", B2: "apple", B3: "pear", B4: "fig", C1: "Veg", C2: "kale", D1: "B" }), name: "My list" };
+	const names = [{ name: "Items", formula: "OFFSET('My list'!$B$2,0,0,COUNTA('My list'!$B:$B)-1,1)" }];
+	const calc = new Calculator({ sheets: [sheet], names } as unknown as ConstructorParameters<typeof Calculator>[0]);
+	const book = { sheets: [sheet], names };
+	const worked = (v: Validation, row = 1, col = 5) => workOutCheck(v, sheet, book, { row, col }, async (list) => calc.evaluate(list, sheet.name));
+	const items = async (formula1: string) => (await worked(check("list", { formula1 })))?.choices?.map((c) => c.text);
+	assert.deepEqual(await items("OFFSET($B$1,1,0,COUNTA($B:$B)-1)"), ["apple", "pear", "fig"]);
+	assert.deepEqual(await items("OFFSET($B$1,1,$A$1-1,1)"), ["kale"]);
+	assert.deepEqual(await items("Items"), ["apple", "pear", "fig"]);
+	assert.deepEqual(await items("$B$2:INDEX($B:$B,COUNTA($B:$B))"), ["apple", "pear", "fig"]);
+	assert.deepEqual(await items("INDEX($B$2:$C$4,0,2)"), ["kale"]);
+	assert.deepEqual(await items('INDIRECT($D$1&"2:"&$D$1&"3")'), ["apple", "pear"]);
+	assert.deepEqual(await items('IF($C$1="Veg",$C$2:$C$4,$B$2:$B$4)'), ["kale"]);
+	assert.deepEqual(await items("CHOOSE($A$1,$C$2,$B$2:$B$3)"), ["apple", "pear"]);
+	assert.equal(await items("OFFSET($B$1,-1,0)"), undefined);
+	assert.equal(await items("INDEX($B$2:$B$3,3)"), undefined);
+	assert.equal(await items("SORT($B$2:$B$4)"), undefined);
+	assert.equal(await items("$B$2:$B$4"), undefined); // no engine needed
+	// Limits: the row's own cells, and a sum.
+	const v = check("whole", { operator: "lessThanOrEqual", formula1: "SUM($A$1,3)" });
+	const got = await worked(v);
+	const ok = (input: string) => checkAllows(v, sheet, book, { row: 1, col: 5 }, input, input, {}, got);
+	assert.deepEqual([ok("5"), ok("6")], [true, false]);
+	const list = check("list", { formula1: "OFFSET($B$1,1,0,2)" }), choices = await worked(list);
+	assert.equal(checkAllows(list, sheet, book, { row: 1, col: 5 }, "pear", "pear", {}, choices), true);
+	assert.equal(checkAllows(list, sheet, book, { row: 1, col: 5 }, "fig", "fig", {}, choices), false);
+	calc.free();
+});
+
+test("ROW() and COLUMN() in a check mean the cell being checked", async () => {
+	const sheet = sheetOf({ A1: "r1", A2: "r2", A3: "r3", A4: "r4" });
+	const calc = new Calculator({ sheets: [sheet], names: [] } as unknown as ConstructorParameters<typeof Calculator>[0]);
+	const book = { sheets: [sheet], names: [] };
+	const at = { row: 4, col: 4 };
+	const worked = (v: Partial<Validation>) => workOutCheck({ ranges: [{ r1: 2, c1: 4, r2: 8, c2: 4 }], ...v } as Validation, sheet, book, at, async (list) => calc.evaluate(list, sheet.name));
+	for (const f of ["OFFSET($A$1,ROW()-1,0,1,1)", "INDEX($A$1:$A$8, row( ))", 'INDIRECT("A"&COLUMN())']) assert.deepEqual((await worked({ type: "list", formula1: f }))?.choices?.map((c) => c.text), ["r4"], f);
+	assert.equal((await worked({ type: "whole", operator: "lessThan", formula1: "ROW()*10" }))?.limits?.[0], 40);
+});
+
+test("a limit that's an empty cell sets none with Ignore blank on, and is 0 with it off, as in Excel", async () => {
+	const sheet = sheetOf({ A1: null, C1: 10 });
+	const calc = new Calculator({ sheets: [sheet], names: [] } as unknown as ConstructorParameters<typeof Calculator>[0]);
+	const book = { sheets: [sheet], names: [] }, at = { row: 1, col: 1 };
+	const allows = async (typed: string, v: Partial<Validation>) => {
+		const check = { type: "whole", operator: "lessThanOrEqual", formula1: "$B$1", allowBlank: true, ranges: [{ r1: 1, c1: 1, r2: 1, c2: 1 }], ...v } as Validation;
+		const worked = await workOutCheck(check, sheet, book, at, async (list) => calc.evaluate(list, sheet.name));
+		return checkAllows(check, sheet, book, at, typed, typed, {}, worked);
+	};
+	assert.notEqual(await allows("5", {}), false);
+	assert.notEqual(await allows("5", { operator: "between", formula2: "$B$1", formula1: "1" }), false);
+	assert.equal(await allows("5", { allowBlank: false }), false);
+	assert.equal(await allows("11", { formula1: "$C$1" }), false);
+});
+
+test("a check that's a formula is worked out with what's typed in the cell, and one that reads an empty cell lets anything in with Ignore blank on", async () => {
+	const sheet = sheetOf({ A1: 1, A2: 2, B1: 5 });
+	const calc = new Calculator({ sheets: [sheet], names: [] } as unknown as ConstructorParameters<typeof Calculator>[0]);
+	const allows = (ref: string, typed: string, formula1: string, allowBlank = false) => {
+		calc.setMany("S", [{ ref, input: typed }]);
+		const row = Number(ref.slice(1)), v = check("custom", { formula1, allowBlank });
+		return customAllows(v, sheet, { sheets: [sheet], names: [] }, { row, col: 1 }, async (list) => calc.evaluate(list, "S"));
+	};
+	assert.equal(await allows("A3", "2", "COUNTIF($A$1:$A$9,A1)=1"), false);
+	assert.equal(await allows("A3", "3", "COUNTIF($A$1:$A$9,A1)=1"), true);
+	assert.equal(await allows("A1", "7", "A1>$B$1"), true);
+	assert.equal(await allows("A1", "4", "A1>$B$1"), false);
+	assert.equal(await allows("A1", "4", "A1>$D$1+9"), false);
+	assert.equal(await allows("A1", "4", "A1>$D$1+9", true), undefined);
+	calc.free();
 });

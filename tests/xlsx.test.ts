@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
-import { readWorkbook, scanSheet, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, unescapeText } from "../src/xlsx";
+import { readWorkbook, scanSheet, parseTarget, findSheet, colToIndex, indexToCol, cellLabels, labelText, unescapeText, hiddenByView } from "../src/xlsx";
 import { moveFormula } from "../src/refs";
 import { formatNumber } from "../src/format";
+import { REL, rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const load = (name: string) => readWorkbook(readFileSync(`tests/fixtures/${name}`), parseXml);
@@ -187,4 +188,19 @@ test("rich text in an inline string is read too, by the fast scanner and the doc
 		const prefixed = await readWorkbook(await bookWith(SCANNER_CASES["prefixed inline rich text"]!), parseXml, { fast });
 		assert.deepEqual(prefixed.sheets[0]!.cells.get("A1")?.rich, [{ text: "a", italic: true, own: true }, { text: "b" }]);
 	}
+});
+
+test("a link's place and tip are read with their entities decoded", async () => {
+	const book = await smallBook({ "R&amp;D": `${rowsXml({ 1: { A: 1, B: 2 } })}<hyperlinks><hyperlink ref="A1" location="&apos;R&amp;amp;D&apos;!B1" tooltip="a &amp;lt; b"/><hyperlink ref="B1" r:id="rId1" location="tab=1&amp;view=all"/></hyperlinks>`.replace(/&amp;amp;/g, "&amp;").replace(/&amp;lt;/g, "&lt;") },
+		{ parts: { "xl/worksheets/_rels/sheet1.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/hyperlink" Target="https://ingot.test/app" TargetMode="External"/></Relationships>` } });
+	const links = (await readWorkbook(book, parseXml)).sheets[0]!.hyperlinks!;
+	assert.deepEqual([links.get("A1"), links.get("B1")], [{ location: "'R&D'!B1", tooltip: "a < b" }, { url: "https://ingot.test/app#tab=1&view=all" }]);
+});
+
+test("reads whether a sheet's view leaves out its gridlines or its zeros", () => {
+	const sheet = (view: string) => `<worksheet><sheetViews>${view}</sheetViews><sheetData><sheetView showZeros="0"/></sheetData></worksheet>`;
+	assert.equal(hiddenByView(sheet('<sheetView workbookViewId="0"/>')), null);
+	assert.equal(hiddenByView("<worksheet><sheetData/></worksheet>"), null);
+	assert.deepEqual(hiddenByView(sheet('<sheetView showGridLines="0" workbookViewId="0"/>')), { grid: true, zeros: false });
+	assert.deepEqual(hiddenByView(sheet('<x:sheetView showGridLines="1" showZeros="false"/>')), { grid: false, zeros: true });
 });

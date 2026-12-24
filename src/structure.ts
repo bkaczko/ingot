@@ -4,9 +4,11 @@
 // make safely (cutting through an old array formula, a data table or a pivot table, changing the columns a pivot table, slicer or formula
 // span reads), are refused with a reason. Formulas that read a deleted table column by name show #REF!, as in Excel.
 import JSZip from "jszip";
-import { WORKBOOK_ORDER, applyEdits, columnStyles, findOrCreateCell, insertInOrder } from "./xlsx-write";
+import { WORKBOOK_ORDER, applyEdits, columnStyles, findOrCreateCell, insertInOrder, nameCells } from "./xlsx-write";
 import type { CellEdit } from "./xlsx-write";
 import { originOf, sqrefRects } from "./cond";
+import { DrawingError, deleteTableSlicers } from "./drawings";
+import { RuleError, convertTable, filtersSomething, listTables, rowsFreed, showRows, workbookDoc } from "./rules";
 import { openPackage, save } from "./styles";
 import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import { standardVmlPrefixes } from "./xml";
@@ -30,8 +32,32 @@ const REL = {
 	pivotCache: "/pivotCacheDefinition",
 };
 
-/** Inserts or deletes rows, columns or cells; several shifts are made one after the other, each counted after the last. */
-export async function shiftStructure(data: ArrayBuffer | Uint8Array, shifts: Shift | Shift[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+/**
+ * Inserts or deletes rows, columns or cells; several shifts are made one after the other, each counted after the last.
+ * `formats`: new ones look like the row above or the column to the left, as in Excel (a .csv file has no formats).
+ */
+export async function shiftStructure(data: ArrayBuffer | Uint8Array, shifts: Shift | Shift[], parseXml: ParseXml, serialize: SerializeXml, options: { formats?: boolean; tables?: boolean } = {}): Promise<Uint8Array> {
+	try {
+		return await shiftAll(data, shifts, parseXml, serialize, options);
+	} catch (e) {
+		if (!(e instanceof SlicedColumn)) throw e;
+		// A deleted column takes its slicers along, as in Excel.
+		const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+		const without = await deleteTableSlicers(bytes, e.table, [e.column], parseXml, serialize).catch((x: unknown) => {
+			throw x instanceof DrawingError ? new StructureError(x.message) : x;
+		});
+		if (without === bytes) throw e;
+		return shiftStructure(without, shifts, parseXml, serialize, options);
+	}
+}
+
+/** Thrown for a deleted table column that a slicer filters. */
+class SlicedColumn extends StructureError {
+	constructor(message: string, readonly table: string, readonly column: string) { super(message); }
+}
+
+async function shiftAll(data: ArrayBuffer | Uint8Array, shifts: Shift | Shift[], parseXml: ParseXml, serialize: SerializeXml, { formats = true, tables = false }: { formats?: boolean; tables?: boolean }): Promise<Uint8Array> {
+	if (tables && !Array.isArray(shifts)) data = await withoutTables(data, shifts, parseXml, serialize);
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
 	zip.forEach((name, entry) => entry.dir || names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
@@ -60,9 +86,26 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, shifts: Shi
 			target: resolveTarget(part, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")),
 		})) : [];
 	};
-	for (const s of Array.isArray(shifts) ? shifts : [shifts]) await shiftOnce({ zip, names, find, read, load, rels, docs, serialize }, s);
+	for (const s of Array.isArray(shifts) ? shifts : [shifts]) await shiftOnce({ zip, names, find, read, load, rels, docs, parseXml, serialize, formats }, s);
 	for (const [key, doc] of docs) setText(zip, find(key) ?? key, serialize(doc));
 	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+/** The file with the tables a delete takes all of turned into plain cells, as they go with it: what read them by name
+ *  reads their cells, and is #REF! once those are gone, as in Excel. */
+async function withoutTables(data: ArrayBuffer | Uint8Array, s: Shift, parseXml: ParseXml, serialize: SerializeXml): Promise<ArrayBuffer | Uint8Array> {
+	if (s.count >= 0) return data;
+	const pkg = await openPackage(data, parseXml), end = s.at - s.count - 1;
+	const gone = (await listTables(pkg, await workbookDoc(pkg, parseXml), parseXml)).filter(({ sheet, rect: r }) => {
+		const [lo, hi, a, b] = s.axis === "row" ? [r.r1, r.r2, r.c1, r.c2] : [r.c1, r.c2, r.r1, r.r2];
+		return sheet.toLowerCase() === s.sheet.toLowerCase() && lo >= s.at && hi <= end && (!s.band || (a >= s.band[0] && b <= s.band[1]));
+	});
+	try {
+		for (const t of gone) data = await convertTable(data, t.name, parseXml, serialize);
+	} catch (e) {
+		throw e instanceof RuleError ? new StructureError(e.message) : e;
+	}
+	return data;
 }
 
 /**
@@ -108,10 +151,12 @@ interface Pack {
 	load: (path: string) => Promise<Document | null>;
 	rels: (part: string) => Promise<{ el: Element; id: string; type: string; external: boolean; target: string }[]>;
 	docs: Map<string, Document>;
+	parseXml: ParseXml;
 	serialize: SerializeXml;
+	formats: boolean;
 }
 
-async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }: Pack, s: Shift): Promise<void> {
+async function shiftOnce({ zip, names, find, read, load, rels, docs, parseXml, serialize, formats }: Pack, s: Shift): Promise<void> {
 	if (!s.count) throw new StructureError("Nothing to insert or delete.");
 	// The workbook and its sheets.
 	const root = await rels("");
@@ -142,6 +187,34 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }
 		if (doc) shiftPivot(doc, shift, s.band ? cells : what);
 	}
 
+	// Rows hidden by a filter on a column that goes show again, as in Excel. Worked out from the file as it is before the shift.
+	let again: number[] = [];
+	if (!row && shift.count < 0) {
+		const end = shift.at - shift.count - 1;
+		const goes = (range: { r1: number; r2: number }, col: number) => col >= shift.at && col <= end && (!shift.band || (range.r1 >= shift.band[0] && range.r2 <= shift.band[1]));
+		const filtered = (el: Element | undefined) => {
+			const p = el && parseRefBody(el.getAttribute("ref") ?? "");
+			return !!p && filtersSomething(el, (id) => goes({ r1: p.r1 ?? 1, r2: p.r2 ?? MAX_ROW }, (p.c1 ?? 1) + id));
+		};
+		const doc = await load(target.path);
+		let some = filtered(doc ? first(doc.documentElement, "autoFilter") : undefined);
+		for (const r of sheetRels.filter((x) => x.type.endsWith(REL.table))) {
+			const t = await load(r.target);
+			some ||= filtered(t ? first(t.documentElement, "autoFilter") : undefined);
+		}
+		if (some) {
+			for (const [key, d] of docs) setText(zip, find(key) ?? key, serialize(d));
+			again = await rowsFreed(await zip.generateAsync({ type: "uint8array" }), sheetName, (f, col) => goes(f.range, col), parseXml);
+		}
+	}
+
+	// New rows and columns look like the one before them, but not like a table's headings: under those, like its first row.
+	let like = shift.at - 1;
+	if (row && shift.count > 0) for (const r of sheetRels.filter((x) => x.type.endsWith(REL.table))) {
+		const t = (await load(r.target))?.documentElement;
+		if (t && t.getAttribute("headerRowCount") !== "0" && parseRefBody(t.getAttribute("ref") ?? "")?.r1 === like) like = shift.at + shift.count;
+	}
+
 	// Every worksheet: formulas pointing into the shifted sheet move along.
 	for (const sh of sheets) {
 		const doc = await load(sh.path);
@@ -150,6 +223,7 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }
 		const isTarget = sh === target;
 		const sheetData = first(doc.documentElement, "sheetData");
 		if (sheetData) {
+			if (isTarget) nameCells(sheetData);
 			expandShared(sheetData, isTarget ? null : sheetName, own);
 			for (const f of Array.from(sheetData.getElementsByTagNameNS("*", "f"))) {
 				if (!f.textContent) continue;
@@ -186,7 +260,10 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }
 				if (moved && moved !== xml) setText(zip, find(r.target) ?? r.target, moved);
 			}
 		}
-		if (isTarget) shiftSheet(doc, shift, what, max);
+		if (isTarget) {
+			shiftSheet(doc, shift, what, max);
+			if (formats && shift.count > 0 && like > 0) formatNew(doc, shift, like, max);
+		}
 		// Its tables' column and total formulas, which Excel fills new rows from.
 		for (const r of (await rels(sh.path)).filter((x) => x.type.endsWith(REL.table))) {
 			const t = await load(r.target);
@@ -276,6 +353,8 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }
 			if (left) throw new StructureError(`Something Ingot can't change reads a deleted column of table ${left.name} by name. Change the columns of table ${left.name} in Excel.`);
 		}
 	}
+
+	if (again.length && sheetDoc) showRows(sheetDoc, again);
 
 	// Comments: notes (legacy) and threaded comments, and the boxes that show the notes.
 	for (const r of sheetRels.filter((x) => x.type.endsWith(REL.comments) || x.type.endsWith(REL.threaded))) {
@@ -380,6 +459,66 @@ function setText(zip: JSZip, name: string, text: string): void {
 	zip.file(name, text);
 }
 
+/** Gives rows, columns or cells just put in the formats of the row or column `like` (numbered as they are now). */
+function formatNew(doc: Document, s: Shift, like: number, max: number): void {
+	const ws = doc.documentElement, sheetData = first(ws, "sheetData");
+	if (!sheetData) return;
+	const end = Math.min(s.at + s.count - 1, max);
+	const rows = new Map(children(sheetData, "row").map((r) => [Number(r.getAttribute("r")), r]));
+	const colOf = (c: Element) => parseA1(c.getAttribute("r") ?? "")?.col ?? 0;
+	const cell = (style: string, row: number, col: number) => {
+		const c = newElement(doc, "c");
+		c.setAttribute("r", `${indexToCol(col)}${row}`);
+		c.setAttribute("s", style);
+		return c;
+	};
+	if (s.axis === "row") {
+		const from = rows.get(like);
+		if (!from) return;
+		const looks = children(from, "c").map((c) => ({ col: colOf(c), style: c.getAttribute("s") ?? "0" })).filter((c) => !s.band || (c.col >= s.band[0] && c.col <= s.band[1]));
+		// A plain cell counts only where its row or column isn't.
+		const lined = !!from.getAttribute("s") || !!first(ws, "cols");
+		const own = looks.filter((c) => c.style !== "0" || lined);
+		const whole = !s.band && from.getAttribute("customFormat") === "1" ? from.getAttribute("s") : null;
+		if ((!own.length && !whole) || own.length * (end - s.at + 1) > 200_000) return;
+		const later = [...rows.keys()].filter((n) => n > s.at).sort((a, b) => a - b);
+		for (let n = s.at; n <= end; n++) {
+			let r = rows.get(n);
+			if (!r) {
+				r = newElement(doc, "row");
+				r.setAttribute("r", String(n));
+				const next = later.find((x) => x > n);
+				sheetData.insertBefore(r, next === undefined ? null : rows.get(next)!);
+			}
+			if (whole) {
+				r.setAttribute("s", whole);
+				r.setAttribute("customFormat", "1");
+			}
+			const there = children(r, "c");
+			for (const c of own) if (!there.some((x) => colOf(x) === c.col)) r.insertBefore(cell(c.style, n, c.col), there.find((x) => colOf(x) > c.col) ?? null);
+		}
+		return;
+	}
+	if (!s.band) {
+		// The column's width and format too.
+		const cols = first(ws, "cols"), from = cols ? children(cols, "col").find((c) => Number(c.getAttribute("max")) === like) : undefined;
+		if (cols && from) {
+			const next = from.cloneNode(true) as Element;
+			next.setAttribute("min", String(s.at));
+			next.setAttribute("max", String(end));
+			for (const a of ["hidden", "collapsed"]) next.removeAttribute(a);
+			cols.insertBefore(next, from.nextSibling);
+		}
+	}
+	for (const [n, r] of rows) {
+		if (s.band && (n < s.band[0] || n > s.band[1])) continue;
+		const there = children(r, "c"), style = there.find((c) => colOf(c) === like)?.getAttribute("s");
+		if (style === undefined || (style === null && !r.getAttribute("s") && !first(ws, "cols"))) continue;
+		const before = there.find((c) => colOf(c) > like) ?? null;
+		for (let c = s.at; c <= end; c++) r.insertBefore(cell(style ?? "0", n, c), before);
+	}
+}
+
 /** The shifted sheet itself: its cells, rows, column widths, and everything placed by address. */
 function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	const ws = doc.documentElement;
@@ -392,6 +531,7 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	// array's spill can: its block grows or shrinks with the rows or columns, and Excel fills it afresh on opening.
 	// One whose formula's own cell goes leaves its results behind, which go too.
 	const orphaned: { r1: number; c1: number; r2: number; c2: number }[] = [];
+	const kept = new Set<Element>();
 	if (sheetData) {
 		for (const f of Array.from(sheetData.getElementsByTagNameNS("*", "f"))) {
 			const t = f.getAttribute("t");
@@ -401,6 +541,12 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 			if (t === "array" && (f.parentNode as Element | null)?.getAttribute("cm")) {
 				const anchor = rowAxis ? p.r1 : p.c1;
 				if (deleting && anchor >= s.at && anchor <= end && !shiftCell(`${indexToCol(p.c1)}${p.r1}`, s)) orphaned.push({ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! });
+				else if (s.band && bandFateOf(s, f.getAttribute("ref")!) === "cut") {
+					// Only the formula's own cell moves: its results are emptied, and filled again from where it lands.
+					orphaned.push({ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! });
+					f.setAttribute("ref", `${indexToCol(p.c1)}${p.r1}`);
+					kept.add(f.parentNode as Element);
+				}
 				continue;
 			}
 			// A data table's block also takes in the row above and the column to its left: its inputs and formulas.
@@ -428,7 +574,7 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	}
 
 	const clearOrphan = (c: Element, row: number, col: number) => {
-		if (!orphaned.some((o) => row >= o.r1 && row <= o.r2 && col >= o.c1 && col <= o.c2)) return;
+		if (kept.has(c) || !orphaned.some((o) => row >= o.r1 && row <= o.r2 && col >= o.c1 && col <= o.c2)) return;
 		// Keeps its formatting, as Excel does.
 		for (const k of Array.from(c.childNodes)) c.removeChild(k);
 		c.removeAttribute("t");
@@ -596,7 +742,8 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	for (const cf of children(ws, "conditionalFormatting")) if (!shiftAttr(cf, "sqref", true)) ws.removeChild(cf);
 	for (const af of Array.from(ws.getElementsByTagNameNS("*", "autoFilter"))) {
 		const p = parseRefBody(af.getAttribute("ref") ?? "");
-		if (!rowAxis && p && p.c1 !== undefined) shiftFilters(children(af, "filterColumn"), s, p.c1);
+		// Cells shifted in rows it isn't on leave it as it is.
+		if (!rowAxis && p && p.c1 !== undefined && (!s.band || bandFateOf(s, af.getAttribute("ref")!) === "moves")) shiftFilters(children(af, "filterColumn"), s, p.c1);
 		if (!shiftAttr(af, "ref")) af.parentNode?.removeChild(af);
 	}
 	shiftSorts(doc, s);
@@ -706,6 +853,8 @@ function expandShared(sheetData: Element, onlyReferring: string | null, own: str
 			const f = first(c, "f");
 			if (f?.getAttribute("t") !== "shared") continue;
 			const si = f.getAttribute("si") ?? "";
+			// A file may leave out where its cells are.
+			if (!c.getAttribute("r")) nameCells(sheetData);
 			const p = parseA1(c.getAttribute("r") ?? "");
 			if (!p) continue;
 			if (f.textContent && f.getAttribute("ref")) {
@@ -836,7 +985,7 @@ function fillColumns(table: Element, s: Shift, c1: number, sheetDoc: Document): 
 }
 
 /** The first relative row a formula's references name, or 0. */
-function firstRow(formula: string): number {
+export function firstRow(formula: string): number {
 	let row = 0;
 	mapRefs(formula, (t) => {
 		const p = parseRefBody(t.body);
@@ -892,7 +1041,7 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 		if (from === 0 && to === cols.length - 1) throw new StructureError(`That would delete every column of table ${name}.`);
 		const gone = cols.slice(from, to + 1);
 		const sliced = gone.find((c) => slicing.includes(c.getAttribute("id") ?? ""));
-		if (sliced) throw refuse(`A slicer filters its column "${sliced.getAttribute("name")}".`);
+		if (sliced) throw new SlicedColumn(refuse(`A slicer filters its column "${sliced.getAttribute("name")}".`).message, table.getAttribute("id") ?? "", sliced.getAttribute("id") ?? "");
 		for (const col of gone) list.removeChild(col);
 		if (refresh && fieldList) dropQueryFields(refresh, fieldList, gone.map((c) => c.getAttribute("id") ?? ""));
 		const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());

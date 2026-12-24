@@ -179,15 +179,15 @@ test("a chart made again as another of the older kinds keeps its look, and any k
 	await named();
 });
 
-test("columns of words aren't charted as numbers: the last before the numbers labels them, an empty one waits for its own", async () => {
+test("columns of words aren't charted as numbers: those before the numbers label them, a level each, and an empty one waits for its own", async () => {
 	const { applyEdits } = await import("../src/xlsx-write");
 	const rows: (string | number | null)[][] = [["Region", "Kind", "Amt", "Next", "Note"], ["North", "A", 5, null, "x"], ["North", "B", 8, null, "y"], ["South", "A", 3, null, null]];
 	const data = await applyEdits(await plain(), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Sales", ref: `${"FGHIJ"[j]}${i + 1}`, value }))), parseXml, serialize);
 	const { bytes, part } = await insertChart(data, "Sales", "Sales!F1:J4", "column", "", await readWorkbook(data, parseXml), parseXml, serialize);
 	const refs = [...(await (await JSZip.loadAsync(bytes)).file(part)!.async("string")).matchAll(/<c:f>(.*?)<\/c:f>/g)].map((m) => m[1]);
-	assert.deepEqual(refs, ["Sales!$H$1", "Sales!$G$2:$G$4", "Sales!$H$2:$H$4", "Sales!$I$1", "Sales!$G$2:$G$4", "Sales!$I$2:$I$4"]);
+	assert.deepEqual(refs, ["Sales!$H$1", "Sales!$F$2:$G$4", "Sales!$H$2:$H$4", "Sales!$I$1", "Sales!$F$2:$G$4", "Sales!$I$2:$I$4"]);
 	// One row of them charts the same way.
 	const wide = await insertChart(data, "Sales", "Sales!F1:H2", "column", "", await readWorkbook(data, parseXml), parseXml, serialize);
 	const across = [...(await (await JSZip.loadAsync(wide.bytes)).file(wide.part)!.async("string")).matchAll(/<c:f>(.*?)<\/c:f>/g)].map((m) => m[1]);
-	assert.deepEqual(across, ["Sales!$H$1", "Sales!$G$2", "Sales!$H$2"]);
+	assert.deepEqual(across, ["Sales!$H$1", "Sales!$F$2:$G$2", "Sales!$H$2"]);
 });

@@ -3,7 +3,7 @@
 // an array formula can't be merged.
 import JSZip from "jszip";
 import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
-import { insertInOrder } from "./xlsx-write";
+import { expandSharedFormula, insertInOrder } from "./xlsx-write";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
@@ -34,7 +34,19 @@ export function rectOf(ref: string): Rect | null {
  * Merges `rect` into one cell (`merge`), or unmerges every merge in it. Returns the new file; `cleared` lists the cells
  * whose contents merging emptied.
  */
-export async function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string, rect: Rect, merge: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; cleared: string[] }> {
+export function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string, rect: Rect, merge: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; cleared: string[] }> {
+	return change(data, sheetName, [rect], merge, parseXml, serialize);
+}
+
+/**
+ * Makes merges that are pasted, all in one go. Ones Excel wouldn't make there (in a table, over an array formula) are
+ * left out, their cells staying apart. `keep`: the cells they cover keep what's in them, unseen, as when Excel pastes formats.
+ */
+export async function pasteMerges(data: Uint8Array, sheetName: string, rects: Rect[], keep: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	return rects.length ? (await change(data, sheetName, rects, true, parseXml, serialize, { keep, skip: true })).bytes : data;
+}
+
+async function change(data: ArrayBuffer | Uint8Array, sheetName: string, rects: Rect[], merge: boolean, parseXml: ParseXml, serialize: SerializeXml, how: { keep?: boolean; skip?: boolean } = {}): Promise<{ bytes: Uint8Array; cleared: string[] }> {
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
 	zip.forEach((name, entry) => entry.dir || names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
@@ -64,49 +76,73 @@ export async function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string
 	let formulas = false;
 
 	if (merge) {
-		if (rect.r1 === rect.r2 && rect.c1 === rect.c2) throw new MergeError("Select more than one cell to merge.");
+		const tables: Rect[] = [];
 		for (const r of (await relsOf(path)).filter((x) => x.type.endsWith("/table"))) {
 			const t = await read(r.target);
 			const ref = t ? /<(?:\w+:)?table\b[^>]*\bref="([^"]+)"/.exec(t)?.[1] : undefined;
 			const tr = ref ? rectOf(ref) : null;
-			if (tr && overlaps(tr, rect)) throw new MergeError("Cells in a table can't be merged, as in Excel.");
+			if (tr) tables.push(tr);
 		}
 		const sheetData = kids(ws, "sheetData")[0];
-		const cells = sheetData ? Array.from(sheetData.getElementsByTagNameNS("*", "c")) : [];
-		for (const c of cells) {
+		const cells = new Map<string, Element>();
+		const arrays: Rect[] = [];
+		for (const c of sheetData ? Array.from(sheetData.getElementsByTagNameNS("*", "c")) : []) {
+			cells.set(c.getAttribute("r") ?? "", c);
 			const f = kids(c, "f")[0];
 			const ar = f?.getAttribute("t") === "array" || f?.getAttribute("t") === "dataTable" ? rectOf(f.getAttribute("ref") ?? c.getAttribute("r") ?? "") : null;
-			if (ar && overlaps(ar, rect)) throw new MergeError("Part of an array formula or data table can't be merged.");
+			if (ar) arrays.push(ar);
 		}
-		// The other cells' contents go; their formats stay, as in Excel.
-		const anchor = `${indexToCol(rect.c1)}${rect.r1}`;
-		for (const c of cells) {
-			const at = rectOf(c.getAttribute("r") ?? "");
-			if (!at || !inside(at, rect) || c.getAttribute("r") === anchor) continue;
-			const content = Array.from(c.childNodes).filter((n): n is Element => n.nodeType === 1 && ["f", "v", "is"].includes((n as Element).localName));
-			if (!content.length) continue;
-			// A shared formula's first cell gives the others their formula: they keep it, written out.
-			const f = kids(c, "f")[0];
-			if (f?.getAttribute("t") === "shared" && f.getAttribute("ref")) throw new MergeError("Merging here would cut through a formula Excel fills from one cell. Merge these cells in Excel.");
-			for (const k of content) c.removeChild(k);
-			c.removeAttribute("t");
-			formulas ||= !!f;
-			cleared.push(c.getAttribute("r")!);
+		const contentOf = (c: Element) => Array.from(c.childNodes).filter((n): n is Element => n.nodeType === 1 && ["f", "v", "is"].includes((n as Element).localName));
+		const gone = new Set<Element>();
+		// Merges made here, by the rows they're on.
+		const made = new Map<number, Rect[]>();
+		const one = (rect: Rect) => {
+			if (rect.r1 === rect.r2 && rect.c1 === rect.c2) throw new MergeError("Select more than one cell to merge.");
+			if (tables.some((t) => overlaps(t, rect))) throw new MergeError("Cells in a table can't be merged, as in Excel.");
+			if (arrays.some((a) => overlaps(a, rect))) throw new MergeError("Part of an array formula or data table can't be merged.");
+			// Merges it overlaps become part of it.
+			const taken = existing.filter((m) => m.rect && !gone.has(m.el) && overlaps(m.rect, rect));
+			for (const m of taken) if (!inside(m.rect!, rect)) throw new MergeError(`This would cut through the merged cells ${rectText(m.rect!)}. Select all of them, or unmerge them first.`);
+			for (let r = rect.r1; r <= rect.r2; r++) if (made.get(r)?.some((m) => overlaps(m, rect))) throw new MergeError("These merged cells overlap.");
+			// The other cells' contents go; their formats stay, as in Excel.
+			const emptied: { c: Element; content: Element[] }[] = [];
+			if (!how.keep) for (let r = rect.r1; r <= rect.r2; r++) for (let k = rect.c1; k <= rect.c2; k++) {
+				const c = r === rect.r1 && k === rect.c1 ? undefined : cells.get(`${indexToCol(k)}${r}`);
+				const content = c ? contentOf(c) : [];
+				if (!c || !content.length) continue;
+				// A shared formula's first cell gives the others their formula: they keep it, written out.
+				const f = kids(c, "f")[0];
+				if (f?.getAttribute("t") === "shared" && f.getAttribute("ref")) expandSharedFormula(doc, sheetData!, f.getAttribute("si") ?? "");
+				emptied.push({ c, content });
+			}
+			for (const { c, content } of emptied) {
+				formulas ||= content.some((n) => n.localName === "f");
+				for (const n of content) c.removeChild(n);
+				c.removeAttribute("t");
+				cleared.push(c.getAttribute("r")!);
+			}
+			for (const m of taken) {
+				list!.removeChild(m.el);
+				gone.add(m.el);
+			}
+			if (!list) {
+				list = newElement(doc, "mergeCells");
+				insertInOrder(ws, list, SHEET_ORDER);
+			}
+			const el = newElement(doc, "mergeCell");
+			el.setAttribute("ref", rectText(rect));
+			list.appendChild(el);
+			for (let r = rect.r1; r <= rect.r2; r++) made.set(r, [...(made.get(r) ?? []), rect]);
+		};
+		for (const rect of rects) {
+			try {
+				one(rect);
+			} catch (e) {
+				if (!how.skip || !(e instanceof MergeError)) throw e;
+			}
 		}
-		// Merges it overlaps become part of it.
-		for (const m of existing) if (m.rect && overlaps(m.rect, rect)) {
-			if (!inside(m.rect, rect)) throw new MergeError(`This would cut through the merged cells ${rectText(m.rect)}. Select all of them, or unmerge them first.`);
-			list!.removeChild(m.el);
-		}
-		if (!list) {
-			list = newElement(doc, "mergeCells");
-			insertInOrder(ws, list, SHEET_ORDER);
-		}
-		const el = newElement(doc, "mergeCell");
-		el.setAttribute("ref", rectText(rect));
-		list.appendChild(el);
 	} else {
-		const gone = existing.filter((m) => m.rect && overlaps(m.rect, rect));
+		const gone = existing.filter((m) => m.rect && rects.some((r) => overlaps(m.rect!, r)));
 		if (!gone.length) throw new MergeError("There are no merged cells here.");
 		for (const m of gone) list!.removeChild(m.el);
 	}

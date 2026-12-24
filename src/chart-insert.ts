@@ -1,24 +1,22 @@
 // Insert › Chart: a new chart of the cells picked, placed beside them on the sheet, as Excel makes one (its default look:
 // the theme's colours, gridlines, a legend), so Excel and Ingot then draw and change it like any other.
 import type { ParseXml, Workbook } from "./xlsx";
-import { parseA1, relsPath, resolveTarget } from "./xlsx";
+import { parseA1 } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
-import { insertInOrder, openPackage, save } from "./styles";
-import { SHEET_ORDER, addContentType, addRel, freePath, relativeTarget } from "./comments";
+import { openPackage, save } from "./styles";
+import { addContentType, addRel, freePath, relativeTarget } from "./comments";
+import { freeShapeId, openDrawing, saveDrawing } from "./drawing-add";
 import { ChartEditError, editChartXml, markersOnly } from "./chart-edit";
 import type { AnyKind } from "./chart-edit";
 import { isNewerKind } from "./chart-edit";
 import { remakeChart } from "./chart-kind";
 import { transitionally } from "./strict";
 
-const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
 const NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 const NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
-const REL_DRAWING = `${NS_REL}/drawing`, REL_CHART = `${NS_REL}/chart`;
-const CT_DRAWING = "application/vnd.openxmlformats-officedocument.drawing+xml";
+const REL_CHART = `${NS_REL}/chart`;
 const CT_CHART = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 
 /** Excel's new chart: 8 columns by 15 rows of the default size (5 by 3 inches). */
@@ -76,19 +74,7 @@ export async function insertChart(data: Uint8Array, sheetName: string, range: st
 	if (!/<(?:\w+:)?ser\b/.test(chartXml)) throw new ChartEditError("Pick cells with numbers to chart.");
 	const chartPath = freePath(pkg, "xl/charts/chart", ".xml");
 
-	const sheetZip = await pkg.sheetPath(sheetName);
-	const sheetPart = sheetZip.replace(/\\/g, "/").replace(/^\//, "");
-	const sheetRelsName = relsPath(sheetPart);
-	const sheetRels = parseXml((await pkg.read(sheetRelsName)) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
-	const sheetDoc = parseXml((await pkg.read(sheetZip))!);
-	const root = sheetDoc.documentElement;
-	const drawingEl = Array.from(root.childNodes).find((n): n is Element => n.nodeType === 1 && (n as Element).localName === "drawing");
-	const drawingId = drawingEl?.getAttributeNS(NS_REL, "id") ?? drawingEl?.getAttribute("r:id");
-	const drawingRel = Array.from(sheetRels.getElementsByTagNameNS("*", "Relationship")).find((r) => r.getAttribute("Id") === drawingId && r.getAttribute("Type") === REL_DRAWING);
-	const drawingPath = drawingRel ? resolveTarget(sheetPart, (drawingRel.getAttribute("Target") ?? "").replace(/\\/g, "/")) : freePath(pkg, "xl/drawings/drawing", ".xml");
-	const drawingDoc = parseXml((drawingRel ? await pkg.read(drawingPath) : null) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="${NS_XDR}" xmlns:a="${NS_A}"/>`);
-	const drawingRelsName = relsPath(drawingPath);
-	const drawingRels = parseXml((await pkg.read(drawingRelsName)) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
+	const drawing = await openDrawing(pkg, sheetName, parseXml);
 
 	// Placed beside the cells it charts.
 	const bang = range.lastIndexOf("!");
@@ -97,25 +83,13 @@ export async function insertChart(data: Uint8Array, sheetName: string, range: st
 	if (!start || !end) throw new ChartEditError("Pick the cells to chart.");
 	const col = Math.max(start.col, end.col) + 1, row = Math.min(start.row, end.row) - 1;
 
-	const rid = addRel(drawingRels, REL_CHART, relativeTarget(drawingPath, chartPath));
-	const ids = Array.from(drawingDoc.getElementsByTagNameNS("*", "cNvPr")).map((e) => Number(e.getAttribute("id")) || 0);
-	const id = Math.max(1, ...ids) + 1;
+	const rid = addRel(drawing.rels, REL_CHART, relativeTarget(drawing.path, chartPath));
+	const id = freeShapeId(drawing);
 	const anchor = parseXml(anchorXml(id, `Chart ${id - 1}`, rid, col, row)).documentElement;
-	drawingDoc.documentElement.appendChild(drawingDoc.importNode(anchor, true));
+	drawing.doc.documentElement.appendChild(drawing.doc.importNode(anchor, true));
 
 	pkg.zip.file(chartPath, chartXml);
-	pkg.zip.file(pkg.find(drawingPath) ?? drawingPath, serialize(drawingDoc));
-	pkg.zip.file(pkg.find(drawingRelsName) ?? drawingRelsName, serialize(drawingRels));
 	await addContentType(pkg, parseXml, serialize, chartPath, CT_CHART);
-	if (!drawingRel) {
-		const newId = addRel(sheetRels, REL_DRAWING, relativeTarget(sheetPart, drawingPath));
-		for (const old of drawingEl ? [drawingEl] : []) root.removeChild(old);
-		const el = sheetDoc.createElementNS(NS_MAIN, "drawing");
-		el.setAttributeNS(NS_REL, "r:id", newId);
-		insertInOrder(root, el, SHEET_ORDER);
-		pkg.zip.file(sheetZip, serialize(sheetDoc));
-		pkg.zip.file(pkg.find(sheetRelsName) ?? sheetRelsName, serialize(sheetRels));
-		await addContentType(pkg, parseXml, serialize, drawingPath, CT_DRAWING);
-	}
+	await saveDrawing(pkg, drawing, parseXml, serialize);
 	return { bytes: await save(pkg.zip), part: chartPath };
 }

@@ -304,13 +304,35 @@ export function changeOdsChart(doc: Document, change: OdsChartChange): string[] 
 	if (!change.series) return null;
 	// The series: each existing one reads its new cells, keeping its look; one more takes the last one's, without its colour.
 	const series = own(plot, "series");
-	if (!series.length) throw new OdsChartError("The chart's object in the file has no series to change.");
-	const last = series[series.length - 1]!;
-	const ranges: string[] = [];
-	if (change.cats) ranges.push(change.cats);
 	// LibreOffice's own colours for series, in order.
 	const PALETTE = ["#004586", "#ff420e", "#ffd320", "#579d1c", "#7e0021", "#83caff", "#314004", "#aecf00", "#4b1f6f", "#ff950e", "#c5000b", "#0084d1"];
 	const styleOf = (name: string | null) => (name ? Array.from(doc.getElementsByTagNameNS(OSTYLE, "style")).find((st) => st.getAttributeNS(OSTYLE, "name") === name) : undefined);
+	if (!series.length) {
+		// All its cells were deleted, and its series with them: it starts again with a plain one.
+		const cls = chart.getAttributeNS(CH, "class"), el = make(CH, "series", "chart"), axes = own(plot, "axis");
+		set(el, CH, "class", cls === "chart:ring" ? "chart:circle" : cls || "chart:bar", "chart");
+		plot.insertBefore(el, axes.length ? axes[axes.length - 1]!.nextSibling : plot.firstChild);
+		if (!round(cls)) {
+			const styles = doc.getElementsByTagNameNS(OOFFICE, "automatic-styles")[0] ?? root.insertBefore(make(OOFFICE, "automatic-styles", "office"), root.firstChild);
+			const st = make(OSTYLE, "style", "style"), look = make(OSTYLE, "graphic-properties", "style");
+			let name = "";
+			for (let k = 1; !name || styleOf(name); k++) name = `ingot-series${k}`;
+			set(st, OSTYLE, "name", name, "style");
+			set(st, OSTYLE, "family", "chart", "style");
+			set(look, DRAW_NS, "fill-color", PALETTE[0]!, "draw");
+			if (cls === "chart:line") {
+				set(look, SVG, "stroke-color", PALETTE[0]!, "svg");
+				set(look, SVG, "stroke-width", "0.08cm", "svg");
+			} else set(look, DRAW_NS, "stroke", "none", "draw");
+			st.appendChild(look);
+			styles.appendChild(st);
+			set(el, CH, "style-name", name, "chart");
+		}
+		series.push(el);
+	}
+	const last = series[series.length - 1]!;
+	const ranges: string[] = [];
+	if (change.cats) ranges.push(change.cats);
 	change.series.forEach((x, i) => {
 		let el = series[i];
 		if (!el) {

@@ -13,6 +13,7 @@ import { applyEdits } from "../src/xlsx-write";
 import { applyFormat, setColumnWidths, setRowHeights } from "../src/styles";
 import { setComment } from "../src/comments";
 import { setFrozen } from "../src/structure";
+import { Calculator, resultEdits } from "../src/calc";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as unknown as Node);
@@ -599,4 +600,30 @@ test("a number past the last date is saved as a number, not a date LibreOffice c
 		assert.match(await (await JSZip.loadAsync(out)).file("content.xml")!.async("string"), saved);
 		assert.equal((await read(out)).sheets[0]!.cells.get("A1")?.value, value);
 	}
+});
+
+test("an .ods array formula keeps the cells it fills when its result changes size, as in LibreOffice, and can be edited and cleared", async () => {
+	const cell = (v: number, more = "") => `<table:table-cell${more} office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>`;
+	const matrix = (f: string) => ` table:formula="of:=${f}" table:number-matrix-columns-spanned="1" table:number-matrix-rows-spanned="3"`;
+	const file = await ods(`<table:table table:name="S">${[1, 2, 3].map((r) => `<table:table-row>${cell(r)}${cell(r, r === 1 ? matrix("IF([.A1]&gt;1;5;[.A1:.A3])") : "")}${cell(r, r === 1 ? matrix("COM.MICROSOFT.FILTER([.A1:.A3];[.A1:.A3]&lt;4)") : "")}</table:table-row>`).join("")}</table:table>`);
+	const wb = await read(file);
+	assert.deepEqual([wb.sheets[0]!.cells.get("B1")!.spill, wb.sheets[0]!.cells.get("B1")!.dynamic], ["B1:B3", undefined]);
+	const calc = new Calculator(wb);
+	const type = async (inputs: { ref: string; input: string }[], from = file) => {
+		calc.setMany("S", inputs);
+		const edits = inputs.map(({ ref, input }) => ({ sheet: "S", ref, value: calc.value("S", ref), ...input.startsWith("=") ? { formula: input.slice(1), array: true } : {} }));
+		const arrays = calc.arrays(), results = resultEdits(calc.changedFormulaCells(), wb, (_s, ref) => inputs.some((i) => i.ref === ref));
+		return saveOds(from, await applyEdits(await odsToXlsx(from, parseXml), [...edits, ...results.edits], parseXml, serialize, { arrays }), parseXml, serialize);
+	};
+	const shown = async (b: Uint8Array, col: string) => { const c = (await read(b)).sheets[0]!.cells; return [...[1, 2, 3].map((r) => c.get(`${col}${r}`)?.value ?? null), c.get(`${col}1`)?.spill]; };
+	const grown = await type([{ ref: "A1", input: "7" }]);
+	assert.deepEqual(await shown(grown, "B"), [5, 5, 5, "B1:B3"]);
+	assert.deepEqual(await shown(grown, "C"), [2, 3, "#N/A", "C1:C3"]);
+	// Another formula in its first cell, a value typed over a result, and Delete on the first cell.
+	assert.deepEqual(await shown(await type([{ ref: "B1", input: "=A2:A3*2" }], grown), "B"), [4, 6, null, "B1:B2"]);
+	const over = await applyEdits(await odsToXlsx(file, parseXml), [{ sheet: "S", ref: "B2", value: 9 }], parseXml, serialize);
+	assert.deepEqual(await shown(await saveOds(file, over, parseXml, serialize), "B"), ["#SPILL!", 9, null, "B1"]);
+	const cleared = await applyEdits(await odsToXlsx(file, parseXml), [{ sheet: "S", ref: "B1", value: null }], parseXml, serialize);
+	assert.deepEqual(await shown(await saveOds(file, cleared, parseXml, serialize), "B"), [null, null, null, undefined]);
+	calc.free();
 });

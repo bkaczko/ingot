@@ -8,8 +8,10 @@ import { relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { SHEET_ORDER, addContentType, addRel, relativeTarget } from "./comments";
-import { drawingKey, sheetGrid } from "./pictures";
+import { drawingKey, isQuarter, sheetGrid, turnOf } from "./pictures";
 import type { Grid } from "./pictures";
+import { dropFromGroup, orderInGroup, pieceOf, placeInGroup } from "./group-chart";
+import { readProtection } from "./protection";
 import { transitionally } from "./strict";
 import { unlinkRid } from "./sheets";
 
@@ -95,27 +97,33 @@ function xfrmOf(obj: Element): Element | null {
 
 const emu = (el: Element | null, a: string) => Number(el?.getAttribute(a) ?? 0) || 0;
 
+/** Where an anchor is on its sheet and its size, in pixels. */
+function anchorBox(anchor: Element, grid: Grid): { x: number; y: number; w: number; h: number } {
+	const kind = anchor.localName;
+	const fromEl = kid(anchor, "from"), toEl = kid(anchor, "to"), posEl = kid(anchor, "pos"), extEl = kid(anchor, "ext");
+	const from = kind === "absoluteAnchor" ? { x: emu(posEl, "x") / EMU_PER_PX, y: emu(posEl, "y") / EMU_PER_PX } : fromEl ? cornerToPx(grid, readCorner(fromEl)) : { x: 0, y: 0 };
+	if (kind === "twoCellAnchor" && toEl) {
+		const to = cornerToPx(grid, readCorner(toEl));
+		return { ...from, w: to.x - from.x, h: to.y - from.y };
+	}
+	return { ...from, w: emu(extEl, "cx") / EMU_PER_PX, h: emu(extEl, "cy") / EMU_PER_PX };
+}
+
 /** Moves and resizes one anchor by `p`, keeping its kind and editAs. */
 function placeAnchor(anchor: Element, p: Placement, grid: Grid): void {
 	const kind = anchor.localName;
 	const fromEl = kid(anchor, "from"), toEl = kid(anchor, "to"), posEl = kid(anchor, "pos"), extEl = kid(anchor, "ext");
-	const from = kind === "absoluteAnchor" ? { x: emu(posEl, "x") / EMU_PER_PX, y: emu(posEl, "y") / EMU_PER_PX } : fromEl ? cornerToPx(grid, readCorner(fromEl)) : { x: 0, y: 0 };
-	let w: number, h: number;
-	if (kind === "twoCellAnchor" && toEl) {
-		const to = cornerToPx(grid, readCorner(toEl));
-		w = to.x - from.x;
-		h = to.y - from.y;
-	} else {
-		w = emu(extEl, "cx") / EMU_PER_PX;
-		h = emu(extEl, "cy") / EMU_PER_PX;
-	}
+	const from = anchorBox(anchor, grid);
+	let { w, h } = from;
 	const obj = drawnIn(anchor);
 	const xfrm = obj ? xfrmOf(obj) : null;
 	const ownExt = kid(xfrm, "ext");
+	// Turned a quarter, its own width runs down its box.
+	const quarter = isQuarter(turnOf(xfrm)?.rot ?? 0);
 	// A picture is the size its own box gives (as Ingot draws it); its anchor follows.
 	if (obj?.localName === "pic" && emu(ownExt, "cx") > 0 && emu(ownExt, "cy") > 0) {
-		w = emu(ownExt, "cx") / EMU_PER_PX;
-		h = emu(ownExt, "cy") / EMU_PER_PX;
+		w = emu(ownExt, quarter ? "cy" : "cx") / EMU_PER_PX;
+		h = emu(ownExt, quarter ? "cx" : "cy") / EMU_PER_PX;
 	}
 	const nw = Math.max(1, w + p.dw), nh = Math.max(1, h + p.dh);
 	const nx = Math.max(0, from.x + p.dx), ny = Math.max(0, from.y + p.dy);
@@ -133,7 +141,8 @@ function placeAnchor(anchor: Element, p: Placement, grid: Grid): void {
 	// A chart's frame, which Excel leaves at 0, stays so.
 	const off = kid(xfrm, "off");
 	if (ownExt && (emu(ownExt, "cx") > 0 || emu(ownExt, "cy") > 0)) {
-		const cx = Math.round(emu(ownExt, "cx") * (w > 0 ? nw / w : 1)), cy = Math.round(emu(ownExt, "cy") * (h > 0 ? nh / h : 1));
+		const wider = w > 0 ? nw / w : 1, taller = h > 0 ? nh / h : 1;
+		const cx = Math.round(emu(ownExt, "cx") * (quarter ? taller : wider)), cy = Math.round(emu(ownExt, "cy") * (quarter ? wider : taller));
 		ownExt.setAttribute("cx", String(cx));
 		ownExt.setAttribute("cy", String(cy));
 		if (off) {
@@ -188,8 +197,9 @@ async function openSheet(pkg: Pkg, sheetName: string, parseXml: ParseXml, create
 	return { pkg, sheetZip, sheetPart, sheetDoc, sheetRelsName, sheetRels, drawingPath, drawingDoc, drawingRelsName, drawingRels, isNew: !rel, grid: sheetGrid(sheetXml) };
 }
 
-/** The anchor, or mc:AlternateContent holding anchors, that a target names, as a child of the drawing's root. */
-function locate(o: Opened, target: DrawingTarget): Element {
+/** The anchor, or mc:AlternateContent holding anchors, that a target names, as a child of the drawing's root; and for a
+ *  chart grouped with shapes, the part of its group that's the chart. */
+function locate(o: Opened, target: DrawingTarget): { top: Element; piece?: Element } {
 	const root = o.drawingDoc.documentElement;
 	const tops = elements(root);
 	if ("chart" in target) {
@@ -197,11 +207,8 @@ function locate(o: Opened, target: DrawingTarget): Element {
 		for (const top of tops) {
 			const hit = all(top, "graphicData").find((g) => all(g, "*").some((e) => rids.has(e.getAttributeNS(NS_REL, "id") || e.getAttribute("r:id"))));
 			if (!hit) continue;
-			// A chart in a group moves with the group: changing it alone would change the whole group.
-			for (let p = hit.parentNode as Element | null; p && p !== top; p = p.parentNode as Element | null) {
-				if (p.localName === "grpSp") throw new DrawingError("This chart is in a group with other shapes. Ungroup it in Excel to move, resize or delete it alone.");
-			}
-			return top;
+			const piece = pieceOf(hit);
+			return { top, ...(piece ? { piece } : {}) };
 		}
 		throw new DrawingError("Couldn't find the chart on its sheet.");
 	}
@@ -214,7 +221,14 @@ function locate(o: Opened, target: DrawingTarget): Element {
 		top = same[0];
 	}
 	if (!top || (!ANCHORS.includes(top.localName) && top.localName !== "AlternateContent")) throw new DrawingError("Couldn't find the picture on its sheet.");
-	return top;
+	return { top };
+}
+
+/** The anchor holding a part of a group. */
+function anchorOf(piece: Element): Element {
+	let el = piece;
+	while (!ANCHORS.includes(el.localName)) el = el.parentNode as Element;
+	return el;
 }
 
 /** The anchors in a child of the drawing's root: itself, or each choice of an mc:AlternateContent. */
@@ -248,7 +262,13 @@ async function change(data: Uint8Array, parseXml: ParseXml, run: (pkg: Pkg) => P
 export function placeDrawing(data: Uint8Array, target: DrawingTarget, p: Placement, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, target.sheet, parseXml, false);
-		for (const anchor of anchorsIn(locate(o, target))) placeAnchor(anchor, p, o.grid);
+		const { top, piece } = locate(o, target);
+		if (piece) {
+			// A chart in a group moves alone in it, and the group's box follows what it holds.
+			const anchor = anchorOf(piece), by = placeInGroup(piece, p, anchorBox(anchor, o.grid));
+			if (!by) throw new DrawingError("This chart is in a turned group of shapes. Move or resize it in Excel.");
+			placeAnchor(anchor, by, o.grid);
+		} else for (const anchor of anchorsIn(top)) placeAnchor(anchor, p, o.grid);
 		await write(o, parseXml, serialize);
 		return save(pkg.zip);
 	});
@@ -258,10 +278,13 @@ export function placeDrawing(data: Uint8Array, target: DrawingTarget, p: Placeme
 export function orderDrawing(data: Uint8Array, target: DrawingTarget, to: "front" | "back", parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, target.sheet, parseXml, false);
-		const top = locate(o, target), root = o.drawingDoc.documentElement;
-		root.removeChild(top);
-		if (to === "front") root.appendChild(top);
-		else root.insertBefore(top, root.firstChild);
+		const { top, piece } = locate(o, target), root = o.drawingDoc.documentElement;
+		if (piece) orderInGroup(piece, to);
+		else {
+			root.removeChild(top);
+			if (to === "front") root.appendChild(top);
+			else root.insertBefore(top, root.firstChild);
+		}
 		await write(o, parseXml, serialize);
 		return save(pkg.zip);
 	});
@@ -310,15 +333,16 @@ async function dropIfUnused(pkg: Pkg, path: string, parseXml: ParseXml, serializ
 }
 
 /**
- * After a slicer's shape is deleted, as Excel does: it goes from its sheet's slicers (the part too, once empty), and its
- * cache, with the workbook's name for it, once no other slicer uses it. What it filtered stays filtered.
+ * After a slicer's or timeline's shape is deleted, as Excel does: it goes from its sheet's slicers or timelines (the part
+ * too, once empty), and its cache, with the workbook's name for it, once no other uses it. What a slicer filtered stays
+ * filtered; timeline-delete.ts clears a timeline's filter.
  */
-async function dropSlicers(o: Opened, names: Set<string>, parseXml: ParseXml, serialize: SerializeXml): Promise<void> {
+async function dropSlicers(o: Opened, kind: "slicer" | "timeline", names: Set<string>, parseXml: ParseXml, serialize: SerializeXml): Promise<void> {
 	const { pkg } = o;
 	const caches = new Set<string>();
 	const gone: string[] = [];
 	for (const r of all(o.sheetRels, "Relationship")) {
-		if (!/\/slicer$/.test(r.getAttribute("Type") ?? "")) continue;
+		if (!(r.getAttribute("Type") ?? "").endsWith(`/${kind}`)) continue;
 		const path = resolveTarget(o.sheetPart, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
 		const xml = await pkg.read(path);
 		if (!xml) continue;
@@ -330,7 +354,7 @@ async function dropSlicers(o: Opened, names: Set<string>, parseXml: ParseXml, se
 		}
 		pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
 		if (elements(doc.documentElement).length) continue;
-		// No slicers left in the part: the sheet stops listing it.
+		// None left in the part: the sheet stops listing it.
 		const id = r.getAttribute("Id") ?? "";
 		r.parentNode?.removeChild(r);
 		unlinkRid(o.sheetDoc, id);
@@ -353,7 +377,7 @@ async function dropSlicers(o: Opened, names: Set<string>, parseXml: ParseXml, se
 	const wb = parseXml((await pkg.read(pkg.wbPath))!);
 	const drop: string[] = [];
 	for (const r of all(wbRels, "Relationship")) {
-		if (!/\/slicerCache$/.test(r.getAttribute("Type") ?? "")) continue;
+		if (!(r.getAttribute("Type") ?? "").endsWith(`/${kind}Cache`)) continue;
 		const path = resolveTarget(pkg.wbPath, (r.getAttribute("Target") ?? "").replace(/\\/g, "/"));
 		const xml = await pkg.read(path);
 		const name = xml ? parseXml(xml).documentElement.getAttribute("name") ?? "" : "";
@@ -377,18 +401,21 @@ async function dropSlicers(o: Opened, names: Set<string>, parseXml: ParseXml, se
 }
 
 /**
- * Deletes a chart, picture, shape or slicer from its sheet. Its chart part (with its colours, style and other parts) or
- * its picture goes too once nothing else uses it, and the drawing itself once it's empty; a slicer's own parts go as
- * dropSlicers says. Timelines are refused.
+ * Deletes a chart, picture, shape, slicer or timeline from its sheet. Its chart part (with its colours, style and other parts) or
+ * its picture goes too once nothing else uses it, and the drawing itself once it's empty; a slicer's or
+ * timeline's own parts go as dropSlicers says.
  */
 export function deleteDrawing(data: Uint8Array, target: DrawingTarget, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, target.sheet, parseXml, false);
-		const top = locate(o, target), root = o.drawingDoc.documentElement;
-		if (all(top, "timeslicer").length) throw new DrawingError("Ingot can't delete timelines. Delete it in Excel.");
-		const slicers = new Set(all(top, "slicer").map((e) => e.getAttribute("name") ?? ""));
-		const rids = new Set(ridsIn(top));
-		root.removeChild(top);
+		const { top, piece } = locate(o, target), root = o.drawingDoc.documentElement;
+		const named = (tag: string) => new Set(all(piece ?? top, tag).map((e) => e.getAttribute("name") ?? ""));
+		const slicers = named("slicer"), timelines = named("timeslicer");
+		const rids = new Set(ridsIn(piece ?? top));
+		// A chart in a group leaves the group's other shapes where they are.
+		const anchor = piece && anchorOf(piece), left = piece && dropFromGroup(piece, anchorBox(anchor!, o.grid));
+		if (left && !left.empty) placeAnchor(anchor!, left.by, o.grid);
+		else root.removeChild(top);
 		const still = new Set(ridsIn(root));
 		const gone: string[] = [];
 		for (const r of all(o.drawingRels, "Relationship")) {
@@ -414,7 +441,8 @@ export function deleteDrawing(data: Uint8Array, target: DrawingTarget, parseXml:
 			await dropIfUnused(pkg, o.drawingPath, parseXml, serialize);
 		} else await write(o, parseXml, serialize);
 		for (const part of gone) await dropIfUnused(pkg, part, parseXml, serialize);
-		if (slicers.size) await dropSlicers(o, slicers, parseXml, serialize);
+		if (slicers.size) await dropSlicers(o, "slicer", slicers, parseXml, serialize);
+		if (timelines.size) await dropSlicers(o, "timeline", timelines, parseXml, serialize);
 		return save(pkg.zip);
 	});
 }
@@ -440,6 +468,31 @@ export function imageInfo(b: Uint8Array): { kind: ImageKind; width: number; heig
 	return null;
 }
 
+/** Where a JPEG photo says which way up it is (its EXIF orientation, 1 to 8), or null when it doesn't. */
+function orientationAt(b: Uint8Array): { value: number; at: number; little: boolean } | null {
+	if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+	const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+	for (let i = 2; i + 4 <= b.length && b[i] === 0xff && b[i + 1] !== 0xda;) {
+		if (b[i + 1] === 0xff) { i++; continue; }
+		const end = Math.min(b.length, i + 2 + view.getUint16(i + 2)), tiff = i + 10;
+		if (b[i + 1] === 0xe1 && tiff + 8 <= end && String.fromCharCode(...b.subarray(i + 4, i + 10)) === "Exif\0\0") {
+			const little = b[tiff] === 0x49, dir = tiff + view.getUint32(tiff + 4, little);
+			if (dir + 2 > end) return null;
+			for (let n = view.getUint16(dir, little), at = dir + 2; n > 0 && at + 12 <= end; n--, at += 12) {
+				if (view.getUint16(at, little) !== 0x112 || view.getUint16(at + 2, little) !== 3) continue;
+				const value = view.getUint16(at + 8, little);
+				return value >= 1 && value <= 8 ? { value, at: at + 8, little } : null;
+			}
+			return null;
+		}
+		i = Math.max(i + 4, end);
+	}
+	return null;
+}
+
+/** The turn (degrees clockwise) and mirroring, done first, that put a photo the right way up, by its EXIF orientation. */
+const UPRIGHT: Record<number, { rot: number; flipH?: true; flipV?: true }> = { 2: { rot: 0, flipH: true }, 3: { rot: 180 }, 4: { rot: 0, flipV: true }, 5: { rot: 270, flipH: true }, 6: { rot: 90 }, 7: { rot: 90, flipH: true }, 8: { rot: 270 } };
+
 /** The largest a new picture is placed, in pixels on its longer side; a bigger one is scaled down to this. */
 export const MAX_PICTURE_PX = 800;
 
@@ -448,11 +501,17 @@ const CONTENT_TYPE: Record<ImageKind, string> = { png: "image/png", jpeg: "image
 /**
  * Insert › Picture: the image placed with its top left at a cell (from 1), at its own size (scaled down past
  * MAX_PICTURE_PX), as Excel places one: a twoCellAnchor that moves with its cells (editAs="oneCell") holding an xdr:pic
- * whose picture is a new part in xl/media. The sheet gets a drawing if it had none.
+ * whose picture is a new part in xl/media. The sheet gets a drawing if it had none. A photo taken with the phone or camera
+ * turned is turned in its place: Excel doesn't go by what the photo itself says, which is reset so that nothing turns it twice.
  */
 export function insertPicture(data: Uint8Array, sheetName: string, at: { row: number; col: number }, image: Uint8Array, name: string, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const info = imageInfo(image);
 	if (!info || !info.width || !info.height) return Promise.reject(new DrawingError("Ingot can insert .png, .jpg and .gif pictures."));
+	const said = info.kind === "jpeg" ? orientationAt(image) : null, upright = said ? UPRIGHT[said.value] : undefined;
+	if (said && upright) {
+		image = image.slice();
+		new DataView(image.buffer).setUint16(said.at, 1, said.little);
+	}
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, sheetName, parseXml, true);
 		let media = "";
@@ -471,13 +530,67 @@ export function insertPicture(data: Uint8Array, sheetName: string, at: { row: nu
 		const w = Math.max(1, Math.round(info.width * scale)), h = Math.max(1, Math.round(info.height * scale));
 		const from: Corner = { col: Math.max(0, at.col - 1), colOff: 0, row: Math.max(0, at.row - 1), rowOff: 0 };
 		const start = cornerToPx(o.grid, from);
-		const to = pxToCorner(o.grid, start.x + w, start.y + h);
+		const [bw, bh] = upright && isQuarter(upright.rot) ? [h, w] : [w, h];
+		const to = pxToCorner(o.grid, start.x + bw, start.y + bh);
+		const turned = upright ? `${upright.rot ? ` rot="${upright.rot * 60000}"` : ""}${upright.flipH ? ' flipH="1"' : ""}${upright.flipV ? ' flipV="1"' : ""}` : "";
 		const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 		const corner = (tag: string, c: Corner) => `<xdr:${tag}><xdr:col>${c.col}</xdr:col><xdr:colOff>${c.colOff}</xdr:colOff><xdr:row>${c.row}</xdr:row><xdr:rowOff>${c.rowOff}</xdr:rowOff></xdr:${tag}>`;
 		const E = (px: number) => Math.round(px * EMU_PER_PX);
-		const xml = `<xdr:twoCellAnchor xmlns:xdr="${NS_XDR}" xmlns:a="${NS_A}" editAs="oneCell">${corner("from", from)}${corner("to", to)}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="Picture ${id - 1}" descr="${esc(name)}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="${NS_REL}" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="${E(start.x)}" y="${E(start.y)}"/><a:ext cx="${E(w)}" cy="${E(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>`;
+		const xml = `<xdr:twoCellAnchor xmlns:xdr="${NS_XDR}" xmlns:a="${NS_A}" editAs="oneCell">${corner("from", from)}${corner("to", to)}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="Picture ${id - 1}" descr="${esc(name)}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="${NS_REL}" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm${turned}><a:off x="${Math.max(0, E(start.x + (bw - w) / 2))}" y="${Math.max(0, E(start.y + (bh - h) / 2))}"/><a:ext cx="${E(w)}" cy="${E(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>`;
 		o.drawingDoc.documentElement.appendChild(o.drawingDoc.importNode(parseXml(xml).documentElement, true));
 		await write(o, parseXml, serialize);
 		return save(pkg.zip);
 	});
+}
+
+/** The names of the slicer caches that filter a table (`columns`: only those on these columns, by id). */
+export async function tableSlicerCaches(pkg: Pkg, tableId: string, columns: string[] | null, parseXml: ParseXml): Promise<Set<string>> {
+	const out = new Set<string>();
+	for (const n of Object.keys(pkg.zip.files)) {
+		if (!/^\/?xl[\\/]slicerCaches[\\/][^\\/]+\.xml$/i.test(n)) continue;
+		const root = parseXml(await pkg.zip.file(n)!.async("string")).documentElement;
+		if (all(root, "tableSlicerCache").some((t) => t.getAttribute("tableId") === tableId && (!columns || columns.includes(t.getAttribute("column") ?? "")))) out.add(root.getAttribute("name") ?? "");
+	}
+	return out;
+}
+
+/**
+ * Deletes the slicers that filter a table (`columns`: only those on these columns, by id), as Excel does when the table
+ * is turned into a range or the column goes. The file as it was when there are none. Refused for one on a sheet whose
+ * protection keeps its objects from being changed.
+ */
+export async function deleteTableSlicers(data: Uint8Array, tableId: string, columns: string[] | null, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	if ((await openPackage(data, parseXml)).strict) {
+		let changed = false;
+		const out = await transitionally(data, async (plain) => {
+			const without = await deleteTableSlicers(plain, tableId, columns, parseXml, serialize);
+			changed = without !== plain;
+			return without;
+		});
+		return changed ? out : data;
+	}
+	for (;;) {
+		const pkg = await openPackage(data, parseXml);
+		const caches = await tableSlicerCaches(pkg, tableId, columns, parseXml);
+		if (!caches.size) return data;
+		const names = new Set<string | null>();
+		for (const n of Object.keys(pkg.zip.files)) {
+			if (!/^\/?xl[\\/]slicers[\\/][^\\/]+\.xml$/i.test(n)) continue;
+			for (const s of elements(parseXml(await pkg.zip.file(n)!.async("string")).documentElement)) if (caches.has(s.getAttribute("cache") ?? "")) names.add(s.getAttribute("name"));
+		}
+		let target: DrawingTarget | undefined;
+		for (const s of names.size ? all(parseXml((await pkg.read(pkg.wbPath))!), "sheet") : []) {
+			const sheet = s.getAttribute("name") ?? "";
+			const o = await pkg.sheetPath(sheet).then(() => openSheet(pkg, sheet, parseXml, false)).catch(() => null);
+			const tops = o ? elements(o.drawingDoc.documentElement) : [], index = tops.findIndex((t) => all(t, "slicer").some((x) => names.has(x.getAttribute("name"))));
+			if (!o || index < 0) continue;
+			const locked = readProtection((await pkg.read(o.sheetZip)) ?? "");
+			if (locked && !locked.allowed.has("objects")) throw new DrawingError(`A slicer of this table is on ${sheet}, which is protected. Unprotect ${sheet} first.`);
+			if (all(tops[index]!, "grpSp").length) throw new DrawingError("A slicer of this table is in a group with other shapes. Ungroup it in Excel first.");
+			target = { sheet, drawing: o.drawingPath, index };
+			break;
+		}
+		if (!target) return data;
+		data = await deleteDrawing(data, target, parseXml, serialize);
+	}
 }

@@ -3,6 +3,7 @@ import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
+import { NS, rowsXml, smallBook } from "../../small-book";
 
 async function book(): Promise<string> {
 	const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/ironcalc-budget.xlsx"));
@@ -98,5 +99,89 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 			return btoa(s);
 		}), "base64"));
 		expect(await saved.file("xl/worksheets/sheet1.xml")!.async("string")).toMatch(/<row r="2"[^>]*hidden="1"/);
+	});
+
+	it("pastes merged cells without touching rows a filter hides or what formats cover, and copies a column on its own", async function () {
+		const rows = rowsXml({
+			1: { A: "Title" }, 2: { A: 1, B: 2, C: 3 }, 3: { A: 4, B: 5, C: 6 },
+			6: { E: "Kind", F: "Note" }, 7: { E: "x", F: "f7" }, 8: { E: "y", F: "f8" }, 9: { E: "x", F: "f9" },
+			12: { A: 10, B: 20, D: ["SUM(A12:B12)", 30] }, 14: { A: "wide" },
+		}, { 8: ' hidden="1"' });
+		const data = Buffer.from(await smallBook({ S: `${rows}<autoFilter ref="E6:F9"><filterColumn colId="0"><filters><filter val="x"/></filters></filterColumn></autoFilter><mergeCells count="2"><mergeCell ref="A1:C1"/><mergeCell ref="A14:B14"/></mergeCells>` })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, data) => {
+			const file = await app.vault.createBinary("Paste.xlsx", Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)).buffer);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any, el = () => view.contentEl as HTMLElement;
+			await until(() => el().querySelector<HTMLElement>("td[data-ref=A2]")?.innerText.trim());
+			const sheet = () => view.workbook.sheets[0];
+			const value = (ref: string) => sheet().cells.get(ref)?.value ?? null;
+			const merges = () => (sheet().merges ?? []).map((m: any) => `${m.r1},${m.c1},${m.r2},${m.c2}`).sort();
+			const pick = (r1: number, c1: number, r2 = r1, c2 = c1) => view.selectRect(sheet(), { r1, c1, r2, c2 });
+			const saved = async (n: number) => until(() => merges().length === n);
+			const out: Record<string, unknown> = {};
+
+			// The merged A14:B14 down the filtered list: row 8, hidden, keeps what it has.
+			pick(14, 1, 14, 2);
+			let clip = view.copyText(sheet(), false);
+			pick(7, 5, 9, 6);
+			await view.paste(sheet(), clip.text);
+			await saved(4);
+			out.filtered = [["E7", "F7", "E8", "F8", "E9", "F9"].map(value), merges()];
+
+			// Only its format on cells with something in them: it's kept, and so is the sum.
+			pick(12, 1);
+			await view.paste(sheet(), clip.text, "", "formats");
+			await saved(5);
+			out.formats = ["A12", "B12", "D12"].map(value);
+
+			// Column A by its heading, under a title merged across A1:C1.
+			pick(1, 1, view.size.rows, 1);
+			clip = view.copyText(sheet(), false);
+			out.column = clip.text.split("\n").slice(0, 3);
+			out.cut = view.copyText(sheet(), true);
+			out.notice = [...document.querySelectorAll<HTMLElement>(".notice")].some((n) => /Merged cells reach past these columns/.test(n.textContent ?? ""));
+
+			// A selection that touches a merge takes in all of it, on screen too.
+			pick(1, 1, 3, 2);
+			out.wide = [view.selection(), !!el().querySelector("td[data-ref=C3]")?.classList.contains("is-in-range")];
+			// Merged cells pasted where they'd cut through others are refused, and nothing's lost.
+			pick(14, 1);
+			clip = view.copyText(sheet(), false);
+			pick(7, 4);
+			const mtime = file.stat.mtime;
+			await view.paste(sheet(), clip.text);
+			await (window as any).__ingotSettle(500);
+			out.through = [value("D7"), value("E7"), [...document.querySelectorAll<HTMLElement>(".notice")].some((n) => /cut through the merged cells E7:F7/.test(n.textContent ?? "")), file.stat.mtime > mtime];
+			return out;
+		}, data);
+		console.log(JSON.stringify(r));
+		expect(r).toEqual({
+			wide: [{ r1: 1, c1: 1, r2: 3, c2: 3 }, true], through: [null, "wide", true, false], filtered: [["wide", null, "y", "f8", "wide", null], ["1,1,1,3", "14,1,14,2", "7,5,7,6", "9,5,9,6"]],
+			formats: [10, 20, 30], column: ["Title", "1", "4"], cut: null, notice: true,
+		});
+	});
+
+	it("draws a whole column's and row's format on their empty cells", async function () {
+		const styles = `<styleSheet ${NS}><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${["FFFFFF00", "FF00FF00"].map((c) => `<fill><patternFill patternType="solid"><fgColor rgb="${c}"/></patternFill></fill>`).join("")}</fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="3"><xf/><xf fillId="2" applyFill="1"/><xf fillId="3" applyFill="1"/></cellXfs></styleSheet>`;
+		const made = await smallBook({ S: '<cols><col min="2" max="2" width="9" style="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="3" s="2" customFormat="1"/></sheetData>' }, { wbRels: [["rId9", "styles", "styles.xml"]], parts: { "xl/styles.xml": styles } });
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const file = await app.vault.createBinary("Lines.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const td = (ref: string) => (leaf.view as any).contentEl.querySelector(`td[data-ref=${ref}]`) as HTMLElement | null;
+			for (let t = 0; t < 10000 && !td("A1")?.innerText.trim(); t += 100) await (window as any).__ingotSettle(100);
+			const plain = getComputedStyle(td("A2")!).backgroundColor;
+			return ["B1", "B2", "B5", "A3", "B3"].map((ref) => { const c = getComputedStyle(td(ref)!).backgroundColor; return c === plain ? "plain" : c; });
+		}, Buffer.from(made).toString("base64"));
+		expect(r).toEqual(["plain", "rgb(255, 255, 0)", "rgb(255, 255, 0)", "rgb(0, 255, 0)", "rgb(0, 255, 0)"]);
 	});
 });

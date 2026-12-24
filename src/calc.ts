@@ -31,6 +31,12 @@ import { groupBy, groupCall, groupFunction, pivotBy } from "./groupby";
 import { MAX_COL, MAX_ROW, mapRefs, parseRefBody } from "./refs";
 export { completeFormula, fromFileFormula, toFileFormula, withTable } from "./file-formula";
 
+/** The results of a formula that fills several cells, from its own cell on, when it fills others than the file says. */
+export interface ArrayResult { sheet: string; ref: string; values: CellValue[][]; trusted: boolean; /** It fills more cells than Ingot saves; `values` is left empty. */ big?: boolean }
+
+/** The most cells one formula's results are saved to; Excel fills in larger ones as it opens the file. */
+const MOST_FILLED = 20_000;
+
 export interface Recalculated {
 	sheet: string;
 	ref: string;
@@ -85,10 +91,25 @@ export class Calculator {
 	private extra = 0;
 	/** Sheets (lowercase) whose hidden rows were all hidden by a filter, so SUBTOTAL(1-11) skips them as SUBTOTAL(101-111) does. */
 	private filtered = new Set<string>();
+	/** On the other sheets, the rows a filter hides, in order. */
+	private filteredRows = new Map<string, number[]>();
 	/** The workbook's tables, for formulas that name them (Table1[Sales]). */
 	private tables: TablePlace[] = [];
 	/** By sheet: cells an array formula's results fill, other than its own. */
 	private filled = new Map<string, Set<string>>();
+	/** How many rows and columns each array formula's results fill, as the file has it, by "Sheet!A1". */
+	private extents = new Map<string, [number, number]>();
+	/** Those that IronCalc has filling another number of cells than Excel saved: Excel has the last word on them. */
+	private odd = new Set<string>();
+	/**
+	 * Old array formulas (Ctrl+Shift+Enter), held at the range they were entered in, by "Sheet!A1": one result, row or
+	 * column repeats over the range, and what's past a longer one is #N/A. With the formula as IronCalc has it.
+	 */
+	private fixed = new Map<string, { sheet: number; row: number; col: number; rows: number; cols: number; input: string; blocked?: boolean }>();
+	/** Those whose results run into merged cells or a table, which Excel leaves unfilled (#SPILL!). */
+	private stuck = new Set<string>();
+	/** Those whose results are too many to save, once said. */
+	private big = new Set<string>();
 	/**
 	 * GROUPBY and PIVOTBY cells, which IronCalc doesn't have: worked out here after each recalculation, their results put
 	 * into IronCalc as values. With the area their last results filled, and Excel's saved results to use when they can't.
@@ -128,8 +149,9 @@ export class Calculator {
 		this.addLinks(wb);
 		this.addPivots(wb);
 		for (const s of wb.sheets) {
-			if (![...s.hiddenRows ?? []].every((r) => s.filters?.some(([a, b]) => r > a && r <= b))) continue;
-			this.filtered.add(s.name.toLowerCase());
+			const hidden = [...s.hiddenRows ?? []], out = hidden.filter((r) => s.filters?.some(([a, b]) => r > a && r <= b));
+			if (out.length === hidden.length) this.filtered.add(s.name.toLowerCase());
+			else if (out.length) this.filteredRows.set(s.name.toLowerCase(), out.sort((a, b) => a - b));
 		}
 		for (const n of wb.names) {
 			const at = n.scope === undefined || n.scope === null ? undefined : wb.sheets[n.scope]?.name;
@@ -159,6 +181,7 @@ export class Calculator {
 				k = end + 1;
 			}
 		});
+		const blocked: [sheet: number, row: number, col: number][] = [];
 		wb.sheets.forEach((s, i) => {
 			// Cells an array formula's results fill: the formula fills them again, and a value saved there would block it.
 			const filled = new Set<string>();
@@ -204,9 +227,18 @@ export class Calculator {
 				if (held) this.randoms.add(`${s.name}!${ref}`);
 				const input = f !== null && !held ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}` : inputFor(c.value);
 				if (input !== null) this.model.setUserInput(i, p.row, p.col, input);
+				if (c.formula && c.value === "#SPILL!") blocked.push([i, p.row, p.col]);
 			}
 		});
 		this.timedEvaluate();
+		// Of two array formulas in each other's way, IronCalc may fill the cells of the one Excel has as blocked: that one stays so.
+		const freed = blocked.filter(([i, row, col]) => {
+			const s = wb.sheets[i]!, ref = `${indexToCol(col)}${row}`, size = this.extentOf(s.name, ref);
+			return this.value(s.name, ref) !== "#SPILL!" && !this.inTheWay(s.name, ref, size) && this.overlapsAnother(i, row, col, size);
+		});
+		for (const [i, row, col] of freed) this.model.setUserInput(i, row, col, "#SPILL!");
+		if (freed.length) this.timedEvaluate();
+		this.fixArrays();
 		this.fillGroups();
 		this.fillTables();
 		for (const s of wb.sheets) {
@@ -219,13 +251,78 @@ export class Calculator {
 			for (const [ref, c] of s.cells) {
 				if (!c.formula) continue;
 				const key = `${s.name}!${ref}`;
+				if (c.spill) {
+					const p = parseRefBody(c.spill);
+					const has: [number, number] = p ? [p.r2! - p.r1! + 1, p.c2! - p.c1! + 1] : [1, 1];
+					this.extents.set(key, has);
+					const now = this.extentOf(s.name, ref);
+					if (has[0] * has[1] > 1 && now && (now[0] !== has[0] || now[1] !== has[1])) this.odd.add(key);
+				}
 				// A formula saved without a result (files written by scripts) counts as changed, so the first edit fills it in.
 				if (c.value === null) { this.last.set(key, null); continue; }
 				const v = this.value(s.name, ref);
 				this.last.set(key, v);
-				if (!sameValue(v, c.value, true)) this.untrusted.add(key);
+				if (c.value === "#SPILL!" && c.spill && this.inTheWay(s.name, ref, this.extentOf(s.name, ref))) this.stuck.add(key);
+				else if (!sameValue(v, c.value, true)) this.untrusted.add(key);
 			}
 		}
+	}
+
+	/**
+	 * Has IronCalc fill the whole range of each old array formula (and each of an .ods file's), whatever size its result
+	 * is or becomes. Where that isn't what the file has, the formula takes the room it needs.
+	 */
+	private fixArrays(): void {
+		const tried: { key: string; cells: Workbook["sheets"][number]["cells"]; was: CellValue[][] | null }[] = [];
+		this.wb.sheets.forEach((s, i) => {
+			for (const [ref, c] of s.cells) {
+				const p = parseA1(ref), at = c.spill && c.formula && c.value !== null && c.value !== "#SPILL!" ? parseRefBody(c.spill) : null;
+				if (!p || !at || at.r1 !== p.row || at.c1 !== p.col || c.dynamic || groupCall(c.formula!)) continue;
+				const rows = at.r2! - at.r1 + 1, cols = at.c2! - at.c1 + 1, own = this.extentOf(s.name, ref) ?? [1, 1];
+				const same = own[0] === rows && own[1] === cols;
+				if (rows * cols > 100000) continue;
+				const key = `${s.name}!${ref}`, input = this.model.getCellContent(i, p.row, p.col);
+				if (!input.startsWith("=")) continue;
+				tried.push({ key, cells: s.cells, was: same ? this.valuesIn(i, p.row, p.col, rows, cols) : null });
+				this.fixed.set(key, { sheet: i, row: p.row, col: p.col, rows, cols, input });
+			}
+		});
+		if (!tried.length) return;
+		for (const { key } of tried) this.setFixed(key);
+		this.timedEvaluate();
+		let undone = false;
+		for (const { key, cells, was } of tried) {
+			const f = this.fixed.get(key);
+			if (!f) continue;
+			const now = this.valuesIn(f.sheet, f.row, f.col, f.rows, f.cols);
+			const shows = (at: (r: number, k: number) => CellValue) => now.every((line, r) => line.every((v, k) => sameValue(v, at(r, k), true)));
+			if (shows((r, k) => cells.get(`${indexToCol(f.col + k)}${f.row + r}`)?.value ?? null)) continue;
+			// Holding one of its result's size changes nothing; a cell IronCalc has otherwise than the file keeps what's saved.
+			if (was && shows((r, k) => was[r]![k]!)) continue;
+			this.unfix(key, true);
+			undone = true;
+		}
+		if (undone) this.timedEvaluate();
+	}
+
+	/** Has IronCalc fill the range of the old array formula `key`: against a block of that size, its result repeats as Excel's does. */
+	private setFixed(key: string): void {
+		const f = this.fixed.get(key)!;
+		try {
+			this.model.rangeClearContents(f.sheet, f.row, f.col, f.row + f.rows - 1, f.col + f.cols - 1);
+			this.model.setUserArrayFormula(f.sheet, f.row, f.col, f.cols, f.rows, f.rows * f.cols === 1 ? f.input : `=IF(SEQUENCE(${f.rows},${f.cols}),${f.input.slice(1)})`);
+		} catch {
+			// Its range runs into something: it stays a formula that takes the room it needs.
+			this.unfix(key, true);
+		}
+	}
+
+	/** Takes an old array formula off its range, and with `keep` leaves the formula in its own cell. */
+	private unfix(key: string, keep: boolean): void {
+		const f = this.fixed.get(key)!;
+		this.fixed.delete(key);
+		this.model.rangeClearContents(f.sheet, f.row, f.col, f.row + f.rows - 1, f.col + f.cols - 1);
+		if (keep) this.model.setUserInput(f.sheet, f.row, f.col, f.input);
 	}
 
 	/**
@@ -277,13 +374,15 @@ export class Calculator {
 	private engine(formula: string, sheet?: string, row?: number, scope?: string): string {
 		if (this.ownNames.size) formula = this.writeNames(formula, sheet ?? scope, 0);
 		if (this.wb.date1904) formula = dates1904(formula);
+		// The results of a formula that's gone.
+		if (formula.includes("#REF!")) formula = formula.replace(/(?:_xlfn\.)?ANCHORARRAY\(\s*(?:(?:'(?:[^']|'')*'|[\p{L}\p{N}_.]+)!)?#REF!\s*\)/giu, "#REF!");
 		let f = fromFileFormula(trimRefsForEngine(tableRefs(formula, this.tables, row)));
 		if (this.frozen !== null && sheet !== undefined) f = freezeTime(f, this.frozen);
 		if (f.includes(":")) f = expandSheetRuns(f, this.wb.sheets.map((s) => s.name));
 		// [0]!Rate is this workbook's own name, as Excel saves one after the sheet it was kept on is deleted.
 		if (this.linkSheets.size || f.includes("[0]")) f = relink(f, (b, s) => this.linkSheets.get(`${b}|${s.toLowerCase()}`) ?? null, (b, n, at) => (b === 0 && !at ? n : this.linkNames.get(`${b}|${at ? `${at.toLowerCase()}!` : ""}${n.toLowerCase()}`) ?? null));
 		if (this.pivots.length && sheet !== undefined) f = rewritePivotCalls(f, (a) => this.pivotLookup(a, sheet));
-		if (sheet !== undefined && /SUBTOTAL/i.test(f)) f = filteredSubtotals(f, (x) => this.filtered.has(x || sheet.toLowerCase()));
+		if (sheet !== undefined && /SUBTOTAL/i.test(f)) f = filteredSubtotals(f, (x) => this.filtered.has(x || sheet.toLowerCase()), (x) => this.filteredRows.get(x || sheet.toLowerCase()) ?? [], this.filteredRows.size > 0);
 		return engineFormula(f, sheet === undefined ? undefined : (ref, nested, hidden) => this.keepCells(ref, sheet, nested, hidden));
 	}
 
@@ -370,7 +469,8 @@ export class Calculator {
 		const pairs: [string, string][] = [];
 		for (let i = 2; i < args.length; i += 2) {
 			const field = text(args[i]);
-			if (field === null || !p.data.fields.includes(field.toLowerCase())) return null;
+			// No item (Excel's way to ask for blanks) isn't one Ingot can look up.
+			if (field === null || !args[i + 1]?.trim() || !p.data.fields.includes(field.toLowerCase())) return null;
 			pairs.push([field.toLowerCase(), args[i + 1]!]);
 		}
 		pairs.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
@@ -424,15 +524,101 @@ export class Calculator {
 		this.setMany(sheet, [{ ref, input }]);
 	}
 
+	/** How many rows and columns a formula's results fill now; null for one that gives a single value. */
+	private extentOf(sheet: string, ref: string): [number, number] | null {
+		const i = this.sheet(sheet), p = parseA1(ref);
+		if (!p) return null;
+		const group = this.groups.find((g) => g.sheet === i && g.row === p.row && g.col === p.col);
+		if (group) return group.filled;
+		const at = this.model.getCellArrayStructure(i, p.row, p.col);
+		if (typeof at === "string") return null;
+		const size = "DynamicAnchor" in at ? at.DynamicAnchor : "ArrayAnchor" in at ? at.ArrayAnchor : null;
+		return size && [size[1], size[0]];
+	}
+
+	/** Whether results of this size from this cell would run into merged cells or a table, which IronCalc doesn't look at. */
+	private inTheWay(sheet: string, ref: string, size: [number, number] | null): boolean {
+		const p = parseA1(ref), s = this.wb.sheets[this.sheet(sheet)];
+		if (!p || !s || !size || size[0] * size[1] < 2) return false;
+		const over = (r: { r1: number; c1: number; r2: number; c2: number }) => r.r1 < p.row + size[0] && r.r2 >= p.row && r.c1 < p.col + size[1] && r.c2 >= p.col;
+		return !!s.merges?.some(over) || this.tables.some((t) => t.sheet === s.name && over(t));
+	}
+
+	/** Whether results of this size from this cell run into cells the file has another array formula filling. */
+	private overlapsAnother(sheet: number, row: number, col: number, size: [number, number] | null): boolean {
+		if (!size || size[0] * size[1] < 2) return false;
+		for (const [ref, c] of this.wb.sheets[sheet]!.cells) {
+			const p = c.spill && c.formula && ref !== `${indexToCol(col)}${row}` ? parseRefBody(c.spill) : null;
+			if (p && p.r1! < row + size[0] && p.r2! >= row && p.c1! < col + size[1] && p.c2! >= col) return true;
+		}
+		return false;
+	}
+
+	/** The array formulas that fill other cells than the file says (or than when this was last asked), with their results. */
+	arrays(): ArrayResult[] {
+		const out: ArrayResult[] = [];
+		for (const [key, had] of this.extents) {
+			const cut = key.lastIndexOf("!"), sheet = key.slice(0, cut), ref = key.slice(cut + 1);
+			const now = this.extentOf(sheet, ref), p = parseA1(ref);
+			if (!now || !p) continue;
+			const was = this.stuck.has(key), stuck = this.inTheWay(sheet, ref, now);
+			if (stuck && was) continue;
+			if (!stuck && !was && now[0] === had[0] && now[1] === had[1]) continue;
+			if (!stuck && now[0] * now[1] > MOST_FILLED) {
+				if (!this.big.has(key)) out.push({ sheet, ref, values: [], trusted: false, big: true });
+				this.big.add(key);
+				continue;
+			}
+			if (stuck) this.stuck.add(key);
+			else this.stuck.delete(key);
+			if (stuck) now.splice(0, 2, 1, 1);
+			const values = stuck ? [["#SPILL!"]] : this.valuesIn(this.sheet(sheet), p.row, p.col, now[0], now[1]);
+			const first = values[0]?.[0] ?? null, formula = this.wb.sheets[this.sheet(sheet)]?.cells.get(ref)?.formula ?? "";
+			const trusted = !this.untrusted.has(key) && !this.odd.has(key) && (stuck || !isEngineGap(first, null) || isOwnError(formula, first));
+			out.push({ sheet, ref, values, trusted });
+			if (!trusted) continue;
+			this.extents.set(key, now);
+			const name = this.wb.sheets[this.sheet(sheet)]!.name, filled = this.filled.get(name) ?? new Set<string>();
+			this.filled.set(name, filled);
+			const each = ([rows, cols]: [number, number], f: (at: string, r: number, c: number) => void) => {
+				for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) if (r || c) f(`${indexToCol(p.col + c)}${p.row + r}`, r, c);
+			};
+			each(had, (at) => { filled.delete(at); this.last.delete(`${name}!${at}`); });
+			if (!this.groups.some((g) => g.name === name && g.row === p.row && g.col === p.col)) each(now, (at, r, c) => { filled.add(at); this.untrusted.delete(`${name}!${at}`); this.last.set(`${name}!${at}`, values[r]![c]!); });
+		}
+		return out;
+	}
+
 	/** Sets several cells, then recalculates once. An empty input clears the cell. Formulas set are followed from then on. */
 	setMany(sheet: string, inputs: { ref: string; input: string }[]): void {
 		const i = this.sheet(sheet);
-		for (const { ref, input } of inputs) {
+		inputs: for (const { ref, input } of inputs) {
 			const p = parseA1(ref);
 			if (!p) throw new Error(`"${ref}" isn't a cell reference.`);
 			this.groupEdited(i, p.row, p.col, input);
+			for (const [key, f] of this.fixed) {
+				if (f.sheet !== i || p.row < f.row || p.row >= f.row + f.rows || p.col < f.col || p.col >= f.col + f.cols) continue;
+				if (p.row === f.row && p.col === f.col) this.unfix(key, false);
+				else if (input !== "" && !f.blocked) {
+					// Something typed in its range blocks it, as it does a dynamic one, until it's cleared.
+					this.model.rangeClearContents(i, f.row, f.col, f.row + f.rows - 1, f.col + f.cols - 1);
+					this.model.setUserInput(i, f.row, f.col, "#SPILL!");
+					f.blocked = true;
+					// The file's array is its own cell from then on, so filling the range again is a change to save.
+					this.extents.set(key, [1, 1]);
+					for (let r = 0; r < f.rows; r++) for (let k = 0; k < f.cols; k++) if (r || k) this.filled.get(this.wb.sheets[i]!.name)?.delete(`${indexToCol(f.col + k)}${f.row + r}`);
+				} else if (input === "" && !f.blocked) continue inputs;
+			}
 			if (input === "") this.model.setUserInput(i, p.row, p.col, "");
 			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${this.engine(input.slice(1), this.wb.sheets[i]!.name, p.row)}` : input);
+		}
+		for (const [key, f] of this.fixed) {
+			if (!f.blocked || f.sheet !== i) continue;
+			let free = true;
+			for (let r = 0; r < f.rows; r++) for (let k = 0; k < f.cols; k++) if ((r || k) && this.model.getCellContent(i, f.row + r, f.col + k) !== "") free = false;
+			if (!free) continue;
+			f.blocked = false;
+			this.setFixed(key);
 		}
 		this.timedEvaluate();
 		this.fillGroups();
@@ -442,6 +628,13 @@ export class Calculator {
 			const p = parseA1(ref)!;
 			const at = `${indexToCol(p.col)}${p.row}`, key = `${own.name}!${at}`;
 			this.untrusted.delete(key);
+			this.odd.delete(key);
+			this.stuck.delete(key);
+			this.big.delete(key);
+			const had = this.extents.get(key);
+			if (had) for (let r = 0; r < had[0]; r++) for (let c = 0; c < had[1]; c++) if (r || c) this.filled.get(own.name)?.delete(`${indexToCol(p.col + c)}${p.row + r}`);
+			this.extents.delete(key);
+			if (input.startsWith("=") && this.extentOf(own.name, at)) this.extents.set(key, [1, 1]);
 			if (input.startsWith("=")) {
 				own.cells.set(at, { value: null, text: "", formula: input.slice(1) });
 				this.last.set(key, this.value(own.name, at));
@@ -472,6 +665,8 @@ export class Calculator {
 		const text = this.model.getFormattedCellValue(i, p.row, p.col);
 		if (type === 4) return text.toUpperCase() === "TRUE";
 		if (text === "" && this.model.getCellContent(i, p.row, p.col) === "") return null;
+		// FORMULATEXT of an old array formula: its own formula, in braces, rather than the one that holds its range.
+		if (text.startsWith("=IF(SEQUENCE(")) for (const f of this.fixed.values()) if (text === this.model.getCellContent(f.sheet, f.row, f.col)) return `{${f.input}}`;
 		return text;
 	}
 
@@ -769,7 +964,11 @@ export class Calculator {
 				const p = parseA1(ref);
 				if (!p || !c.formula || !(VOLATILE.test(c.formula) || randoms.has(`${s.name}!${ref}`)) || filled?.has(ref)) continue;
 				const f = tableRefs(c.formula, this.tables, p.row);
-				this.model.setUserInput(i, p.row, p.col, `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}`);
+				const input = `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}`, key = `${s.name}!${ref}`, block = this.fixed.get(key);
+				if (block) {
+					block.input = input;
+					if (!block.blocked) this.setFixed(key);
+				} else this.model.setUserInput(i, p.row, p.col, input);
 			}
 		});
 		this.timedEvaluate();
@@ -807,7 +1006,7 @@ export class Calculator {
 			const v = this.value(sheet, ref);
 			if (sameValue(v, this.last.get(key) ?? saved)) continue;
 			this.last.set(key, v);
-			out.push({ sheet, ref, value: v, trusted: !this.untrusted.has(key) });
+			out.push({ sheet, ref, value: v, trusted: !this.untrusted.has(key) && !this.stuck.has(key) });
 		}
 		return out;
 	}
@@ -816,7 +1015,7 @@ export class Calculator {
 	results(values = true): Recalculated[] {
 		return [...this.resultCells()].map(([sheet, ref]) => {
 			const key = `${sheet}!${ref}`;
-			return { sheet, ref, value: values ? this.value(sheet, ref) : null, trusted: !this.untrusted.has(key) };
+			return { sheet, ref, value: values ? this.value(sheet, ref) : null, trusted: !this.untrusted.has(key) && !this.odd.has(key) && !this.stuck.has(key) };
 		});
 	}
 
@@ -859,7 +1058,7 @@ export function resultEdits(changed: Recalculated[], wb: Workbook, skip: (sheet:
 		if (skip(c.sheet, c.ref)) continue;
 		const cell = wb.sheets.find((s) => s.name === c.sheet)?.cells.get(c.ref);
 		const saved = cell?.value ?? null;
-		if (!c.trusted || isEngineGap(c.value, saved)) { stale = true; continue; }
+		if (!c.trusted || (isEngineGap(c.value, saved) && !isOwnError(cell?.formula ?? "", c.value))) { stale = true; continue; }
 		if (roundsDifferently(cell?.formula)) stale = true;
 		// A cell another's results fill (GROUPBY's, FILTER's): its value is saved, and Excel lays the results out again.
 		if (!cell?.formula) stale = true;
@@ -877,8 +1076,8 @@ export function movedEdits(before: Recalculated[], after: Recalculated[], wb: Wo
 	const trusted = new Map(before.map((c) => [`${c.sheet}!${c.ref}`, c.trusted]));
 	const sheets = new Map(wb.sheets.map((s) => [s.name, s]));
 	return after.flatMap((c): CellEdit[] => {
-		const was = from(c.sheet, c.ref), saved = sheets.get(c.sheet)?.cells.get(c.ref)?.value ?? null;
-		if ((was !== null && trusted.get(was) === false) || sameValue(c.value, saved, true) || isEngineGap(c.value, saved)) return [];
+		const was = from(c.sheet, c.ref), cell = sheets.get(c.sheet)?.cells.get(c.ref), saved = cell?.value ?? null;
+		if ((was !== null && trusted.get(was) === false) || sameValue(c.value, saved, true) || (isEngineGap(c.value, saved) && !isOwnError(cell?.formula ?? "", c.value))) return [];
 		return [{ sheet: c.sheet, ref: c.ref, value: c.value, resultOnly: true }];
 	});
 }
@@ -886,6 +1085,9 @@ export function movedEdits(before: Recalculated[], after: Recalculated[], wb: Wo
 /** Formulas Excel has the last word on: IronCalc's TEXT rounds halves to the even digit (TEXT(2.5,"0") is 2, where Excel
  *  has 3), and AGGREGATE can't always do what its options ask (see engineFormula). */
 export const roundsDifferently = (formula: string | null | undefined): boolean => /\b(?:TEXT|AGGREGATE)\s*\(/i.test(formula ?? "");
+
+/** Whether an error is what Excel gives too for a formula typed: results with no room, or a FILTER that finds nothing. */
+export const isOwnError = (formula: string, result: CellValue): boolean => result === "#SPILL!" || (result === "#CALC!" && /\bFILTER\s*\(/i.test(formula));
 
 export function isEngineGap(result: CellValue, saved: CellValue): boolean {
 	return typeof result === "string" && ENGINE_GAPS.has(result) && result !== saved;

@@ -2,11 +2,13 @@
 // sheet, named "Budget (2)", with its own copies of what the sheet owns (drawings and charts, notes, threaded comments,
 // tables, pivot tables, printer settings). Pictures and pivot caches are shared, as Excel shares them. References in
 // the copy to its own sheet point to the copy, and its tables get new names, which its formulas follow. Names that
-// belong to the sheet are copied for the new one. Sheets with slicers or timelines are refused.
+// belong to the sheet are copied for the new one, and its slicers filter the copy's tables and pivot tables. Sheets with
+// timelines are refused.
 import JSZip from "jszip";
 import { SheetError, badSheetName, sheetPrefix } from "./sheets";
 import { renameNames } from "./file-formula";
-import { mapAttrRefs, mapRefs, mapSheetNames, mapVmlRefs } from "./refs";
+import { mapAttrRefs, mapRefs, mapSheetNames, mapVmlRefs, parseRefBody } from "./refs";
+import { transitionally } from "./strict";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
 import { newElement, relsPath, resolveTarget } from "./xlsx";
 
@@ -17,13 +19,14 @@ const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationsh
 const NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
 const NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types";
 const WORKSHEET_REL = `${NS_REL}/worksheet`;
+const CHARTSHEET_REL = `${NS_REL}/chartsheet`;
 const WORKSHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 /** Parts a copied sheet gets its own copy of, by the end of their relationship's type. The rest (pictures, pivot
  *  caches, embedded files, people) are shared with the sheet, as Excel shares them. */
 const OWN = ["/drawing", "/chart", "/chartUserShapes", "/chartStyle", "/chartColorStyle", "/chartEx", "/vmlDrawing", "/comments",
-	"/threadedComment", "/table", "/pivotTable", "/printerSettings", "/ctrlProp", "/customProperty", "/queryTable"];
+	"/threadedComment", "/table", "/pivotTable", "/printerSettings", "/ctrlProp", "/customProperty", "/queryTable", "/slicer"];
 const owned = (type: string) => OWN.some((k) => type.endsWith(k));
 
 /** The name Excel gives a copy of `name`: "Budget (2)", or the next number free, cut to fit 31 characters. */
@@ -35,6 +38,9 @@ export function copyName(name: string, others: string[]): string {
 		if (!others.some((o) => o.toLowerCase() === out.toLowerCase())) return out;
 	}
 }
+
+/** `base` with a number after it, for a table or name: "Sales3", but "Tax_3", since Excel takes no name that reads as a cell. */
+const numbered = (base: string, n: number) => (parseRefBody(`${base}${n}`) ? `${base}_${n}` : `${base}${n}`);
 
 /** A new id as Excel writes them: upper case, in braces. */
 const guid = () => `{${crypto.randomUUID().toUpperCase()}}`;
@@ -87,6 +93,16 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	const wbPath = (await relsOf("")).find((r) => r.type.endsWith("/officeDocument"))?.target ?? "xl/workbook.xml";
 	const wb = await load(wbPath);
 	if (!wb) throw new Error("Not a valid .xlsx file: the workbook part is missing.");
+	if (/purl\.oclc\.org\/ooxml/.test((await text(wbPath)) ?? "")) {
+		// A Strict file is copied in the usual form, whose names for relationships the copy is written with, and kept Strict.
+		let name = "";
+		const bytes = await transitionally(data instanceof Uint8Array ? data : new Uint8Array(data), async (plain) => {
+			const made = await duplicateSheet(plain, sheet, parseXml, serialize);
+			name = made.name;
+			return made.bytes;
+		});
+		return { bytes, name };
+	}
 	const protection = wb.getElementsByTagNameNS("*", "workbookProtection")[0];
 	if (protection && /^(?:1|true)$/.test(protection.getAttribute("lockStructure") ?? "")) {
 		throw new SheetError("The workbook's structure is protected, so its sheets can't be copied. Unprotect it in Excel first.");
@@ -101,12 +117,14 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	const i = list.findIndex((s) => s.name.toLowerCase() === sheet.toLowerCase());
 	if (i < 0) throw new SheetError(`No sheet named "${sheet}".`);
 	const src = list[i]!;
-	if (!src.rel?.type.endsWith("/worksheet") || !find(src.rel.target)) throw new SheetError(`${src.name} isn't a worksheet. Copy it in Excel.`);
+	const isChart = !!src.rel?.type.endsWith("/chartsheet");
+	if ((!isChart && !src.rel?.type.endsWith("/worksheet")) || !src.rel || !find(src.rel.target)) throw new SheetError(`${src.name} isn't a worksheet or a chart sheet. Copy it in Excel.`);
+	const kind = isChart ? CHARTSHEET_REL : WORKSHEET_REL;
 	const srcPath = find(src.rel.target)!;
 	const sheetXml = (await text(srcPath))!;
 	const srcRels = await relsOf(srcPath);
-	if (srcRels.some((r) => /\/(?:slicer|timeline)$/.test(r.type)) || /<(?:\w+:)?(?:slicerList|timelineRefs)\b/.test(sheetXml)) {
-		throw new SheetError(`${src.name} has a slicer or timeline, which Ingot can't copy. Copy the sheet in Excel.`);
+	if (srcRels.some((r) => /\/timeline$/.test(r.type)) || /<(?:\w+:)?timelineRefs\b/.test(sheetXml)) {
+		throw new SheetError(`${src.name} has a timeline, which Ingot can't copy. Copy the sheet in Excel.`);
 	}
 	const name = copyName(src.name, list.map((s) => s.name));
 	if (badSheetName(name, list.map((s) => s.name))) throw new SheetError(`Can't name the copy of ${src.name}.`);
@@ -121,6 +139,13 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	// Content types: a copied part gets the same type as its original.
 	const ct = await load("[Content_Types].xml");
 	const overrides = ct ? Array.from(ct.getElementsByTagNameNS("*", "Override")) : [];
+	// LibreOffice lists each list of links by name, which leaves out the copies'.
+	if (ct && !Array.from(ct.getElementsByTagNameNS("*", "Default")).some((d) => d.getAttribute("Extension")?.toLowerCase() === "rels")) {
+		const d = ct.createElementNS(ct.documentElement.namespaceURI ?? NS_CT, "Default");
+		d.setAttribute("Extension", "rels");
+		d.setAttribute("ContentType", "application/vnd.openxmlformats-package.relationships+xml");
+		ct.documentElement.insertBefore(d, ct.documentElement.firstChild);
+	}
 	const typeOf = (path: string) => overrides.find((o) => (o.getAttribute("PartName") ?? "").replace(/^\//, "").toLowerCase() === path.toLowerCase())?.getAttribute("ContentType") ?? null;
 	const addType = (path: string, type: string | null) => {
 		if (!ct || !type) return;
@@ -141,7 +166,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 		const key = from.toLowerCase();
 		const done = copies.get(key);
 		if (done) return done.to;
-		const to = type === WORKSHEET_REL ? freeBeside(`${from.replace(/[^/]*$/, "")}sheet.xml`) : freeBeside(from);
+		const to = type === WORKSHEET_REL || type === CHARTSHEET_REL ? freeBeside(`${from.replace(/[^/]*$/, "")}sheet.xml`) : freeBeside(from);
 		copies.set(key, { to, type });
 		put(to, await zip.file(find(from)!)!.async("uint8array"));
 		addType(to, typeOf(from) ?? (type === WORKSHEET_REL ? WORKSHEET_TYPE : null));
@@ -159,7 +184,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 		}
 		return to;
 	};
-	const newPath = await copyPart(srcPath, WORKSHEET_REL);
+	const newPath = await copyPart(srcPath, kind);
 	const copied = (kind: string) => [...copies.values()].filter((c) => c.type.endsWith(kind)).map((c) => c.to);
 	const editXml = async (path: string, fn: (xml: string) => string) => put(path, fn((await text(path))!));
 	const editDoc = async (path: string, fn: (doc: Document) => void) => {
@@ -192,15 +217,17 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	let nextId = Math.max(0, ...tables.map((t) => t.id)) + 1;
 	const renamed = new Map<string, string>();
 	const tableIds: [string, number, string][] = [];
+	const newIds = new Map<string, number>();
 	for (const path of copied("/table")) {
 		const root = parseXml((await text(path))!).documentElement;
 		const old = root.getAttribute("displayName") ?? root.getAttribute("name") ?? "";
 		const id = nextId++;
-		let n = id + 1, to = `${old}${n}`;
-		while (taken.has(to.toLowerCase()) || to.length > 255) to = to.length > 255 ? `${old.slice(0, 250)}${++n}` : `${old}${++n}`;
+		let n = id + 1, to = numbered(old, n);
+		while (taken.has(to.toLowerCase()) || to.length > 255) to = numbered(to.length > 255 ? old.slice(0, 250) : old, ++n);
 		taken.add(to.toLowerCase());
 		renamed.set(old.toLowerCase(), to);
 		tableIds.push([path, id, to]);
+		newIds.set(root.getAttribute("id") ?? "", id);
 	}
 	const tableNames = (f: string) => (renamed.size ? renameNames(f, (n, s) => (s === null ? renamed.get(n.toLowerCase()) ?? null : null)) : f);
 	for (const [path, id, to] of tableIds) {
@@ -281,6 +308,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	el.setAttribute("sheetId", String(Math.max(0, ...list.map((s) => Number(s.el.getAttribute("sheetId")) || 0)) + 1));
 	el.setAttributeNS(NS_REL, `${wb.documentElement.lookupPrefix(NS_REL) ?? "r"}:id`, `rId${k}`);
 	sheetsEl.insertBefore(el, list[i + 1]?.el ?? null);
+	const sheetIds = [src.el.getAttribute("sheetId") ?? "", el.getAttribute("sheetId")!] as const;
 	const allNames = Array.from(wb.getElementsByTagNameNS("*", "definedName"));
 	const nameOf = (d: Element) => (d.getAttribute("name") ?? "").toLowerCase();
 	const kept = new Set(allNames.filter((d) => d.getAttribute("localSheetId") === String(i)).map(nameOf));
@@ -305,6 +333,81 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 			if (copy.textContent) copy.textContent = tableNames(ownRefs(copy.textContent));
 			d.parentNode!.insertBefore(copy, d.nextSibling);
 		}
+	}
+	// Slicers: names of their own, and for those that filter a table or pivot table of the sheet, a cache that filters the
+	// copy's. One that filters another sheet's shares its cache, as two slicers on one column do.
+	if (copied("/slicer").length) {
+		const roots = async (folder: RegExp) => Promise.all([...names.keys()].filter((n) => folder.test(n)).map(async (n) => ({ path: n, root: parseXml((await text(n))!).documentElement })));
+		const own = new Set(copied("/slicer").map((p) => p.toLowerCase()));
+		const kidsOf = (e: Element) => Array.from(e.childNodes).filter((x): x is Element => x.nodeType === 1);
+		const takenNames = new Set((await roots(/^xl\/(?:slicers|timelines)\/[^/]+\.xml$/)).filter((r) => !own.has(r.path)).flatMap((r) => kidsOf(r.root)).map((s) => (s.getAttribute("name") ?? "").toLowerCase()));
+		const cacheParts = await roots(/^xl\/slicercaches\/[^/]+\.xml$/);
+		const takenCaches = new Set([...allNames.map(nameOf), ...cacheParts.map((c) => (c.root.getAttribute("name") ?? "").toLowerCase())]);
+		const free = (base: string, set: Set<string>, gap: string) => {
+			let to = base;
+			for (let n = 1; set.has(to.toLowerCase()); n++) to = gap ? `${base}${gap}${n}` : numbered(base, n);
+			set.add(to.toLowerCase());
+			return to;
+		};
+		const newNames = new Map<string, string>(), newCaches = new Map<string, string>();
+		for (const path of own) await editDoc(find(path)!, (doc) => {
+			for (const s of kidsOf(doc.documentElement)) {
+				const was = s.getAttribute("name") ?? "", to = free(was, takenNames, " ");
+				newNames.set(was, to);
+				s.setAttribute("name", to);
+				newCaches.set(s.getAttribute("cache") ?? "", "");
+			}
+		});
+		for (const { path, root } of cacheParts) {
+			const was = root.getAttribute("name") ?? "";
+			if (!newCaches.has(was)) continue;
+			const tables = Array.from(root.getElementsByTagNameNS("*", "tableSlicerCache")), pivots = Array.from(root.getElementsByTagNameNS("*", "pivotTable"));
+			const here = pivots.filter((p) => p.getAttribute("tabId") === sheetIds[0]);
+			if (!here.length && !tables.some((t) => newIds.has(t.getAttribute("tableId") ?? ""))) continue;
+			const cacheRel = wbRels.find((r) => r.target.toLowerCase() === path);
+			const entry = cacheRel && Array.from(wb.getElementsByTagNameNS("*", "slicerCache")).find((c) => (c.getAttributeNS(NS_REL, "id") || c.getAttribute("r:id")) === cacheRel.id);
+			if (!cacheRel || !entry) continue;
+			const to = free(was, takenCaches, "");
+			newCaches.set(was, to);
+			root.setAttribute("name", to);
+			for (const t of tables) t.setAttribute("tableId", String(newIds.get(t.getAttribute("tableId") ?? "") ?? t.getAttribute("tableId")));
+			for (const p of pivots) if (here.includes(p)) p.setAttribute("tabId", sheetIds[1]);
+			else p.parentNode!.removeChild(p);
+			const part = freeBeside(find(path)!);
+			put(part, freshUids(serialize(root.ownerDocument)));
+			addType(part, typeOf(path));
+			const ids = new Set(Array.from(wbRelsDoc.getElementsByTagNameNS("*", "Relationship")).map((r) => r.getAttribute("Id")));
+			let n = 1;
+			while (ids.has(`rId${n}`)) n++;
+			const r = cacheRel.el.cloneNode(true) as Element;
+			r.setAttribute("Id", `rId${n}`);
+			r.setAttribute("Target", relativeTo(wbPath, part));
+			wbRelsDoc.documentElement.appendChild(r);
+			const e = entry.cloneNode(true) as Element;
+			e.setAttributeNS(NS_REL, entry.getAttributeNodeNS(NS_REL, "id")?.name ?? "r:id", `rId${n}`);
+			entry.parentNode!.insertBefore(e, entry.nextSibling);
+			// Excel names each slicer's cache in the workbook's names, so nothing else takes its name.
+			const d = allNames.find((x) => x.getAttribute("name") === was && !x.hasAttribute("localSheetId"));
+			if (d) {
+				const copy = d.cloneNode(true) as Element;
+				copy.setAttribute("name", to);
+				d.parentNode!.insertBefore(copy, d.nextSibling);
+			}
+		}
+		for (const path of own) await editDoc(find(path)!, (doc) => {
+			for (const s of kidsOf(doc.documentElement)) s.setAttribute("cache", newCaches.get(s.getAttribute("cache") ?? "") || s.getAttribute("cache")!);
+		});
+		for (const path of own) await editXml(find(path)!, freshUids);
+		for (const path of copied("/drawing")) await editDoc(path, (doc) => {
+			for (const s of Array.from(doc.getElementsByTagNameNS("*", "slicer"))) {
+				const was = s.getAttribute("name") ?? "", to = newNames.get(was);
+				if (to === undefined) continue;
+				s.setAttribute("name", to);
+				let frame: Element | null = s;
+				while (frame && frame.localName !== "graphicFrame") frame = frame.parentNode as Element | null;
+				for (const c of frame ? Array.from(frame.getElementsByTagNameNS("*", "cNvPr")) : []) if (c.getAttribute("name") === was) c.setAttribute("name", to);
+			}
+		});
 	}
 	// Newer charts (treemap, waterfall and the rest) name their cells through hidden workbook names (_xlchart.v1.0):
 	// the copy's charts get names of their own, reading the copy.
@@ -338,7 +441,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 		if (first > i + 1) view.setAttribute("firstSheet", String(i + 1));
 	}
 	for (const s of list) {
-		const path = s.rel?.type.endsWith("/worksheet") ? find(s.rel.target) : undefined;
+		const path = s.rel && /\/(?:work|chart)sheet$/.test(s.rel.type) ? find(s.rel.target) : undefined;
 		const doc = path ? await load(path) : null;
 		for (const v of doc ? Array.from(doc.getElementsByTagNameNS("*", "sheetView")) : []) v.removeAttribute("tabSelected");
 	}
