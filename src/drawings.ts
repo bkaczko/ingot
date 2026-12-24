@@ -10,6 +10,7 @@ import type { SerializeXml } from "./xlsx-write";
 import { SHEET_ORDER, addContentType, addRel, relativeTarget } from "./comments";
 import { drawingKey, isQuarter, sheetGrid, turnOf } from "./pictures";
 import type { Grid } from "./pictures";
+import { lineBleed } from "./shapes";
 import { dropFromGroup, orderInGroup, pieceOf, placeInGroup } from "./group-chart";
 import { readProtection } from "./protection";
 import { transitionally } from "./strict";
@@ -125,7 +126,9 @@ function placeAnchor(anchor: Element, p: Placement, grid: Grid): void {
 		w = emu(ownExt, quarter ? "cy" : "cx") / EMU_PER_PX;
 		h = emu(ownExt, quarter ? "cx" : "cy") / EMU_PER_PX;
 	}
-	const nw = Math.max(1, w + p.dw), nh = Math.max(1, h + p.dh);
+	// A line can be flat, straight across or down.
+	const line = !!obj && lineBleed(obj) !== null;
+	const nw = Math.max(line ? 0 : 1, w + p.dw), nh = Math.max(line && nw >= 1 ? 0 : 1, h + p.dh);
 	const nx = Math.max(0, from.x + p.dx), ny = Math.max(0, from.y + p.dy);
 	const E = (px: number) => Math.round(px * EMU_PER_PX);
 	if (kind === "absoluteAnchor") {
@@ -142,7 +145,9 @@ function placeAnchor(anchor: Element, p: Placement, grid: Grid): void {
 	const off = kid(xfrm, "off");
 	if (ownExt && (emu(ownExt, "cx") > 0 || emu(ownExt, "cy") > 0)) {
 		const wider = w > 0 ? nw / w : 1, taller = h > 0 ? nh / h : 1;
-		const cx = Math.round(emu(ownExt, "cx") * (quarter ? taller : wider)), cy = Math.round(emu(ownExt, "cy") * (quarter ? wider : taller));
+		// A flat line made to slope has no height of its own to scale.
+		const flat = line && (w <= 0 || h <= 0);
+		const cx = flat ? E(quarter ? nh : nw) : Math.round(emu(ownExt, "cx") * (quarter ? taller : wider)), cy = flat ? E(quarter ? nw : nh) : Math.round(emu(ownExt, "cy") * (quarter ? wider : taller));
 		ownExt.setAttribute("cx", String(cx));
 		ownExt.setAttribute("cy", String(cy));
 		if (off) {

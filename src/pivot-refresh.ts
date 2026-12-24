@@ -12,6 +12,8 @@ import { followPivots } from "./pivot-chart";
 import { sameNumber, secondsOf } from "./pivot-layout";
 import { pivotAreas, relayPivot } from "./pivot-relay";
 
+import { growYears } from "./pivot-dates";
+
 type El = Element;
 const kids = (el: El | null | undefined, name: string): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1 && (n as El).localName === name) : []);
 const kid = (el: El | null | undefined, name: string): El | undefined => kids(el, name)[0];
@@ -55,7 +57,7 @@ export interface PivotPlan {
 	is: (f: number, rec: PivotRecord, item: El) => boolean;
 	/** The row fields and the column fields, outermost first, with each line laid out: its items' numbers in `axes`, a
 	 *  path of them joined by commas, and each path outside it. A record with items on no line needs one of its own. */
-	layout: { order: number[]; paths: Set<string> }[];
+	layout: { order: number[]; paths: Set<string>; closed: Set<number>[] }[];
 	/** The field each field's values are read from: a grouped field's are its base's. */
 	from: number[];
 	/** The label and date filters each record must pass. */
@@ -81,6 +83,8 @@ interface ValueFilter {
 	fn: Fn;
 	pass: (totals: Value[]) => boolean[];
 	shown: Set<string>;
+	/** The collapsed items ("field:item") among the parents': what's inside them isn't laid out. */
+	closed: Set<string>;
 }
 
 /** The plan for one pivot table, or a reason it can't be refreshed here. */
@@ -132,6 +136,8 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 			if (v > end) return last;
 			return Math.min(last - 1, Math.floor((v - start) / step + 1e-9) + 1);
 		}
+		// Empty cells go in the first group, before the first date, as Excel puts them.
+		if (v === null || v === "") return 0;
 		if (typeof v !== "number") return null;
 		const serial = v + (date1904 ? 1462 : 0);
 		const d = new Date(Math.round(((serial < 61 ? serial + 1 : serial) - 25569) * 86400000));
@@ -238,7 +244,10 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		if (order.length && !kids(kid(root, itemsName), "i").length) return null;
 		const prev: number[] = [];
 		const paths = new Set<string>();
-		layout.push({ order: order.filter((f) => f >= 0), paths });
+		const own = order.filter((f) => f >= 0);
+		// The items collapsed in each field but the innermost: those inside them have no lines.
+		const closed = own.map((f, k) => new Set(k === own.length - 1 ? [] : (pfItems[f] ?? []).filter((it) => /^(0|false)$/.test(it.getAttribute("sd") ?? "") && it.getAttribute("x") !== null).map((it) => num(it.getAttribute("x")))));
+		layout.push({ order: own, paths, closed });
 		for (const i of kids(kid(root, itemsName), "i")) {
 			const t = i.getAttribute("t") ?? "data";
 			const r = num(i.getAttribute("r"));
@@ -258,7 +267,9 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 			if (t === "data" && named < inner) {
 				const pf = pivotFields[order.filter((f) => f !== -2)[named - 1] ?? -1];
 				const on = pf && pf.getAttribute("defaultSubtotal") !== "0" && pf.getAttribute("defaultSubtotal") !== "false" && pf.getAttribute("subtotalTop") !== "0" && pf.getAttribute("subtotalTop") !== "false";
-				if (!on && named > 0) { lines.push({ match: [], data: -1, skip: true }); continue; }
+				const last = order[now.length - 1], shut = last !== undefined && last >= 0 && closed[own.indexOf(last)]?.has(num(pfItems[last]?.[now.at(-1)!]?.getAttribute("x"), -1));
+				// A collapsed item shows its total whatever its subtotals.
+				if (!on && named > 0 && !shut) { lines.push({ match: [], data: -1, skip: true }); continue; }
 			}
 			let data = num(i.getAttribute("i"));
 			const match: [number, El][] = [];
@@ -311,7 +322,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		const f = num(fl.getAttribute("fld"));
 		if (odd[f]) return `its field "${fields[f]}" is calculated`;
 		if (/^(value|count|percent|sum)/.test(type)) {
-			const vf = valueFilter(fl, type, f, rowOrder, colOrder, dataFields, rows.filter((l) => !l.skip).map((l) => l.match), cols.filter((l) => !l.skip).map((l) => l.match), shared);
+			const vf = valueFilter(fl, type, f, rowOrder, colOrder, dataFields, rows.filter((l) => !l.skip).map((l) => l.match), cols.filter((l) => !l.skip).map((l) => l.match), shared, pfItems);
 			if (typeof vf === "string") return vf;
 			if (formulas[vf.fld] !== null && !calc.has(vf.fld)) {
 				const fn = calcField(vf.fld, fields, formulas, from0);
@@ -328,9 +339,12 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		const conds = cf ? Array.from(cf.getElementsByTagNameNS("*", "customFilter")).map((c) => ({ op: c.getAttribute("operator") ?? "equal", val: c.getAttribute("val") ?? "" })) : [];
 		if (!conds.length) return "it has a filter Ingot can't read";
 		const and = /^(1|true)$/.test(cf!.getAttribute("and") ?? "");
+		// Labels go by what the items are called here, and by a group's own.
+		const own = type.startsWith("caption") ? (pfItems[f] ?? []).flatMap((it): [El, string][] => { const el = shared[f]?.[num(it.getAttribute("x"), -1)], n = it.getAttribute("n") ?? (groups[f] ? el?.getAttribute("v") : null); return typeof n !== "string" || !el ? [] : [[el, unescapeText(n)]]; }) : [];
+		const isNumber = (t: string) => t.trim() !== "" && Number.isFinite(Number(t));
 		tests.push((rec) => {
-			const v = rec[from[f]!] ?? null;
-			const ok = conds.map((c) => meets(v, c.op, c.val, whole, date1904));
+			const name = own.find(([el]) => is(f, rec, el))?.[1], v = name ?? rec[from[f]!] ?? null;
+			const ok = conds.map((c) => meets(name !== undefined && isNumber(name) && isNumber(c.val) ? Number(name) : v, c.op, c.val, whole, date1904));
 			return and ? ok.every(Boolean) : ok.some(Boolean);
 		});
 	}
@@ -346,7 +360,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 }
 
 /** A value or top-10 filter as Ingot follows it, or why it can't. */
-function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrder: number[], dataFields: { fld: number; fn: Fn }[], rowLines: [number, El][][], colLines: [number, El][][], shared: El[][]): ValueFilter | string {
+function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrder: number[], dataFields: { fld: number; fn: Fn }[], rowLines: [number, El][][], colLines: [number, El][][], shared: El[][], pfItems: El[][]): ValueFilter | string {
 	const order = rowOrder.includes(f) ? rowOrder : colOrder.includes(f) ? colOrder : null;
 	if (!order) return "it has a value filter on a field that isn't a row or column";
 	const measure = fl.getAttribute("iMeasureFld");
@@ -354,6 +368,7 @@ function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrd
 	if (!d) return "it has a value filter Ingot can't read";
 	const parents = order.slice(0, order.indexOf(f));
 	const at = (field: number, el: El) => `${field}:${shared[field]!.indexOf(el)}`;
+	const closed = new Set(parents.flatMap((p) => (pfItems[p] ?? []).filter((it) => /^(0|false)$/.test(it.getAttribute("sd") ?? "")).map((it) => `${p}:${it.getAttribute("x") ?? ""}`)));
 	const shown = new Set<string>();
 	for (const m of rowOrder.includes(f) ? rowLines : colLines) {
 		const path = [...parents, f].map((x) => m.find(([g]) => g === x));
@@ -369,7 +384,7 @@ function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrd
 			const ok = conds.map((c) => meets(typeof t === "number" ? t : null, c.op, c.val, false, false));
 			return and ? ok.every(Boolean) : ok.some(Boolean);
 		});
-		return { f, parents, fld: d.fld, fn: d.fn, pass, shown };
+		return { f, parents, fld: d.fld, fn: d.fn, pass, shown, closed };
 	}
 	const t10 = Array.from(col?.getElementsByTagNameNS("*", "top10") ?? [])[0];
 	const n = Number(t10?.getAttribute("val"));
@@ -396,7 +411,7 @@ function valueFilter(fl: El, type: string, f: number, rowOrder: number[], colOrd
 		}
 		return out;
 	};
-	return { f, parents, fld: d.fld, fn: d.fn, pass, shown };
+	return { f, parents, fld: d.fld, fn: d.fn, pass, shown, closed };
 }
 
 /** A cache item as Ingot names it in a notice. */
@@ -445,7 +460,7 @@ function meets(v: CellValue, op: string, val: string, whole: boolean, date1904: 
 		}
 	}
 	const text = v === null ? "" : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : String(v);
-	const pattern = new RegExp(`^${val.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/~?\*/g, (m) => (m === "*" ? ".*" : "\\*")).replace(/~?\?/g, (m) => (m === "?" ? "." : "\\?"))}$`, "is");
+	const pattern = new RegExp(`^${val.replace(/~[*?~]|[.*?+^${}()|[\]\\]/g, (m) => (m === "*" ? ".*" : m === "?" ? "." : m === "~~" ? "~" : `\\${m.at(-1)!}`))}$`, "is");
 	const cmp = text.localeCompare(val, undefined, { sensitivity: "accent" });
 	switch (op) {
 		case "notEqual": return !pattern.test(text);
@@ -727,7 +742,7 @@ function evaluate(plan: PivotPlan, rows: PivotRecord[]): { kept: PivotRecord[]; 
 			const el = plan.axes.get(f)?.[k];
 			return `${plan.fields[f]}: ${el ? itemText(el) : "(blank)"}`;
 		};
-		for (const k of passing) if (!vf.shown.has(k)) refiltered.push(`${label(k)} (now passes its filter)`);
+		for (const k of passing) if (!vf.shown.has(k) && !k.split(",").slice(0, -1).some((p) => vf.closed.has(p))) refiltered.push(`${label(k)} (now passes its filter)`);
 		for (const k of vf.shown) if (!passing.has(k)) refiltered.push(`${label(k)} (no longer passes its filter)`);
 	}
 	return { kept, refiltered, summary };
@@ -739,12 +754,18 @@ function valueTotal(def: Document, summary: ReturnType<typeof evaluate>["summary
 	return (d, recs) => summary(num(data[d]?.getAttribute("fld")), (data[d]?.getAttribute("subtotal") ?? "sum") as Fn, recs);
 }
 
+/** Which records a pivot table's label, value and top-10 filters keep, for one being made. */
+export function filteredRecords(def: Document, cache: Document, rows: PivotRecord[], date1904: boolean): Set<PivotRecord> | string {
+	const plan = pivotPlan("", def, cache, date1904);
+	return typeof plan === "string" ? plan : new Set(evaluate(plan, rows).kept);
+}
+
 const ERRORS = new Set(["#N/A", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"]);
 const sameValue = (a: CellValue, b: CellValue) => a === b || (typeof a === "number" && typeof b === "number" && sameNumber(a, b));
 
 /** Whether a pivot table's lines are just those its records need: none new, and none whose items no longer occur. */
 function sameLines(plan: PivotPlan, recs: PivotRecord[]): boolean {
-	return plan.layout.every(({ order, paths }) => {
+	return plan.layout.every(({ order, paths, closed }) => {
 		if (!order.length) return true;
 		const memo = order.map(() => new Map<string, number>());
 		const need = new Set<string>();
@@ -755,7 +776,10 @@ function sameLines(plan: PivotPlan, recs: PivotRecord[]): boolean {
 				if (x === undefined) memo[k]!.set(key, x = (plan.axes.get(f) ?? []).findIndex((it) => plan.is(f, rec, it)));
 				return x;
 			});
-			for (let k = 1; k <= at.length; k++) need.add(at.slice(0, k).join(","));
+			for (let k = 1; k <= at.length; k++) {
+				need.add(at.slice(0, k).join(","));
+				if (closed[k - 1]!.has(at[k - 1]!)) break;
+			}
 		}
 		return need.size === paths.size && [...need].every((p) => paths.has(p));
 	});
@@ -874,6 +898,11 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const replan = () => { const p = pivotPlan(sheetName, def, cache, wb.date1904); if (typeof p === "string") throw new Error(`${sheetName}: ${p}`); return p; };
 			const rows = opts.fromCache ? await cacheRecords(cacheRel!.target, cache, text, relsOf, parseXml) : records(plan, wb);
 			if (typeof rows === "string") { cant(rows); report.skipped.push(`${plan.name}: ${rows}`); continue; }
+			// Groups by year get the years that are new, as Excel's Refresh gives them; undone with the rest if it can't be laid out.
+			const sharing = await sharersOf(cacheRel!.target, r.target);
+			const sliced = new Set<string>();
+			for (const n of Object.keys(zip.files)) if (/^xl\/slicerCaches\/[^/]+\.xml$/i.test(n)) sliced.add(parseXml((await text(n))!).documentElement.getAttribute("sourceName") ?? "");
+			if (growYears(cache, [def, ...sharing.map((x) => x.def)], rows, wb.date1904, (name) => sliced.has(name))) plan = replan();
 			let got = evaluate(plan, rows);
 			if (!got.kept.length) cant("nothing in its data is left to show");
 			// Rows or columns to add or drop: laid out again, as Excel's Refresh does, where Ingot can.
@@ -881,7 +910,6 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const same = sameLines(plan, got.kept);
 			if (got.kept.length && (!same || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
 				const others = (await Promise.all((await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable") && x.target !== r.target).map((x) => text(x.target)))).flatMap((x) => (x ? pivotAreas(parseXml(x)) : []));
-				const sharing = await sharersOf(cacheRel!.target, r.target);
 				const re = relayPivot({ def, cache, plan, recs: got.kept, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml });
 				if (("same" in re && re.same) || ("why" in re && same)) {
 					// Sorted by a value, and in that order still (or in one Ingot can't tell).
@@ -1264,8 +1292,8 @@ export function calcField(f: number, fields: string[], formulas: (string | null)
 	const reads = new Set<number>();
 	const parsed = new Map<number, Node>();
 	const parse = (g: number, seen: number[]): string | null => {
-		if (parsed.has(g)) return null;
 		if (seen.includes(g)) return `its calculated field "${fields[f]}" refers to itself`;
+		if (parsed.has(g)) return null;
 		const node = parseCalc(formulas[g] ?? "", fields);
 		if (typeof node === "string") return `its calculated field "${fields[g]}" ${node}`;
 		parsed.set(g, node);

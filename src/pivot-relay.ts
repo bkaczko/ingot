@@ -136,7 +136,6 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 		if (items[f]!.some((it) => /^(sum|countA|avg|max|min|product|count|stdDev|stdDevP|var|varP)$/.test(it.getAttribute("t") ?? ""))) return "it has subtotals of its own";
 		if (Array.from(pf.attributes).some((a) => /Subtotal$/.test(a.name) && a.name !== "defaultSubtotal" && on(a.value))) return "it has subtotals of its own";
 	}
-	for (const axis of [rowOrder, colOrder]) if (axis.slice(0, -1).some((f) => items[f]!.some((it) => off(it.getAttribute("sd"))))) return "some of its items are collapsed";
 	// Fields sorted by a value (its total for each item, over the whole pivot table).
 	const byValue: Shape["byValue"] = new Map();
 	for (const f of [...rowOrder, ...colOrder]) {
@@ -153,17 +152,18 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 		const label = (k: number): CellValue => { const it = els[k]; return it?.own ?? (it?.el?.localName === "m" || !it?.el ? learnt.blank : itemValue(it.el, date1904)); };
 		return {
 			name: nameOf(pf, "name") ?? nameOf(cacheFields[f], "name") ?? "",
-			label,
+			label, closed: (k) => off(items[f]![k]?.getAttribute("sd")),
 			text: (k) => { const v = label(k), fmt = learnt.fmt.get(f); return typeof v === "number" && fmt ? formatNumber(v, fmt, date1904) : typeof v === "boolean" ? String(v).toUpperCase() : String(v); },
 			subtotal: !off(pf.getAttribute("defaultSubtotal")), top: !off(pf.getAttribute("subtotalTop")), blank: on(pf.getAttribute("insertBlankRow")),
 			fill: Array.from(pf.getElementsByTagNameNS("*", "pivotField")).some((x) => on(x.getAttribute("fillDownLabels"))),
 		};
 	};
 	const rows = linesOf(root, "rowItems", rowAll), cols = linesOf(root, "colItems", colAll);
-	const leaves = (lines: PivotLine[], n: number) => lines.filter((l) => l.t === "data" && l.path.length === n && n > 0).map((l) => l.path);
+	// A collapsed item is a line without the items inside it.
+	const leaves = (lines: PivotLine[], order: number[]) => lines.filter((l) => l.t === "data" && l.path.length > 0 && (l.path.length === order.length || off(items[order[l.path.length - 1]!]?.[l.path.at(-1)!]?.getAttribute("sd")))).map((l) => l.path);
 	const opts: LayoutOptions = {
 		form: [...forms][0]!, colCompact: [...colForms][0] ?? true, rows: rowOrder.map(field), cols: colOrder.map(field),
-		rowLeaves: leaves(rows, rowOrder.length), colLeaves: leaves(cols, colOrder.length), values: data.map((d) => nameOf(d, "name") ?? ""),
+		rowLeaves: leaves(rows, rowOrder), colLeaves: leaves(cols, colOrder), values: data.map((d) => nameOf(d, "name") ?? ""),
 		grandRow: !off(root.getAttribute("rowGrandTotals")), grandCol: !off(root.getAttribute("colGrandTotals")), headers: !off(root.getAttribute("showHeaders")),
 		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", words: learnt.words,
 	};
@@ -234,15 +234,15 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 	}
 }
 
-/** A pivot field's list with items added: each where the field's sort puts it, or at the end when they're in an order
- *  of their own; whatever names an item by its place in the list (lines, filters' picks, formats) follows. */
-export function addItems(def: Document, f: number, added: number[], values: CellValue[]): void {
+/** A pivot field's list with items added: each where the field's sort puts it (`byPlace`: where the cache lists it, as
+ *  groups of dates go), or at the end when they're in an order of their own; whatever names an item by its place in the list (lines, filters' picks, formats) follows. */
+export function addItems(def: Document, f: number, added: number[], values: CellValue[], byPlace = false): void {
 	const root = def.documentElement, pf = kids(kid(root, "pivotFields"), "pivotField")[f], list = kid(pf, "items");
 	if (!pf || !list) return;
 	const real = itemsOf(pf).filter((it) => it.getAttribute("x") !== null && !it.getAttribute("t"));
 	const old = itemsOf(pf);
 	const have = new Set(real.map((it) => num(it.getAttribute("x"))));
-	const valueOf = (it: El) => nameOf(it, "n") ?? values[num(it.getAttribute("x"))] ?? null;
+	const valueOf = (it: El) => (byPlace ? num(it.getAttribute("x")) : null) ?? nameOf(it, "n") ?? values[num(it.getAttribute("x"))] ?? null;
 	const type = pf.getAttribute("sortType");
 	// A field sorted by a value lists its items A to Z.
 	const cmp = type === "descending" && !kid(pf, "autoSortScope") ? orderDown : order;
@@ -256,9 +256,10 @@ export function addItems(def: Document, f: number, added: number[], values: Cell
 		const it = def.createElementNS(root.namespaceURI, "item");
 		if (hide) it.setAttribute("h", "1");
 		it.setAttribute("x", String(x));
-		const at = byHand ? -1 : now.findIndex((o) => cmp(o.v, values[x] ?? null) > 0);
+		const v = byPlace ? x : values[x] ?? null;
+		const at = byHand ? -1 : now.findIndex((o) => cmp(o.v, v) > 0);
 		list.insertBefore(it, at < 0 ? end : now[at]!.it);
-		now.splice(at < 0 ? now.length : at, 0, { it, v: values[x] ?? null });
+		now.splice(at < 0 ? now.length : at, 0, { it, v });
 	}
 	const after = itemsOf(pf);
 	list.setAttribute("count", String(after.length));

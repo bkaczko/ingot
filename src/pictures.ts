@@ -6,7 +6,7 @@ import JSZip from "jszip";
 import { relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import { ptToPx, sheetColumns, themeColors } from "./styles";
-import { shapeSvg } from "./shapes";
+import { lineBleed, shapeSvg } from "./shapes";
 import { readSlicer, readTimeline, slicerLayout, slicerSvg, timelineLayout, timelineSvg } from "./slicers";
 import type { Workbook } from "./xlsx";
 
@@ -22,6 +22,9 @@ export interface Picture {
 	data: Uint8Array;
 	/** How it's turned (degrees clockwise) and mirrored in that box, and its own size before it's turned. */
 	turn?: Turn;
+	/** A line or arrow, which can be flat: how far past its box, in pixels, its image goes on every side, to have room for
+	 *  its thickness and arrowheads. */
+	bleed?: number;
 	name?: string;
 	/** Where it is in the file: its drawing part, and which of that drawing's anchors (by place among its children). */
 	drawing?: string;
@@ -168,7 +171,9 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						w = span(from.col, to.col, g.col) - from.x + to.x;
 						h = span(from.row, to.row, g.row) - from.y + to.y;
 					}
-					if (w <= 0 || h <= 0) continue;
+					// A line can run straight across or down.
+					const bleed = lineBleed(el);
+					if (bleed === null ? w <= 0 || h <= 0 : w < 0 || h < 0 || w + h <= 0) continue;
 					const name = label?.getAttribute("descr") || label?.getAttribute("name") || undefined;
 					if (el.localName === "pic") {
 						const img = await image(el);
@@ -203,9 +208,9 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						continue;
 					}
 					// A shape, line or group, drawn as SVG.
-					const svg = el.localName === "grpSp" ? await groupSvg(el, w, h, await themeOf(), image) : shapeSvg(el, w, h, { theme: await themeOf(), inner: ext });
+					const svg = el.localName === "grpSp" ? await groupSvg(el, w, h, await themeOf(), image) : shapeSvg(el, w, h, { theme: await themeOf(), inner: ext, ...(bleed !== null ? { bleed } : {}) });
 					if (!svg) continue;
-					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}), ...at });
+					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}), ...(bleed !== null ? { bleed } : {}), ...at });
 				}
 			}
 		}

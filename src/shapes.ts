@@ -233,6 +233,17 @@ export interface ShapeOptions {
 	measure?: Measure;
 	/** The box w by h holds the shape as turned (its anchor's cells); the shape's own size, before turning, when known. */
 	inner?: { w: number; h: number };
+	/** Room to leave round the box on every side, for a line's thickness and arrowheads. */
+	bleed?: number;
+}
+
+const isLinePreset = (prst: string) => /^(line|straightConnector1|bentConnector\d|curvedConnector\d)$/.test(prst);
+
+/** The room a line or connector needs round its box for its thickness and arrowheads, in pixels; null for other shapes. */
+export function lineBleed(sp: Element): number | null {
+	const spPr = kid(sp, "spPr");
+	if (sp.localName !== "cxnSp" && !(sp.localName === "sp" && isLinePreset(kid(spPr, "prstGeom")?.getAttribute("prst") ?? ""))) return null;
+	return Math.max(8, Math.ceil((Number(kid(spPr, "ln")?.getAttribute("w") ?? 0) / EMU_PER_PX || 2) * 4));
 }
 
 /**
@@ -258,7 +269,7 @@ export function shapeSvg(sp: Element, boxW: number, boxH: number, opts: ShapeOpt
 	const connector = sp.localName === "cxnSp";
 	const geom = kid(spPr, "prstGeom"), cust = kid(spPr, "custGeom");
 	const prst = geom?.getAttribute("prst") ?? (cust ? "" : "rect");
-	const line = connector || /^(line|straightConnector1|bentConnector\d|curvedConnector\d)$/.test(prst);
+	const line = connector || isLinePreset(prst);
 	const fill = line ? null : fillOf(spPr, theme) ?? (fillOf(spPr, theme) === null ? null : refColor("fillRef"));
 	const ln = kid(spPr, "ln");
 	const lnFill = fillOf(ln, theme);
@@ -275,7 +286,7 @@ export function shapeSvg(sp: Element, boxW: number, boxH: number, opts: ShapeOpt
 		const head = marker("h", kid(ln, "headEnd"), stroke), tail = marker("t", kid(ln, "tailEnd"), stroke);
 		if (head) defs.push(head.def);
 		if (tail) defs.push(tail.def);
-		const pad = width / 2;
+		const pad = opts.bleed ? 0 : width / 2;
 		const d = prst.startsWith("bentConnector") ? `M${pad},${pad}H${w / 2}V${h - pad}H${w - pad}` : `M${pad},${pad}L${Math.max(pad, w - pad)},${Math.max(pad, h - pad)}`;
 		parts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}"${dash}${head ? ` marker-start="${head.ref}"` : ""}${tail ? ` marker-end="${tail.ref}"` : ""}/>`);
 	} else {
@@ -290,5 +301,6 @@ export function shapeSvg(sp: Element, boxW: number, boxH: number, opts: ShapeOpt
 	const flip = flipH || flipV ? ` transform="translate(${flipH ? w : 0} ${flipV ? h : 0}) scale(${flipH ? -1 : 1} ${flipV ? -1 : 1})"` : "";
 	const turn = rot ? ` transform="rotate(${rot} ${w / 2} ${h / 2})"` : "";
 	const centre = w !== boxW || h !== boxH ? ` transform="translate(${Math.round(((boxW - w) / 2) * 100) / 100} ${Math.round(((boxH - h) / 2) * 100) / 100})"` : "";
-	return `<svg xmlns="http://www.w3.org/2000/svg" width="${boxW}" height="${boxH}" viewBox="0 0 ${boxW} ${boxH}" overflow="visible">${defs.length ? `<defs>${defs.join("")}</defs>` : ""}<g${centre}><g${turn}><g${flip}>${parts.join("")}</g>${text}</g></g></svg>`;
+	const b = opts.bleed ?? 0;
+	return `<svg xmlns="http://www.w3.org/2000/svg" width="${boxW + 2 * b}" height="${boxH + 2 * b}" viewBox="${-b} ${-b} ${boxW + 2 * b} ${boxH + 2 * b}" overflow="visible">${defs.length ? `<defs>${defs.join("")}</defs>` : ""}<g${centre}><g${turn}><g${flip}>${parts.join("")}</g>${text}</g></g></svg>`;
 }

@@ -64,19 +64,22 @@
 	scroll-padding-left: var(--ingot-side, 0);
 }
 
+/* Sizes in the grid follow its zoom (--ingot-zoom, 1 for 100%); columns and rows with set sizes are scaled as they're drawn. */
 .ingot-grid {
+	--ingot-pad-x: calc(8px * var(--ingot-zoom, 1));
+	--ingot-pad: calc(2px * var(--ingot-zoom, 1)) var(--ingot-pad-x);
 	border-collapse: collapse;
-	font-size: var(--font-ui-small);
+	font-size: calc(var(--font-ui-small) * var(--ingot-zoom, 1));
 	font-variant-numeric: tabular-nums;
 }
 
 .ingot-grid th,
 .ingot-grid td {
 	border: 1px solid var(--background-modifier-border);
-	padding: 2px 8px;
+	padding: var(--ingot-pad);
 	white-space: nowrap;
-	min-width: 64px;
-	max-width: 320px;
+	min-width: calc(64px * var(--ingot-zoom, 1));
+	max-width: calc(320px * var(--ingot-zoom, 1));
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
@@ -103,7 +106,7 @@
 	position: sticky;
 	left: 0;
 	z-index: 3;
-	min-width: 40px;
+	min-width: calc(40px * var(--ingot-zoom, 1));
 }
 
 .ingot-grid .ingot-corner {
@@ -165,11 +168,11 @@
 }
 
 .ingot-grid td.ingot-indent-left {
-	padding-left: calc(8px + var(--ingot-indent, 0px));
+	padding-left: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
 }
 
 .ingot-grid td.ingot-indent-right {
-	padding-right: calc(8px + var(--ingot-indent, 0px));
+	padding-right: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
 }
 
 /* A merge's text sits at the bottom, as in Excel, unless it's set to the top or middle. */
@@ -183,10 +186,10 @@
 	justify-content: center;
 }
 .ingot-grid td.ingot-indent-left > .ingot-merge-box {
-	padding-left: calc(8px + var(--ingot-indent, 0px));
+	padding-left: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
 }
 .ingot-grid td.ingot-indent-right > .ingot-merge-box {
-	padding-right: calc(8px + var(--ingot-indent, 0px));
+	padding-right: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
 }
 
 .ingot-turned {
@@ -323,7 +326,7 @@
 	top: 0;
 	right: 0;
 	border-style: solid;
-	border-width: 0 7px 7px 0;
+	border-width: 0 calc(7px * var(--ingot-zoom, 1)) calc(7px * var(--ingot-zoom, 1)) 0;
 	border-color: transparent var(--interactive-accent) transparent transparent;
 }
 
@@ -393,7 +396,7 @@
 	height: 100%;
 	border: none;
 	border-radius: 0;
-	padding: 2px 8px;
+	padding: var(--ingot-pad);
 	font: inherit;
 	background: var(--background-primary);
 	box-shadow: inset 0 0 0 2px var(--interactive-accent);
@@ -803,7 +806,7 @@
 	padding-top: 0;
 	padding-bottom: 0;
 	line-height: 1;
-	font-size: min(var(--font-ui-small), max(6px, calc(var(--ingot-row-h) - 3px)));
+	font-size: min(calc(var(--font-ui-small) * var(--ingot-zoom, 1)), max(calc(6px * var(--ingot-zoom, 1)), calc(var(--ingot-row-h) - 3px * var(--ingot-zoom, 1))));
 }
 
 /* Cell borders (and diagonal lines) from the file, drawn inside the cell so the grid's own lines and the selection's tint can't cover them. */
@@ -830,7 +833,7 @@
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
-	background-image: linear-gradient(225deg, var(--color-red) 0 5px, transparent 5px), var(--ingot-diagonal, linear-gradient(transparent, transparent));
+	background-image: linear-gradient(225deg, var(--color-red) 0 calc(5px * var(--ingot-zoom, 1)), transparent calc(5px * var(--ingot-zoom, 1))), var(--ingot-diagonal, linear-gradient(transparent, transparent));
 }
 
 .ingot-comment {
@@ -917,6 +920,8 @@
 	border: 1px solid #d9d9d9;
 	box-sizing: content-box;
 	overflow: hidden;
+	/* Scaled from its top left at the grid's zoom. */
+	transform-origin: 0 0;
 }
 
 .ingot-chart {
@@ -960,6 +965,10 @@
 	-webkit-user-select: none;
 }
 .ingot-chart.is-movable * { pointer-events: none; }
+/* A line may be perfectly flat: it shows, and is taken hold of, a little outside its box. */
+.ingot-chart.is-line,
+.ingot-chart-pane.is-line { overflow: visible; }
+.ingot-chart.is-movable.is-line > img { pointer-events: auto; }
 .ingot-chart.is-movable .ingot-chart-edit,
 .ingot-chart.is-movable .ingot-slicer-item,
 .ingot-chart.is-movable .ingot-object-handle,
@@ -967,7 +976,7 @@
 
 /* The picked one: a frame, handles to resize it by, and a button for its menu. Once picked a finger drags it. */
 .ingot-chart.is-picked {
-	outline: 2px solid var(--interactive-accent);
+	outline: calc(2px / var(--ingot-zoom, 1)) solid var(--interactive-accent);
 	outline-offset: 0;
 	touch-action: none;
 	cursor: move;
@@ -980,15 +989,17 @@
 	pointer-events: none;
 }
 .ingot-object-handle {
+	/* The same size on screen whatever the zoom, to take hold of. */
+	--ingot-grip: calc(9px / var(--ingot-zoom, 1));
 	position: absolute;
-	width: 9px;
-	height: 9px;
+	width: var(--ingot-grip);
+	height: var(--ingot-grip);
 	box-sizing: border-box;
 	background: var(--background-primary);
 	border: 1px solid var(--interactive-accent);
 	touch-action: none;
 }
-.is-mobile .ingot-object-handle { width: 18px; height: 18px; border-radius: 50%; }
+.is-mobile .ingot-object-handle { --ingot-grip: calc(18px / var(--ingot-zoom, 1)); border-radius: 50%; }
 .ingot-object-handle.is-nw { left: 0; top: 0; cursor: nwse-resize; }
 .ingot-object-handle.is-n { left: 50%; top: 0; transform: translateX(-50%); cursor: ns-resize; }
 .ingot-object-handle.is-ne { right: 0; top: 0; cursor: nesw-resize; }
@@ -999,12 +1010,14 @@
 .ingot-object-handle.is-w { left: 0; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
 .ingot-object-more {
 	position: absolute;
-	top: 14px;
-	left: 14px;
+	top: calc(14px / var(--ingot-zoom, 1));
+	left: calc(14px / var(--ingot-zoom, 1));
 	background: var(--background-primary);
 	--icon-size: var(--icon-s);
+	transform: scale(calc(1 / var(--ingot-zoom, 1)));
+	transform-origin: 0 0;
 }
-.is-mobile .ingot-object-more { top: 22px; left: 22px; }
+.is-mobile .ingot-object-more { top: calc(22px / var(--ingot-zoom, 1)); left: calc(22px / var(--ingot-zoom, 1)); }
 
 .ingot-chart.is-hidden {
 	display: none;
@@ -1073,6 +1086,8 @@
 	opacity: 0.55;
 	background: var(--background-primary);
 	--icon-size: var(--icon-s);
+	transform: scale(calc(1 / var(--ingot-zoom, 1)));
+	transform-origin: 100% 0;
 }
 
 .ingot-chart-edit:hover,
@@ -1121,7 +1136,7 @@
 	display: flex;
 	flex-direction: column;
 	justify-content: center;
-	padding: 2px 8px;
+	padding: var(--ingot-pad);
 	box-sizing: border-box;
 	overflow: hidden;
 	pointer-events: none;
@@ -1240,9 +1255,9 @@
 
 /* Filter buttons on headings, and their list. */
 .ingot-grid tbody tr:not(.ingot-frozen-row) > td.ingot-filter-head:not(.is-frozen-col) { position: relative; }
-.ingot-grid td.ingot-filter-head { padding-right: 20px; }
-.ingot-filter-btn { position: absolute; right: 1px; top: 50%; transform: translateY(-50%); width: 18px; height: 18px; padding: 1px; border-radius: 3px; background: var(--background-secondary); border: 1px solid var(--background-modifier-border); color: var(--text-muted); display: flex; align-items: center; justify-content: center; }
-.ingot-filter-btn svg { width: 12px; height: 12px; }
+.ingot-grid td.ingot-filter-head { padding-right: calc(20px * var(--ingot-zoom, 1)); }
+.ingot-filter-btn { position: absolute; right: 1px; top: 50%; transform: translateY(-50%); width: calc(18px * var(--ingot-zoom, 1)); height: calc(18px * var(--ingot-zoom, 1)); padding: 1px; border-radius: 3px; background: var(--background-secondary); border: 1px solid var(--background-modifier-border); color: var(--text-muted); display: flex; align-items: center; justify-content: center; }
+.ingot-filter-btn svg { width: calc(12px * var(--ingot-zoom, 1)); height: calc(12px * var(--ingot-zoom, 1)); }
 .ingot-filter-btn.is-active { color: var(--interactive-accent); }
 .ingot-filter-search { width: 100%; margin-bottom: 8px; }
 .ingot-filter-list { max-height: 280px; overflow-y: auto; border: 1px solid var(--background-modifier-border); border-radius: 4px; padding: 4px 8px; }
@@ -1291,20 +1306,20 @@
 }
 .ingot-grid tbody th.ingot-outlined {
 	background-size: 2px 100%;
-	background-position: calc(var(--ingot-outline, 1) * 4px - 3px) 0;
+	background-position: calc((var(--ingot-outline, 1) * 4px - 3px) * var(--ingot-zoom, 1)) 0;
 }
 .ingot-grid thead th.ingot-outlined {
 	background-size: 100% 2px;
-	background-position: 0 calc(var(--ingot-outline, 1) * 4px - 3px);
+	background-position: 0 calc((var(--ingot-outline, 1) * 4px - 3px) * var(--ingot-zoom, 1));
 }
 .ingot-grid th .ingot-outline-btn {
 	position: absolute;
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	width: 14px;
-	height: 14px;
-	font-size: 12px;
+	width: calc(14px * var(--ingot-zoom, 1));
+	height: calc(14px * var(--ingot-zoom, 1));
+	font-size: calc(12px * var(--ingot-zoom, 1));
 	line-height: 1;
 	border: 1px solid var(--text-faint);
 	border-radius: 2px;
@@ -1323,10 +1338,10 @@
 	transform: translateY(-50%);
 }
 .ingot-grid tbody th.has-outline-btn {
-	padding-left: 18px;
+	padding-left: calc(18px * var(--ingot-zoom, 1));
 }
 .ingot-grid thead th.has-outline-btn {
-	padding-right: 18px;
+	padding-right: calc(18px * var(--ingot-zoom, 1));
 }
 .ingot-grid th .ingot-outline-btn:hover {
 	color: var(--text-normal);
@@ -1334,6 +1349,36 @@
 }
 
 /* The Rules Manager's preview of a rule's format, as Excel's "Format" column. */
+/* A sheet whose headings are off (View › Headings): the letters and numbers take no room, but the letters still hold their
+   columns' widths, which merges, charts and frozen panes go by, and the numbers their rows' heights. */
+.ingot-grid.is-headless thead tr:first-child > th {
+	height: 0;
+	padding-top: 0;
+	padding-bottom: 0;
+	border-top-width: 0;
+	border-bottom-width: 0;
+	font-size: 0;
+	line-height: 0;
+	outline: none;
+	box-shadow: none;
+}
+.ingot-grid.is-headless thead tr > th:first-child,
+.ingot-grid.is-headless tbody tr > th:first-child {
+	width: 0;
+	min-width: 0;
+	max-width: 0;
+	padding-left: 0;
+	padding-right: 0;
+	border-left-width: 0;
+	border-right-width: 0;
+	outline: none;
+	box-shadow: none;
+	background: none;
+	color: transparent;
+	text-overflow: clip;
+	visibility: hidden;
+}
+
 .ingot-rule-preview {
 	min-width: 5.5em;
 	height: 1.6em;

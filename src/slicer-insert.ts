@@ -49,7 +49,7 @@ const off = (v: string | null) => v === "0" || v === "false";
 interface NewSlicer { caption: string; source: string; values: number; cache: string | ((name: string) => string) }
 
 /** `base`, or it with the first number that makes it a name not taken. */
-function freeName(base: string, taken: Set<string>, gap: string): string {
+export function freeName(base: string, taken: Set<string>, gap: string): string {
 	let name = base;
 	for (let n = 1; taken.has(name.toLowerCase()); n++) name = `${base}${gap}${n}`;
 	taken.add(name.toLowerCase());
@@ -96,7 +96,17 @@ function listEntry(list: Element, local: string, rid: string): void {
 	list.appendChild(el);
 }
 
-const partsIn = (pkg: Pkg, folder: RegExp) => Object.keys(pkg.zip.files).filter((n) => folder.test(n.replace(/\\/g, "/").replace(/^\//, "")));
+export const partsIn = (pkg: Pkg, folder: RegExp) => Object.keys(pkg.zip.files).filter((n) => folder.test(n.replace(/\\/g, "/").replace(/^\//, "")));
+
+/** The names no new slicer or timeline can take, and those no new cache can (one of the workbook's names), in lower case. */
+export async function takenNames(pkg: Pkg, wb: Document, parseXml: ParseXml): Promise<{ names: Set<string>; caches: Set<string> }> {
+	const names = new Set<string>(), caches = new Set(all(wb, "definedName").map((d) => (d.getAttribute("name") ?? "").toLowerCase()));
+	for (const n of partsIn(pkg, /^xl\/(slicers|timelines)\/[^/]+\.xml$/i)) for (const el of kids(parseXml(await pkg.zip.file(n)!.async("string")).documentElement)) names.add((el.getAttribute("name") ?? "").toLowerCase());
+	for (const n of partsIn(pkg, /^xl\/(slicerCaches|timelineCaches)\/[^/]+\.xml$/i)) caches.add((parseXml(await pkg.zip.file(n)!.async("string")).documentElement.getAttribute("name") ?? "").toLowerCase());
+	// A table's name is one of the workbook's names too.
+	for (const n of partsIn(pkg, /^xl\/tables\/[^/]+\.xml$/i)) { const t = parseXml(await pkg.zip.file(n)!.async("string")).documentElement; caches.add((t.getAttribute("displayName") ?? t.getAttribute("name") ?? "").toLowerCase()); }
+	return { names, caches };
+}
 
 /** Adds slicers to `sheet`, side by side right of the cells `beside`, level with their top. */
 async function addSlicers(pkg: Pkg, sheet: string, kind: "table" | "pivot", beside: { row: number; col: number }, slicers: NewSlicer[], parseXml: ParseXml, serialize: SerializeXml): Promise<void> {
@@ -104,11 +114,7 @@ async function addSlicers(pkg: Pkg, sheet: string, kind: "table" | "pivot", besi
 	const wb = parseXml((await pkg.read(pkg.wbPath))!), wbRels = parseXml((await pkg.read(relsPath(pkg.wbPath))) ?? EMPTY_RELS);
 	const drawing = await openDrawing(pkg, sheet, parseXml);
 	const grid = sheetGrid((await pkg.read(drawing.sheetZip))!);
-	const names = new Set<string>(), caches = new Set(all(wb, "definedName").map((d) => (d.getAttribute("name") ?? "").toLowerCase()));
-	for (const n of partsIn(pkg, /^xl\/(slicers|timelines)\/[^/]+\.xml$/i)) for (const el of kids(parseXml(await pkg.zip.file(n)!.async("string")).documentElement)) names.add((el.getAttribute("name") ?? "").toLowerCase());
-	for (const n of partsIn(pkg, /^xl\/(slicerCaches|timelineCaches)\/[^/]+\.xml$/i)) caches.add((parseXml(await pkg.zip.file(n)!.async("string")).documentElement.getAttribute("name") ?? "").toLowerCase());
-	// A table's name is one of the workbook's names too.
-	for (const n of partsIn(pkg, /^xl\/tables\/[^/]+\.xml$/i)) { const t = parseXml(await pkg.zip.file(n)!.async("string")).documentElement; caches.add((t.getAttribute("displayName") ?? t.getAttribute("name") ?? "").toLowerCase()); }
+	const { names, caches } = await takenNames(pkg, wb, parseXml);
 	// The sheet's part for this kind of slicer: one there is, or a new one.
 	const list = listIn(drawing.sheetDoc, LISTS[kind].sheet, kind, "slicerList");
 	const listed = kids(list, "slicer").map((s) => s.getAttributeNS(NS_REL, "id") || s.getAttribute("r:id"));
@@ -194,7 +200,7 @@ export async function insertTableSlicers(data: Uint8Array, table: string, column
 // ---------- a pivot table's ----------
 
 /** A pivot table found for a slicer, with the parts it takes. */
-interface PivotParts {
+export interface PivotParts {
 	sheet: string;
 	sheetId: string;
 	name: string;
@@ -208,8 +214,8 @@ interface PivotParts {
 	stuck: string | null;
 }
 
-/** The pivot table covering a cell, or why it can't take a slicer here. */
-async function pivotParts(data: Uint8Array, pkg: Pkg, sheet: string, row: number, col: number, parseXml: ParseXml): Promise<PivotParts | string> {
+/** The pivot table covering a cell, or why it can't take a slicer (or timeline: `what`) here. */
+export async function pivotParts(data: Uint8Array, pkg: Pkg, sheet: string, row: number, col: number, parseXml: ParseXml, what = "slicer"): Promise<PivotParts | string> {
 	const sheetPart = (await pkg.sheetPath(sheet)).replace(/\\/g, "/").replace(/^\//, "");
 	const relsOf = async (part: string) => { const xml = await pkg.read(relsPath(part)); return xml ? all(parseXml(xml), "Relationship").map((r) => ({ type: r.getAttribute("Type") ?? "", target: resolveTarget(part, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")) })) : []; };
 	const sheetId = all(parseXml((await pkg.read(pkg.wbPath))!), "sheet").find((s) => (s.getAttribute("name") ?? "").toLowerCase() === sheet.toLowerCase())?.getAttribute("sheetId") ?? "";
@@ -226,9 +232,9 @@ async function pivotParts(data: Uint8Array, pkg: Pkg, sheet: string, row: number
 		const cacheXml = cacheRel ? await pkg.read(cacheRel.target) : null;
 		if (!cacheRel || !cacheXml) return "This pivot table's data can't be found in the file.";
 		const cache = parseXml(cacheXml), croot = cache.documentElement;
-		if (kid(croot, "cacheSource")?.getAttribute("type") !== "worksheet") return "This pivot table summarises data from outside the workbook. Add its slicer in Excel.";
+		if (kid(croot, "cacheSource")?.getAttribute("type") !== "worksheet") return `This pivot table summarises data from outside the workbook. Add its ${what} in Excel.`;
 		// Excel offers slicers only for pivot tables it has saved in Excel 2010's form or later.
-		if (Number(croot.getAttribute("refreshedVersion") ?? 0) < 4 || Number(root.getAttribute("updatedVersion") ?? 0) < 4) return "This pivot table was last refreshed in Excel 2007, which has no slicers. Refresh it in Excel first.";
+		if (Number(croot.getAttribute("refreshedVersion") ?? 0) < 4 || Number(root.getAttribute("updatedVersion") ?? 0) < 4) return `This pivot table was last refreshed in Excel 2007, which has no ${what}s. Refresh it in Excel first.`;
 		const wb = await readWorkbook(data, parseXml), own = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
 		const lay = own ? readLayout(def, cache, own, wb.styles, wb.date1904) : "its sheet can't be read";
 		return { stuck: typeof lay === "string" ? lay : null, sheet, sheetId, name: unescapeText(root.getAttribute("name") ?? ""), place: { row: top, col: at.end.col }, defPath: r.target, def, cachePath: cacheRel.target, cache };
@@ -304,7 +310,7 @@ async function listItems(data: Uint8Array, pkg: Pkg, p: PivotParts, f: number, p
 		if (c < 0) throw new SlicerError("This field has lost its heading. Refresh the pivot table in Excel first.");
 		for (let r = rect.start.row + 1; r <= rect.end.row; r++) {
 			const cell = sheet.cells.get(`${indexToCol(rect.start.col + c)}${r}`), v = cell?.value ?? null;
-			if (typeof v === "number" && isDateFormat(wb.styles?.[cell?.style ?? 0]?.fmt ?? "")) throw new SlicerError(`${unescapeText(field.getAttribute("name") ?? "")} holds dates. Add its slicer or timeline in Excel.`);
+			if (typeof v === "number" && isDateFormat(wb.styles?.[cell?.style ?? 0]?.fmt ?? "")) throw new SlicerError(`${unescapeText(field.getAttribute("name") ?? "")} holds dates. Insert a timeline for it instead.`);
 			const el = newElement(p.cache, v === null || v === "" ? "m" : typeof v === "number" ? "n" : typeof v === "boolean" ? "b" : cell?.error ? "e" : "s");
 			if (v !== null && v !== "") el.setAttribute("v", typeof v === "boolean" ? (v ? "1" : "0") : typeof v === "string" ? escapeText(v) : String(v));
 			index(el);
@@ -316,8 +322,8 @@ async function listItems(data: Uint8Array, pkg: Pkg, p: PivotParts, f: number, p
 	return items;
 }
 
-/** The id slicers know a pivot cache by, given it when it has none. */
-async function cacheId(pkg: Pkg, p: PivotParts, parseXml: ParseXml): Promise<string> {
+/** The id slicers and timelines know a pivot cache by, given it when it has none. */
+export async function cacheId(pkg: Pkg, p: PivotParts, parseXml: ParseXml): Promise<string> {
 	const own = (doc: Document) => all(doc, "pivotCacheDefinition").find((e) => e !== doc.documentElement)?.getAttribute("pivotCacheId");
 	const had = own(p.cache);
 	if (had) return had;

@@ -760,7 +760,7 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "Sum", "Jan", "As they are", "Compact", "At the top"]);
+		expect(r.picked).toEqual(["Category", "All", "Sum", "Jan", "As they are", "Compact", "At the top"]);
 		expect(r.sheets).toEqual(["Budget", "Sheet3", "Net Worth"]);
 		expect(r.cells).toEqual(["Row Labels", "Sum of Jan", "Food", 420.5, "Grand Total", 2120.5]);
 		expect(r.shown).toBe("Row Labels");
@@ -806,9 +806,132 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "Jan", "Sum", "Jan", "As they are", "Feb", "Compact", "At the top"]);
+		expect(r.picked).toEqual(["Category", "All", "Jan", "All", "Sum", "Jan", "As they are", "Feb", "Compact", "At the top"]);
 		// Category, then Jan within it, compact as Excel lays it out; the filter above, showing (All).
 		expect(r.cells).toEqual(["Feb", "(All)", "Row Labels", "Sum of Jan", "Food", 420.5, 420.5, 420.5, "Grand Total", 2120.5]);
+		expect(r.errors).toEqual([]);
+	});
+
+	it("groups a pivot table's dates by year and month from its window", async function () {
+		const book = readFileSync("tests/fixtures/pivot-dates.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("PivotDates.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("PivotDates.xlsx#Net Worth!J2", "", false);
+			const p = (plugins as any).ingot;
+			await (window as any).__ingotSettle(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`);
+			const out: Record<string, unknown> = {};
+			try {
+				td("J2")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+				await (window as any).__ingotSettle(300);
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Insert pivot table…")!.click();
+				await (window as any).__ingotSettle(400);
+				const modal = () => [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
+				const press = (text: string) => [...modal().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText.trim() === text)!.click();
+				const dropdowns = () => (window as any).__ingotDropdowns(modal()) as HTMLSelectElement[];
+				const choose = async (at: number, text: string) => {
+					const x = dropdowns()[at]!;
+					x.value = [...x.options].find((o) => o.text === text)!.value;
+					x.dispatchEvent(new Event("change", { bubbles: true }));
+					await (window as any).__ingotSettle(200);
+				};
+				out.offered = [...dropdowns()[0]!.options].map((o) => o.text);
+				await choose(0, "Date (years)");
+				press("Add row field");
+				await (window as any).__ingotSettle(200);
+				await choose(2, "Date (months)");
+				// A value is summed as it is, not by its groups.
+				out.values = [...dropdowns()[5]!.options].map((o) => o.text);
+				await choose(5, "Amt");
+				press("Save");
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(1200);
+				const wb = await p.workbooks.get(file);
+				const s = wb.sheets.find((x: any) => x.name === "Sheet4");
+				out.cells = s ? ["A3", "B3", "A4", "B4", "A5", "B5", "A8", "B8", "A12", "B12"].map((ref) => s.cells.get(ref)?.value ?? null) : null;
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		expect(r.offered).toEqual(["Date", "Date (years)", "Date (quarters)", "Date (months)", "Date (days)", "Region", "Amt"]);
+		expect(r.values).toEqual(["Date", "Region", "Amt"]);
+		expect(r.cells).toEqual(["Row Labels", "Sum of Amt", "2024", 15, "Jan", 3, "2025", 112, "Grand Total", 127]);
+		expect(r.errors).toEqual([]);
+	});
+
+	it("filters a pivot table's items, adds a calculated field and collapses an item", async function () {
+		const book = readFileSync("tests/fixtures/pivot-dates.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
+			const file = await app.vault.createBinary("PivotMore.xlsx", bytes.buffer);
+			await app.workspace.openLinkText("PivotMore.xlsx#Net Worth!J2", "", false);
+			const p = (plugins as any).ingot;
+			await (window as any).__ingotSettle(800);
+			document.querySelectorAll(".notice").forEach((n) => n.remove());
+			const grid = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active .ingot-grid-wrap")!;
+			const td = (ref: string) => grid().querySelector<HTMLElement>(`td[data-ref=${ref}]`);
+			const out: Record<string, unknown> = {};
+			try {
+				td("J2")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+				await (window as any).__ingotSettle(300);
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Insert pivot table…")!.click();
+				await (window as any).__ingotSettle(400);
+				const modal = () => [...document.querySelectorAll<HTMLElement>(".modal")].pop()!;
+				const press = (text: string) => [...modal().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.innerText.trim() === text)!.click();
+				const dropdowns = () => (window as any).__ingotDropdowns(modal()) as HTMLSelectElement[];
+				const choose = async (at: number, text: string) => {
+					const x = dropdowns()[at]!;
+					x.value = [...x.options].find((o) => o.text === text)!.value;
+					x.dispatchEvent(new Event("change", { bubbles: true }));
+					await (window as any).__ingotSettle(200);
+				};
+				await choose(0, "Date (years)");
+				await choose(1, "Top items");
+				const type = (label: string, text: string) => {
+					const box = [...modal().querySelectorAll<HTMLInputElement>(`input[aria-label="${label}"]`)].pop()!;
+					box.value = text;
+					box.dispatchEvent(new Event("input", { bubbles: true }));
+				};
+				type("Filter by", "1");
+				press("Add row field");
+				await (window as any).__ingotSettle(200);
+				await choose(2, "Region");
+				press("Add calculated field");
+				await (window as any).__ingotSettle(200);
+				type("Name", "Twice");
+				type("Formula", "=Amt*2");
+				const value = dropdowns().findIndex((x) => [...x.options].some((o) => o.text === "Amt") && ![...x.options].some((o) => o.text === "Date (years)"));
+				await choose(value, "Amt");
+				press("Save");
+				await (window as any).__ingotSettle(300);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(1200);
+				const cells = async () => { const s = (await p.workbooks.get(file)).sheets.find((x: any) => x.name === "Sheet4"); return s ? ["A5", "B5", "C5", "A6", "B6", "A7", "A8", "B8"].map((ref) => s.cells.get(ref)?.value ?? null) : null; };
+				out.cells = await cells();
+				td("A5")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+				await (window as any).__ingotSettle(300);
+				[...document.querySelectorAll<HTMLElement>(".menu .menu-item")].find((i) => i.innerText.trim() === "Collapse or expand pivot item")!.click();
+				await (window as any).__ingotSettle(400);
+				await p.editor.idle();
+				await (window as any).__ingotSettle(1000);
+				out.shut = await cells();
+			} catch (e) {
+				out.failed = (e as Error).message;
+			}
+			out.errors = (window as any).__ingotErrors;
+			return out;
+		}, book);
+		expect(r.failed).toBeUndefined();
+		// 2025 is the top year; its regions inside it, then collapsed.
+		expect(r.cells).toEqual(["2025", 112, 224, "N", 80, "S", "Grand Total", 112]);
+		expect(r.shut).toEqual(["2025", 112, 224, "Grand Total", 112, null, null, null]);
 		expect(r.errors).toEqual([]);
 	});
 

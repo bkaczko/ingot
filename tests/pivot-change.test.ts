@@ -78,7 +78,13 @@ test("pivot tables Ingot can't lay out again without losing something are refuse
 		const m = /^([A-Z]+)(\d+)/.exec(p.ref)!;
 		return why(name, p.sheet, Number(m[2]), m[1]!.charCodeAt(0) - 64);
 	};
-	assert.match(String(await first("pivot-dategroup.xlsx")), /grouped or calculated fields/);
+	// Dates grouped by Excel, by year, quarter and month: laid out again just as they are.
+	const dates = (await wb("pivot-dategroup.xlsx"))[0]!, top = /^([A-Z]+)(\d+)/.exec(dates.ref)!, col = top[1]!.charCodeAt(0) - 64;
+	const grouped = await first("pivot-dategroup.xlsx");
+	assert.ok(typeof grouped !== "string", String(grouped));
+	const again = await changePivot(fixture("pivot-dategroup.xlsx"), dates.sheet, Number(top[2]), col, grouped.spec, parseXml, serialize);
+	const cellsOf = async (d: Uint8Array) => [...(await readWorkbook(d, parseXml)).sheets.find((x) => x.name === dates.sheet)!.cells].filter(([, x]) => x.value !== null).map(([ref, x]) => `${ref}=${typeof x.value === "number" ? x.value.toFixed(6) : String(x.value)}`).sort();
+	assert.deepEqual(await cellsOf(again.bytes), await cellsOf(fixture("pivot-dategroup.xlsx")));
 	assert.match(String(await first("pivot-showas.xlsx")), /aren't laid out as Ingot lays them out/);
 	assert.match(String(await first("pivot-slicer.xlsx")), /slicer or timeline/);
 	// Excel's own, plain: the same fields give the same pivot table.

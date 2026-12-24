@@ -52,9 +52,14 @@ import { ChartEditError, chartFactsIn, editChart } from "./chart-edit";
 import { insertChart } from "./chart-insert";
 import { SlicerError, insertPivotSlicers, insertTableSlicers, pivotSlicerFields } from "./slicer-insert";
 import { SlicerModal } from "./slicer-modal";
+import { insertTimeline, timelineFields } from "./timeline-insert";
+import { TimelineModal } from "./timeline-modal";
+import { insertShape, type ShapeKind } from "./shape-insert";
+import { ShapeModal } from "./shape-modal";
 import { SparklineChange, SparklineError, beside, changeSparklines, clearSparklines, insertSparklines, newLook, sparklineBlock, sparklinesIn } from "./sparkline-edit";
 import { SparklineModal } from "./sparkline-modal";
 import { deleteTimeline } from "./timeline-delete";
+import { ZOOMS, openingZoom, setHeadings, zoomed } from "./sheet-view";
 import { headingOf, lockedPivots, pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
@@ -69,6 +74,7 @@ import type { TableChange, TableOption } from "./table-design";
 import type { ManagedRule, NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
 import { PivotError, badPivot, createPivot, tableSource } from "./pivot-create";
 import { changePivot, pivotFieldsAt } from "./pivot-change";
+import { dateColumns } from "./pivot-dates";
 import { fromFileFormula, toFileFormula } from "./file-formula";
 import { LOCALES, Locale, englishFormula, englishInput, isPlain, localFormula, localInput } from "./locale";
 import { type CellEdit, applyEdits } from "./xlsx-write";
@@ -169,18 +175,18 @@ const sameText = (ours: string, clipboard: string): boolean => {
 /** Below this height (pixels), a row's cells lose their padding so the row can be as short as the file says. */
 const SHORT_ROW = 18;
 
-/** How tall a row with a height set in the file is drawn, when the grid's usual row is `rowH` pixels. */
-const shownHeight = (h: number, rowH: number): number => (h < SHORT_ROW ? h : Math.max(h, rowH));
+/** How tall a row with a height set in the file is drawn at a zoom, when the grid's usual row is then `rowH` pixels. */
+const shownHeight = (h: number, rowH: number, zoom: number): number => (h < SHORT_ROW ? zoomed(h, zoom) : Math.max(zoomed(h, zoom), rowH));
 
 /** Where the rows of a long sheet sit, for drawing only those near the screen: most are one height, some set their own. */
 class RowOffsets {
 	private rows: number[] = [];
 	private extra: number[] = [];
 
-	constructor(heights: Map<number, number> | undefined, private base: number, readonly rowH: number) {
+	constructor(heights: Map<number, number> | undefined, private base: number, readonly rowH: number, zoom: number) {
 		let sum = 0;
 		for (const r of [...(heights?.keys() ?? [])].filter((r) => r > base).sort((a, b) => a - b)) {
-			sum += shownHeight(heights!.get(r)!, rowH) - rowH;
+			sum += shownHeight(heights!.get(r)!, rowH, zoom) - rowH;
 			this.rows.push(r);
 			this.extra.push(sum);
 		}
@@ -276,6 +282,13 @@ export class XlsxView extends FileView {
 	/** A .csv file's frozen panes and sizes while it's open: the file can't hold them, as in Excel. By path. */
 	private csvLayout = new Map<string, { frozen?: { rows: number; cols: number }; widths: Map<number, number>; heights: Map<number, number> }>();
 	private frozenLefts: number[] = [];
+	/** The zoom the grid is drawn at (1: its usual size), and whether with its row and column headings. */
+	private zoom = 1;
+	private headings = true;
+	/** Zooms picked in this tab, by sheet, in place of the one the file was saved at. They aren't saved. */
+	private zooms = new Map<string, number>();
+	/** Headings turned on or off here, by sheet, in a file that can't be saved with them so. */
+	private headingsHere = new Map<string, boolean>();
 	/** The sheet's column widths as drawn, to tell whether a reload needs a full redraw. */
 	private widthKey = "";
 	/** The rows and columns hidden when the grid was drawn (see hiddenKey). */
@@ -441,6 +454,8 @@ export class XlsxView extends FileView {
 		this.chartSheet = null;
 		this.chartSheetWidth = 0;
 		this.chartsTried = 0;
+		this.zooms.clear();
+		this.headingsHere.clear();
 		this.drafts.clear();
 		this.unsavedNotice?.hide();
 		this.freeCharts();
@@ -605,6 +620,8 @@ export class XlsxView extends FileView {
 		if (widthKey(sheet) !== this.widthKey) return false;
 		// A filter or Hide changed which rows show.
 		if (hiddenKey(sheet) !== this.hiddenKey) return false;
+		// Its zoom or headings changed, here or in another app.
+		if (this.zoomOf(sheet) !== this.zoom || this.headingsOf(sheet) !== this.headings) return false;
 		// Gridlines another app turned off or on.
 		grid.querySelector<HTMLElement>("table.ingot-grid")?.toggleClass("is-plain", !!sheet.hides?.grid);
 		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!)));
@@ -693,6 +710,7 @@ export class XlsxView extends FileView {
 		if (!wb) return; // what's shown instead (that the file couldn't be read) stays
 		// Redrawing after a save shouldn't jump back to the top of the sheet.
 		const scroll = this.gridEl?.isConnected && this.drawn === this.sheetIndex ? { top: this.gridEl.scrollTop, left: this.gridEl.scrollLeft } : { top: 0, left: 0 };
+		const wasZoom = this.zoom;
 		this.drawn = this.sheetIndex;
 		// Nor should it take you out of the find bar, or lose your place in what you're typing there.
 		const active = this.containerEl.doc.activeElement as HTMLElement | null;
@@ -759,8 +777,9 @@ export class XlsxView extends FileView {
 		if (this.find) this.contentEl.insertBefore(this.find.el, this.gridEl);
 		this.renderGrid(sheet, info);
 		this.drawCharts(sheet);
-		this.gridEl.scrollTop = scroll.top;
-		this.gridEl.scrollLeft = scroll.left;
+		// At another zoom, the same cells stay at the top left.
+		this.gridEl.scrollTop = scroll.top * (this.zoom / wasZoom);
+		this.gridEl.scrollLeft = scroll.left * (this.zoom / wasZoom);
 		this.fill();
 		this.applyMarks();
 		this.find?.refresh();
@@ -1102,6 +1121,27 @@ export class XlsxView extends FileView {
 		new SlicerModal(this.app, table.name, table.columns.map((c, field) => ({ field, name: c })), new Set(here >= 0 && here < table.columns.length ? [here] : []), save((b, fields) => insertTableSlicers(b, table.name, fields, parseXml, serialize))).open();
 	}
 
+	/** Insert timeline: a strip of periods to filter the pivot table at the selected cell by. */
+	private async newTimeline(sheet: Sheet, sel: Rect): Promise<void> {
+		const file = this.file;
+		if (!file || !this.canFormat() || this.cantChange("timelines")) return;
+		if (this.refuseProtected(sheet, "objects", "insert timelines")) return;
+		const got = await timelineFields(await readSheetFile(this.app.vault, file), sheet.name, sel.r1, sel.c1, parseXml).catch((e: Error) => e.message);
+		if (typeof got === "string") {
+			new Notice(got);
+			return;
+		}
+		new TimelineModal(this.app, got.name, got.fields, async (field, level) => {
+			if (this.file !== file) return "The workbook isn't open here anymore.";
+			try {
+				await this.plugin.editor.replace(file, (before) => insertTimeline(before, sheet.name, sel.r1, sel.c1, field, level, parseXml, serialize));
+				return null;
+			} catch (e) {
+				return e instanceof SlicerError ? e.message : `Couldn't insert the timeline: ${(e as Error).message}`;
+			}
+		}).open();
+	}
+
 	/** Insert picture: a picture from the vault, placed with its top left at the selected cell. */
 	private newPicture(sheet: Sheet, sel: Rect): void {
 		const file = this.file;
@@ -1113,6 +1153,22 @@ export class XlsxView extends FileView {
 				const image = new Uint8Array(await this.app.vault.readBinary(picture));
 				await this.plugin.editor.replace(file, (before) => insertPicture(before, sheet.name, { row: sel.r1, col: sel.c1 }, image, picture.name, parseXml, serialize));
 			})().catch((e: Error) => new Notice(e instanceof DrawingError ? e.message : `Couldn't insert the picture: ${e.message}`));
+		}).open();
+	}
+
+	/** Insert text box, or another shape: placed with its top left at the selected cell. */
+	private newShape(sheet: Sheet, sel: Rect, kind: ShapeKind): void {
+		const file = this.file;
+		if (!file || !this.canFormat() || this.cantChange("shapes")) return;
+		if (this.refuseProtected(sheet, "objects", kind === "textBox" ? "insert text boxes" : "insert shapes")) return;
+		new ShapeModal(this.app, kind, async (shape) => {
+			if (this.file !== file) return "The workbook isn't open here anymore.";
+			try {
+				await this.plugin.editor.replace(file, (before) => insertShape(before, sheet.name, { row: sel.r1, col: sel.c1 }, shape, parseXml, serialize));
+				return null;
+			} catch (e) {
+				return e instanceof DrawingError ? e.message : `Couldn't insert it: ${(e as Error).message}`;
+			}
 		}).open();
 	}
 
@@ -1225,13 +1281,16 @@ export class XlsxView extends FileView {
 		}
 		const x0 = evt.clientX, y0 = evt.clientY;
 		const left0 = parseFloat(el.style.marginLeft) || 0, top0 = parseFloat(el.style.marginTop) || 0;
-		const w0 = shown.chart.width, h0 = shown.chart.height;
-		const MIN = 8;
+		const w0 = shown.chart.width, h0 = shown.chart.height, zoom = this.zoom;
+		// A line can be drawn out flat, and is when it's nearly so.
+		const MIN = shown.bleed ? 0 : 8;
+		const flat = (n: number) => (shown.bleed && n < 4 ? 0 : n);
 		let moved = false;
 		let place: Placement = { dx: 0, dy: 0, dw: 0, dh: 0 };
 		const move = (e: PointerEvent) => {
-			const dx = e.clientX - x0, dy = e.clientY - y0;
-			if (!moved && Math.hypot(dx, dy) < 3) return;
+			if (!moved && Math.hypot(e.clientX - x0, e.clientY - y0) < 3) return;
+			// Counted in the sheet's own pixels, whatever the zoom.
+			const dx = (e.clientX - x0) / zoom, dy = (e.clientY - y0) / zoom;
 			if (!moved) {
 				moved = true;
 				shown.held = true;
@@ -1247,8 +1306,8 @@ export class XlsxView extends FileView {
 				if (handle.includes("w")) w = w0 - dx;
 				if (handle.includes("s")) h = h0 + dy;
 				if (handle.includes("n")) h = h0 - dy;
-				w = Math.max(MIN, w);
-				h = Math.max(MIN, h);
+				w = flat(Math.max(MIN, w));
+				h = flat(Math.max(MIN, h));
 				if (handle.length === 2 && (e.shiftKey || shown.kind === "picture") && w0 > 0 && h0 > 0) {
 					const k = Math.max(w / w0, h / h0);
 					w = Math.max(MIN, w0 * k);
@@ -1258,7 +1317,7 @@ export class XlsxView extends FileView {
 				if (handle.includes("n")) t = top0 + h0 - h;
 			}
 			place = { dx: Math.round(l - left0), dy: Math.round(t - top0), dw: Math.round(w - w0), dh: Math.round(h - h0) };
-			el.setCssStyles({ marginLeft: `${left0 + place.dx}px`, marginTop: `${top0 + place.dy}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
+			el.setCssStyles({ marginLeft: `${left0 + place.dx * zoom}px`, marginTop: `${top0 + place.dy * zoom}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
 			this.fitTurned(shown);
 		};
 		const end = () => {
@@ -1585,10 +1644,16 @@ export class XlsxView extends FileView {
 				if (isQuarter(p.turn.rot)) img.addClass("is-quarter");
 				img.setCssStyles({ left: `${50 * (1 - p.turn.width / p.width)}%`, top: `${50 * (1 - p.turn.height / p.height)}%`, width: `${100 * p.turn.width / p.width}%`, height: `${100 * p.turn.height / p.height}%`, transform: `rotate(${p.turn.rot}deg) scale(${p.turn.flipH ? -1 : 1}, ${p.turn.flipV ? -1 : 1})` });
 			}
+			// A line's image is larger than its box, which may be flat: that's also what there is to take hold of.
+			if (p.bleed) {
+				el.addClass("is-line");
+				img.addClass("is-turned");
+				img.setCssStyles({ left: `${-p.bleed}px`, top: `${-p.bleed}px`, width: `calc(100% + ${2 * p.bleed}px)`, height: `calc(100% + ${2 * p.bleed}px)` });
+			}
 			if (p.slicer) this.slicerButtons(el, p.slicer);
 			const stand: ChartResult = { part: "", sheet: p.sheet, anchor: null, from: p.from, name: p.name ?? null, title: null, width: p.width, height: p.height, types: [], warnings: [], option: null };
 			const target: DrawingTarget | undefined = p.drawing !== undefined && p.index !== undefined ? { sheet: p.sheet, drawing: p.drawing, index: p.index, ...(p.key !== undefined ? { key: p.key } : {}) } : undefined;
-			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture", ...(p.slicer?.timeline ? { timeline: p.slicer.timeline } : {}) });
+			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture", ...(p.slicer?.timeline ? { timeline: p.slicer.timeline } : {}), ...(p.bleed ? { bleed: p.bleed } : {}) });
 		}
 		for (const chart of charts) {
 			const el = layer.createDiv({ cls: "ingot-chart", attr: { "aria-label": chart.title ?? chart.name ?? "Chart" } });
@@ -1704,6 +1769,8 @@ export class XlsxView extends FileView {
 		const colsEnd = lastCol ? table.offsetLeft + (this.frozenLefts[this.frozen.cols] ?? lastCol.offsetLeft) + lastCol.offsetWidth : 0;
 		// On a wide sheet a chart's column may not be drawn: where columns are comes from their widths instead.
 		const lefts = this.colWindow ? this.columnLefts() : null;
+		// At a zoom each is drawn at its own size and scaled whole, so its text and lines scale with it.
+		const zoom = this.zoom;
 		for (const shown of this.chartsShown) {
 			const { el, chart } = shown;
 			shown.panes.forEach((p) => p.remove());
@@ -1722,9 +1789,9 @@ export class XlsxView extends FileView {
 			// A frozen column header is pinned, so its offset moves as the grid scrolls; where it's pinned doesn't.
 			const left = from.col <= this.frozen.cols ? this.frozenLefts[from.col] ?? colAt.left : colAt.left;
 			const rowH = table.querySelector<HTMLElement>(`tr[data-row="${from.row}"]`)?.offsetHeight ?? this.window?.rowH ?? 0;
-			const x = table.offsetLeft + left + Math.min(from.x, colAt.width), y = top + Math.min(from.y, rowH);
-			el.setCssStyles({ marginLeft: `${x}px`, marginTop: `${y}px` });
-			const w = el.offsetWidth, h = el.offsetHeight;
+			const x = table.offsetLeft + left + Math.min(from.x * zoom, colAt.width), y = top + Math.min(from.y * zoom, rowH);
+			el.setCssStyles({ marginLeft: `${x}px`, marginTop: `${y}px`, transform: zoom === 1 ? "" : `scale(${zoom})` });
+			const w = el.offsetWidth, h = el.offsetHeight, over = shown.bleed ?? 0;
 			const inRows = y < rowsEnd, inCols = x < colsEnd;
 			// Cut to the frozen rows, or columns, or both, and pinned to them.
 			const pane = (rows: boolean, cols: boolean) => {
@@ -1745,7 +1812,7 @@ export class XlsxView extends FileView {
 				p.toggleClass("is-frozen-col", cols);
 				p.setCssStyles({
 					top: rows ? `${y}px` : "", left: cols ? `${x}px` : "",
-					clipPath: `inset(0 ${cols ? Math.max(0, w - (colsEnd - x)) : 0}px ${rows ? Math.max(0, h - (rowsEnd - y)) : 0}px 0)`,
+					clipPath: `inset(${-over}px ${cols ? Math.max(-over, w - (colsEnd - x) / zoom) : -over}px ${rows ? Math.max(-over, h - (rowsEnd - y) / zoom) : -over}px ${-over}px)`,
 				});
 				layer.appendChild(p);
 				shown.panes.push(p);
@@ -1770,16 +1837,21 @@ export class XlsxView extends FileView {
 		const { rows, cols } = this.gridSize(sheet);
 		const wide = cols > (Platform.isMobile ? COL_WINDOW_AT_MOBILE : COL_WINDOW_AT);
 		const windowed = wide || rows > (Platform.isMobile ? WINDOW_AT_MOBILE : WINDOW_AT);
+		this.zoom = this.zoomOf(sheet);
+		this.headings = this.headingsOf(sheet);
+		this.gridEl!.setCssProps({ "--ingot-zoom": String(this.zoom) });
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
 		if (windowed) table.addClass("is-windowed");
 		table.toggleClass("is-plain", !!sheet.hides?.grid);
+		// The headings keep their cells, with no room taken: rows, columns and frozen panes are placed by them.
+		table.toggleClass("is-headless", !this.headings);
 		this.widthKey = widthKey(sheet);
 		this.hiddenKey = hiddenKey(sheet);
 		// Rows of a long sheet come and go as the grid scrolls, so its columns get fixed widths instead of fitting the
 		// rows on screen; so do a sheet's columns when the file sets their widths.
 		if (windowed || sheet.widths?.size) {
 			table.addClass("is-fixed");
-			const widths = [Math.max(48, String(rows).length * 9 + 18), ...columnWidths(sheet, cols)];
+			const widths = [this.headings ? Math.max(48, String(rows).length * 9 + 18) : 0, ...columnWidths(sheet, cols)].map((w) => zoomed(w, this.zoom));
 			const group = table.createEl("colgroup");
 			for (const w of widths) group.createEl("col", { attr: { style: `width: ${w}px` } });
 			table.style.width = `${widths.reduce((a, b) => a + b, 0)}px`;
@@ -1814,7 +1886,7 @@ export class XlsxView extends FileView {
 			const rowH = sample.getBoundingClientRect().height;
 			sample.remove();
 			// A tab in the background hasn't been laid out; measure again once it has.
-			this.window = { sheet, info, rows, cols, body, top, bottom, rowH: rowH || 24, headH: thead.getBoundingClientRect().height, first: 0, last: -1, measured: rowH > 0, at: new RowOffsets(shownHeights(sheet), this.frozen.rows, rowH || 24) };
+			this.window = { sheet, info, rows, cols, body, top, bottom, rowH: rowH || 24 * this.zoom, headH: thead.getBoundingClientRect().height, first: 0, last: -1, measured: rowH > 0, at: new RowOffsets(shownHeights(sheet), this.frozen.rows, rowH || 24 * this.zoom, this.zoom) };
 			this.fill();
 		}
 		if (sheet.cols > MAX_COLS) {
@@ -1973,7 +2045,7 @@ export class XlsxView extends FileView {
 			td.removeClass("ingot-sparkline");
 			return;
 		}
-		const w = Math.max(20, td.offsetWidth || sheet.widths?.get(parseA1(ref)!.col) || sheet.defaultWidth || 64), h = Math.max(12, td.offsetHeight || 20);
+		const z = this.zoom, w = Math.max(20, (td.offsetWidth / z) || sheet.widths?.get(parseA1(ref)!.col) || sheet.defaultWidth || 64), h = Math.max(12, (td.offsetHeight / z) || 20);
 		const svg = sparklineSvg(spark.group, sparklineValues(spark.data, this.workbook?.sheets ?? [sheet], sheet, spark.group.showHidden), w, h, spark.scale);
 		td.addClass("ingot-sparkline");
 		td.setCssProps({ "--ingot-sparkline": `url("data:image/svg+xml,${encodeURIComponent(svg)}")` });
@@ -2397,8 +2469,8 @@ export class XlsxView extends FileView {
 		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
-		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2408,7 +2480,7 @@ export class XlsxView extends FileView {
 				this.pendingSheet = null;
 				new Notice(e instanceof PivotError ? e.message : `Couldn't make the pivot table: ${e.message}`);
 			});
-		}).open();
+		}, dateColumns(sheet, rect, this.workbook?.styles)).open();
 	}
 
 	/** Whether (row, col) is in one of the sheet's pivot tables. */
@@ -2417,6 +2489,20 @@ export class XlsxView extends FileView {
 			if (p.sheet !== sheet.name) return false;
 			const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(p.ref);
 			return !!m && row >= Number(m[2]) && row <= Number(m[4]) && col >= colToIndex(m[1]!) && col <= colToIndex(m[3]!);
+		});
+	}
+
+	/** Collapses the pivot table's row or column item at the cell, or expands it, as Excel's button beside it does. */
+	private async togglePivotItem(sheet: Sheet, sel: Rect): Promise<void> {
+		const file = this.file;
+		if (!file || this.cantChange("pivot tables") || this.refuseProtected(sheet, "pivotTables", "change its pivot tables")) return;
+		let charts: string[] = [];
+		await this.plugin.editor.replace(file, async (before) => {
+			const r = await changePivot(before, sheet.name, sel.r1, sel.c1, "toggle", parseXml, serialize);
+			charts = r.charts;
+			return this.plugin.editor.recalculated(before, r.bytes);
+		}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
+			new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 		});
 	}
 
@@ -2432,8 +2518,8 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const r = spec.rect;
 		const where = `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
@@ -2446,7 +2532,7 @@ export class XlsxView extends FileView {
 			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
 				new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 			});
-		}, got.name).open();
+		}, got.dates, got.name).open();
 	}
 
 	/** Excel's New Name, or Edit Name for the name at `at` in the workbook's list. */
@@ -2697,7 +2783,7 @@ export class XlsxView extends FileView {
 	private rowEl(sheet: Sheet, info: HTMLElement, r: number, cols: number): HTMLElement {
 		const tr = createEl("tr", { attr: { "data-row": String(r) } });
 		const h = sheet.heights?.get(r);
-		if (h !== undefined) setRowHeight(tr, h);
+		if (h !== undefined) setRowHeight(tr, h, this.zoom);
 		if (sheet.hiddenRows?.has(r)) tr.addClass("is-hidden-row");
 		const rowHead = tr.createEl("th", { text: String(r) });
 		this.outlineMarks(rowHead, sheet, "row", r);
@@ -2798,7 +2884,7 @@ export class XlsxView extends FileView {
 			let row = w.top.nextElementSibling as HTMLElement | null;
 			while (row && row !== w.bottom && w.sheet.heights?.has(Number(row.dataset.row))) row = row.nextElementSibling as HTMLElement | null;
 			const h = row && row !== w.bottom ? row.getBoundingClientRect().height : 0;
-			if (h) Object.assign(w, { rowH: h, headH: (grid.querySelector("thead") as HTMLElement).getBoundingClientRect().height, measured: true, first: 0, at: new RowOffsets(shownHeights(w.sheet), this.frozen.rows, h) });
+			if (h) Object.assign(w, { rowH: h, headH: (grid.querySelector("thead") as HTMLElement).getBoundingClientRect().height, measured: true, first: 0, at: new RowOffsets(shownHeights(w.sheet), this.frozen.rows, h, this.zoom) });
 		}
 		// The body starts right after the frozen rows, which (with the column letters) cover its top as it scrolls.
 		const base = this.frozen.rows;
@@ -4150,6 +4236,8 @@ export class XlsxView extends FileView {
 			if (this.file) item("Insert chart", "bar-chart-2", () => this.whenFresh(sheet, (s) => this.newChart(s, sel)));
 			if (this.file) item("Insert picture", "image-plus", () => this.whenFresh(sheet, (s) => this.newPicture(s, sel)));
 			if (this.file && !isOdsFile(this.file)) {
+				item("Insert text box…", "type", () => this.whenFresh(sheet, (s) => this.newShape(s, sel, "textBox")));
+				item("Insert shape…", "shapes", () => this.whenFresh(sheet, (s) => this.newShape(s, sel, "rect")));
 				item("Insert sparklines…", "activity", () => this.whenFresh(sheet, (s) => this.newSparklines(s, sel)));
 				if (sparklinesIn(sheet.sparklines, sel).length) {
 					item("Edit sparklines…", "activity", () => this.whenFresh(sheet, (s) => this.editSparklines(s, sel)));
@@ -4157,9 +4245,13 @@ export class XlsxView extends FileView {
 					item("Clear sparkline group", "eraser", () => this.whenFresh(sheet, (s) => this.dropSparklines(s, sel, true)));
 				}
 				if (this.tableAt(sheet, sel) || this.pivotAt(sheet, sel.r1, sel.c1)) item("Insert slicer…", "list-filter", () => this.whenFresh(sheet, (s) => void this.newSlicers(s, sel)));
+				if (this.pivotAt(sheet, sel.r1, sel.c1)) item("Insert timeline…", "calendar-range", () => this.whenFresh(sheet, (s) => void this.newTimeline(s, sel)));
 			}
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
-			if (this.file && !isOdsFile(this.file) && this.pivotAt(sheet, sel.r1, sel.c1)) item("Change pivot table fields…", "table-properties", () => this.whenFresh(sheet, (s) => void this.changePivotFields(s, sel)));
+			if (this.file && !isOdsFile(this.file) && this.pivotAt(sheet, sel.r1, sel.c1)) {
+				item("Change pivot table fields…", "table-properties", () => this.whenFresh(sheet, (s) => void this.changePivotFields(s, sel)));
+				item("Collapse or expand pivot item", "chevrons-down-up", () => this.whenFresh(sheet, (s) => void this.togglePivotItem(s, sel)));
+			}
 			if (this.canUpdateLinks()) item("Update links", "link", () => void this.updateLinks());
 			if (this.file) this.ruleItems(menu, sheet, sel, evt);
 		}
@@ -4209,6 +4301,8 @@ export class XlsxView extends FileView {
 			if (comment) item(`Delete ${kind}`, "message-square-x", () => void this.comment(sheet, ref, null));
 		}
 		this.structureItems(menu, sheet, sel);
+		item("Zoom…", "zoom-in", () => this.pickZoom(sheet, evt));
+		item(this.headings ? "Hide headings" : "Show headings", this.headings ? "eye-off" : "eye", () => void this.showHeadings(sheet, !this.headings));
 		if (this.canFormat()) {
 			menu.addSeparator();
 			if (sheet.protection) menu.addItem((i) => i.setTitle("Unprotect sheet").setIcon("lock-open").onClick(() => this.unprotect(sheet)));
@@ -4493,6 +4587,47 @@ export class XlsxView extends FileView {
 			await this.plugin.editor.replace(this.file, (before) => setFrozen(before, sheet.name, rows, cols, parseXml, serialize));
 		} catch (e) {
 			new Notice(`Couldn't freeze: ${(e as Error).message}`);
+		}
+	}
+
+	/** The zoom to draw a sheet at: the one picked here, or else the one it was saved at. */
+	private zoomOf(sheet: Sheet): number {
+		const picked = this.zooms.get(sheet.name);
+		return picked ? picked / 100 : openingZoom(sheet.zoom, Platform.isPhone);
+	}
+
+	/** Whether a sheet shows its row and column headings: as the file says, unless it can't be saved otherwise and was turned here. */
+	private headingsOf(sheet: Sheet): boolean {
+		return this.headingsHere.get(sheet.name) ?? !sheet.headingsOff;
+	}
+
+	/** Zoom, in the cell menu: how large the sheet is shown in this tab. The file keeps the zoom it was saved at. */
+	private pickZoom(sheet: Sheet, evt: MouseEvent): void {
+		const now = Math.round(this.zoomOf(sheet) * 100), saved = Math.round(openingZoom(sheet.zoom, Platform.isPhone) * 100);
+		this.openPicker(evt, [...new Set([...ZOOMS, now, saved])].sort((a, b) => a - b).map((z) => ({
+			title: z === saved ? `${z}% (as opened)` : `${z}%`, checked: z === now, run: () => {
+				this.zooms.set(sheet.name, z);
+				this.refocus = true;
+				this.render();
+			},
+		})));
+	}
+
+	/** Excel's View › Headings, saved in the file, or for as long as it's open where the file can't keep it. */
+	private async showHeadings(sheet: Sheet, show: boolean): Promise<void> {
+		const file = this.file;
+		if (!file || this.movingRows()) return;
+		this.refocus = true;
+		if (isCsv(file) || isOdsFile(file) || isReadOnly(file)) {
+			this.headingsHere.set(sheet.name, show);
+			this.render();
+			new Notice(`Ingot can't save this in .${file.extension.toLowerCase()} files: the headings are ${show ? "shown" : "hidden"} until you close it.`);
+			return;
+		}
+		try {
+			await this.plugin.editor.replace(file, (before) => setHeadings(before, sheet.name, show, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't ${show ? "show" : "hide"} the headings: ${(e as Error).message}`);
 		}
 	}
 
@@ -4872,7 +5007,7 @@ export class XlsxView extends FileView {
 			grip.setPointerCapture(evt.pointerId);
 			grip.addClass("is-dragging");
 			const move = (e: PointerEvent) => {
-				width = Math.max(16, Math.round(start + e.clientX - startX));
+				width = Math.max(zoomed(16, this.zoom), Math.round(start + e.clientX - startX));
 				col.style.width = `${width}px`;
 				table.style.width = `${cols.reduce((a, el) => a + parseFloat(el.style.width || "0"), 0)}px`;
 				this.layoutMergesSoon();
@@ -4883,7 +5018,7 @@ export class XlsxView extends FileView {
 				grip.removeEventListener("pointercancel", end);
 				grip.removeClass("is-dragging");
 				this.pinFrozen();
-				if (Math.abs(width - start) >= 2) void this.resizeColumns(sheet, c, width);
+				if (Math.abs(width - start) >= 2) void this.resizeColumns(sheet, c, Math.round(width / this.zoom));
 			};
 			grip.addEventListener("pointermove", move);
 			grip.addEventListener("pointerup", end);
@@ -4913,7 +5048,7 @@ export class XlsxView extends FileView {
 			grip.addClass("is-dragging");
 			const move = (e: PointerEvent) => {
 				height = Math.max(4, Math.round(start + e.clientY - startY));
-				setRowHeight(tr, height);
+				setRowHeight(tr, height / this.zoom, this.zoom);
 				this.layoutMergesSoon();
 			};
 			const end = () => {
@@ -4922,7 +5057,7 @@ export class XlsxView extends FileView {
 				grip.removeEventListener("pointercancel", end);
 				grip.removeClass("is-dragging");
 				this.pinFrozen();
-				if (Math.abs(height - start) >= 2) void this.resizeRows(sheet, r, height);
+				if (Math.abs(height - start) >= 2) void this.resizeRows(sheet, r, Math.round(height / this.zoom));
 			};
 			grip.addEventListener("pointermove", move);
 			grip.addEventListener("pointerup", end);
@@ -5486,7 +5621,7 @@ export class XlsxView extends FileView {
 					const r1 = rs[0], c1 = cs[0], wrap = wraps[n];
 					if (r1 === undefined || c1 === undefined || !wrap) continue;
 					const l = leftAt(c1), t = topAt(r1), r = leftAt(cs.at(-1)! + 1), b = topAt(rs.at(-1)! + 1);
-					if (x >= r || y >= b || x + chart.width <= l || y + chart.height <= t) continue;
+					if (x >= r || y >= b || x + Math.max(1, chart.width) <= l || y + Math.max(1, chart.height) <= t) continue;
 					const first = wrap.querySelector<HTMLElement>(`${isHead ? "thead " : ""}tr[data-row="${r1}"]`), last = wrap.querySelector<HTMLElement>(`tr[data-row="${rs.at(-1)!}"]`);
 					if (!first || !last) continue;
 					const left = HEAD_W + p.cols.slice(0, p.cols.indexOf(c1)).reduce((sum, c) => sum + width(c), 0);
@@ -5676,12 +5811,13 @@ function widthKey(sheet: Sheet): string {
 	return `${sheet.defaultWidth ?? ""}|${sheet.widths ? [...sheet.widths].join(";") : ""}|${sheet.heights ? [...sheet.heights].join(";") : ""}`;
 }
 
-/** Draws a row at a height in pixels; a short one loses its cells' padding so it can be that short. */
-function setRowHeight(tr: HTMLElement, h: number): void {
-	tr.style.height = `${h}px`;
+/** Draws a row at a height in pixels, at a zoom; a short one loses its cells' padding so it can be that short. */
+function setRowHeight(tr: HTMLElement, h: number, zoom: number): void {
+	const px = zoomed(h, zoom);
+	tr.style.height = `${px}px`;
 	tr.addClass("ingot-sized");
 	tr.toggleClass("ingot-short", h < SHORT_ROW);
-	tr.style.setProperty("--ingot-row-h", `${h}px`);
+	tr.style.setProperty("--ingot-row-h", `${px}px`);
 }
 
 /** Shows a cell's format: font, colours and alignment. Colours that would vanish against the theme are left out. */
@@ -5951,6 +6087,8 @@ interface Shown {
 	kind?: "chart" | "picture" | "shape";
 	/** A timeline's cache, when it's one. */
 	timeline?: string;
+	/** A line or arrow, which can be flat: how far its image goes past its box. */
+	bleed?: number;
 	/** Dragged, or dropped and being saved: placeCharts leaves it where it is. */
 	held?: boolean;
 }

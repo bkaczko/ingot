@@ -490,6 +490,36 @@ export function libreOfficeAddIns(formula: string): string {
 	}).join("");
 }
 
+/**
+ * A formula with each call to a function Ingot works out itself (`own`) replaced by what `place` gives for it: where in
+ * IronCalc its answer will be. `place` gets the arguments as written ("" for one left out), or null to leave the call as
+ * it is. A formula that names things of its own (LET, LAMBDA) is left alone, as its arguments mean nothing outside it.
+ */
+export function placeCalls(formula: string, own: (fn: string) => boolean, place: (fn: string, args: string[]) => string | null): string {
+	const t = lex(formula);
+	const named = (i: number) => (at(t, i).k === "name" && at(t, i + 1).k === "(" ? at(t, i).v.replace(/^_xlfn\./i, "").toUpperCase() : "");
+	if (t.some((_, i) => ["LET", "LAMBDA"].includes(named(i)))) return formula;
+	const write = (a: number, b: number): string => {
+		let out = "";
+		for (let i = a; i < b; i++) {
+			// [1]!EUROCONVERT( is Excel's Euro Currency Tools', an add-in the file links to.
+			if (at(t, i).k === "bracket" && /^\[\d+\]$/.test(at(t, i).v) && at(t, i + 1).k === "!" && named(i + 2) === "EUROCONVERT") i += 2;
+			const fn = named(i), euro = fn === "EUROCONVERT", close = fn && own(fn) && (euro || at(t, i - 1).k !== "!") ? closing(t, i + 1) : -1;
+			if (close > 0 && at(t, close).k === ")") {
+				const put = place(fn, args(t, i + 1).map(([x, y]) => write(x, y).trim()));
+				if (put !== null) {
+					out += put;
+					i = close;
+					continue;
+				}
+			}
+			out += at(t, i).v;
+		}
+		return out;
+	};
+	return write(0, t.length);
+}
+
 /** BAHTTEXT, an amount in Thai words, by functions IronCalc has: each six digits read out in turn, "ล้าน" (million) between them. */
 function bahtText(value: string): string {
 	const digits = '"หนึ่ง","สอง","สาม","สี่","ห้า","หก","เจ็ด","แปด","เก้า"', places = ["แสน", "หมื่น", "พัน", "ร้อย", "สิบ", ""];

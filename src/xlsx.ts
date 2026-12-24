@@ -8,6 +8,7 @@ import { moveFormula } from "./refs";
 import { CellStyle, RichRun, ptToPx, readDxf, readDxfs, readStyleSheet, readTabColor, richRuns, sheetColumns, themeColors } from "./styles";
 import { CondBlock, Validation, sheetConditions, sheetValidations } from "./cond";
 import { AutoFilter, readAutoFilter } from "./filter";
+import { savedView } from "./sheet-view";
 import { SparklineGroup, readSparklines } from "./sparklines";
 
 export type CellValue = string | number | boolean | null;
@@ -38,6 +39,10 @@ export interface Sheet {
 	frozen?: { rows: number; cols: number };
 	/** What its view leaves out (View › Gridlines, and "Show a zero in cells that have zero value"), when something is. */
 	hides?: { grid: boolean; zeros: boolean };
+	/** The zoom it was saved at, in percent, when that isn't 100. */
+	zoom?: number;
+	/** Its row and column headings are off (View › Headings). */
+	headingsOff?: true;
 	/** Column widths in pixels set in the file, by column number (1 for A); columns without one aren't listed. */
 	widths?: Map<number, number>;
 	/** The sheet's default column width in pixels, when the file sets one. */
@@ -473,6 +478,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 		if (frozen) sheet.frozen = frozen;
 		const hides = xml !== null ? hiddenByView(xml) : null;
 		if (hides) sheet.hides = hides;
+		if (xml !== null) Object.assign(sheet, savedView(xml));
 		if (xml !== null) {
 			const cols = sheetColumns(xml);
 			if (cols.widths.size) sheet.widths = cols.widths;

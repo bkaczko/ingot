@@ -1,8 +1,9 @@
 // Windows for names, data validation, conditional formatting and table names.
+import { DATE_UNITS, calcAt, calcNumber, fieldLabel, fieldUnit, groupField } from "./pivot-dates";
 import { App, Modal, Setting } from "obsidian";
 import { savedStops, type ConditionLook, type ConditionSpec, type Stop, type ValidationSpec } from "./rules";
 import { ICON_SETS, PERIODS, STOP_KINDS, iconStops, type ConditionDraft, type RuleKind } from "./rules-draft";
-import { PIVOT_FNS, PIVOT_SHOWS, type PivotFn, type PivotForm, type PivotSubtotals, type PivotValue } from "./pivot-create";
+import { PIVOT_FILTERS, PIVOT_FNS, PIVOT_SHOWS, filterKind, filterText, makeFilter, valueName, type PivotCalc, type PivotFilter, type PivotFn, type PivotForm, type PivotSubtotals, type PivotValue } from "./pivot-create";
 export { conditionDraft, type ConditionDraft } from "./rules-draft";
 import { iconsOf, type CondRule } from "./cond";
 
@@ -489,6 +490,9 @@ export interface PivotDraft {
 	cols: number[];
 	values: PivotValue[];
 	filters: number[];
+	/** Which items its row and column fields show: by label, by a value's totals, or the top ones. */
+	shows: PivotFilter[];
+	calculated: PivotCalc[];
 	/** Its layout; no `subtotals` when its fields each have them their own way. */
 	layout: PivotForm;
 	subtotals?: PivotSubtotals;
@@ -501,8 +505,8 @@ export interface PivotDraft {
 export class PivotModal extends Modal {
 	private saved = false;
 
-	/** `changing`: the name of the pivot table whose fields these are, laid out again in its place. */
-	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private changing?: string) {
+	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place. */
+	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string) {
 		super(app);
 	}
 
@@ -516,38 +520,71 @@ export class PivotModal extends Modal {
 		el.empty();
 		const d = this.draft;
 		el.createEl("p", { text: this.changing ? `From ${this.source}, laid out again where it is.` : `From ${this.source}, on a new sheet.`, cls: "setting-item-description" });
-		const pick = (s: Setting, value: number, none: string | null, set: (v: number) => void) => s.addDropdown((dd) => {
-			if (none) dd.addOption("-1", none);
-			this.fields.forEach((f, i) => { dd.addOption(String(i), f); });
-			dd.setValue(String(value)).onChange((v) => { set(Number(v)); this.draw(); });
+		const width = this.fields.length;
+		const pick = (s: Setting, value: number, grouped: boolean, set: (v: number) => void) => s.addDropdown((dd) => {
+			this.fields.forEach((f, i) => {
+				dd.addOption(String(i), f);
+				if (grouped) for (const unit of [...DATE_UNITS].reverse()) { const n = groupField(width, i, unit); if (this.dates.includes(i) || n === value) dd.addOption(String(n), fieldLabel(this.fields, n)); }
+			});
+			if (!grouped) d.calculated.forEach((_, i) => { dd.addOption(String(calcNumber(width, i)), named(calcNumber(width, i))); });
+			dd.setValue(String(value)).onChange((v) => { set(Number(v)); placed(); this.draw(); });
 		});
-		const remove = (s: Setting, what: string, list: unknown[], i: number) => s.addExtraButton((b) => b.setIcon("x").setTooltip(`Remove this ${what}`).onClick(() => { list.splice(i, 1); this.draw(); }));
+		const remove = (s: Setting, what: string, list: unknown[], i: number, then?: () => void) => s.addExtraButton((b) => b.setIcon("x").setTooltip(`Remove this ${what}`).onClick(() => { list.splice(i, 1); then?.(); this.draw(); }));
+		/** Which of a row or column field's items show, as Excel's label, value and top-10 filters pick them. */
+		const shown = (f: number) => {
+			const has = d.shows.find((x) => x.field === f), kind = has ? filterKind(has) : -2, grouped = !!fieldUnit(width, f).unit;
+			const put = (next: PivotFilter | null) => { d.shows = [...d.shows.filter((x) => x.field !== f), ...(next ? [next] : [])]; };
+			const s = new Setting(el).setName("Items shown").addDropdown((dd) => {
+				dd.addOption("-2", "All");
+				PIVOT_FILTERS.forEach((k, i) => { if (k.by || (!grouped && !this.dates.includes(f)) || i === kind) dd.addOption(String(i), k.label); });
+				if (kind === -1) dd.addOption("-1", "As set in Excel");
+				dd.setValue(String(kind)).onChange((x) => { const k = Number(x); if (k !== -1) put(k < 0 ? null : makeFilter(f, k, has && kind >= 0 && PIVOT_FILTERS[k]!.by === PIVOT_FILTERS[kind]!.by ? filterText(has) : PIVOT_FILTERS[k]!.type === "count" ? "10" : "", has?.measure ?? 0)); this.draw(); });
+			});
+			s.settingEl.addClass("ingot-pivot-shown");
+			if (!has || kind < 0) return;
+			const by = PIVOT_FILTERS[kind]!.by;
+			let text = filterText(has), measure = has.measure ?? 0;
+			s.addText((t) => { t.setValue(text).onChange((v) => { text = v; put(makeFilter(f, kind, text, measure)); }); t.inputEl.setAttribute("aria-label", "Filter by"); if (by) t.inputEl.inputMode = "decimal"; });
+			if (by && d.values.length > 1) s.addDropdown((dd) => {
+				d.values.forEach((v, i) => { dd.addOption(String(i), `by ${valueName(v.fn, named(v.field))}`); });
+				dd.setValue(String(measure)).onChange((x) => { measure = Number(x); put(makeFilter(f, kind, text, measure)); });
+			});
+		};
+		const named = (n: number) => d.calculated[calcAt(width, n)]?.name || (calcAt(width, n) >= 0 ? "Calculated field" : fieldLabel(this.fields, n));
+		/** A field no longer in the rows or columns has no filter. */
+		const placed = () => { d.shows = d.shows.filter((x) => d.rows.includes(x.field) || d.cols.includes(x.field)); };
 		const add = (text: string, run: () => void) => new Setting(el).addButton((b) => {
 			b.setButtonText(text).onClick(() => { run(); this.draw(); });
 			b.buttonEl.type = "button";
 		});
 		/** The first field not yet in the rows, columns or filters. */
-		const free = () => Math.max(0, this.fields.findIndex((_, i) => !d.rows.includes(i) && !d.cols.includes(i) && !d.filters.includes(i)));
+		const free = () => { const used = [...d.rows, ...d.cols, ...d.filters].map((n) => fieldUnit(width, n).field); return Math.max(0, this.fields.findIndex((_, i) => !used.includes(i))); };
 		d.rows.forEach((r, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Rows" : "Then");
-			pick(s, r, null, (v) => { d.rows[i] = v; });
-			if (d.rows.length > 1) remove(s, "row field", d.rows, i);
+			pick(s, r, true, (v) => { d.rows[i] = v; });
+			if (d.rows.length > 1) remove(s, "row field", d.rows, i, placed);
+			shown(r);
 		});
 		add("Add row field", () => d.rows.push(free()));
 		d.cols.forEach((c, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Columns" : "Then");
-			pick(s, c, null, (v) => { d.cols[i] = v; });
-			remove(s, "column field", d.cols, i);
+			pick(s, c, true, (v) => { d.cols[i] = v; });
+			remove(s, "column field", d.cols, i, placed);
+			shown(c);
 		});
 		add("Add column field", () => d.cols.push(free()));
 		d.values.forEach((v, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Values" : "And");
 			s.addDropdown((dd) => {
-				for (const f of PIVOT_FNS) dd.addOption(f.fn, f.label);
+				// Excel sums a calculated field, whatever is asked.
+				for (const f of calcAt(width, v.field) >= 0 ? PIVOT_FNS.filter((x) => x.fn === "sum") : PIVOT_FNS) dd.addOption(f.fn, f.label);
 				dd.setValue(v.fn).onChange((x) => { v.fn = x as PivotFn; });
 			});
-			pick(s, v.field, null, (x) => { v.field = x; });
-			if (d.values.length > 1) remove(s, "value", d.values, i);
+			pick(s, v.field, false, (x) => { v.field = x; if (calcAt(width, x) >= 0) v.fn = "sum"; });
+			if (d.values.length > 1) remove(s, "value", d.values, i, () => {
+				// Filters by a value after it follow it; one by the value itself goes.
+				d.shows = d.shows.flatMap((x) => (x.measure === undefined || x.measure < i ? [x] : x.measure === i ? [] : [{ ...x, measure: x.measure - 1 }]));
+			});
 			// Excel's Show Values As, and the row or column field it goes along.
 			const as = v.show?.as ?? "normal", along = (x: string) => !!PIVOT_SHOWS.find((k) => k.as === x)?.along;
 			const how = new Setting(el).setName("Shown as").addDropdown((dd) => {
@@ -560,15 +597,24 @@ export class PivotModal extends Modal {
 			});
 			if (along(as)) how.addDropdown((dd) => {
 				const placed = [...d.rows, ...d.cols];
-				for (const f of placed) dd.addOption(String(f), `along ${this.fields[f] ?? ""}`);
+				for (const f of placed) dd.addOption(String(f), `along ${fieldLabel(this.fields, f)}`);
 				if (!placed.includes(v.show?.base ?? -1)) dd.addOption("-1", "along…");
 				dd.setValue(String(placed.includes(v.show?.base ?? -1) ? v.show!.base : -1)).onChange((x) => { v.show = { as, base: Number(x) }; });
 			});
 		});
-		add("Add value", () => d.values.push({ field: d.values.at(-1)?.field ?? 0, fn: "count" }));
+		d.calculated.forEach((c, i) => {
+			const s = new Setting(el).setName(i === 0 ? "Calculated fields" : "And");
+			s.addText((t) => { t.setPlaceholder("Name").setValue(c.name).onChange((v) => { c.name = v; }); t.inputEl.setAttribute("aria-label", "Name"); });
+			s.addText((t) => { t.setPlaceholder("=Amount*2").setValue(c.formula).onChange((v) => { c.formula = v; }); t.inputEl.setAttribute("aria-label", "Formula"); });
+			const at = calcNumber(width, i);
+			// One that's a value stays until its value goes.
+			if (!d.values.some((v) => v.field === at)) remove(s, "calculated field", d.calculated, i, () => { for (const v of d.values) if (v.field > at) v.field--; });
+		});
+		add("Add calculated field", () => { d.calculated.push({ name: "", formula: "" }); d.values.push({ field: calcNumber(width, d.calculated.length - 1), fn: "sum" }); });
+		add("Add value", () => d.values.push({ field: Math.max(0, ...d.values.map((v) => v.field).filter((f) => f < width).slice(-1)), fn: "count" }));
 		d.filters.forEach((f, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Filters" : "And");
-			pick(s, f, null, (v) => { d.filters[i] = v; });
+			pick(s, f, true, (v) => { d.filters[i] = v; });
 			remove(s, "filter", d.filters, i);
 		});
 		add("Add filter", () => d.filters.push(free()));

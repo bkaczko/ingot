@@ -24,15 +24,27 @@ const STALE = "\u0000stale";
 /** Shows numbers with 17 significant digits so they can be read back without rounding. */
 const EXACT = "0.0000000000000000E+00";
 
-import { dates1904, engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, inlineNames, legacyIntersect, relink, rewritePivotCalls, tableRefs, toFileFormula, trimRefsForEngine } from "./file-formula";
+import { dates1904, engineFormula, expandSheetRuns, filteredSubtotals, fromFileFormula, inlineNames, legacyIntersect, placeCalls, relink, rewritePivotCalls, tableRefs, toFileFormula, trimRefsForEngine } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 import type { PivotData } from "./pivot-data";
 import { groupBy, groupCall, groupFunction, pivotBy } from "./groupby";
 import { MAX_COL, MAX_ROW, mapRefs, parseRefBody } from "./refs";
+import { OWN, isOwn, ownCall, systemLanguage } from "./own-functions";
+import type { OwnCell } from "./own-functions";
 export { completeFormula, fromFileFormula, toFileFormula, withTable } from "./file-formula";
 
 /** The results of a formula that fills several cells, from its own cell on, when it fills others than the file says. */
 export interface ArrayResult { sheet: string; ref: string; values: CellValue[][]; trusted: boolean; /** It fills more cells than Ingot saves; `values` is left empty. */ big?: boolean }
+
+/** An argument of a function Ingot works out: a value written out, cells, or a formula on Ingot's own sheet; with what it last held. */
+type OwnArg = { at: { fixed: OwnCell[] } | { sheet: number; name: string; ref: string } | { col: number }; cells: OwnCell[]; seen: string; version: number };
+/** A call to one: its arguments' keys (null for one left out), where its answers go, and what they were worked out from. */
+interface OwnCall { fn: string; args: (string | null)[]; row: number; rows: number; cols: number; from: string; shown: string[]; /** It has had an answer. */ had: boolean; gap: boolean }
+
+/** How many functions Ingot works out itself can feed each other in turn before it gives up. */
+const OWN_ROUNDS = 60;
+/** The most cells one of their arguments is read from. */
+const OWN_CELLS = 200_000;
 
 /** The most cells one formula's results are saved to; Excel fills in larger ones as it opens the file. */
 const MOST_FILLED = 20_000;
@@ -123,10 +135,26 @@ export class Calculator {
 	private groups: { sheet: number; name: string; row: number; col: number; kind: "GROUPBY" | "PIVOTBY"; args: string[]; filled: [number, number]; seen?: [number, number]; saved: { row: number; col: number; value: CellValue }[]; typed: Set<string> }[] = [];
 	/** The sheet GROUPBY's and PIVOTBY's arguments are worked out on. */
 	private groupSheet = -1;
+	/**
+	 * Calls to functions IronCalc doesn't have that Ingot works out (EUROCONVERT…), anywhere in a formula: the formula
+	 * reads the answer from a sheet of Ingot's own, filled in after each recalculation. By the call as written.
+	 */
+	private own = new Map<string, OwnCall>();
+	private ownArgs = new Map<string, OwnArg>();
+	private ownSheet = -1;
+	private ownName = "";
+	private ownRow = 1;
+	/** The last row and column typed in since the file was read, by sheet. */
+	private typedTo = new Map<number, [row: number, col: number]>();
+	private ownCol = 101;
+	/** Cells whose results wait to be saved until a call they follow from has an answer again ("Sheet!A1"). */
+	private held = new Set<string>();
+	/** Array formulas shown at a size that isn't saved, for the same reason. */
+	private heldArrays = new Set<string>();
 	/** Each pivot table GETPIVOTDATA can read, with the sheet holding its answers in IronCalc. */
 	private pivots: { data: PivotData; sheet: string; rows: number; r1: number; c1: number; r2: number; c2: number }[] = [];
 
-	constructor(private wb: Workbook, frozen?: number, timeZone = "UTC") {
+	constructor(private wb: Workbook, frozen?: number, timeZone = "UTC", private language = systemLanguage()) {
 		init();
 		this.frozen = frozen ?? null;
 		try {
@@ -383,7 +411,264 @@ export class Calculator {
 		if (this.linkSheets.size || f.includes("[0]")) f = relink(f, (b, s) => this.linkSheets.get(`${b}|${s.toLowerCase()}`) ?? null, (b, n, at) => (b === 0 && !at ? n : this.linkNames.get(`${b}|${at ? `${at.toLowerCase()}!` : ""}${n.toLowerCase()}`) ?? null));
 		if (this.pivots.length && sheet !== undefined) f = rewritePivotCalls(f, (a) => this.pivotLookup(a, sheet));
 		if (sheet !== undefined && /SUBTOTAL/i.test(f)) f = filteredSubtotals(f, (x) => this.filtered.has(x || sheet.toLowerCase()), (x) => this.filteredRows.get(x || sheet.toLowerCase()) ?? [], this.filteredRows.size > 0);
+		if (sheet !== undefined && OWN.test(f)) f = placeCalls(f, isOwn, (fn, args) => this.placeOwn(fn, args, sheet));
 		return engineFormula(f, sheet === undefined ? undefined : (ref, nested, hidden) => this.keepCells(ref, sheet, nested, hidden));
+	}
+
+	/** The last row (or column) of a sheet with anything in it. */
+	private usedTo(sheet: number, rows: boolean): number {
+		const s = this.wb.sheets[sheet];
+		let last = this.typedTo.get(sheet)?.[rows ? 0 : 1] ?? 1;
+		for (const ref of s?.cells.keys() ?? []) {
+			const p = parseA1(ref);
+			if (p) last = Math.max(last, rows ? p.row : p.col);
+		}
+		return last;
+	}
+
+	/** Where the answers of a call to a function Ingot works out will be, for the formula to read; null to leave it as it is. */
+	private placeOwn(fn: string, args: string[], sheet: string): string | null {
+		// Only Chinese, Japanese and Korean Excel's DBCS changes anything.
+		if ((fn === "DBCS" || fn === "JIS") && args.length === 1 && args[0] && !/^(?:ja|zh|ko)\b/i.test(this.language)) return `((${args[0]})&"")`;
+		if (this.ownSheet < 0) {
+			this.ownName = "ingot.own";
+			while (this.wb.sheets.some((s) => s.name.toLowerCase() === this.ownName)) this.ownName += "_";
+			this.model.newSheet();
+			this.ownSheet = this.wb.sheets.length + this.extra++;
+			this.model.renameSheet(this.ownSheet, this.ownName);
+		}
+		const keys: (string | null)[] = [];
+		let rows = 1, cols = 1;
+		for (const [n, a] of args.entries()) {
+			const put = a === "" ? null : this.placeArg(a, sheet);
+			if (a !== "" && !put) return null;
+			keys.push(put?.key ?? null);
+			// One answer for each cell of the first argument, for those that take several.
+			if (n === 0 && put && fn !== "EUROCONVERT") [rows, cols] = put.size;
+		}
+		if (cols > 100 || rows * cols > MOST_FILLED) return null;
+		const key = `${fn}(${keys.join("\u0001")})`;
+		let call = this.own.get(key);
+		if (!call) {
+			call = { fn, args: keys, row: this.ownRow, rows, cols, from: "", shown: [], had: false, gap: false };
+			this.ownRow += rows;
+			this.own.set(key, call);
+		}
+		return `'${this.ownName}'!$A$${call.row}${rows * cols > 1 ? `:$${indexToCol(cols)}$${call.row + rows - 1}` : ""}`;
+	}
+
+	/** Notes an argument to be read after each recalculation: its key, and how many rows and columns it has. */
+	private placeArg(text: string, sheet: string): { key: string; size: [number, number] } | null {
+		const add = (key: string, at: () => OwnArg["at"]): string => {
+			if (!this.ownArgs.has(key)) this.ownArgs.set(key, { at: at(), cells: [], seen: "", version: 0 });
+			return key;
+		};
+		const literal = (t: string): OwnCell | null => {
+			t = t.trim();
+			if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:E[+-]?\d+)?$/i.test(t)) return { kind: "number", value: Number(t) };
+			if (/^"(?:[^"]|"")*"$/.test(t)) return { kind: "text", value: t.slice(1, -1).split('""').join('"') };
+			return /^(?:TRUE|FALSE)$/i.test(t) ? { kind: "bool", value: t.toUpperCase() === "TRUE" } : null;
+		};
+		const one = literal(text);
+		if (one) return { key: add(`=${text}`, () => ({ fixed: [one] })), size: [1, 1] };
+		if (/^\{[^"{}]*\}$/.test(text)) {
+			const lines = text.slice(1, -1).split(";").map((l) => l.split(",").map(literal));
+			const flat = lines.flat().filter((c): c is OwnCell => c !== null);
+			if (flat.length === lines.length * lines[0]!.length) return { key: add(`=${text}`, () => ({ fixed: flat })), size: [lines.length, lines[0]!.length] };
+		}
+		// Cells, on their own or as a range.
+		let refs = 0, only: { sheet?: string; body: string } | null = null;
+		const quoted = `'${sheet.split("'").join("''")}'!`;
+		const rest = mapRefs(text, (t) => { refs++; only = { sheet: t.sheet, body: t.body }; return ""; });
+		if (refs === 1 && rest.trim() === "" && only) {
+			const { sheet: on = sheet, body } = only as { sheet?: string; body: string }, i = this.sheetAt(on), p = parseRefBody(body);
+			if (i !== null && p) {
+				const size: [number, number] = p.r1 === undefined || p.c1 === undefined ? [1, MAX_COL] : [(p.r2 ?? p.r1) - p.r1 + 1, (p.c2 ?? p.c1) - p.c1 + 1];
+				const ref = body.split("$").join("").toUpperCase();
+				return { key: add(`${i}!${ref}`, () => ({ sheet: i, name: on, ref })), size };
+			}
+		}
+		// Anything else is worked out on Ingot's sheet, which has no row or column of the cell's own to go by.
+		if (/\b(?:ROW|COLUMN|CELL|SHEET)\s*\(\s*\)|@|\bINDIRECT\s*\(/i.test(text)) return null;
+		let formula = mapRefs(text, (t) => (t.sheet === undefined && parseRefBody(t.body) ? quoted + t.body : t.prefix + t.body));
+		formula = engineFormula(formula, (ref, nested, hidden) => this.keepCells(ref, sheet, nested, hidden));
+		if (this.ownCol + 2 > MAX_COL) return null;
+		const key = add(`=${formula}`, () => {
+			const col = this.ownCol;
+			this.ownCol += 2;
+			this.model.setUserInput(this.ownSheet, 1, col, `=ROWS(${formula})*COLUMNS(${formula})`);
+			this.model.setUserInput(this.ownSheet, 2, col, `=TOCOL(${formula})`);
+			// Which of them are empty, as TOCOL gives 0 for those.
+			this.model.setUserInput(this.ownSheet, 2, col + 1, `=TOCOL(${formula})=""`);
+			return { col };
+		});
+		return { key, size: [1, 1] };
+	}
+
+	/** A sheet's number in IronCalc, a linked workbook's too. */
+	private sheetAt(name: string): number | null {
+		const own = this.index.get(name.toLowerCase());
+		if (own !== undefined) return own;
+		const at = this.model.getWorksheetsProperties().findIndex((s) => s.name.toLowerCase() === name.toLowerCase());
+		return at < 0 ? null : at;
+	}
+
+	/** An argument's cells as they now are; its version goes up when they change. */
+	private readArg(a: OwnArg): OwnArg {
+		if ("fixed" in a.at) {
+			a.cells = a.at.fixed;
+			return a;
+		}
+		let i = this.ownSheet, r1 = 2, r2 = 2, c1 = 1, c2 = 1;
+		if ("col" in a.at) {
+			const n = this.valueAt(i, 1, a.at.col);
+			c1 = c2 = a.at.col;
+			// An argument that's an error has no size.
+			r2 = typeof n === "number" && n >= 1 && n <= OWN_CELLS ? n + 1 : 2;
+		} else {
+			const p = parseRefBody(a.at.ref)!;
+			i = a.at.sheet;
+			r1 = p.r1 ?? 1;
+			c1 = p.c1 ?? 1;
+			// A whole column or row runs as far as the sheet is used.
+			r2 = p.r1 === undefined ? this.usedTo(i, true) : p.r2 ?? r1;
+			c2 = p.c1 === undefined ? this.usedTo(i, false) : p.c2 ?? c1;
+		}
+		if ((r2 - r1 + 1) * (c2 - c1 + 1) > OWN_CELLS) {
+			a.cells = [];
+			return a;
+		}
+		const values = this.valuesIn(i, r1, c1, r2 - r1 + 1, c2 - c1 + 1), blank = "col" in a.at ? this.valuesIn(i, r1, c1 + 1, r2 - r1 + 1, 1) : null;
+		a.cells = values.flatMap((line, r) => line.map((v, k): OwnCell => {
+			const at = [i, r1 + r, c1 + k] as const;
+			if (v === null || (v === 0 && (blank ? blank[r]?.[0] === true : ["", "'"].includes(this.model.getCellContent(...at))))) return { kind: "blank" };
+			if (typeof v === "number") return { kind: "number", value: v };
+			if (typeof v === "boolean") return { kind: "bool", value: v };
+			return this.model.getCellType(...at) === 16 ? { kind: "error", error: v } : { kind: "text", value: v };
+		}));
+		const seen = JSON.stringify(a.cells);
+		if (seen !== a.seen) {
+			a.seen = seen;
+			a.version++;
+		}
+		return a;
+	}
+
+	/** Works out the calls whose arguments changed; whether any answer did. */
+	private fillOwn(last: boolean): boolean {
+		const read = new Map<string, OwnArg>();
+		const arg = (key: string) => {
+			let a = read.get(key);
+			if (!a) read.set(key, a = this.readArg(this.ownArgs.get(key)!));
+			return a;
+		};
+		let changed = false;
+		for (const c of this.own.values()) {
+			const args = c.args.map((k) => (k === null ? null : arg(k)));
+			const from = args.map((a) => a?.version ?? "").join();
+			if (c.shown.length && from === c.from) continue;
+			c.from = from;
+			let out = ownCall(c.fn, args.map((a) => a?.cells), this.language);
+			if (last || out.length !== c.rows * c.cols) out = new Array<null>(c.rows * c.cols).fill(null);
+			c.gap = out.includes(null);
+			c.had ||= !c.gap;
+			// What Ingot can't tell reads as IronCalc's own gaps do, so the value Excel saved stays.
+			const shown = out.map((v) => inputFor(v ?? "#N/IMPL!")!);
+			shown.forEach((v, k) => {
+				if (v === c.shown[k]) return;
+				this.model.setUserInput(this.ownSheet, c.row + Math.floor(k / c.cols), (k % c.cols) + 1, v);
+				changed = true;
+			});
+			c.shown = shown;
+		}
+		return changed;
+	}
+
+	/** Recalculates, with the functions Ingot works out itself: one can read another's answer, so until none changes. */
+	private settle(): void {
+		this.model.evaluate();
+		if (!this.own.size) return;
+		for (let round = 0; round <= OWN_ROUNDS; round++) {
+			if (!this.fillOwn(round === OWN_ROUNDS)) return;
+			this.model.evaluate();
+		}
+	}
+
+	/**
+	 * The cells that follow from a call that had an answer and now has none Ingot is sure of (IFERROR can hide that), whose
+	 * results aren't to be saved; null when there are none. A formula whose cells can't be told from its text counts.
+	 */
+	private ownLost(): ((sheet: string, ref: string) => boolean) | null {
+		const calls = new Set([...this.own.values()].filter((c) => c.gap && c.had));
+		if (!calls.size) return null;
+		type Area = [sheet: number, r1: number, c1: number, r2: number, c2: number];
+		interface Reader { areas: Area[]; calls: OwnCall[]; any: boolean; found: () => void }
+		// The rows lost, by sheet and column.
+		const cells = new Map<number, Map<number, Set<number>>>(), byRow = new Map([...this.own.values()].map((c) => [c.row, c]));
+		const names = new Set(this.wb.names.map((n) => n.name.toLowerCase()));
+		const reads = (text: string, on: number): Omit<Reader, "found"> => {
+			const out: Omit<Reader, "found"> = { areas: [], calls: [], any: /\b(?:INDIRECT|OFFSET)\s*\(|\[/i.test(text.replace(/"[^"]*"/g, "")) };
+			const rest = mapRefs(text, (t) => {
+				const p = parseRefBody(t.body), i = t.sheet === undefined ? on : this.sheetAt(t.sheet);
+				if (!p || i === null) out.any = true;
+				else if (i === this.ownSheet) {
+					const call = byRow.get(p.r1 ?? 0);
+					if (call) out.calls.push(call);
+				} else out.areas.push([i, p.r1 ?? 1, p.c1 ?? 1, p.r1 === undefined ? MAX_ROW : p.r2 ?? p.r1, p.c1 === undefined ? MAX_COL : p.c2 ?? p.c1]);
+				return " ";
+			});
+			if (names.size) out.any ||= (rest.match(/[\p{L}_\\][\p{L}\p{N}_.\\?]*/gu) ?? []).some((w) => names.has(w.toLowerCase()));
+			return out;
+		};
+		const lose = (i: number, row: number, col: number, rows = 1, cols = 1) => {
+			const on = cells.get(i) ?? new Map<number, Set<number>>();
+			cells.set(i, on);
+			for (let c = col; c < col + cols; c++) {
+				const down = on.get(c) ?? new Set<number>();
+				on.set(c, down);
+				for (let r = row; r < row + rows; r++) down.add(r);
+			}
+		};
+		let left: Reader[] = [];
+		for (const c of this.own.values()) {
+			if (calls.has(c)) continue;
+			const args = c.args.flatMap((k) => (k === null ? [] : [this.ownArgs.get(k)!.at])).map((at) => ("fixed" in at ? "" : "col" in at ? this.model.getCellContent(this.ownSheet, 1, at.col) : `'${at.name.split("'").join("''")}'!${at.ref}`));
+			left.push({ ...reads(args.join(" "), this.ownSheet), found: () => { calls.add(c); } });
+		}
+		this.wb.sheets.forEach((s, i) => {
+			for (const [ref, cell] of s.cells) {
+				const p = cell.formula ? parseA1(ref) : null;
+				if (!p) continue;
+				const input = this.model.getCellContent(i, p.row, p.col);
+				left.push({ ...reads(input.startsWith("=") ? input : cell.formula!, i), found: () => {
+					// The cells its results filled count too, when it fills fewer now.
+					const had = this.extents.get(`${s.name}!${ref}`) ?? [1, 1], now = this.extentOf(s.name, ref) ?? [1, 1];
+					lose(i, p.row, p.col, Math.max(had[0], now[0]), Math.max(had[1], now[1]));
+				} });
+			}
+			// A data table's cells go by formulas elsewhere.
+			for (const ref of this.tableCells(s)) { const p = parseA1(ref); if (p) lose(i, p.row, p.col); }
+		});
+		const hit = (r: Reader) => r.any || r.calls.some((c) => calls.has(c)) || r.areas.some(([i, r1, c1, r2, c2]) => {
+			for (const [c, down] of cells.get(i) ?? []) {
+				if (c < c1 || c > c2) continue;
+				if (r2 - r1 < down.size) { for (let r = r1; r <= r2; r++) if (down.has(r)) return true; } else for (const r of down) if (r >= r1 && r <= r2) return true;
+			}
+			return false;
+		});
+		// One can follow from another, so until no more do.
+		for (let round = 0, more = true; more && left.length; round++) {
+			more = false;
+			left = left.filter((r) => {
+				if (round < OWN_ROUNDS && !hit(r)) return true;
+				r.found();
+				more = true;
+				return false;
+			});
+			// A chain can run up a sheet as well as down it.
+			left.reverse();
+		}
+		return (sheet, ref) => { const p = parseA1(ref); return !!p && !!cells.get(this.sheet(sheet))?.get(p.col)?.has(p.row); };
 	}
 
 	/** A formula with the names IronCalc can't work out written out in it. */
@@ -556,14 +841,22 @@ export class Calculator {
 
 	/** The array formulas that fill other cells than the file says (or than when this was last asked), with their results. */
 	arrays(): ArrayResult[] {
-		const out: ArrayResult[] = [];
+		const out: ArrayResult[] = [], lost = this.extents.size ? this.ownLost() : null;
 		for (const [key, had] of this.extents) {
 			const cut = key.lastIndexOf("!"), sheet = key.slice(0, cut), ref = key.slice(cut + 1);
 			const now = this.extentOf(sheet, ref), p = parseA1(ref);
 			if (!now || !p) continue;
 			const was = this.stuck.has(key), stuck = this.inTheWay(sheet, ref, now);
+			// One that follows from a call with no answer is shown, not saved, and shown again once it has one.
+			if (lost?.(sheet, ref)) {
+				if (stuck || (now[0] === had[0] && now[1] === had[1] && !this.heldArrays.has(key)) || now[0] * now[1] > MOST_FILLED) continue;
+				this.heldArrays.add(key);
+				out.push({ sheet, ref, values: this.valuesIn(this.sheet(sheet), p.row, p.col, now[0], now[1]), trusted: false });
+				continue;
+			}
+			const again = this.heldArrays.delete(key);
 			if (stuck && was) continue;
-			if (!stuck && !was && now[0] === had[0] && now[1] === had[1]) continue;
+			if (!again && !stuck && !was && now[0] === had[0] && now[1] === had[1]) continue;
 			if (!stuck && now[0] * now[1] > MOST_FILLED) {
 				if (!this.big.has(key)) out.push({ sheet, ref, values: [], trusted: false, big: true });
 				this.big.add(key);
@@ -596,6 +889,8 @@ export class Calculator {
 			const p = parseA1(ref);
 			if (!p) throw new Error(`"${ref}" isn't a cell reference.`);
 			this.groupEdited(i, p.row, p.col, input);
+			const far = this.typedTo.get(i) ?? [1, 1];
+			this.typedTo.set(i, [Math.max(far[0], p.row), Math.max(far[1], p.col)]);
 			for (const [key, f] of this.fixed) {
 				if (f.sheet !== i || p.row < f.row || p.row >= f.row + f.rows || p.col < f.col || p.col >= f.col + f.cols) continue;
 				if (p.row === f.row && p.col === f.col) this.unfix(key, false);
@@ -782,9 +1077,8 @@ export class Calculator {
 				// past them are empty and add nothing.
 				const used = (name: string | undefined, rows: boolean) => {
 					const at = name === undefined ? g.sheet : this.wb.sheets.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());
-					const sheet = this.wb.sheets[at];
 					const groups = this.groups.filter((x) => x.sheet === at);
-					return Math.max(1, rows ? sheet?.rows ?? 1 : sheet?.cols ?? 1, ...groups.map((x) => rows ? x.row + (x.seen ?? x.filled)[0] + 64 : x.col + (x.seen ?? x.filled)[1] + 8));
+					return Math.max(1, this.usedTo(at, rows), ...groups.map((x) => rows ? x.row + (x.seen ?? x.filled)[0] + 64 : x.col + (x.seen ?? x.filled)[1] + 8));
 				};
 				const whole = (t: { sheet?: string; body: string }) => {
 					const p = parseRefBody(t.body);
@@ -802,7 +1096,7 @@ export class Calculator {
 					// ISBLANK takes one cell, but = "" goes cell by cell: true for an empty cell, which reads 0, or for "".)
 					this.model.setUserInput(at, 2, (n + BLANKS) * WIDE + 1, `=(${a})=""`);
 				});
-				this.model.evaluate();
+				this.settle();
 				const values = args.map((a, n): CellValue[][] | undefined => {
 					if (a === null) return undefined;
 					const rows = this.valueAt(at, 1, n * WIDE + 1), cols = this.valueAt(at, 1, n * WIDE + 2);
@@ -847,7 +1141,7 @@ export class Calculator {
 		g.seen = [Math.max(g.seen?.[0] ?? 1, g.filled[0]), Math.max(g.seen?.[1] ?? 1, g.filled[1])];
 			out.forEach((line, r) => line.forEach((v, k) => this.model.setUserInput(g.sheet, g.row + r, g.col + k, inputFor(v) ?? "")));
 		}
-		this.model.evaluate();
+		this.settle();
 	}
 
 	/** Cells whose value is an error (type 16 in IronCalc, as in Excel). */
@@ -861,7 +1155,7 @@ export class Calculator {
 
 	private timedEvaluate(): void {
 		const t = Date.now();
-		this.model.evaluate();
+		this.settle();
 		this.evaluateMs = Date.now() - t;
 	}
 
@@ -885,7 +1179,7 @@ export class Calculator {
 		const started = Date.now();
 		const run = () => {
 			if (Date.now() - started > TABLE_MS) throw new TooSlow();
-			this.model.evaluate();
+			this.settle();
 		};
 		const results: { i: number; row: number; col: number; value: CellValue }[] = [];
 		const at = (ref: string) => parseA1(ref)!;
@@ -926,7 +1220,7 @@ export class Calculator {
 					this.model.setUserInput(i, in1.row, in1.col, saved1);
 					if (in2) this.model.setUserInput(i, in2.row, in2.col, saved2);
 					// The next table reads its inputs as the sheet stands again.
-					this.model.evaluate();
+					this.settle();
 				}
 			}
 			for (const r of results) this.model.setUserInput(r.i, r.row, r.col, inputFor(r.value) ?? "");
@@ -934,7 +1228,7 @@ export class Calculator {
 			if (!(e instanceof TooSlow)) throw e;
 			this.tablesStale(tables.map((x) => x.s));
 		} finally {
-			this.model.evaluate();
+			this.settle();
 		}
 	}
 
@@ -1000,11 +1294,19 @@ export class Calculator {
 
 	/** The workbook's formula cells whose result changed since the last call (or since loading). */
 	changedFormulaCells(): Recalculated[] {
-		const out: Recalculated[] = [];
+		const out: Recalculated[] = [], lost = this.ownLost();
 		for (const [sheet, ref, saved] of this.resultCells()) {
 			const key = `${sheet}!${ref}`;
 			const v = this.value(sheet, ref);
-			if (sameValue(v, this.last.get(key) ?? saved)) continue;
+			const same = sameValue(v, this.last.get(key) ?? saved);
+			if (lost?.(sheet, ref)) {
+				// Not saved now, so it's still to be once its call has an answer again.
+				if (same && !this.held.has(key)) continue;
+				this.held.add(key);
+				out.push({ sheet, ref, value: v, trusted: false });
+				continue;
+			}
+			if (!this.held.delete(key) && same) continue;
 			this.last.set(key, v);
 			out.push({ sheet, ref, value: v, trusted: !this.untrusted.has(key) && !this.stuck.has(key) });
 		}
@@ -1013,9 +1315,10 @@ export class Calculator {
 
 	/** Every formula cell's result as it stands (left out without `values`), and whether IronCalc agreed with the file on it. */
 	results(values = true): Recalculated[] {
+		const lost = this.ownLost();
 		return [...this.resultCells()].map(([sheet, ref]) => {
 			const key = `${sheet}!${ref}`;
-			return { sheet, ref, value: values ? this.value(sheet, ref) : null, trusted: !this.untrusted.has(key) && !this.odd.has(key) && !this.stuck.has(key) };
+			return { sheet, ref, value: values ? this.value(sheet, ref) : null, trusted: !lost?.(sheet, ref) && !this.untrusted.has(key) && !this.odd.has(key) && !this.stuck.has(key) };
 		});
 	}
 

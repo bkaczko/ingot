@@ -43,6 +43,7 @@ test("gridlines another app turns off or on change on the grid that's already dr
 	const none = () => {};
 	const view = Object.assign(Object.create(prototype) as Record<string, unknown>, {
 		workbook: { sheets: [sheet] }, sheetIndex: 0, size: { rows: 9, cols: 9 }, frozen: { rows: 0, cols: 0 }, tabKey: "", widthKey: "||", hiddenKey: "|", highlight: null, window: null,
+		zoom: 1, headings: true, zooms: new Map(), headingsHere: new Map(),
 		infoEl: {}, gridEl: { isConnected: true, querySelector: () => table, querySelectorAll: () => [] },
 		gridSize: () => ({ rows: 9, cols: 9 }), tabsFor: () => "", fill: none, applyMarks: none, takeFocus: none,
 	});

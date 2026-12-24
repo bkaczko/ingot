@@ -35,6 +35,8 @@ export interface LayoutField {
 	/** Whether each item has a subtotal, on its own line at the top of its group rather than under it. */
 	subtotal: boolean;
 	top: boolean;
+	/** Whether an item is collapsed: one line for it, without those inside it. */
+	closed?: (k: number) => boolean;
 	/** A blank row after each item. */
 	blank?: boolean;
 	/** Its items' labels repeated on each line. */
@@ -131,7 +133,7 @@ function nest(fields: LayoutField[], leaves: number[][], own: boolean, rows: boo
 			let j = i;
 			while (j < part.length && part[j]![level] === k) j++;
 			const here = [...path, k];
-			if (last) out.push({ path: here, t: "data" });
+			if (last || f.closed?.(k)) out.push({ path: here, t: "data" });
 			else {
 				if (own) out.push({ path: here, t: "data" });
 				go(part.slice(i, j), level + 1, here);
@@ -166,9 +168,16 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	const compact = o.form === "compact", many = o.values.length > 1;
 	const rows: PivotLine[] = nest(o.rows, o.rowLeaves, o.form !== "tabular", true).map((l) => ({ ...l, d: 0 }));
 	if (o.grandRow) rows.push({ path: [], t: "grand", d: 0 });
+	const partial = (ls: Omit<PivotLine, "d">[], n: number) => ls.some((l) => l.t === "data" && l.path.length < n && l.path.length > 0);
+	// How Excel lays these out isn't known from a file it saved.
+	if (o.rows.slice(0, -1).some((f, L) => o.rowLeaves.some((p) => f.closed?.(p[L]!)))) {
+		if (o.form === "tabular") return "it has collapsed items in tabular form";
+		if (o.rows.some((f) => f.blank)) return "it has collapsed items and blank rows after items";
+	}
 	const each = (l: Omit<PivotLine, "d">) => o.values.map((_, d) => ({ ...l, d }));
 	const cols: PivotLine[] = o.cols.length ? nest(o.cols, o.colLeaves, false, false).flatMap(each) : each({ path: [], t: "data" });
 	if (o.cols.length && o.grandCol) cols.push(...each({ path: [], t: "grand" }));
+	if (many && o.cols.length && partial(cols, o.cols.length)) return "it has collapsed columns with several values";
 	const valuesRow = many && !o.cols.length && o.valuesRow;
 	const heads = 1 + o.cols.length + (many && o.cols.length ? 1 : 0) + (valuesRow ? 1 : 0);
 	const labelCols = compact ? 1 : o.rows.length;
