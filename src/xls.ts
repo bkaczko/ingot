@@ -6,6 +6,7 @@ import { deflateRaw } from "pako/lib/deflate";
 import { isCompoundFile, readCompound, writeCompound } from "./crypt/cfb";
 import { XlsKey, decryptXlsStream, filePass, xlsKey } from "./crypt/biff";
 import { DEFAULT_PASSWORD } from "./crypt/office";
+import { toFileFormula } from "./file-formula";
 import { renameSheetRefs } from "./ods";
 import { XlsLooks, addLooks, readXlsLooks } from "./xls-styles";
 import { xlsbLooks, xlsbSheets } from "./xlsb-styles";
@@ -230,6 +231,21 @@ function fixSheetNames(wb: WorkBook): void {
 	for (const n of wb.Workbook?.Names ?? []) if (typeof n.Ref === "string") n.Ref = rename(n.Ref);
 }
 
+/**
+ * Names' formulas with their newer functions as a file has them, like the cells' (fixSheet). An .xls file lists each
+ * such function as a name of its own ("_xlfn.CONCAT"), which SheetJS shows a name's formula calling by its number.
+ */
+function fixNames(wb: WorkBook): void {
+	const names = wb.Workbook?.Names;
+	if (!names) return;
+	for (const n of names) {
+		if (typeof n.Ref !== "string") continue;
+		const ref = n.Ref.replace(/\bSH33TJSNAME(\d+)/g, (all, i: string) => names[Number(i) - 1]?.Name ?? all);
+		n.Ref = toFileFormula(ref);
+	}
+	wb.Workbook!.Names = names.filter((n) => !/^_xlfn\./i.test(n.Name));
+}
+
 /** The workbook's theme as text: SheetJS keeps an .xls file's theme as raw bytes, one character each. */
 function fixTheme(wb: WorkBook): void {
 	const themes = (wb as { Themes?: { raw?: unknown } }).Themes;
@@ -260,6 +276,8 @@ function fixSheet(sheet: WorkSheet): number {
 		}
 		const cell = sheet[key] as CellObject | undefined;
 		if (cell && typeof cell.v === "string" && cell.v.length > MAX_TEXT) cell.v = cell.v.slice(0, MAX_TEXT);
+		// SheetJS gives newer functions without the prefix a file has them by (_xlfn.CONCAT); without it Excel shows #NAME?.
+		if (cell && typeof cell.f === "string") cell.f = toFileFormula(cell.f);
 		if (cell && typeof cell.f === "string" && cell.f.length > 8192) delete cell.f;
 		if (cells++ > MAX_CELLS) throw new XlsError("The workbook is too big for Ingot to show.");
 		maxR = Math.max(maxR, at.r);
@@ -311,6 +329,7 @@ export function xlsbToXlsx(bytes: Uint8Array): Uint8Array {
 	}
 	if (!wb.SheetNames.length) throw damaged("it has no sheets");
 	fixSheetNames(wb);
+	fixNames(wb);
 	fixTheme(wb);
 	let cells = 0;
 	for (const name of wb.SheetNames) {
@@ -543,6 +562,7 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 	}
 	if (!wb.SheetNames.length) throw damaged("it has no sheets");
 	fixSheetNames(wb);
+	fixNames(wb);
 	fixTheme(wb);
 	let cells = 0;
 	for (const name of wb.SheetNames) {

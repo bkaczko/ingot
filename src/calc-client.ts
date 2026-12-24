@@ -7,7 +7,8 @@ type Request =
 	| { type: "load"; frozen?: number; timeZone: string; sheets: { name: string; hiddenRows?: number[]; filters?: [number, number][]; dataTables?: DataTable[]; cells: [string, CellValue, string | null, string | null][] }[]; names: DefinedName[]; date1904: boolean; links?: (LinkedBook | null)[]; pivots?: PivotData[]; tables?: TableDef[] }
 	| { type: "set"; sheet: string; inputs: { ref: string; input: string }[] }
 	| { type: "evaluate"; formulas: string[]; sheet?: string }
-	| { type: "thaw" };
+	| { type: "thaw" }
+	| { type: "results"; values: boolean };
 
 export type CalcRequest = Request & { id: number };
 
@@ -77,6 +78,11 @@ export class CalcClient {
 
 	evaluate(formulas: string[], sheet?: string): Promise<CalcResponse> {
 		return this.send({ type: "evaluate", formulas, sheet });
+	}
+
+	/** Every formula cell, in `changed`: whether it's trusted, and with `values` its result. */
+	results(values: boolean): Promise<CalcResponse> {
+		return this.send({ type: "results", values });
 	}
 
 	thaw(): Promise<CalcResponse> {

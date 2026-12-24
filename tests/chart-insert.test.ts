@@ -135,3 +135,59 @@ test("a scatter chart takes its X values from the first column, as markers alone
 	assert.match(back, /<c:grouping val="clustered"\/>.*<c:overlap val="-27"\/>/);
 	assert.match(back, /<c:numFmt formatCode="General" sourceLinked="1"\/><c:majorTickMark/);
 });
+
+test("stacked bars keep no labels at their outside end, which Excel has no place for", async () => {
+	const { editChart } = await import("../src/chart-edit");
+	const before = await plain();
+	const wb = await readWorkbook(before, parseXml);
+	const made = await insertChart(before, "Sales", "Sales!A1:C3", "column", "", wb, parseXml, serialize);
+	const change = async (labels: string, how: Parameters<typeof editChart>[2]) => {
+		const zip = await JSZip.loadAsync(made.bytes);
+		zip.file(made.part, (await zip.file(made.part)!.async("string")).replaceAll("<c:cat>", `<c:dLbls><c:dLblPos val="${labels}"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls><c:cat>`));
+		const out = await editChart(await zip.generateAsync({ type: "uint8array" }), made.part, how, wb, parseXml, serialize);
+		return ((await (await JSZip.loadAsync(out)).file(made.part)!.async("string")).match(/<c:dLblPos val="\w+"\/>/g) ?? []).length;
+	};
+	assert.equal(await change("outEnd", { stacking: "stacked" }), 0);
+	assert.equal(await change("outEnd", { kind: "bar", stacking: "percentStacked" }), 0);
+	assert.equal(await change("inEnd", { stacking: "stacked" }), 2);
+	assert.equal(await change("outEnd", { kind: "bar" }), 2);
+});
+
+test("a chart made again as another of the older kinds keeps its look, and any kind its name and alt text", async () => {
+	const { editChart, chartFactsIn } = await import("../src/chart-edit");
+	const before = await plain();
+	const wb = await readWorkbook(before, parseXml);
+	const made = await insertChart(before, "Sales", "Sales!A1:C3", "column", "", wb, parseXml, serialize);
+	let bytes = await editChart(made.bytes, made.part, { legend: "right", labels: true, colors: ["#ff0000", "#00ff00"], axes: { min: "0", max: "50", catTitle: "Month", valTitle: "Cost" } }, wb, parseXml, serialize);
+	let zip = await JSZip.loadAsync(bytes);
+	const drawing = "xl/drawings/drawing1.xml";
+	zip.file(drawing, (await zip.file(drawing)!.async("string")).replace(/name="Chart \d+"/, 'name="My &quot;big&quot; chart" descr="Rent &amp; food"'));
+	bytes = await zip.generateAsync({ type: "uint8array" });
+	const named = async () => { zip = await JSZip.loadAsync(bytes); assert.match(await zip.file(drawing)!.async("string"), /<xdr:cNvPr id="\d+" name="My &quot;big&quot; chart" descr="Rent &amp; food"\/>/); };
+	const partNow = async () => Object.keys((await JSZip.loadAsync(bytes)).files).find((n) => /^xl\/charts\/chart(?:Ex)?\d+\.xml$/.test(n))!;
+	const look = async () => { const l = (await chartFactsIn(bytes, await partNow(), parseXml)).look!; return [l.colors.map((c) => c.color), l.labels, l.legend, l.axes]; };
+	const kept = [["#ff0000", "#00ff00"], true, "right", { min: "0", max: "50", catTitle: "Month", valTitle: "Cost" }];
+	assert.deepEqual(await look(), kept);
+	for (const kind of ["scatter", "column"] as const) {
+		bytes = await editChart(bytes, await partNow(), { kind }, wb, parseXml, serialize);
+		assert.deepEqual(await look(), kept, kind);
+		await named();
+		const [chart] = await readCharts(bytes);
+		assert.ok(chart!.option, kind);
+	}
+	bytes = await editChart(bytes, await partNow(), { kind: "waterfall", data: "Sales!A1:B3" }, wb, parseXml, serialize);
+	await named();
+});
+
+test("columns of words aren't charted as numbers: the last before the numbers labels them, an empty one waits for its own", async () => {
+	const { applyEdits } = await import("../src/xlsx-write");
+	const rows: (string | number | null)[][] = [["Region", "Kind", "Amt", "Next", "Note"], ["North", "A", 5, null, "x"], ["North", "B", 8, null, "y"], ["South", "A", 3, null, null]];
+	const data = await applyEdits(await plain(), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Sales", ref: `${"FGHIJ"[j]}${i + 1}`, value }))), parseXml, serialize);
+	const { bytes, part } = await insertChart(data, "Sales", "Sales!F1:J4", "column", "", await readWorkbook(data, parseXml), parseXml, serialize);
+	const refs = [...(await (await JSZip.loadAsync(bytes)).file(part)!.async("string")).matchAll(/<c:f>(.*?)<\/c:f>/g)].map((m) => m[1]);
+	assert.deepEqual(refs, ["Sales!$H$1", "Sales!$G$2:$G$4", "Sales!$H$2:$H$4", "Sales!$I$1", "Sales!$G$2:$G$4", "Sales!$I$2:$I$4"]);
+	// One row of them charts the same way.
+	const wide = await insertChart(data, "Sales", "Sales!F1:H2", "column", "", await readWorkbook(data, parseXml), parseXml, serialize);
+	const across = [...(await (await JSZip.loadAsync(wide.bytes)).file(wide.part)!.async("string")).matchAll(/<c:f>(.*?)<\/c:f>/g)].map((m) => m[1]);
+	assert.deepEqual(across, ["Sales!$H$1", "Sales!$G$2", "Sales!$H$2"]);
+});

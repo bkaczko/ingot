@@ -55,3 +55,17 @@ test("a timeline shows its periods, the picked span shaded, and says what's pick
 	assert.equal(timelineLabel(all), "All Periods");
 	assert.equal(timelinePeriods(all).length, 24);
 });
+
+test("a slicer on a grouped field shows its groups, not the dates under them", async () => {
+	const zip = await JSZip.loadAsync(new Uint8Array(readFileSync("tests/fixtures/pivot-slicer.xlsx")));
+	const names = Object.keys(zip.files).filter((n) => /pivotCacheDefinition[^/]*\.xml$/.test(n));
+	let hit = 0;
+	for (const n of names) {
+		const xml = await zip.file(n)!.async("string");
+		const out = xml.replace(/(<cacheField name="Team"[^>]*>)([\s\S]*?)(<\/cacheField>)/, (_m, a: string, items: string, z: string) => { hit++; return `${a}${items}<fieldGroup base="0"><groupItems count="2"><s v="Jan"/><s v="Feb"/></groupItems></fieldGroup>${z}`; });
+		zip.file(n, out);
+	}
+	assert.ok(hit);
+	const slicer = await readSlicer(zip, "Team", parseXml);
+	assert.ok(slicer!.items.length && slicer!.items.every((i) => ["Jan", "Feb", ""].includes(i.text)), JSON.stringify(slicer!.items));
+});

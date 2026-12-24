@@ -4,6 +4,7 @@
 import { RuleError, listTables, rectText } from "./rules";
 import { MAX_COL, MAX_ROW, parseRefBody } from "./refs";
 import { openPackage, save } from "./styles";
+import { dropColumnRefs } from "./structure";
 import type { Rect } from "./styles";
 import { applyEdits } from "./xlsx-write";
 import type { CellEdit, SerializeXml } from "./xlsx-write";
@@ -206,7 +207,48 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 			}
 		}
 	} else {
+		await readElsewhere(t, change.resize);
 		resize(t, change.resize);
+	}
+
+	/** Refuses to take out a column that a slicer filters, or that a name, a rule, a chart or a table reads by name. */
+	async function readElsewhere(tb: NonNullable<typeof t>, to: Rect): Promise<void> {
+		const gone = cols.filter((_, i) => tb.rect.c1 + i < to.c1 || tb.rect.c1 + i > to.c2);
+		if (!gone.length) return;
+		const refuse = (what: string, g: Element) => new RuleError(`${what} the column ${g.getAttribute("name") ?? ""}. Change that before taking the column out of the table.`);
+		const tableNames = [root.getAttribute("name"), root.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
+		const read = (formula: string) => gone.find((g) => {
+			try {
+				return dropColumnRefs(formula, [{ name: tb.name, tables: tableNames, cols: [(g.getAttribute("name") ?? "").toLowerCase()] }]) !== formula;
+			} catch {
+				return true; // a span of columns that ends on it
+			}
+		});
+		for (const el of Array.from(parseXml(wbXml!).getElementsByTagNameNS("*", "definedName"))) {
+			const g = read(el.textContent ?? "");
+			if (g) throw refuse(`The name ${el.getAttribute("name") ?? ""} reads`, g);
+		}
+		for (const name of Object.keys(pkg.zip.files)) {
+			const kind = /^\/?xl[\\/](slicercaches|worksheets|tables|charts)[\\/][^\\/]*\.xml$/i.exec(name)?.[1]!.toLowerCase();
+			if (!kind || pkg.zip.files[name]!.dir) continue;
+			const xml = await pkg.zip.file(name)!.async("string");
+			if (kind === "slicercaches" ? !xml.includes("tableSlicerCache") : !xml.includes("[")) continue;
+			const part = parseXml(xml.replace(/^\uFEFF/, ""));
+			if (kind === "slicercaches") {
+				for (const s of Array.from(part.getElementsByTagNameNS("*", "tableSlicerCache"))) {
+					const g = s.getAttribute("tableId") === root.getAttribute("id") ? gone.find((x) => x.getAttribute("id") === s.getAttribute("column")) : undefined;
+					if (g) throw refuse("A slicer filters", g);
+				}
+				continue;
+			}
+			for (const n of ["f", "formula", "formula1", "formula2", "calculatedColumnFormula", "totalsRowFormula"]) for (const el of Array.from(part.getElementsByTagNameNS("*", n))) {
+				// Cells are looked at below, which says which one; the columns taken out go with their own formulas.
+				if (kids(el).length || (el.parentNode as Element | null)?.localName === "c") continue;
+				if (kind === "tables" && part.documentElement.getAttribute("id") === root.getAttribute("id") && gone.some((g) => g.getAttribute("id") === (el.parentNode as Element | null)?.getAttribute("id"))) continue;
+				const g = read(el.textContent ?? "");
+				if (g) throw refuse(kind === "charts" ? "A chart reads" : kind === "tables" ? `A column formula of the table ${part.documentElement.getAttribute("displayName") ?? ""} reads` : "A formatting rule or validation reads", g);
+			}
+		}
 	}
 
 	function resize(tb: NonNullable<typeof t>, to: Rect): void {

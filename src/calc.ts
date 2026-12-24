@@ -214,7 +214,7 @@ export class Calculator {
 				const key = `${s.name}!${ref}`;
 				const v = this.value(s.name, ref);
 				this.last.set(key, v);
-				if (!sameValue(v, s.cells.get(ref)?.value ?? null)) this.untrusted.add(key);
+				if (!sameValue(v, s.cells.get(ref)?.value ?? null, true)) this.untrusted.add(key);
 			}
 			for (const [ref, c] of s.cells) {
 				if (!c.formula) continue;
@@ -223,7 +223,7 @@ export class Calculator {
 				if (c.value === null) { this.last.set(key, null); continue; }
 				const v = this.value(s.name, ref);
 				this.last.set(key, v);
-				if (!sameValue(v, c.value)) this.untrusted.add(key);
+				if (!sameValue(v, c.value, true)) this.untrusted.add(key);
 			}
 		}
 	}
@@ -778,17 +778,10 @@ export class Calculator {
 		return this.changedFormulaCells();
 	}
 
-	/** The workbook's formula cells whose result changed since the last call (or since loading). */
-	changedFormulaCells(): Recalculated[] {
-		const out: Recalculated[] = [];
+	/** Each cell a formula gives a result (a data table's and an array formula's too), with what the file has for one a GROUPBY fills. */
+	private *resultCells(): Generator<[sheet: string, ref: string, saved: CellValue]> {
 		for (const s of this.wb.sheets) {
-			for (const ref of this.tableCells(s)) {
-				const key = `${s.name}!${ref}`;
-				const v = this.value(s.name, ref);
-				if (sameValue(v, this.last.get(key) ?? null)) continue;
-				this.last.set(key, v);
-				out.push({ sheet: s.name, ref, value: v, trusted: !this.untrusted.has(key) });
-			}
+			for (const ref of this.tableCells(s)) yield [s.name, ref, null];
 			// Every cell a GROUPBY's results fill or filled, a new one's or one that grew too: they're saved with it.
 			const own = this.wb.sheets.indexOf(s);
 			for (const g of [...this.groups, ...this.gone]) {
@@ -798,25 +791,35 @@ export class Calculator {
 					for (let k = 0; k < cols; k++) {
 						const ref = `${indexToCol(g.col + k)}${g.row + r}`;
 						if ((!r && !k) || g.typed.has(ref) || s.cells.get(ref)?.formula) continue;
-						const key = `${s.name}!${ref}`;
-						const v = this.value(s.name, ref);
-						if (sameValue(v, this.last.get(key) ?? s.cells.get(ref)?.value ?? null)) continue;
-						this.last.set(key, v);
-						out.push({ sheet: s.name, ref, value: v, trusted: !this.untrusted.has(key) });
+						yield [s.name, ref, s.cells.get(ref)?.value ?? null];
 					}
 				}
 			}
-			for (const [ref, c] of s.cells) {
-				if (!c.formula) continue;
-				const key = `${s.name}!${ref}`;
-				const v = this.value(s.name, ref);
-				if (sameValue(v, this.last.get(key) ?? null)) continue;
-				this.last.set(key, v);
-				out.push({ sheet: s.name, ref, value: v, trusted: !this.untrusted.has(key) });
-			}
+			for (const [ref, c] of s.cells) if (c.formula) yield [s.name, ref, null];
+		}
+	}
+
+	/** The workbook's formula cells whose result changed since the last call (or since loading). */
+	changedFormulaCells(): Recalculated[] {
+		const out: Recalculated[] = [];
+		for (const [sheet, ref, saved] of this.resultCells()) {
+			const key = `${sheet}!${ref}`;
+			const v = this.value(sheet, ref);
+			if (sameValue(v, this.last.get(key) ?? saved)) continue;
+			this.last.set(key, v);
+			out.push({ sheet, ref, value: v, trusted: !this.untrusted.has(key) });
 		}
 		return out;
 	}
+
+	/** Every formula cell's result as it stands (left out without `values`), and whether IronCalc agreed with the file on it. */
+	results(values = true): Recalculated[] {
+		return [...this.resultCells()].map(([sheet, ref]) => {
+			const key = `${sheet}!${ref}`;
+			return { sheet, ref, value: values ? this.value(sheet, ref) : null, trusted: !this.untrusted.has(key) };
+		});
+	}
+
 
 	free(): void {
 		this.model.free();
@@ -865,6 +868,21 @@ export function resultEdits(changed: Recalculated[], wb: Workbook, skip: (sheet:
 	return { edits, stale };
 }
 
+/**
+ * The results to save after a change made to the whole file (rows moved, a sheet deleted, rows hidden). `before` and
+ * `after` are every formula's result on either side of it, and `from` says where a cell was before, or null for a new
+ * one. A formula IronCalc agreed with the file on before gets its new result; any other keeps what's saved.
+ */
+export function movedEdits(before: Recalculated[], after: Recalculated[], wb: Workbook, from: (sheet: string, ref: string) => string | null): CellEdit[] {
+	const trusted = new Map(before.map((c) => [`${c.sheet}!${c.ref}`, c.trusted]));
+	const sheets = new Map(wb.sheets.map((s) => [s.name, s]));
+	return after.flatMap((c): CellEdit[] => {
+		const was = from(c.sheet, c.ref), saved = sheets.get(c.sheet)?.cells.get(c.ref)?.value ?? null;
+		if ((was !== null && trusted.get(was) === false) || sameValue(c.value, saved, true) || isEngineGap(c.value, saved)) return [];
+		return [{ sheet: c.sheet, ref: c.ref, value: c.value, resultOnly: true }];
+	});
+}
+
 /** Formulas Excel has the last word on: IronCalc's TEXT rounds halves to the even digit (TEXT(2.5,"0") is 2, where Excel
  *  has 3), and AGGREGATE can't always do what its options ask (see engineFormula). */
 export const roundsDifferently = (formula: string | null | undefined): boolean => /\b(?:TEXT|AGGREGATE)\s*\(/i.test(formula ?? "");
@@ -873,8 +891,15 @@ export function isEngineGap(result: CellValue, saved: CellValue): boolean {
 	return typeof result === "string" && ENGINE_GAPS.has(result) && result !== saved;
 }
 
-export function sameValue(a: CellValue, b: CellValue): boolean {
-	if (typeof a === "number" && typeof b === "number") return Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(b));
+/**
+ * Whether two results are the same but for the last digits, however small they are (2E-15 isn't 1E-15). Against what a
+ * file has `saved`, so are the traces two apps leave where the answer is 0 (=0.1+0.2-0.3, =SIN(PI())).
+ */
+export function sameValue(a: CellValue, b: CellValue, saved = false): boolean {
+	if (typeof a === "number" && typeof b === "number") {
+		const off = Math.abs(a - b);
+		return off <= 1e-12 * Math.max(Math.abs(a), Math.abs(b)) || (saved && off <= (a && b ? 1e-15 : 1e-12));
+	}
 	return a === b;
 }
 

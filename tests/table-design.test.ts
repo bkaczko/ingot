@@ -8,6 +8,7 @@ import { TABLE_STYLES, changeTable, styleSwatch, typedRange } from "../src/table
 import type { TableChange } from "../src/table-design";
 import { applyEdits } from "../src/xlsx-write";
 import { readWorkbook } from "../src/xlsx";
+import { TABLE_PART, rowsXml, salesTable, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -131,4 +132,18 @@ test("Resize Table: a number heading in a new column becomes text, as Excel keep
 	const f1 = (await readWorkbook(out, parseXml)).sheets[0]!.cells.get("F1");
 	assert.equal(f1?.value, "2024");
 	assert.match((await (await JSZip.loadAsync(out)).file("xl/tables/table1.xml")!.async("string")), /<tableColumn id="\d+" name="2024"\/>/);
+});
+
+test("a resize won't take out a column a slicer, a name or a rule reads", async () => {
+	const t = salesTable("A1:B2", ["Qty", "Reg"]);
+	const book = (wb: string, sheet: string, parts: Record<string, string> = {}) => smallBook({ S: rowsXml({ 1: { A: "Qty", B: "Reg" }, 2: { A: 1, B: 2 } }) + sheet + TABLE_PART }, { ...t, wb, parts: { ...t.parts, ...parts } });
+	const resize = async (b: Promise<Uint8Array>, c1: number, c2: number) => changeTable(await b, "Sales", { resize: { r1: 1, c1, r2: 2, c2 } }, parseXml, serialize);
+	const slicer = { "xl/slicerCaches/slicerCache1.xml": '<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="Slicer_Reg" sourceName="Reg"><extLst><x:ext xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x15:tableSlicerCache xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" tableId="1" column="2"/></x:ext></extLst></slicerCacheDefinition>' };
+	const name = "<definedNames><definedName name=\"Regs\">Sales[Reg]</definedName></definedNames>";
+	const rule = '<conditionalFormatting sqref="D1"><cfRule type="expression" priority="1"><formula>SUM(INDIRECT("Sales[Qty]"),Sales[Reg])&gt;1</formula></cfRule></conditionalFormatting>';
+	await assert.rejects(resize(book("", "", slicer), 1, 1), (e: Error) => e instanceof RuleError && /^A slicer filters the column Reg\./.test(e.message));
+	await assert.rejects(resize(book(name, ""), 1, 1), /The name Regs reads the column Reg\./);
+	await assert.rejects(resize(book("", rule), 1, 1), /A formatting rule or validation reads the column Reg\./);
+	// The other column can go.
+	for (const b of [book("", "", slicer), book(name, "")]) assert.match(await table(await resize(b, 2, 2)), /ref="B1:B2"/);
 });

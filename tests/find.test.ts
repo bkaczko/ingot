@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findAll, replaceAll } from "../src/find-match";
+import { LOCALES, localInput } from "../src/locale";
 import type { Workbook } from "../src/xlsx";
 
 const book = (cells: Record<string, string | number>[], formulas: Record<string, string> = {}): Workbook => ({
@@ -41,4 +42,13 @@ test("Replace keeps rich text: each replacement takes the look where its match b
 	assert.deepEqual(replaceRuns(runs, "l c", "L-C"), [{ text: "TotaL-C" }, { text: "ost", bold: true }, { text: " cost", color: "#ff0000" }]);
 	assert.deepEqual(replaceRuns(runs, "COST", "x", { matchCase: true }), runs);
 	assert.deepEqual(replaceRuns([{ text: "ab" }, { text: "c", italic: true as const }], "*", "z", { wholeCell: true }), [{ text: "z" }]);
+});
+
+test("find: formulas are searched as they're shown, in the reader's language", () => {
+	const wb = book([{ A1: 3, A2: 5 }], { A1: "SUM(B1,B2)" });
+	const shown = (f: string) => localInput(`=${f}`, LOCALES.de);
+	assert.deepEqual(findAll(wb, "summe(b1;", { shown }).map((m) => m.ref), ["A1"]);
+	assert.deepEqual(findAll(wb, "=SUMME(B1;B2)", { shown, wholeCell: true }).map((m) => m.ref), ["A1"]);
+	assert.deepEqual(findAll(wb, "SUM(", { shown }), []);
+	assert.deepEqual(findAll(wb, "SUM(").map((m) => m.ref), ["A1"]);
 });

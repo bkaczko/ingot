@@ -211,3 +211,89 @@ test("a column only a calculated field reads, renamed: left for Excel rather tha
 	const renamed = await applyEdits(bytes, [{ sheet: "Net Worth", ref: "N1", value: "Units" }], parseXml, serialize);
 	assert.match((await refreshPivots(renamed, parseXml, serialize)).report.skipped[0] ?? "", /renamed or removed/);
 });
+
+/** A pivot table Ingot makes of these cells (J1 on Net Worth), its definition and cache then changed as given. */
+async function pivotOf(rows: (string | number | null)[][], spec: { rows: number[]; cols?: number[]; pages?: number[]; values: { field: number; fn: "sum" | "average" | "count" | "countNums" | "max" }[] }, change?: { def?: (x: string) => string; cache?: (x: string) => string }) {
+	const { createPivot } = await import("../src/pivot-create");
+	const data = await applyEdits(fixture("openpyxl-budget.xlsx"), rows.flatMap((row, i) => row.map((v, j) => ({ sheet: "Net Worth", ref: `${"JKLM"[j]}${i + 1}`, value: v }))), parseXml, serialize);
+	const { bytes, sheet } = await createPivot(data, { sheet: "Net Worth", rect: { r1: 1, c1: 10, r2: rows.length, c2: 9 + rows[0]!.length }, cols: [], ...spec }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(bytes);
+	for (const [name, f] of [["xl/pivotTables/pivotTable1.xml", change?.def], ["xl/pivotCache/pivotCacheDefinition1.xml", change?.cache]] as const) if (f) zip.file(name, f(await zip.file(name)!.async("string")));
+	return { bytes: await zip.generateAsync({ type: "uint8array" }), sheet };
+}
+
+test("an error among a pivot table's values shows as its value, as in Excel; a count counts it, and text that reads like one isn't one", async () => {
+	const { bytes, sheet } = await pivotOf([["Region", "Amt"], ["North", 5], ["North", 7], ["South", 2]], { rows: [0], values: (["sum", "average", "count", "countNums"] as const).map((fn) => ({ field: 1, fn })) });
+	const row = async (b: Uint8Array, r: number) => Promise.all(["B", "C", "D", "E"].map((c) => value(b, sheet, `${c}${r}`)));
+	const bad = (await refreshPivots(await applyEdits(bytes, [{ sheet: "Net Worth", ref: "K3", formula: "1/0", value: "#DIV/0!" }], parseXml, serialize), parseXml, serialize)).bytes;
+	assert.deepEqual([await row(bad, 5), await row(bad, 6), await row(bad, 7)], [["#DIV/0!", "#DIV/0!", 2, 1], [2, 2, 1, 1], ["#DIV/0!", "#DIV/0!", 3, 2]]);
+	assert.equal((await readWorkbook(bad, parseXml)).sheets.find((s) => s.name === sheet)!.cells.get("B5")!.error, true);
+	const words = (await refreshPivots(await applyEdits(bytes, [{ sheet: "Net Worth", ref: "K3", value: "#DIV/0!" }], parseXml, serialize), parseXml, serialize)).bytes;
+	assert.deepEqual(await row(words, 5), [5, 5, 2, 1]);
+	// Shown as a % of the total or a running total, it stays one.
+	for (const [showAs, want] of [["percentOfTotal", ["#DIV/0!", "#DIV/0!", "#DIV/0!"]], ["runTotal", ["#DIV/0!", "#DIV/0!"]]] as const) {
+		const as = await pivotOf([["Region", "Amt"], ["North", 5], ["South", 2]], { rows: [0], values: [{ field: 1, fn: "sum" }] }, { def: (x) => x.replace('<dataField name="Sum of Amt"', `<dataField name="Sum of Amt" showDataAs="${showAs}"`) });
+		const b = (await refreshPivots(await applyEdits(as.bytes, [{ sheet: "Net Worth", ref: "K2", formula: "1/0", value: "#DIV/0!" }], parseXml, serialize), parseXml, serialize)).bytes;
+		assert.deepEqual(await Promise.all(want.map((_, i) => value(b, as.sheet, `B${4 + i}`))), [...want], showAs);
+	}
+	// A calculated field's sums take the error too.
+	const { calcField } = await import("../src/pivot-refresh");
+	const calc = calcField(1, ["Amt", "Twice"], [null, "Amt*2"], [0, 1]);
+	assert.ok(typeof calc !== "string");
+	assert.equal(calc.run([[3], Object.assign(["#N/A"], { errors: new Set([0]) })]), "#N/A");
+	assert.equal(calc.run([[3], ["#N/A"]]), 6);
+});
+
+test("dates grouped by a number of days are counted into their groups from the first day", async () => {
+	const items = ["&lt;1/1/2024", "1/1/2024 - 1/7/2024", "1/8/2024 - 1/14/2024", "1/15/2024 - 1/16/2024", "&gt;1/16/2024"];
+	const { bytes, sheet } = await pivotOf([["Day", "Amt"], [45292, 1], [45298, 2], [45299, 4], [45306, 16]], { rows: [0], values: [{ field: 1, fn: "sum" }] }, {
+		cache: (x) => x.replace(/<cacheField name="Day".*?<\/cacheField>/, `<cacheField name="Day" numFmtId="14"><sharedItems containsSemiMixedTypes="0" containsNonDate="0" containsDate="1" containsString="0"/><fieldGroup base="0"><rangePr groupBy="days" startDate="2024-01-01T00:00:00" endDate="2024-01-16T00:00:00" groupInterval="7"/><groupItems count="5">${items.map((i) => `<s v="${i}"/>`).join("")}</groupItems></fieldGroup></cacheField>`),
+		def: (x) => x.replace(/<items count.*?<\/items>/, `<items count="6">${items.map((_, i) => `<item x="${i}"/>`).join("")}<item t="default"/></items>`).replace(/<rowItems.*?<\/rowItems>/, '<rowItems count="4"><i><x v="1"/></i><i><x v="2"/></i><i><x v="3"/></i><i t="grand"><x/></i></rowItems>'),
+	});
+	const r = await refreshPivots(bytes, parseXml, serialize);
+	assert.deepEqual(await Promise.all(["B4", "B5", "B6", "B7"].map((c) => value(r.bytes, sheet, c))), [3, 4, 16, 23]);
+	assert.deepEqual(r.report.newItems, []);
+	// A day past the last group is new to Excel, which adds a group for it.
+	const later = await refreshPivots(await applyEdits(bytes, [{ sheet: "Net Worth", ref: "J2", value: 45400 }], parseXml, serialize), parseXml, serialize);
+	assert.deepEqual(later.report.newItems, ["Day: 45400"]);
+});
+
+test("a slicer on a filter field changes the filter's own pick and what its cell says", async () => {
+	const { pickPivotSlicer } = await import("../src/pivot-refresh");
+	const { bytes, sheet } = await pivotOf([["Region", "Kind", "Amt"], ["North", "A", 5], ["South", "B", 12], ["North", "B", 8], ["East", "A", 3]], { rows: [1], pages: [0], values: [{ field: 2, fn: "sum" }] }, { def: (x) => x.replace('<pageField fld="0"', '<pageField fld="0" item="1"') });
+	const zip = await JSZip.loadAsync(bytes);
+	const tab = new RegExp(`<sheet [^>]*name="${sheet}"[^>]*>`).exec(await zip.file("xl/workbook.xml")!.async("string"))![0];
+	zip.file("xl/slicerCaches/slicerCache1.xml", `<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="S" sourceName="Region"><pivotTables><pivotTable tabId="${/sheetId="(\d+)"/.exec(tab)![1]}" name="PivotTable1"/></pivotTables><data><tabular pivotCacheId="1"><items count="3"><i x="2"/><i x="0" s="1"/><i x="1"/></items></tabular></data></slicerCacheDefinition>`);
+	const start = await zip.generateAsync({ type: "uint8array" });
+	const pick = async (items: number[]) => {
+		const { bytes: b } = await pickPivotSlicer(start, "S", items, parseXml, serialize);
+		const def = await (await JSZip.loadAsync(b)).file("xl/pivotTables/pivotTable1.xml")!.async("string");
+		return [await value(b, sheet, "B1"), await value(b, sheet, "B6"), /<pageField [^>]*?( item="\d+")?(?: hier="-1")?\/>/.exec(def)![1]?.trim(), (def.match(/ h="1"/g) ?? []).length, def.includes("multipleItemSelectionAllowed")];
+	};
+	assert.deepEqual(await pick([1]), ["South", 12, 'item="2"', 0, false]);
+	assert.deepEqual(await pick([1, 2]), ["(Multiple Items)", 15, undefined, 1, true]);
+	assert.deepEqual(await pick([0, 1, 2]), ["(All)", 28, undefined, 0, false]);
+});
+
+test("line breaks in items and headings match, as Excel saves them", async () => {
+	const { bytes, sheet } = await pivotOf([["Re\ngion", "Amt"], ["No\nrth", 5], ["South", 2]], { rows: [0], values: [{ field: 1, fn: "sum" }] });
+	assert.equal(await value(bytes, sheet, "B4"), 5);
+	const cache = await (await JSZip.loadAsync(bytes)).file("xl/pivotCache/pivotCacheDefinition1.xml")!.async("string");
+	assert.match(cache, /<cacheField name="Re_x000a_gion"/);
+	assert.match(cache, /<s v="No_x000a_rth"\/>/);
+	const r = await refreshPivots(await applyEdits(bytes, [{ sheet: "Net Worth", ref: "K2", value: 6 }], parseXml, serialize), parseXml, serialize);
+	assert.deepEqual([await value(r.bytes, sheet, "B4"), r.report.newItems, r.report.skipped], [6, [], []]);
+});
+
+test("items that come together for the first time are reported, but not under a collapsed or a new item", async () => {
+	const rows = [["Region", "Kind", "Amt"], ["North", "A", 5], ["South", "B", 12], ["North", "B", 8], ["East", "A", 3]];
+	const spec = { rows: [0, 1], values: [{ field: 2, fn: "sum" as const }] };
+	const { bytes } = await pivotOf(rows, spec);
+	const newItems = async (b: Uint8Array, ref: string, v: string) => (await refreshPivots(await applyEdits(b, [{ sheet: "Net Worth", ref, value: v }], parseXml, serialize), parseXml, serialize)).report.newItems;
+	assert.deepEqual(await newItems(bytes, "K5", "B"), ["Region > Kind: East > B"]);
+	assert.deepEqual(await newItems(bytes, "K5", "C"), ["Kind: C"]);
+	// East collapsed: its line has none under it.
+	const closed = await pivotOf(rows, spec, { def: (x) => x.replace('<item x="2"/>', '<item sd="0" x="2"/>').replace(/<i><x\/><\/i><i r="1"><x\/><\/i>/, "<i><x/></i>") });
+	assert.match(await (await JSZip.loadAsync(closed.bytes)).file("xl/pivotTables/pivotTable1.xml")!.async("string"), /<rowItems count="\d+"><i><x\/><\/i><i><x v="1"\/><\/i>/);
+	assert.deepEqual(await newItems(closed.bytes, "K5", "B"), []);
+});

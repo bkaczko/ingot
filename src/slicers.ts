@@ -3,6 +3,7 @@
 // cache, a table slicer's from the table's column and its filter. Clicking a table slicer's button filters the table;
 // a pivot table's slicer is drawn only, as Ingot doesn't recalculate pivot tables.
 import type JSZip from "jszip";
+import { unescapeText } from "./xlsx";
 import type { ParseXml, Workbook } from "./xlsx";
 
 const EMU_PER_PX = 9525;
@@ -50,9 +51,11 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 		const id = tabular.getAttribute("pivotCacheId");
 		const defs = await partsUnder(zip, /^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/i, parseXml);
 		const def = defs.find((d) => els(d, "pivotCacheDefinition").some((p) => p !== d.documentElement && p.getAttribute("pivotCacheId") === id)) ?? (defs.length === 1 ? defs[0] : undefined);
-		const field = def ? els(def, "cacheField").find((f) => f.getAttribute("name") === source) : undefined;
-		const shared = field ? Array.from(els(field, "sharedItems")[0]?.childNodes ?? []).filter((n): n is Element => n.nodeType === 1) : [];
-		const text = (el: Element | undefined) => (!el ? "" : el.localName === "m" ? "(blank)" : el.localName === "b" ? (el.getAttribute("v") === "1" ? "TRUE" : "FALSE") : el.localName === "d" ? (el.getAttribute("v") ?? "").slice(0, 10) : el.getAttribute("v") ?? "");
+		const field = def ? els(def, "cacheField").find((f) => unescapeText(f.getAttribute("name") ?? "") === unescapeText(source)) : undefined;
+		// A grouped field's buttons are its groups (Jan, Feb), not the values under them.
+		const itemsOf = (tag: string) => (field ? Array.from(els(field, tag)[0]?.childNodes ?? []).filter((n): n is Element => n.nodeType === 1) : []);
+		const groups = itemsOf("groupItems"), shared = groups.length ? groups : itemsOf("sharedItems");
+		const text = (el: Element | undefined) => (!el ? "" : el.localName === "m" ? "(blank)" : el.localName === "b" ? (el.getAttribute("v") === "1" ? "TRUE" : "FALSE") : el.localName === "d" ? (el.getAttribute("v") ?? "").slice(0, 10) : unescapeText(el.getAttribute("v") ?? ""));
 		items = els(tabular, "i").map((i) => ({ text: text(shared[Number(i.getAttribute("x"))]), picked: i.getAttribute("s") === "1", noData: i.getAttribute("nd") === "1", x: Number(i.getAttribute("x")) }));
 		// Items with no data go last, as Excel shows them.
 		items = [...items.filter((i) => !i.noData), ...items.filter((i) => i.noData && !hideNoData)];

@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
 import JSZip from "jszip";
 import { readWorkbook } from "../src/xlsx";
-import { headerFor, headerParts, partRuns } from "../src/print-page";
+import { fitNumber, headerFor, headerParts, paperSize, partRuns, spill } from "../src/print-page";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const names = { sheet: "Pages", file: "Book.xlsx", folder: "Work/", date: "12/22/2026", time: "9:05 AM" };
@@ -70,4 +70,36 @@ test("a Custom View's page setup is skipped, and the first page number and fixed
 	assert.equal(page.margins?.left, 0.7);
 	assert.equal(page.firstNumber, 5);
 	assert.equal(page.headerFooter?.fixedSize, true);
+});
+
+test("a number too wide for its column never prints cut off", () => {
+	// 10 pixels a character.
+	const fit = (text: string, room: number, value?: number, narrower?: number) => fitNumber(text, text.length * 10, room, value, value !== undefined, narrower);
+	assert.deepEqual(fit("$1,234.50", 90), { text: "$1,234.50" });
+	assert.deepEqual(fit("$1,234.50", 60), { text: "######" });
+	assert.deepEqual(fit("12/22/2026", 64), { text: "######" });
+	assert.deepEqual(fit("x", 3), { text: "#" });
+	// Without a format it loses decimals, then goes scientific, but never becomes 0.
+	assert.deepEqual(fit("1234.5678", 60, 1234.5678), { text: "1234.6" });
+	assert.deepEqual(fit("1234,5678", 60, 1234.5678), { text: "1234,6" });
+	assert.deepEqual(fit("1234567890", 70, 1234567890), { text: "1.2E+09" });
+	assert.deepEqual(fit("0.000012345", 50, 0.000012345), { text: "1E-05" });
+	assert.deepEqual(fit("1234567890", 40, 1234567890), { text: "####" });
+	// A wider font standing in for the workbook's prints smaller, not as ####.
+	assert.deepEqual(fit("$1,234.50", 81, undefined, 0.9), { text: "$1,234.50", size: 0.9 });
+});
+
+test("long text runs over the empty cells beside it, from the side it's aligned to", () => {
+	assert.equal(spill(50, 60, undefined, 100, 100), null);
+	assert.equal(spill(100, 60, undefined, 100, 0), null);
+	assert.deepEqual(spill(100, 60, undefined, 100, 100), { left: 0, right: 40, start: 0 });
+	assert.deepEqual(spill(100, 60, "left", 0, 25), { left: 0, right: 25, start: 0 });
+	assert.deepEqual(spill(100, 60, "right", 30, 100), { left: 30, right: 0, start: -10 });
+	assert.deepEqual(spill(100, 60, "center", 5, 100), { left: 5, right: 20, start: -15 });
+});
+
+test("paper sizes turn on their side", () => {
+	assert.deepEqual(paperSize(9, false), [8.27, 11.69]);
+	assert.deepEqual(paperSize(undefined, true), [11, 8.5]);
+	assert.deepEqual(paperSize(999, undefined), [8.5, 11]);
 });

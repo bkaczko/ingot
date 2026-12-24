@@ -144,3 +144,69 @@ test("a pivot table's banded rows and Excel 2010's options are kept, and blank r
 	const repeat = await edit((x) => x.replace(/<pivotField axis="axisRow"([^>]*?)\/>/, '<pivotField axis="axisRow"$1><extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotField fillDownLabels="1"/></ext></extLst></pivotField>').replace(/<pivotField axis="axisRow"([^>]*?)>(?!<extLst)/, '<pivotField axis="axisRow"$1><extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotField fillDownLabels="1"/></ext></extLst>'));
 	assert.match(String(await pivotFieldsAt(repeat, sheet, 3, 1, parseXml)), /repeats item labels/);
 });
+
+/** The pivot table of `made`, its definition (and cache) changed as given. */
+async function patched(def: (x: string) => string, cache?: (x: string) => string): Promise<{ bytes: Uint8Array; sheet: string }> {
+	const { bytes, sheet } = await made();
+	const zip = await JSZip.loadAsync(bytes);
+	for (const [name, f] of [["xl/pivotTables/pivotTable1.xml", def], ["xl/pivotCache/pivotCacheDefinition1.xml", cache]] as const) if (f) zip.file(name, f(await zip.file(name)!.async("string")));
+	return { bytes: await zip.generateAsync({ type: "uint8array" }), sheet };
+}
+const partOf = async (bytes: Uint8Array, name: RegExp) => { const zip = await JSZip.loadAsync(bytes); return zip.file(Object.keys(zip.files).find((k) => name.test(k))!)!.async("string"); };
+const DEF = /pivotTables\/pivotTable\d+\.xml$/, CACHE = /pivotCacheDefinition\d+\.xml$/;
+
+test("a pivot table's own options, its items' order by hand and its name are kept when its fields change", async () => {
+	const { bytes, sheet } = await patched((x) => x.replace('name="PivotTable1"', 'name="P&amp;L &lt;1>"').replace('useAutoFormatting="1"', 'preserveFormatting="0" enableDrill="0" pageOverThenDown="1"')
+		// Region by hand: South, East, North (cache order North, South, East); Kind sorted by Excel.
+		.replace(/<pivotField axis="axisRow" showAll="0"><items count="4">.*?<\/items>/, '<pivotField axis="axisRow" showAll="0" dragToPage="0"><items count="4"><item x="1"/><item x="2"/><item x="0"/><item t="default"/></items>')
+		.replace('<pivotField axis="axisRow" showAll="0"><items count="3">', '<pivotField axis="axisRow" showAll="0" sortType="ascending"><items count="3">'),
+	(x) => x.replace('refreshOnLoad="1"', 'refreshOnLoad="1" missingItemsLimit="0"'));
+	// A region new to the data goes last.
+	const more = await applyEdits(bytes, [{ sheet: "Net Worth", ref: "J11", value: "Atlantic" }], parseXml, serialize);
+	const f = await pivotFieldsAt(more, sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	assert.equal(f.name, "P&L <1>");
+	const out = await changePivot(more, sheet, 4, 1, { ...f.spec, rows: [0], cols: [1] }, parseXml, serialize);
+	assert.deepEqual((await grid(out.bytes, sheet, 9, 1)).map((r) => r[0]).slice(4), ["South", "East", "North", "Atlantic", "Grand Total"]);
+	const def = await partOf(out.bytes, DEF), root = /<pivotTableDefinition[^>]*?indent[^]*?><location/.exec(def)![0];
+	assert.match(root, /name="P&amp;L &lt;1&gt;"/);
+	for (const a of ['preserveFormatting="0"', 'enableDrill="0"', 'pageOverThenDown="1"', 'applyWidthHeightFormats="1"']) assert.ok(root.includes(a), a);
+	assert.doesNotMatch(root, /useAutoFormatting/);
+	assert.match(def, /<pivotField[^>]*dragToPage="0"/);
+	assert.match(def, /<pivotField axis="axisCol"[^>]*sortType="ascending"/);
+	assert.match(await partOf(out.bytes, CACHE), /missingItemsLimit="0"/);
+});
+
+test("a pivot table that shows errors, empty values or items with no data its own way is refused", async () => {
+	for (const [from, to, why] of [
+		['indent="0"', 'indent="0" showError="1"', /errors or empty values/],
+		['indent="0"', 'indent="0" showMissing="0"', /errors or empty values/],
+		['axis="axisRow" showAll="0"', 'axis="axisRow"', /no data/],
+	] as const) {
+		const { bytes, sheet } = await patched((x) => x.replace(from, to));
+		assert.match(String(await pivotFieldsAt(bytes, sheet, 4, 1, parseXml)), why);
+	}
+});
+
+test("a field summarised twice the same way keeps both names and formats, and Excel's one heading row stays one", async () => {
+	const { bytes, sheet } = await made();
+	const f0 = await pivotFieldsAt(bytes, sheet, 4, 1, parseXml);
+	assert.ok(typeof f0 !== "string");
+	const twice = await changePivot(bytes, sheet, 4, 1, { ...f0.spec, rows: [1], values: [{ field: 3, fn: "sum" }, { field: 3, fn: "sum" }] }, parseXml, serialize);
+	const zip = await JSZip.loadAsync(twice.bytes);
+	const name = Object.keys(zip.files).find((k) => DEF.test(k))!;
+	// As Excel lays out several values: one row of headings, the "Values" row hidden.
+	zip.file(name, (await zip.file(name)!.async("string")).replace('name="Sum of Amt" fld="3"', 'name="Revenue" fld="3" numFmtId="4"').replace('name="Sum of Amt2" fld="3"', 'name="Share" fld="3" numFmtId="1"')
+		.replace(/ref="A3:C7" firstHeaderRow="1" firstDataRow="2"/, 'ref="A3:C6" firstHeaderRow="0" firstDataRow="1"')
+		.replace("</pivotTableDefinition>", '<extLst><ext uri="{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:pivotTableDefinition hideValuesRow="1"/></ext></extLst></pivotTableDefinition>'));
+	const cells: [string, string | number | null][] = [["A3", "Row Labels"], ["B3", "Revenue"], ["C3", "Share"], ["A4", "A"], ["B4", 25], ["C4", 25], ["A5", "B"], ["B5", 32], ["C5", 32], ["A6", "Grand Total"], ["B6", 57], ["C6", 57], ["A7", "a note"], ["B7", null], ["C7", null]];
+	const excel = await applyEdits(await zip.generateAsync({ type: "uint8array" }), cells.map(([ref, value]) => ({ sheet, ref, value })), parseXml, serialize);
+	const f = await pivotFieldsAt(excel, sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const out = await changePivot(excel, sheet, 4, 1, f.spec, parseXml, serialize);
+	assert.equal(out.ref, "A3:C6");
+	assert.deepEqual(await grid(out.bytes, sheet, 7, 3), [[null, null, null], [null, null, null], ["Row Labels", "Revenue", "Share"], ["A", 25, 25], ["B", 32, 32], ["Grand Total", 57, 57], ["a note", null, null]]);
+	const def = await partOf(out.bytes, DEF);
+	assert.match(def, /<location ref="A3:C6" firstHeaderRow="0" firstDataRow="1"/);
+	assert.match(def, /name="Revenue"[^>]*numFmtId="4"\/><dataField name="Share"[^>]*numFmtId="1"/);
+});

@@ -31,6 +31,9 @@ self.onmessage = (evt: MessageEvent<CalcRequest>) => {
 		} else if (req.type === "thaw") {
 			if (!calc) throw new Error("No workbook loaded.");
 			reply({ ok: true, changed: calc.thaw() });
+		} else if (req.type === "results") {
+			if (!calc) throw new Error("No workbook loaded.");
+			reply({ ok: true, changed: calc.results(req.values) });
 		} else if (req.type === "set") {
 			if (!calc) throw new Error("No workbook loaded.");
 			calc.setMany(req.sheet, req.inputs);

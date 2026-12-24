@@ -4,10 +4,13 @@
 // make safely (cutting through an old array formula, a data table or a pivot table, changing the columns a pivot table, slicer or formula
 // span reads), are refused with a reason. Formulas that read a deleted table column by name show #REF!, as in Excel.
 import JSZip from "jszip";
-import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
-import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
+import { WORKBOOK_ORDER, applyEdits, columnStyles, findOrCreateCell, insertInOrder } from "./xlsx-write";
+import type { CellEdit } from "./xlsx-write";
+import { originOf, sqrefRects } from "./cond";
+import { openPackage, save } from "./styles";
+import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import { standardVmlPrefixes } from "./xml";
-import { MAX_COL, MAX_ROW, Shift, mapRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
+import { MAX_COL, MAX_ROW, Shift, mapAttrRefs, mapRefs, mapVmlRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
@@ -27,8 +30,8 @@ const REL = {
 	pivotCache: "/pivotCacheDefinition",
 };
 
-export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	if (!s.count) throw new StructureError("Nothing to insert or delete.");
+/** Inserts or deletes rows, columns or cells; several shifts are made one after the other, each counted after the last. */
+export async function shiftStructure(data: ArrayBuffer | Uint8Array, shifts: Shift | Shift[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
 	zip.forEach((name, entry) => entry.dir || names.set(name.replace(/\\/g, "/").replace(/^\//, "").toLowerCase(), name));
@@ -57,7 +60,59 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 			target: resolveTarget(part, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")),
 		})) : [];
 	};
+	for (const s of Array.isArray(shifts) ? shifts : [shifts]) await shiftOnce({ zip, names, find, read, load, rels, docs, serialize }, s);
+	for (const [key, doc] of docs) setText(zip, find(key) ?? key, serialize(doc));
+	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
 
+/**
+ * Saves formulas' new results, going through each sheet once: a row put in above a long running total changes thousands,
+ * and applyEdits looks for each cell from the top. It gets the few in cells with no formula of their own (a data table's).
+ */
+export async function saveResults(data: Uint8Array, edits: CellEdit[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const pkg = await openPackage(data, parseXml);
+	const bySheet = new Map<string, Map<string, CellEdit>>();
+	for (const e of edits) {
+		if (!bySheet.has(e.sheet)) bySheet.set(e.sheet, new Map());
+		bySheet.get(e.sheet)!.set(e.ref, e);
+	}
+	const rest: CellEdit[] = [];
+	for (const [sheet, todo] of bySheet) {
+		const path = await pkg.sheetPath(sheet);
+		const doc = parseXml((await pkg.zip.file(path)!.async("string")).replace(/^\uFEFF/, ""));
+		for (const c of Array.from(doc.getElementsByTagNameNS("*", "c"))) {
+			const ref = c.getAttribute("r") ?? "", e = todo.get(ref), f = e && first(c, "f");
+			if (!f) continue;
+			todo.delete(ref);
+			for (const n of Array.from(c.childNodes)) if (n !== f) c.removeChild(n);
+			for (const a of ["t", "vm"]) c.removeAttribute(a);
+			if (e.value === null) continue;
+			const v = newElement(doc, "v");
+			v.textContent = typeof e.value === "boolean" ? (e.value ? "1" : "0") : escapeText(String(e.value));
+			if (typeof e.value !== "number") c.setAttribute("t", typeof e.value === "boolean" ? "b" : isErrorValue(e.value) ? "e" : "str");
+			c.appendChild(v);
+		}
+		pkg.zip.file(path, serialize(doc));
+		rest.push(...todo.values());
+	}
+	const out = await save(pkg.zip);
+	return rest.length ? applyEdits(out, rest, parseXml, serialize) : out;
+}
+
+/** The file being changed: its parts as read so far, which are written back once every shift is made. */
+interface Pack {
+	zip: JSZip;
+	names: Map<string, string>;
+	find: (path: string) => string | undefined;
+	read: (path: string) => Promise<string | null>;
+	load: (path: string) => Promise<Document | null>;
+	rels: (part: string) => Promise<{ el: Element; id: string; type: string; external: boolean; target: string }[]>;
+	docs: Map<string, Document>;
+	serialize: SerializeXml;
+}
+
+async function shiftOnce({ zip, names, find, read, load, rels, docs, serialize }: Pack, s: Shift): Promise<void> {
+	if (!s.count) throw new StructureError("Nothing to insert or delete.");
 	// The workbook and its sheets.
 	const root = await rels("");
 	const wbPath = root.find((r) => r.type.endsWith("/officeDocument"))?.target ?? "xl/workbook.xml";
@@ -117,6 +172,19 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		for (const el of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
 			// Formulas in extension lists (x14 conditional formats and validations) name their sheet.
 			if (el.parentNode && (el.parentNode as Element).localName !== "c" && el.textContent) el.textContent = rule(el, el.textContent);
+		}
+		// A scale's ends, form controls' linked cells and text boxes that show a cell name theirs in attributes.
+		const follow = (text: string) => shiftFormula(text, own, shift);
+		mapAttrRefs(doc, follow);
+		for (const r of await rels(sh.path)) {
+			if (r.external) continue;
+			if (r.type.endsWith(REL.drawing) || r.type.endsWith("/ctrlProp")) {
+				const part = await load(r.target);
+				if (part) mapAttrRefs(part, follow);
+			} else if (r.type.endsWith(REL.vml)) {
+				const xml = await read(r.target), moved = xml && mapVmlRefs(xml, follow);
+				if (moved && moved !== xml) setText(zip, find(r.target) ?? r.target, moved);
+			}
 		}
 		if (isTarget) shiftSheet(doc, shift, what, max);
 		// Its tables' column and total formulas, which Excel fills new rows from.
@@ -201,7 +269,8 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 			for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", n)) : []) drop(el);
 		}
 		for (const [path, name] of names) {
-			if (!/\.(xml|vml|rels)$/.test(path) || /sharedstrings[^/]*\.xml$/.test(path)) continue;
+			// Text and formats aren't formulas: "[Red]" in a number format isn't a column called Red.
+			if (!/\.(xml|vml|rels)$/.test(path) || /(?:^docprops\/.*|\/(?:sharedstrings|styles|theme|comments|threadedcomment)[^/]*)\.xml$/.test(path)) continue;
 			const doc = docs.get(path);
 			const left = stillNamed(decodeXml(doc ? serialize(doc) : (await read(name)) ?? ""), removed);
 			if (left) throw new StructureError(`Something Ingot can't change reads a deleted column of table ${left.name} by name. Change the columns of table ${left.name} in Excel.`);
@@ -234,7 +303,8 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		if (!/^xl\/charts\/chart[^/]*\.xml$/.test(path) && !/^xl\/chartsheets\/[^/]*\.xml$/.test(path)) continue;
 		const doc = await load(name);
 		if (!doc) continue;
-		for (const f of Array.from(doc.getElementsByTagNameNS("*", "f"))) {
+		// A chart with series or categories filtered out keeps all its cells in a c15:sqref.
+		for (const n of ["f", "sqref"]) for (const f of Array.from(doc.getElementsByTagNameNS("*", n))) {
 			if (f.textContent) f.textContent = shiftFormula(f.textContent, "\u0000", shift);
 		}
 	}
@@ -244,7 +314,8 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		if (!/^xl\/pivotcache\/pivotcachedefinition[^/]*\.xml$/.test(path)) continue;
 		const doc = await load(name);
 		for (const src of doc ? Array.from(doc.getElementsByTagNameNS("*", "worksheetSource")) : []) {
-			if ((src.getAttribute("sheet") ?? "").toLowerCase() !== sheetName.toLowerCase() || !src.getAttribute("ref")) continue;
+			// One with a relationship reads another workbook, whose sheet may have this one's name.
+			if ((src.getAttribute("sheet") ?? "").toLowerCase() !== sheetName.toLowerCase() || !src.getAttribute("ref") || hasRid(src)) continue;
 			const moved = shiftRefBody(src.getAttribute("ref")!, shift.axis, shift.at, shift.count, shift.band);
 			if (moved === "#REF!") throw new StructureError(`A pivot table reads the ${what} being deleted. Change it in Excel.`);
 			// As in Excel, the pivot table keeps the fields it last read until it's refreshed, which reads the columns afresh.
@@ -268,9 +339,6 @@ export async function shiftStructure(data: ArrayBuffer | Uint8Array, s: Shift, p
 		insertInOrder(wb.documentElement, calcPr, WORKBOOK_ORDER);
 	}
 	calcPr.setAttribute("fullCalcOnLoad", "1");
-
-	for (const [key, doc] of docs) setText(zip, find(key) ?? key, serialize(doc));
-	return zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
 /** How a block of cells (a merge, table, pivot table, filter or array formula, lo..hi along the shift and alo..ahi
@@ -292,6 +360,10 @@ function bandFateOf(s: Shift, ref: string): ReturnType<typeof bandFate> | null {
 	const r1 = p.r1 ?? 1, r2 = p.r2 ?? MAX_ROW, c1 = p.c1 ?? 1, c2 = p.c2 ?? MAX_COL;
 	return s.axis === "row" ? bandFate(s, r1, r2, c1, c2) : bandFate(s, c1, c2, r1, r2);
 }
+
+const isErrorValue = (v: CellEdit["value"]) => /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!)$/.test(String(v));
+
+const hasRid = (el: Element) => !!(el.getAttributeNS(NS_REL, "id") || el.getAttribute("r:id"));
 
 const hasRefError = (formula: string) => formula.split('"').some((part, i) => i % 2 === 0 && part.includes("#REF!"));
 
@@ -520,6 +592,7 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	dropIfGone("dataValidations", "dataValidation", "sqref", true);
 	dropIfGone("ignoredErrors", "ignoredError", "sqref", true);
 	dropIfGone("protectedRanges", "protectedRange", "sqref", true);
+	shiftScenarios(ws, s);
 	for (const cf of children(ws, "conditionalFormatting")) if (!shiftAttr(cf, "sqref", true)) ws.removeChild(cf);
 	for (const af of Array.from(ws.getElementsByTagNameNS("*", "autoFilter"))) {
 		const p = parseRefBody(af.getAttribute("ref") ?? "");
@@ -579,6 +652,41 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		const top = el.getAttribute("topLeftCell");
 		if (top) el.setAttribute("topLeftCell", shiftCell(top, s) ?? "A1");
 	}
+}
+
+/** What-if scenarios: the cells each one puts its values in, and the result cells they report. */
+function shiftScenarios(ws: Element, s: Shift): void {
+	const list = first(ws, "scenarios");
+	if (!list) return;
+	const had = children(list, "scenario");
+	for (const sc of had) {
+		for (const cell of children(sc, "inputCells")) {
+			const moved = shiftCell(cell.getAttribute("r") ?? "", s);
+			if (moved) cell.setAttribute("r", moved);
+			else sc.removeChild(cell);
+		}
+		const left = children(sc, "inputCells").length;
+		if (!left) list.removeChild(sc);
+		else if (sc.hasAttribute("count")) sc.setAttribute("count", String(left));
+	}
+	const kept = children(list, "scenario");
+	if (!kept.length) {
+		ws.removeChild(list);
+		return;
+	}
+	// The one picked and the one last shown are named by their place in the list.
+	if (kept.length < had.length) for (const a of ["current", "show"]) {
+		const at = list.getAttribute(a);
+		if (at === null) continue;
+		const now = kept.indexOf(had[Number(at)]!);
+		if (now < 0) list.removeAttribute(a);
+		else list.setAttribute(a, String(now));
+	}
+	const results = list.getAttribute("sqref");
+	if (!results) return;
+	const moved = shiftSqref(results, s);
+	if (moved) list.setAttribute("sqref", moved);
+	else list.removeAttribute("sqref");
 }
 
 /** Turns shared formulas into one formula per cell, so each can move on its own. On other sheets, only the groups that refer to the shifted sheet. */
@@ -678,11 +786,64 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 		if (!left || left[1] - left[0] + 1 <= headers + (noTotals ? 0 : totals)) throw new StructureError(`That would delete every row of table ${name}.`);
 	}
 	table.setAttribute("ref", shiftRefBody(ref, s.axis, s.at, s.count, s.band));
+	if (s.axis === "row" && s.count > 0 && lo < s.at && hi >= s.at && sheetDoc) fillColumns(table, s, p.c1, sheetDoc);
 	for (const af of Array.from(doc.getElementsByTagNameNS("*", "autoFilter"))) {
 		const r = af.getAttribute("ref");
 		if (r) af.setAttribute("ref", shiftRefBody(r, s.axis, s.at, s.count, s.band));
 	}
 	shiftSorts(doc, s);
+}
+
+/** Gives rows inserted in a table its calculated columns' formulas, as Excel does; their results are worked out after. */
+function fillColumns(table: Element, s: Shift, c1: number, sheetDoc: Document): void {
+	const sheetData = first(sheetDoc.documentElement, "sheetData");
+	const list = table.getElementsByTagNameNS("*", "tableColumns")[0];
+	const cols = (list ? children(list, "tableColumn") : []).map((el, i) => ({ col: c1 + i, el: first(el, "calculatedColumnFormula") })).filter((x) => x.el?.textContent);
+	const p = parseRefBody(table.getAttribute("ref") ?? "");
+	if (!sheetData || !cols.length || !p) return;
+	const top = p.r1! + Number(table.getAttribute("headerRowCount") ?? 1), bottom = p.r2! - Number(table.getAttribute("totalsRowCount") ?? 0);
+	// The columns' cells already there, the ones above the new rows first, nearest first.
+	const old = new Map<number, { row: number; cell: Element }[]>(cols.map((x) => [x.col, []]));
+	for (const r of children(sheetData, "row")) {
+		const n = Number(r.getAttribute("r"));
+		if (n < top || n > bottom) continue;
+		for (const cell of children(r, "c")) old.get(parseA1(cell.getAttribute("r") ?? "")?.col ?? 0)?.push({ row: n, cell });
+	}
+	const styles = columnStyles(sheetDoc.documentElement);
+	for (const { col, el } of cols) {
+		const near = old.get(col)!.sort((a, b) => Number(a.row > s.at) - Number(b.row > s.at) || Math.abs(a.row - s.at) - Math.abs(b.row - s.at));
+		// The column's formula doesn't say which row its relative references are written for: a cell that has it does.
+		const formula = el!.textContent, fixed = moveFormula(formula, 1, 0) === formula;
+		const like = near.find(({ cell }) => {
+			const f = first(cell, "f")?.textContent;
+			return f && (fixed ? f === formula : moveFormula(formula, firstRow(f) - firstRow(formula), 0) === f);
+		});
+		if (!fixed && !like) continue;
+		for (let row = s.at; row < s.at + s.count; row++) {
+			const ref = `${indexToCol(col)}${row}`;
+			const c = findOrCreateCell(sheetDoc, sheetData, row, col, ref, false, styles)!;
+			const style = (like ?? near[0])?.cell.getAttribute("s");
+			if (style) c.setAttribute("s", style);
+			const f = newElement(sheetDoc, "f");
+			f.textContent = fixed ? formula : moveFormula(first(like!.cell, "f")!.textContent, row - like!.row, 0);
+			if (el!.getAttribute("array") === "1") {
+				f.setAttribute("t", "array");
+				f.setAttribute("ref", ref);
+			}
+			c.appendChild(f);
+		}
+	}
+}
+
+/** The first relative row a formula's references name, or 0. */
+function firstRow(formula: string): number {
+	let row = 0;
+	mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		row ||= p?.r1 !== undefined && !p.abs.r1 ? p.r1 : p?.r2 !== undefined && !p.abs.r2 ? p.r2 : 0;
+		return t.prefix + t.body;
+	});
+	return row;
 }
 
 /** Sorts remembered with a table or filter: their ranges move, and a sort on deleted cells is dropped. */
@@ -1005,16 +1166,22 @@ function shiftAnchors(doc: Document, s: Shift): void {
 		if (to && Number(children(to, `${across}Off`)[0]?.textContent ?? 0) === 0 && b > a) b--;
 		return a + 1 < s.band[0] || b + 1 > s.band[1];
 	};
-	for (const corner of ["from", "to"]) {
-		for (const el of Array.from(doc.getElementsByTagNameNS("*", corner))) {
-			if (outside(el)) continue;
-			const pos = children(el, name)[0];
-			if (!pos?.textContent) continue;
-			const n = Number(pos.textContent);
-			if (Number.isNaN(n)) continue;
-			// Anchors inside deleted rows close up onto the first row after them.
-			const moved = shiftSpan(n + 1, n + 1, s.at, s.count);
-			pos.textContent = String(moved ? moved[0] - 1 : s.at - 1);
+	// Anchors inside deleted rows close up onto the first row after them.
+	const moved = (n: number) => (shiftSpan(n + 1, n + 1, s.at, s.count)?.[0] ?? s.at) - 1;
+	for (const kind of ["twoCellAnchor", "oneCellAnchor"]) {
+		for (const anchor of Array.from(doc.getElementsByTagNameNS("*", kind))) {
+			// "Don't move or size with cells".
+			const editAs = anchor.getAttribute("editAs");
+			if (editAs === "absolute") continue;
+			const [from, to] = ["from", "to"].map((corner) => {
+				const el = children(anchor, corner)[0], pos = el && !outside(el) ? children(el, name)[0] : undefined;
+				const n = pos?.textContent ? Number(pos.textContent) : NaN;
+				return pos && !Number.isNaN(n) ? { pos, n } : null;
+			});
+			// "Move but don't size with cells", as pictures are placed: both corners go as far as the first.
+			const by = from ? moved(from.n) - from.n : 0;
+			if (to) to.pos.textContent = String(editAs === "oneCell" && from ? to.n + by : moved(to.n));
+			if (from) from.pos.textContent = String(from.n + by);
 		}
 	}
 }
@@ -1100,16 +1267,12 @@ function ruleSqref(el: Element): string {
 	return "";
 }
 
-/** A rule's formula, written for the top-left cell of `sqref`, rewritten for the cell that is its top left after
+/** A rule's formula, written for the top left of all of `sqref`, rewritten for the cell that is its top left after
  *  `s` (the same cell unless the shift deletes it), still in the sheet's cells before the shift. */
 export function reanchor(formula: string, sqref: string, s: Shift, own: string): string {
-	const ranges = sqref.split(/\s+/).filter(Boolean);
-	const was = ranges[0] ? parseRefBody(ranges[0]) : null;
-	const after = shiftSqref(sqref, s).split(/\s+/).filter(Boolean)[0];
-	const now = after ? parseRefBody(after) : null;
-	if (!was || !now) return shiftFormula(formula, own, s);
-	// Whole columns (A:C) start at row 1, and whole rows (2:4) at column A.
-	const wasR = was.r1 ?? 1, wasC = was.c1 ?? 1, nowR = now.r1 ?? 1, nowC = now.c1 ?? 1;
+	const was = sqrefRects(sqref), now = sqrefRects(shiftSqref(sqref, s));
+	if (!was.length || !now.length) return shiftFormula(formula, own, s);
+	const { row: wasR, col: wasC } = originOf(was), { row: nowR, col: nowC } = originOf(now);
 	if (s.count > 0) {
 		// Inserting keeps the old top-left: shift, then move from where it went to the new top-left.
 		const went = shiftCell(`${indexToCol(wasC)}${wasR}`, s);

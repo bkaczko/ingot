@@ -1,11 +1,14 @@
 // Names, data validation, conditional formatting and tables in an .xlsx file: adding, changing and removing them as
 // Excel's Name Manager, Data Validation, Conditional Formatting and Format as Table do.
 import { addContentType, addRel, freePath, relativeTarget } from "./comments";
-import { renameNames, tableRefs } from "./file-formula";
+import { completeFormula, renameNames, tableRefs, toFileFormula, withTable } from "./file-formula";
 import type { TablePlace } from "./file-formula";
-import { parseRefBody, MAX_COL, MAX_ROW } from "./refs";
+import { mapRefs, moveFormula, parseRefBody, upperRefs, MAX_COL, MAX_ROW } from "./refs";
 import { insertInOrder, openPackage, save } from "./styles";
 import type { Pkg, Rect } from "./styles";
+import { originOf } from "./cond";
+import { sheetPrefix } from "./sheets";
+import { editText, typedValue } from "./typed";
 import { indexToCol, newElement, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -58,6 +61,28 @@ function sqrefMinus(sqref: string, cut: Rect[]): string {
 	let rects = rectsOf(sqref);
 	for (const c of cut) rects = rects.flatMap((r) => rectMinus(r, c));
 	return rects.map(rectText).join(" ");
+}
+
+/**
+ * Moves the formulas of a rule or check (or a block of rules) along when its cells' top left changes, since they're
+ * written for that cell: the other cells keep the check they had. False when one would point off the sheet.
+ */
+function follow(el: Element, was: string, now: string): boolean {
+	const a = rectsOf(was), b = rectsOf(now);
+	if (!a.length || !b.length) return true;
+	const from = originOf(a), to = originOf(b);
+	let fits = true;
+	// Excel 2010's kinds keep theirs in <xm:f>, some of them inside <x14:formula1>.
+	for (const n of ["formula", "formula1", "formula2", "f"]) {
+		for (const f of Array.from(el.getElementsByTagNameNS("*", n))) {
+			if (kids(f).length || !f.textContent) continue;
+			const moved = moveFormula(f.textContent, to.row - from.row, to.col - from.col);
+			if (moved === f.textContent) continue;
+			if (moved.split("#REF!").length > f.textContent.split("#REF!").length) fits = false;
+			f.textContent = moved;
+		}
+	}
+	return fits;
 }
 
 /** The sheet's part and its parsed XML. */
@@ -158,7 +183,43 @@ function calcOnLoad(wb: Document): void {
 	calcPr.setAttribute("fullCalcOnLoad", "1");
 }
 
+/**
+ * A formula typed in a window (its "=" optional), already in English, as stored; null when Excel couldn't read it, which
+ * would leave a file it takes for damaged. Excel lets only names read a table's columns: `tables` allows them.
+ */
+export function typedFormula(typed: string, tables = false): string | null {
+	const whole = completeFormula(typed.trim().replace(/^=/, "").trim());
+	const f = whole === null ? null : withTable(whole, undefined);
+	return f === null || (!tables && readsTable(f)) ? null : toFileFormula(upperRefs(f));
+}
+
+/** A date or time limit of a check as it's typed back (2026-12-31, 13:30), or null when that wouldn't read as the same number again. */
+export function limitShown(f: string, type: "date" | "time", date1904: boolean): string | null {
+	const n = Number(f);
+	if (!/^\d+(\.\d+)?(?:E[+-]?\d+)?$/i.test(f) || (type === "time" && n >= 1)) return null;
+	const text = editText({ value: n, text: "" }, type === "date" ? "yyyy-mm-dd" : "h:mm:ss", { date1904 }).replace(/^\d:/, "0$&");
+	const back = limitTyped(text, type, date1904);
+	return back !== null && Math.abs(back - n) < 1e-12 * Math.max(1, n) ? text : null;
+}
+
+/** A date or time typed as a check's limit, as the number saved; null when it isn't one, or there's no such day. */
+export function limitTyped(text: string, type: "date" | "time", date1904: boolean): number | null {
+	const t = typedValue(text, { date1904 });
+	if (typeof t.value !== "number" || !t.numFmt) return null;
+	return (type === "date" ? /[dy]/.test(t.numFmt) : /h/.test(t.numFmt) && !/[dy]/.test(t.numFmt) && t.value < 1) ? t.value : null;
+}
+
+/** Whether a formula reads a table's columns (Sales[Qty]); [1]Sheet1!A1 is another workbook's cell. */
+export function readsTable(formula: string): boolean {
+	return /[\p{L}\p{N}_.\\]\[/u.test(formula.replace(/"(?:[^"]|"")*"|'(?:[^']|'')*'/g, ""));
+}
+
 // ---------- names ----------
+
+/** What a name refers to, with the sheet on screen put before cells that name none, as Excel's Name Manager does: it takes a name without one for damage. */
+export function onItsSheet(formula: string, sheet: string): string {
+	return mapRefs(formula, (t) => (t.sheet === undefined && parseRefBody(t.body) ? sheetPrefix(sheet) : t.prefix) + t.body);
+}
 
 /** Why Excel would refuse `name` as a defined name, or null when it's fine. `taken` are the names in the same scope. */
 export function badName(name: string, taken: string[]): string | null {
@@ -285,8 +346,9 @@ export async function setValidation(data: ArrayBuffer | Uint8Array, sheetName: s
 		if (first && rectsOf(own ?? xm?.textContent ?? "").some((r) => r.r1 <= first.r1 && first.r1 <= r.r2 && r.c1 <= first.c1 && first.c1 <= r.c2)) {
 			prompt = { promptTitle: dv.getAttribute("promptTitle") ?? undefined, prompt: dv.getAttribute("prompt") ?? undefined };
 		}
-		const left = sqrefMinus(own ?? xm?.textContent ?? "", rects);
+		const was = own ?? xm?.textContent ?? "", left = sqrefMinus(was, rects);
 		if (left) {
+			follow(dv, was, left);
 			if (own !== null) dv.setAttribute("sqref", left);
 			else if (xm) xm.textContent = left;
 		} else dv.parentNode!.removeChild(dv);
@@ -386,7 +448,7 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 	const { path, doc } = await sheetDoc(pkg, sheetName, parseXml);
 	const ws = doc.documentElement;
 	for (const r of Array.from(doc.getElementsByTagNameNS("*", "cfRule"))) r.setAttribute("priority", String((Number(r.getAttribute("priority")) || 0) + 1));
-	const rule = buildRule(doc, spec, rects[0]!);
+	const rule = buildRule(doc, spec, originOf(rects));
 	if (!isScale(spec)) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
 	rule.setAttribute("priority", "1");
 	// Attributes in the schema's order read best; Excel doesn't mind.
@@ -400,10 +462,9 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 
 const isScale = (spec: ConditionSpec) => spec.kind === "colorScale" || spec.kind === "dataBar" || spec.kind === "iconSet";
 
-/** A rule's <cfRule> as Excel writes it, without its priority or format, its formulas for the cells from `first`'s top
- *  left. */
-function buildRule(doc: Document, spec: ConditionSpec, first: Rect): Element {
-	const cell = `${indexToCol(first.c1)}${first.r1}`;
+/** A rule's <cfRule> as Excel writes it, without its priority or format, its formulas for the cells from `first`. */
+function buildRule(doc: Document, spec: ConditionSpec, first: { row: number; col: number }): Element {
+	const cell = `${indexToCol(first.col)}${first.row}`;
 	const rule = newElement(doc, "cfRule");
 	const stop = (parent: Element, { type, val }: Stop) => {
 		const v = newElement(doc, "cfvo");
@@ -549,6 +610,7 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 	/** Gives a rule the cells `sqref`, in a block of its own when its block has other rules. */
 	const place = (r: Element, sqref: string) => {
 		const block = blockOf(r);
+		if (!follow(r, sqrefOf(block), sqref)) throw new RuleError("From those cells, the rule's formula would read cells off the edge of the sheet.");
 		if (kids(block, "cfRule").length === 1) {
 			if (block.hasAttribute("sqref")) block.setAttribute("sqref", sqref);
 			else if (kids(block, "sqref")[0]) kids(block, "sqref")[0]!.textContent = sqref;
@@ -577,12 +639,6 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 		const sqref = change.ranges.map(rectText).join(" ");
 		place(rule, sqref);
 		if (partner) place(partner, sqref);
-		// The formula Excel makes for text, blank and error rules follows the cells' new top left.
-		if (!x14) {
-			const f = ownFormula(rule.getAttribute("type") ?? "", `${indexToCol(change.ranges[0]!.c1)}${change.ranges[0]!.r1}`, rule.getAttribute("text") ?? "");
-			const el = kids(rule, "formula")[0];
-			if (f && el) el.textContent = f;
-		}
 	} else {
 		if (x14) throw new RuleError("This rule is one of Excel 2010's own kinds, which Ingot can't change. Edit it in Excel.");
 		const block = blockOf(rule);
@@ -619,7 +675,11 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 			pkg.zip.file(path, serialize(doc));
 			return save(pkg.zip);
 		}
-		const fresh = buildRule(doc, change.spec, rectsOf(sqrefOf(block))[0] ?? { r1: 1, c1: 1, r2: 1, c2: 1 });
+		const cells = rectsOf(sqrefOf(block));
+		const fresh = buildRule(doc, change.spec, cells.length ? originOf(cells) : { row: 1, col: 1 });
+		// What the rule window doesn't show of a data bar: its lengths, and whether the number shows with it.
+		const oldBar = kids(rule, "dataBar")[0], newBar = kids(fresh, "dataBar")[0];
+		if (oldBar && newBar) for (const a of Array.from(oldBar.attributes)) if (!a.name.startsWith("xmlns")) newBar.setAttribute(a.name, a.value);
 		const was = rule.getAttribute("dxfId");
 		if (!isScale(change.spec)) fresh.setAttribute("dxfId", String(await addDxf(pkg, change.look, parseXml, serialize, was === null ? undefined : Number(was))));
 		fresh.setAttribute("priority", String(priority));
@@ -727,8 +787,9 @@ export async function clearConditions(data: ArrayBuffer | Uint8Array, sheetName:
 	for (const block of Array.from(doc.getElementsByTagNameNS("*", "conditionalFormatting"))) {
 		const own = block.getAttribute("sqref");
 		const xm = kids(block, "sqref")[0];
-		const left = sqrefMinus(own ?? xm?.textContent ?? "", cut);
+		const was = own ?? xm?.textContent ?? "", left = sqrefMinus(was, cut);
 		if (left) {
+			follow(block, was, left);
 			if (own !== null) block.setAttribute("sqref", left);
 			else if (xm) xm.textContent = left;
 		} else dropBlock(block);

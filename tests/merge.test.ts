@@ -5,6 +5,7 @@ import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { MergeError, setMerge } from "../src/merge";
 import { readWorkbook } from "../src/xlsx";
+import { chain, rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -42,4 +43,13 @@ test("cells in a table or an array formula aren't merged, as in Excel", async ()
 	zip.file("xl/worksheets/sheet1.xml", sheet.replace(/<c r="E2"([^>]*)>.*?<\/c>/, '<c r="E2"$1><f t="array" ref="E2:E3">B2:B3*2</f><v>0</v></c>'));
 	const arr = await zip.generateAsync({ type: "uint8array" });
 	await assert.rejects(setMerge(arr, "Budget", { r1: 3, c1: 4, r2: 3, c2: 5 }, true, parseXml, serialize), /array formula/);
+});
+
+test("merging over a formula drops the calculation chain, which names its cell", async () => {
+	const book = await smallBook({ A: rowsXml({ 1: { A: 1, B: ["2+0", 2] }, 2: { A: 1, B: 2 } }) }, chain('<c r="B1" i="1"/>'));
+	const merged = async (row: number) => JSZip.loadAsync((await setMerge(book, "A", { r1: row, c1: 1, r2: row, c2: 2 }, true, parseXml, serialize)).bytes);
+	const zip = await merged(1);
+	assert.equal(zip.file("xl/calcChain.xml"), null);
+	assert.doesNotMatch((await zip.file("[Content_Types].xml")!.async("string")) + (await zip.file("xl/_rels/workbook.xml.rels")!.async("string")), /calcChain/);
+	assert.ok((await merged(2)).file("xl/calcChain.xml"), "no formula went, so it stays");
 });

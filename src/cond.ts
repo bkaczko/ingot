@@ -4,7 +4,10 @@
 import type { CellStyle } from "./styles";
 import { MAX_COL, MAX_ROW, mapRefs, moveFormula, parseRefBody } from "./refs";
 import { indexToCol, parseA1 } from "./xlsx";
-import type { CellValue, ParseXml, Sheet } from "./xlsx";
+import { tableRefs } from "./file-formula";
+import { editText, typedValue } from "./typed";
+import type { TypedContext } from "./typed";
+import type { Cell, CellValue, ParseXml, Sheet, TableDef } from "./xlsx";
 
 export interface Rect { r1: number; c1: number; r2: number; c2: number }
 
@@ -80,6 +83,11 @@ export function sqrefRects(sqref: string): Rect[] {
 		out.push({ r1: p.r1 ?? 1, c1: p.c1 ?? 1, r2: p.r2 ?? MAX_ROW, c2: p.c2 ?? MAX_COL });
 	}
 	return out;
+}
+
+/** The cell a rule's or check's formulas are written for: the top left of all its ranges together (B1 for "B3:C6 F1:G2"), as Excel saves them. */
+export function originOf(ranges: Rect[]): { row: number; col: number } {
+	return { row: Math.min(...ranges.map((r) => r.r1)), col: Math.min(...ranges.map((r) => r.c1)) };
 }
 
 /** The colour of a <color> element as CSS, for colour scales and bars. */
@@ -228,30 +236,144 @@ export function validationAt(sheet: Sheet, ref: string): Validation | undefined 
 	return sheet.validations.find((v) => v.ranges.some((r) => inRect(r, p.row, p.col)));
 }
 
-/** A dropdown's items: written out ("Yes,No") or from cells (a range or a name that is one). */
-export function listItems(v: Validation, sheet: Sheet, sheets: Sheet[], names: { name: string; formula: string; scope?: number | null }[]): string[] {
-	let f = (v.formula1 ?? "").trim();
-	if (/^".*"$/s.test(f)) return f.slice(1, -1).replace(/""/g, '"').split(",").map((s) => s.trim()).filter((s) => s !== "");
-	for (let depth = 0; depth < 3; depth++) {
-		const name = names.find((n) => n.name.toLowerCase() === f.replace(/^=/, "").toLowerCase());
-		if (!name) break;
+/** What a check's formulas are read with: the workbook's sheets, names and tables. */
+export interface CheckBook { sheets: Sheet[]; names: { name: string; formula: string; scope?: number | null }[]; tables?: TableDef[]; date1904?: boolean }
+
+/** One choice of a dropdown: what the list shows, and the cell it comes from when it isn't written in the check. */
+export interface ListChoice { text: string; cell?: Cell }
+
+/** A check's formula as it reads for one cell it covers. */
+const checkFormula = (v: Validation, f: string, at?: { row: number; col: number }): string => {
+	const from = originOf(v.ranges);
+	return at ? moveFormula(f.trim().replace(/^=/, ""), at.row - from.row, at.col - from.col) : f.trim().replace(/^=/, "");
+};
+
+/** The cells a check's formula stands for: a range, whole columns, a name, a table's column or an INDIRECT of one; null for anything else. */
+function sourceCells(formula: string, sheet: Sheet, book: CheckBook, row?: number): { sheet: Sheet; r1: number; c1: number; r2: number; c2: number } | null {
+	const own = book.sheets.findIndex((s) => s.name === sheet.name);
+	const places = (book.tables ?? []).flatMap((t) => {
+		const p = parseRefBody(t.ref);
+		return p?.r1 === undefined || p.c1 === undefined ? [] : [{ name: t.name, sheet: t.sheet, r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2!, columns: t.columns, headerRows: t.headerRows, totalsRows: t.totalsRows }];
+	});
+	let f = formula;
+	for (let depth = 0; depth < 5; depth++) {
+		f = f.trim().replace(/^=/, "").trim();
+		const m = /^(?:(?:'((?:[^']|'')+)'|([^'!:()[\]"]+))!)?(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)$/i.exec(f);
+		const p = m ? parseRefBody(m[3]!) : null;
+		if (m && p) {
+			const from = m[1]?.replace(/''/g, "'") ?? m[2];
+			const src = from ? book.sheets.find((s) => s.name.toLowerCase() === from.toLowerCase()) : sheet;
+			// Whole columns and rows, and ranges past the last row used, stop where the sheet does.
+			return src ? { sheet: src, r1: p.r1 ?? 1, c1: p.c1 ?? 1, r2: Math.min(p.r2 ?? MAX_ROW, Math.max(src.rows, p.r1 ?? 1)), c2: Math.min(p.c2 ?? MAX_COL, Math.max(src.cols, p.c1 ?? 1)) } : null;
+		}
+		const indirect = /^INDIRECT\(\s*(?:"((?:[^"]|"")*)"|([^"()]+))\s*\)$/i.exec(f);
+		if (indirect) {
+			let text = indirect[1]?.replace(/""/g, '"');
+			if (text === undefined) {
+				const at = sourceCells(indirect[2]!, sheet, book, row);
+				const v = at && at.r1 === at.r2 && at.c1 === at.c2 ? at.sheet.cells.get(`${indexToCol(at.c1)}${at.r1}`)?.value : undefined;
+				if (typeof v !== "string") return null;
+				text = v;
+			}
+			f = text;
+			continue;
+		}
+		if (f.includes("[")) {
+			const cells = tableRefs(f, places, row);
+			if (cells === f) return null;
+			f = cells;
+			continue;
+		}
+		// The sheet's own name comes before the workbook's.
+		const named = /^(?:(?:'((?:[^']|'')+)'|([^'!:()]+))!)?([^'!:()\s]+)$/.exec(f);
+		if (!named) return null;
+		const on = named[1]?.replace(/''/g, "'") ?? named[2];
+		const scope = on ? book.sheets.findIndex((s) => s.name.toLowerCase() === on.toLowerCase()) : own;
+		const hits = book.names.filter((n) => n.name.toLowerCase() === named[3]!.toLowerCase());
+		const name = hits.find((n) => (n.scope ?? undefined) !== undefined && n.scope === scope) ?? hits.find((n) => (n.scope ?? undefined) === undefined);
+		if (!name) return null;
 		f = name.formula;
 	}
-	f = f.replace(/^=/, "");
-	const m = /^(?:(?:'((?:[^']|'')+)'|([^'!:]+))!)?(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)$/i.exec(f);
-	if (!m) return [];
-	const from = m[1]?.replace(/''/g, "'") ?? m[2];
-	const src = from ? sheets.find((s) => s.name.toLowerCase() === from.toLowerCase()) : sheet;
-	const p = parseRefBody(m[3]!.replace(/\$/g, ""));
-	if (!src || !p || p.r1 === undefined || p.c1 === undefined) return [];
-	const items: string[] = [];
-	for (let r = p.r1; r <= Math.min(p.r2!, p.r1 + 5000); r++) {
-		for (let c = p.c1; c <= Math.min(p.c2!, p.c1 + 50); c++) {
-			const cell = src.cells.get(`${indexToCol(c)}${r}`);
-			if (cell && cell.text !== "") items.push(cell.text);
+	return null;
+}
+
+/** A dropdown's choices: written out ("Yes,No") or from cells, for the cell at `at`; empty when Ingot can't tell. */
+export function listChoices(v: Validation, sheet: Sheet, book: CheckBook, at?: { row: number; col: number }): ListChoice[] {
+	const f = (v.formula1 ?? "").trim();
+	if (/^".*"$/s.test(f)) return f.slice(1, -1).replace(/""/g, '"').split(",").map((s) => s.trim()).filter((s) => s !== "").map((text) => ({ text }));
+	const src = sourceCells(checkFormula(v, f, at), sheet, book, at?.row);
+	if (!src) return [];
+	const out: ListChoice[] = [];
+	for (let r = src.r1; r <= src.r2; r++) {
+		for (let c = src.c1; c <= src.c2; c++) {
+			const cell = src.sheet.cells.get(`${indexToCol(c)}${r}`);
+			if (cell && cell.text !== "") out.push({ text: cell.text, cell });
 		}
 	}
-	return items;
+	return out;
+}
+
+/** A limit's value for one cell: a number, one cell's value, or TODAY() with days added; undefined when it takes the engine to know. */
+function limitValue(v: Validation, f: string | undefined, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, today: Date): number | undefined {
+	if (f === undefined) return undefined;
+	const moved = checkFormula(v, f, at);
+	const day = /^TODAY\(\s*\)\s*(?:([+-])\s*(\d+))?$/i.exec(moved.trim());
+	if (day) {
+		const now = typedValue(`${today.getFullYear()}-${today.getMonth() + 1}-${today.getDate()}`, { date1904: book.date1904 }).value;
+		return typeof now === "number" ? now + Number(day[2] ?? 0) * (day[1] === "-" ? -1 : 1) : undefined;
+	}
+	let got = simpleOperand(moved, sheet, 0, 0)?.v;
+	if (got === undefined) {
+		const src = sourceCells(moved, sheet, book, at.row);
+		if (src && src.r1 === src.r2 && src.c1 === src.c2) got = src.sheet.cells.get(`${indexToCol(src.c1)}${src.r1}`)?.value;
+	}
+	return typeof got === "number" ? got : undefined;
+}
+
+/**
+ * Whether a cell's check lets in what's typed, `input` as Ingot reads typing and `shown` as it was typed or picked;
+ * undefined when Ingot can't tell (a formula of its own, a limit it can't work out here).
+ */
+export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, input: string, shown: string, ctx: TypedContext = {}): boolean | undefined {
+	const value = typedValue(input, ctx).value;
+	if (v.type === "list") {
+		const choices = listChoices(v, sheet, book, at);
+		if (!choices.length) return undefined;
+		const typed = [input, shown].map((s) => s.trim().toLowerCase());
+		// The choices are as the cells show them, so what's typed is compared as typed, and as the value it is.
+		return choices.some((c) => typed.includes(c.text.toLowerCase()) || (typeof value === "number" && (c.cell ? c.cell.value : typedValue(c.text).value) === value));
+	}
+	if (!["whole", "decimal", "date", "time", "textLength"].includes(v.type)) return undefined;
+	const n = v.type === "textLength" ? String(value ?? "").length : value;
+	if (typeof n !== "number" || (v.type === "whole" && !Number.isInteger(n))) return false;
+	const today = ctx.today ?? new Date();
+	const a = limitValue(v, v.formula1, sheet, book, at, today), b = limitValue(v, v.formula2, sheet, book, at, today);
+	const op = v.operator ?? "between";
+	if (a === undefined || ((op === "between" || op === "notBetween") && b === undefined)) return undefined;
+	// Times are fractions of a day, saved with their last digit rounded.
+	const near = v.type === "date" || v.type === "time" ? 1e-9 : 0;
+	const same = (x: number) => Math.abs(n - x) <= near;
+	const lo = Math.min(a, b ?? a), hi = Math.max(a, b ?? a);
+	switch (op) {
+		case "between": return (n >= lo && n <= hi) || same(lo) || same(hi);
+		case "notBetween": return (n < lo || n > hi) && !same(lo) && !same(hi);
+		case "equal": return same(a);
+		case "notEqual": return !same(a);
+		case "greaterThan": return n > a && !same(a);
+		case "lessThan": return n < a && !same(a);
+		case "greaterThanOrEqual": return n > a || same(a);
+		case "lessThanOrEqual": return n < a || same(a);
+		default: return undefined;
+	}
+}
+
+/** What picking a choice puts in a cell: the text to type when it reads back as the source cell's value (a date then looks like one), else that exact value. */
+export function pickedInput(choice: ListChoice, fmt: string | undefined, ctx: TypedContext): { typed: string } | { value: CellValue; error?: boolean } | null {
+	const cell = choice.cell;
+	if (!cell) return null;
+	const typed = editText({ ...cell, formula: undefined }, fmt, { date1904: ctx.date1904 });
+	const back = cell.error || cell.value === null ? undefined : typedValue(typed, ctx);
+	return back && back.value === cell.value && !typed.trim().startsWith("=") ? { typed } : { value: cell.value, ...(cell.error ? { error: true } : {}) };
 }
 
 // ---------- working rules out ----------
@@ -293,11 +415,11 @@ function simpleOperand(formula: string, sheet: Sheet, dRow: number, dCol: number
 	return undefined;
 }
 
-/** A rule's formula as written for the top-left cell of its first range, moved to cell (row, col). */
-function formulaFor(f: string, block: CondBlock, row: number, col: number): string {
+/** A rule's formula as written for its cells' top left, moved to cell (row, col). */
+function formulaFor(f: string, from: { row: number; col: number }, row: number, col: number): string {
 	const at = `${indexToCol(col)}${row}`;
 	// ROW() and COLUMN() with nothing in them mean the cell itself, wherever the formula is worked out.
-	return moveFormula(f.replace(/^=/, ""), row - block.ranges[0]!.r1, col - block.ranges[0]!.c1).replace(/\b(ROW|COLUMN)\(\s*\)/gi, `$1(${at})`);
+	return moveFormula(f.replace(/^=/, ""), row - from.row, col - from.col).replace(/\b(ROW|COLUMN)\(\s*\)/gi, `$1(${at})`);
 }
 
 /** Every reference in a formula made to point at `sheet`, so it can be worked out on another one. */
@@ -310,15 +432,16 @@ export function onSheet(formula: string, sheet: string): string {
 export function formulaJobs(sheet: Sheet): FormulaJob[] {
 	const jobs: FormulaJob[] = [];
 	(sheet.conditions ?? []).forEach((block, b) => {
+		const from = originOf(block.ranges);
 		block.rules.forEach((rule, i) => {
 			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : [];
 			for (const k of needs) {
 				const f = rule.formulas[k];
 				if (f === undefined) continue;
 				for (const [row, col] of cellsOf(block, sheet)) {
-					if (rule.type === "cellIs" && simpleOperand(f, sheet, row - block.ranges[0]!.r1, col - block.ranges[0]!.c1)) break;
+					if (rule.type === "cellIs" && simpleOperand(f, sheet, row - from.row, col - from.col)) break;
 					if (jobs.length >= MAX_JOBS) return;
-					jobs.push({ key: `${b}.${i}.${k}@${indexToCol(col)}${row}`, sheet: sheet.name, at: `${indexToCol(col)}${row}`, formula: formulaFor(f, block, row, col) });
+					jobs.push({ key: `${b}.${i}.${k}@${indexToCol(col)}${row}`, sheet: sheet.name, at: `${indexToCol(col)}${row}`, formula: formulaFor(f, from, row, col) });
 				}
 			}
 		});
@@ -436,6 +559,7 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 
 	for (const { block, b, rule, i } of all) {
 		const cells = [...cellsOf(block, sheet)];
+		const from = originOf(block.ranges);
 		// What rules over the whole range need: its numbers in order, and how often each value comes up.
 		let sorted: number[] | undefined;
 		const numbers = () => (sorted ??= cells.map(([r, c]) => num(valueAt(r, c)?.value)).filter((n): n is number => n !== undefined).sort((a, z) => a - z));
@@ -469,7 +593,7 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 			const operand = (k: number): CellValue | undefined => {
 				const f = rule.formulas[k];
 				if (f === undefined) return undefined;
-				const simple = simpleOperand(f, sheet, row - block.ranges[0]!.r1, col - block.ranges[0]!.c1);
+				const simple = simpleOperand(f, sheet, row - from.row, col - from.col);
 				return simple ? simple.v : job(k);
 			};
 			let hit = false;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cantSort, currentRegion, hasHeader, sortOrder, sortOrderBy } from "../src/sort";
+import { cantSort, currentRegion, hasHeader, sortOrder, sortOrderBy, tableBlock } from "../src/sort";
 import type { Cell, Sheet } from "../src/xlsx";
 
 const c = (value: Cell["value"], extra: Partial<Cell> = {}): Cell => ({ value, text: String(value ?? ""), ...extra });
@@ -65,4 +65,23 @@ test("sorting by several levels: ties on the first column go by the next, each l
 	assert.deepEqual(sortOrderBy(rows, [false, true]), [2, 5, 0, 1, 4, 3]);
 	assert.deepEqual(sortOrderBy(rows, [true, false]), [4, 1, 0, 2, 5, 3]);
 	assert.deepEqual(sortOrderBy(rows.map((r) => [r[0]]), [false]), sortOrder(rows.map((r) => r[0]), false));
+});
+
+test("a formula that gives \"\" sorts before other text, not with empty cells", () => {
+	const keys = [c("b"), c("", { formula: '""' }), c(""), c("a"), c(5)];
+	assert.deepEqual(sortOrder(keys, false), [4, 1, 3, 0, 2]);
+	assert.deepEqual(sortOrder(keys, true), [0, 3, 1, 4, 2]);
+});
+
+test("a sort in a table takes its data rows, never its headings or totals row", () => {
+	const s = sheetOf([["Name", "Amount", null, "x"], ["Zed", 10, null, null], ["Amy", 20, null, null], ["Total", 30, null, null]]);
+	const t = { name: "Sales", sheet: "S", ref: "A1:B4", columns: ["Name", "Amount"], headerRows: 1, totalsRows: 1 };
+	const at = (r1: number, c1: number, r2 = r1, c2 = c1) => tableBlock([t], s, { r1, c1, r2, c2 });
+	const all = { block: { r1: 1, c1: 1, r2: 3, c2: 2 }, header: true, table: "Sales" };
+	assert.deepEqual(at(3, 1), all);
+	assert.deepEqual(at(1, 1, 4, 2), all);
+	assert.deepEqual(at(1, 1, 9, 3), all, "empty cells around it");
+	assert.deepEqual(at(1, 1, 4, 4), { mixed: "Sales" });
+	assert.equal(at(1, 4), null);
+	assert.equal((tableBlock([{ ...t, headerRows: 0, totalsRows: 0 }], s, { r1: 2, c1: 1, r2: 2, c2: 1 }) as { header: boolean }).header, false);
 });

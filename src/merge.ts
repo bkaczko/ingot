@@ -61,6 +61,7 @@ export async function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string
 	let list = kids(ws, "mergeCells")[0];
 	const existing = list ? kids(list, "mergeCell").map((el) => ({ el, rect: rectOf(el.getAttribute("ref") ?? "") })) : [];
 	const cleared: string[] = [];
+	let formulas = false;
 
 	if (merge) {
 		if (rect.r1 === rect.r2 && rect.c1 === rect.c2) throw new MergeError("Select more than one cell to merge.");
@@ -89,6 +90,7 @@ export async function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string
 			if (f?.getAttribute("t") === "shared" && f.getAttribute("ref")) throw new MergeError("Merging here would cut through a formula Excel fills from one cell. Merge these cells in Excel.");
 			for (const k of content) c.removeChild(k);
 			c.removeAttribute("t");
+			formulas ||= !!f;
 			cleared.push(c.getAttribute("r")!);
 		}
 		// Merges it overlaps become part of it.
@@ -114,5 +116,20 @@ export async function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string
 		else ws.removeChild(list);
 	}
 	zip.file(names.get(path.toLowerCase()) ?? path, serialize(doc));
+	// The calculation chain lists formula cells, and Excel repairs a file whose chain names one that's gone. Excel makes another.
+	const chain = formulas ? (await relsOf(wbPath)).find((r) => r.type.endsWith("/calcChain")) : undefined;
+	if (chain) {
+		const part = names.get(chain.target.toLowerCase());
+		if (part) zip.remove(part);
+		const drop = async (from: string, tag: string, gone: (el: Element) => boolean) => {
+			const text = await read(from);
+			if (!text) return;
+			const d = parseXml(text);
+			for (const el of Array.from(d.getElementsByTagNameNS("*", tag))) if (gone(el)) el.parentNode?.removeChild(el);
+			zip.file(names.get(from.toLowerCase()) ?? from, serialize(d));
+		};
+		await drop(relsPath(wbPath), "Relationship", (el) => el.getAttribute("Id") === chain.id);
+		await drop("[Content_Types].xml", "Override", (el) => (el.getAttribute("PartName") ?? "").replace(/^\//, "").toLowerCase() === chain.target.toLowerCase());
+	}
 	return { bytes: await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), cleared };
 }

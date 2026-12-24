@@ -6,6 +6,7 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { SheetChange, SheetError, badSheetName, changeSheets, newSheetName, sheetPrefix } from "../src/sheets";
 import { readWorkbook } from "../src/xlsx";
 import { refreshPivots } from "../src/pivot-refresh";
+import { NS, chain, linkedBook, linkedRefs, rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -195,4 +196,31 @@ test("deleting the sheet a pivot table reads keeps the pivot table and its value
 	assert.equal(s.cells.get("B7")?.value, 31);
 	const { report } = await refreshPivots(out, parseXml, serialize);
 	assert.deepEqual([report.changed, report.skipped], [0, ["PivotTable1: the sheet it reads, Net Worth, isn't in the workbook. Change its source in Excel"]]);
+});
+
+test("deleting a sheet drops the calculation chain, which names its cells", async () => {
+	const book = await smallBook({ A: rowsXml({ 1: { A: ["1+0", 1] } }), B: rowsXml({ 1: { A: ["2+0", 2] } }) }, chain('<c r="A1" i="2"/><c r="A1" i="1"/>'));
+	const out = await change(book, { kind: "delete", sheet: "B" });
+	assert.equal(await part(out, "xl/calcChain.xml"), null);
+	assert.doesNotMatch((await part(out, "[Content_Types].xml"))! + (await part(out, "xl/_rels/workbook.xml.rels"))!, /calcChain/);
+});
+
+test("renaming a sheet: scale ends, text boxes, form controls and filtered charts follow", async () => {
+	assert.deepEqual(await linkedRefs(await change(await linkedBook(), { kind: "rename", sheet: "S", name: "New" })), { bar: "New!$A$5", scenario: "A5", textBox: "New!$A$5", control: "New!$A$5", vml: "New!$A$5", chart: "New!$A$1:$A$5" });
+});
+
+test("a lost reference stops naming its sheet once that's renamed or deleted", async () => {
+	const book = await smallBook({ Data: "<sheetData/>", Rep: rowsXml({ 1: { A: ["Data!#REF!+Other!#REF!+LEN(\"Data!#REF!\")", 1] } }) }, { wb: "<definedNames><definedName name=\"N\">Data!#REF!</definedName></definedNames>" });
+	for (const c of [{ kind: "rename", sheet: "Data", name: "New" }, { kind: "delete", sheet: "Data" }] as const) {
+		const out = await change(book, c);
+		assert.match((await part(out, "xl/worksheets/sheet2.xml"))!, /<f>#REF!\+Other!#REF!\+LEN\("Data!#REF!"\)<\/f>/);
+		assert.match((await part(out, "xl/workbook.xml"))!, /<definedName name="N">#REF!</);
+	}
+});
+
+test("a pivot table of another workbook's data doesn't follow a sheet here of the same name", async () => {
+	const path = "xl/pivotCache/pivotCacheDefinition1.xml";
+	const book = await smallBook({ S: "<sheetData/>", T: "<sheetData/>" }, { parts: { [path]: `<pivotCacheDefinition ${NS} refreshOnLoad="1"><cacheSource type="worksheet"><worksheetSource ref="A1:B9" sheet="S" r:id="rId2"/></cacheSource></pivotCacheDefinition>` } });
+	assert.match((await part(await change(book, { kind: "rename", sheet: "S", name: "New" }), path))!, /sheet="S"/);
+	assert.match((await part(await change(book, { kind: "delete", sheet: "S" }), path))!, /refreshOnLoad="1"/);
 });

@@ -274,14 +274,16 @@ describe("Formatting, column widths and CSV files", function () {
 			const f = app.vault.getAbstractFileByPath("Finance/Protected.xlsx") ?? await app.vault.createBinary("Finance/Protected.xlsx", bytes.buffer);
 			await app.workspace.openLinkText("Finance/Protected.xlsx#Budget!A1", "", false);
 			await (window as any).__ingotSettle(800);
-			document.querySelectorAll(".notice").forEach((x) => x.remove());
+			// Dismissed as a tap does it: from Obsidian 1.16 a phone shows one at a time, and one only taken off the page still counts.
+			const dismiss = () => document.querySelectorAll<HTMLElement>(".notice").forEach((x) => x.click());
+			dismiss();
 			const leaf = () => document.querySelector<HTMLElement>(".workspace-leaf.mod-active")!;
 			const td = (ref: string) => leaf().querySelector<HTMLElement>(`.ingot-grid td[data-ref=${ref}]`)!;
 			const grid = () => leaf().querySelector<HTMLElement>(".ingot-grid-wrap")!;
 			const cell = async (ref: string) => (await p.workbooks.get(f)).sheets[0].cells.get(ref);
 			const notices = () => {
 				const out = [...document.querySelectorAll<HTMLElement>(".notice")].map((x) => x.innerText.trim());
-				document.querySelectorAll(".notice").forEach((x) => x.remove());
+				dismiss();
 				return out;
 			};
 			const choose = async (title: string) => {

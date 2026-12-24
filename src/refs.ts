@@ -142,6 +142,49 @@ export function mapSheetNames(formula: string, fn: (sheet: string, name: string)
 	return out + formula.slice(last);
 }
 
+const ERROR_TOKEN = new RegExp(String.raw`("(?:[^"]|"")*")|(?:'((?:[^']|'')+)'|([${LETTER}\p{So}][${WORD}\p{So}:]*))!#REF!`, "gu");
+
+/** A formula with the sheet taken off each lost reference (Data!#REF!) whose sheet `gone` says no longer goes by that name. */
+export function plainRefErrors(formula: string, gone: (sheet: string) => boolean): string {
+	if (!formula.includes("!#REF!")) return formula;
+	return formula.replace(ERROR_TOKEN, (all: string, text: string | undefined, quoted: string | undefined, bare: string | undefined, at: number) => {
+		if (text !== undefined || formula[at - 1] === "]") return all;
+		return (quoted !== undefined ? quoted.replace(/''/g, "'") : bare!).split(":").some(gone) ? "#REF!" : all;
+	});
+}
+
+/** Attributes that hold a reference, by the element they're on: where a conditional format's scale starts and ends, a form
+ *  control's linked cell and list, the cell a text box or a linked picture shows. */
+const REF_ATTRS: [tag: string, attrs: string[]][] = [
+	["cfvo", ["val"]],
+	["formControlPr", ["fmlaLink", "fmlaRange", "fmlaGroup", "fmlaTxbx"]],
+	["controlPr", ["linkedCell", "listFillRange"]],
+	["sp", ["textlink"]],
+	["cameraTool", ["cellRange"]],
+];
+
+/** Puts each reference kept in an attribute of a part (a sheet, a drawing or a form control) through `fn`. */
+export function mapAttrRefs(doc: Document, fn: (formula: string) => string): void {
+	for (const [tag, attrs] of REF_ATTRS) {
+		for (const el of Array.from(doc.getElementsByTagNameNS("*", tag))) {
+			for (const a of attrs) {
+				const was = el.getAttribute(a);
+				const now = was ? fn(was) : was;
+				if (now && now !== was) el.setAttribute(a, now);
+			}
+		}
+	}
+}
+
+/** The same for the old drawing (VML) that keeps a second copy of form controls: x:FmlaLink and the like. */
+export function mapVmlRefs(xml: string, fn: (formula: string) => string): string {
+	return xml.replace(/(<(\w+:Fmla(?:Link|Range|Group|Txbx|Pict))>)([^<]+)(?=<\/\2>)/g, (all: string, open: string, _tag: string, body: string) => {
+		const was = body.replace(/&(lt|gt|quot|apos|amp);/g, (_m, e: string) => ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e]!);
+		const now = fn(was);
+		return now === was ? all : open + now.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	});
+}
+
 /** A formula with its references in capitals, as Excel saves them: "=sum(a1:a3)" is "=sum(A1:A3)". */
 export function upperRefs(formula: string): string {
 	return mapRefs(formula, (t) => t.prefix + (parseRefBody(t.body) ? t.body.toUpperCase() : t.body));
@@ -213,6 +256,33 @@ export interface Shift {
 	/** Cells inserted or deleted, not whole rows or columns: only these columns (when rows shift) or rows (when columns
 	 *  shift) move, as Excel's Insert › Shift cells down or right, and Delete › Shift cells up or left. */
 	band?: [number, number];
+}
+
+/** A delete of rows that leaves the ones `hidden` says where they are: one shift for each run of the rest, the last first so
+ *  that the ones before stay put. */
+export function withoutHidden(s: Shift, hidden: (row: number) => boolean): Shift[] {
+	const out: Shift[] = [];
+	for (let row = s.at - s.count - 1; row >= s.at; row--) {
+		if (hidden(row)) continue;
+		const last = out[out.length - 1];
+		if (last && last.at === row + 1) {
+			last.at = row;
+			last.count--;
+		} else out.push({ ...s, at: row, count: -1 });
+	}
+	return out;
+}
+
+/** Where a cell was before these shifts were made ("Sheet!A1"), or null for one they put in. */
+export function shiftedFrom(shifts: Shift[]): (sheet: string, ref: string) => string | null {
+	return (sheet, ref) => {
+		let at: string | null = ref;
+		for (let i = shifts.length - 1; i >= 0 && at; i--) {
+			const s = shifts[i]!;
+			if (s.sheet === sheet) at = shiftCell(at, { ...s, count: -s.count });
+		}
+		return at && `${sheet}!${at}`;
+	};
 }
 
 /** Where a reference's cells sit against a shift's band: all inside it, all outside, or some of each. */

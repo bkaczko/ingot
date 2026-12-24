@@ -18,6 +18,8 @@ export interface FindOptions {
 	wholeCell?: boolean;
 	/** Within the sheet on screen, not the whole workbook: its number. */
 	sheet?: number;
+	/** A formula as it's shown to edit, "=" first, when that isn't as it's kept (in German, say). */
+	shown?: (formula: string) => string;
 }
 
 /**
@@ -48,7 +50,8 @@ export function findAll(wb: Workbook, query: string, o: FindOptions = {}): Match
 		if (o.sheet !== undefined && o.sheet !== i) return;
 		const here: Match[] = [];
 		for (const [ref, cell] of s.cells) {
-			const hit = pattern.test(cell.text) || (!!cell.formula && pattern.test(`=${cell.formula}`)) || (!!cell.formula && !o.wholeCell && pattern.test(cell.formula)) || (typeof cell.value === "string" && pattern.test(cell.value));
+			const f = cell.formula ? o.shown?.(cell.formula) ?? `=${cell.formula}` : "";
+			const hit = pattern.test(cell.text) || (!!f && pattern.test(f)) || (!!f && !o.wholeCell && pattern.test(f.slice(1))) || (typeof cell.value === "string" && pattern.test(cell.value));
 			if (!hit) continue;
 			const p = parseA1(ref);
 			if (p) here.push({ sheet: i, ref, row: p.row, col: p.col });

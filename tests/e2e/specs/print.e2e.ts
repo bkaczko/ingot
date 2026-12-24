@@ -1,7 +1,9 @@
 // Print (and save as PDF): the page handed to the system's print window.
 import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
-import { readFileSync } from "fs";
+import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chartKindsBook } from "../../chart-kinds";
+import { rowsXml, smallBook } from "../../small-book";
 
 const b64 = (f: string) => readFileSync(`tests/fixtures/${f}`).toString("base64");
 
@@ -225,5 +227,84 @@ describe("printing", function () {
 		expect(r.across.length).toBeGreaterThan(2);
 		expect(r.across.some((p) => p.startsWith("!"))).toBe(false);
 		expect(r.across.map(Number).reduce((a, b) => a + b, 0)).toBe(40);
+	});
+
+	it("prints a number too wide for its cell as ####, runs long text over empty cells, and prints a chart sheet", async function () {
+		const cells = await smallBook({ Fit: `<cols><col min="1" max="1" width="3" customWidth="1"/><col min="2" max="4" width="10" customWidth="1"/></cols>${rowsXml({
+			1: { A: 123456789012, B: 1234.56789012 },
+			2: { A: "Long text over empty cells" },
+			3: { A: "Long text that has to stop", B: "Next" },
+		})}` });
+		const kinds = await chartKindsBook(new Uint8Array(readFileSync("tests/fixtures/openpyxl-budget.xlsx")));
+		const r = await browser.executeObsidian(async ({ app }, files) => {
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const make = (name: string, data: string) => app.vault.createBinary(name, Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(await make("Fit.xlsx", files.cells));
+			const el = () => leaf.view.contentEl as HTMLElement;
+			await until(() => el().querySelector("td[data-ref=B3]")?.textContent);
+			interface Out { html: string; css: string; cells: Record<string, { text: string; left: number; right: number; inkRight: number; boxRight: number }>; chart: { w: number; h: number; pageW: number; pageH: number; marks: number } | null }
+			const printed: Out[] = [];
+			const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow")!;
+			Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+				configurable: true,
+				get(this: HTMLIFrameElement) {
+					const win = desc.get!.call(this) as Window | null;
+					if (win && this.classList.contains("ingot-print-frame")) {
+						win.print = () => {
+							const doc = win.document, cells: Out["cells"] = {};
+							for (const td of Array.from(doc.querySelectorAll<HTMLElement>("td[data-ref]"))) {
+								const range = doc.createRange();
+								range.selectNodeContents(td);
+								const box = td.getBoundingClientRect(), ink = range.getBoundingClientRect();
+								cells[td.dataset.ref!] = { text: td.textContent ?? "", left: box.left, right: box.right, inkRight: ink.right, boxRight: (td.querySelector(".ingot-print-spill") ?? td).getBoundingClientRect().right };
+							}
+							const chart = doc.querySelector(".ingot-print-chart > *")?.getBoundingClientRect(), page = doc.querySelector(".ingot-print-page")!.getBoundingClientRect();
+							printed.push({ html: doc.body.innerHTML, css: doc.head.textContent ?? "", cells, chart: chart ? { w: chart.width, h: chart.height, pageW: page.width, pageH: page.height, marks: doc.querySelectorAll(".ingot-print-chart path, .ingot-print-chart rect, .ingot-print-chart img").length } : null });
+						};
+					}
+					return win;
+				},
+			});
+			try {
+				(leaf.view as any).printSheet();
+				await until(() => printed.length >= 1);
+				await leaf.openFile(await make("Kinds.xlsx", files.kinds));
+				await until(() => el().querySelectorAll(".ingot-tab").length > 1);
+				el().querySelectorAll<HTMLElement>(".ingot-tab")[1]!.click();
+				await until(() => el().querySelector(".ingot-chartsheet .ingot-chart svg:not(.svg-icon)"));
+				(leaf.view as any).printSheet();
+				await until(() => printed.length >= 2);
+			} finally {
+				Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", desc);
+			}
+			return printed;
+		}, { cells: Buffer.from(cells).toString("base64"), kinds: Buffer.from(kinds).toString("base64") });
+		mkdirSync(".e2e-output", { recursive: true });
+		(r as { html: string; css: string }[]).forEach((p, i) => writeFileSync(`.e2e-output/print-fit-${i + 1}.html`, `<!doctype html><style>${p.css}</style>${p.html}`));
+		expect(r.length).toBe(2);
+		const at = r[0]!.cells;
+		expect(at.A1!.text).toMatch(/^#+$/);
+		expect(at.A1!.inkRight).toBeLessThanOrEqual(at.A1!.right + 0.5);
+		// Without a format it loses decimals rather than showing part of the number.
+		expect(at.B1!.text).toMatch(/^1234\.5\d*$/);
+		expect(at.B1!.inkRight).toBeLessThanOrEqual(at.B1!.right + 0.5);
+		// Over the empty B2 and beyond; but A3 stops at B3, which holds something.
+		expect(at.A2!.text).toBe("Long text over empty cells");
+		expect(at.A2!.inkRight).toBeGreaterThan(at.A2!.right + 40);
+		expect(at.A2!.boxRight).toBeGreaterThanOrEqual(at.A2!.inkRight - 0.5);
+		expect(at.A3!.boxRight).toBeLessThanOrEqual(at.A3!.right + 0.5);
+		const chart = r[1]!.chart!;
+		expect(chart.pageW).toBeGreaterThan(chart.pageH);
+		expect(chart.w).toBeGreaterThan(chart.pageW * 0.7);
+		expect(chart.h).toBeGreaterThan(chart.pageH * 0.6);
+		expect(chart.marks).toBeGreaterThan(2);
 	});
 });

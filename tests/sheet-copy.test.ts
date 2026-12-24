@@ -9,6 +9,7 @@ import { newThread } from "../src/comments";
 import { addCondition, addTable, changeName, setValidation } from "../src/rules";
 import { applyEdits } from "../src/xlsx-write";
 import { readWorkbook } from "../src/xlsx";
+import { linkedBook, linkedRefs, rowsXml, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
@@ -156,4 +157,27 @@ test("a copied drawing's form-control shapes name the copy's VML shapes", async 
 	const spids = [...p.entries()].filter(([k]) => /^xl\/drawings\/drawing\d+\.xml$/.test(k)).map(([, v]) => /spid="_x0000_s(\d+)"/.exec(v)![1]).sort();
 	assert.equal(vml.length, 2);
 	assert.deepEqual(spids, vml);
+});
+
+test("a copy gets its own of the workbook's names that read the sheet, and its formulas read the copy's names", async () => {
+	const book = await smallBook({ Budget: rowsXml({ 1: { A: 100, B: 0.1, C: ["A1*TaxRate", 10], D: ["A1*Budget!LocalRate", 10] } }), Other: "<sheetData/>" }, {
+		wb: '<definedNames><definedName name="LocalRate" localSheetId="0">Budget!$B$1</definedName><definedName name="Far">Other!$A$1</definedName><definedName name="TaxRate">Budget!$B$1</definedName></definedNames>',
+	});
+	const wb = await readWorkbook((await duplicateSheet(book, "Budget", parseXml, serialize)).bytes, parseXml);
+	assert.deepEqual(wb.names.map((n) => [n.name, n.scope, n.formula]).sort(), [
+		["Far", undefined, "Other!$A$1"],
+		["LocalRate", 0, "Budget!$B$1"],
+		["LocalRate", 1, "'Budget (2)'!$B$1"],
+		["TaxRate", undefined, "Budget!$B$1"],
+		["TaxRate", 1, "'Budget (2)'!$B$1"],
+	]);
+	const copy = wb.sheets.find((s) => s.name === "Budget (2)")!;
+	assert.deepEqual([copy.cells.get("C1")?.formula, copy.cells.get("D1")?.formula], ["A1*TaxRate", "A1*'Budget (2)'!LocalRate"]);
+});
+
+test("a copy's scale ends, text boxes, form controls and filtered charts read the copy; the original's stay", async () => {
+	const out = (await duplicateSheet(await linkedBook(), "S", parseXml, serialize)).bytes;
+	const refs = (s: string) => ({ bar: `${s}!$A$5`, scenario: "A5", textBox: `${s}!$A$5`, control: `${s}!$A$5`, vml: `${s}!$A$5`, chart: `${s}!$A$1:$A$5` });
+	assert.deepEqual(await linkedRefs(out), refs("S"));
+	assert.deepEqual(await linkedRefs(out, 2, 3), refs("'S (2)'"));
 });

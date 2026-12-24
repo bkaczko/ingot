@@ -354,6 +354,14 @@ function plainName(word: string, ranged: boolean): boolean {
 	return !/^\d/.test(word);
 }
 
+/** Whether an array in braces is one Excel takes: numbers, text, TRUE, FALSE and errors, with as many in each row. */
+function plainArray(text: string): boolean {
+	const item = String.raw`\s*(?:"(?:[^"]|"")*"|[+-]?\s*(?:\d+\.?\d*|\.\d+)(?:E[+-]?\d+)?|TRUE|FALSE|#[A-Z0-9_/]+[!?]?)\s*`;
+	if (!new RegExp(`^\\{${item}(?:[,;]${item})*\\}$`, "i").test(text)) return false;
+	const rows = text.replace(/"(?:[^"]|"")*"/g, "").split(";").map((r) => r.split(",").length);
+	return rows.every((n) => n === rows[0]);
+}
+
 /** How many closing brackets a formula still needs at its end, or null when it can't be read as one. */
 function readable(f: string): number | null {
 	const PARTS: [string, RegExp][] = [
@@ -389,7 +397,7 @@ function readable(f: string): number | null {
 			if (f[i] === "!") i++;
 			else if (!/^[^\s()[\],;]+!/.test(f.slice(i))) value = joins = true;
 		} else if (kind === "str" || kind === "number" || kind === "array") {
-			if (value) return null;
+			if (value || (kind === "array" && !plainArray(text))) return null;
 			value = true;
 			joins = false;
 		} else if (kind === "word" || kind === "err" || kind === "sheet") {

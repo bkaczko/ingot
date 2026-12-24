@@ -1048,17 +1048,15 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 						if (cell.localName !== "table-cell" && cell.localName !== "covered-table-cell") continue;
 						const parsed = readCell(cell, nullDate);
 						const styleName = attr(cell, TABLE, "style-name");
-						const look = styleName ? lookOf(styleName) : colDefault[c];
-						if (parsed?.type === "n" && look !== undefined && looks[look]?.boolean) {
-							parsed.type = "b";
-							parsed.value = Number(parsed.value) !== 0 ? "1" : "0";
-						}
+						const own = styleName ? lookOf(styleName) : undefined;
+						// Without a style of its own, each cell of a repeated run has its own column's.
+						const lookAt = (k: number) => (styleName ? own : colDefault[c + k]);
+						// A number shown as TRUE or FALSE is one only when it's 1 or 0: any other would lose what it is.
+						const as = (look: number | undefined) => (parsed?.type === "n" && look !== undefined && looks[look]?.boolean && (Number(parsed.value) === 0 || Number(parsed.value) === 1) ? { ...parsed, type: "b" as const, value: String(Number(parsed.value)) } : parsed!);
 						const spanC = Math.min(count(attr(cell, TABLE, "number-columns-spanned")), 16385 - c), spanR = Math.min(count(attr(cell, TABLE, "number-rows-spanned")), 1048577 - row);
-						if ((parsed || look) && n <= 16384) {
-							// A repeated run of the same cell (often the empty rest of a row) is written once per column only if it holds something.
-							for (let k = 0; k < (parsed ? n : 0); k++) cells.push({ col: c + k, ...parsed!, look });
-							if (!parsed && look && n < 256) for (let k = 0; k < n; k++) cells.push({ col: c + k, type: "str", look });
-						}
+						// A repeated run of the same cell (often the empty rest of a row) is written once per column only if it holds something.
+						for (let k = 0; k < (parsed ? n : 0); k++) cells.push({ col: c + k, ...as(lookAt(k)), look: lookAt(k) });
+						if (!parsed && n < 256) for (let k = 0; k < n; k++) if (lookAt(k)) cells.push({ col: c + k, type: "str", look: lookAt(k) });
 						// A note can sit on a cell a merge covers, as LibreOffice shows it.
 						const note = children(cell).find((x) => x.namespaceURI === OFFICE && x.localName === "annotation");
 						if (note && n * repeat <= 1000) {

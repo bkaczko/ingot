@@ -6,7 +6,7 @@
 import JSZip from "jszip";
 import { SheetError, badSheetName, sheetPrefix } from "./sheets";
 import { renameNames } from "./file-formula";
-import { mapRefs } from "./refs";
+import { mapAttrRefs, mapRefs, mapSheetNames, mapVmlRefs } from "./refs";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
 import { newElement, relsPath, resolveTarget } from "./xlsx";
 
@@ -113,7 +113,10 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 
 	// References to the sheet itself, in the copy, are to the copy.
 	const same = (s: string) => s.toLowerCase() === src.name.toLowerCase();
-	const ownRefs = (f: string) => mapRefs(f, (t) => (t.sheet !== undefined && !t.prefix.startsWith("[") && !t.sheet.includes(":") && same(t.sheet) ? sheetPrefix(name) + t.body : t.prefix + t.body));
+	const ownRefs = (f: string) => mapSheetNames(
+		mapRefs(f, (t) => (t.sheet !== undefined && !t.prefix.startsWith("[") && !t.sheet.includes(":") && same(t.sheet) ? sheetPrefix(name) + t.body : t.prefix + t.body)),
+		(s, n) => (same(s) ? sheetPrefix(name) + n : null),
+	);
 
 	// Content types: a copied part gets the same type as its original.
 	const ct = await load("[Content_Types].xml");
@@ -214,10 +217,18 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	// The sheet: its formulas, a fresh id, and no code name (Excel gives the copy one, with a VBA module for it).
 	await editDoc(newPath, (doc) => {
 		eachFormula(doc, (f) => tableNames(ownRefs(f)));
+		mapAttrRefs(doc, ownRefs);
 		for (const p of Array.from(doc.getElementsByTagNameNS("*", "sheetPr"))) p.removeAttribute("codeName");
 	});
 	await editXml(newPath, freshUids);
-	for (const path of [...copied("/chart"), ...copied("/chartEx")]) await editDoc(path, (doc) => eachFormula(doc, ownRefs));
+	for (const path of [...copied("/chart"), ...copied("/chartEx")]) await editDoc(path, (doc) => {
+		eachFormula(doc, ownRefs);
+		// A chart with series or categories filtered out keeps all its cells in a c15:sqref.
+		for (const el of Array.from(doc.getElementsByTagNameNS("*", "sqref"))) if (el.textContent) el.textContent = ownRefs(el.textContent);
+	});
+	// Form controls' linked cells, and text boxes that show a cell.
+	for (const path of [...copied("/drawing"), ...copied("/ctrlProp")]) await editDoc(path, (doc) => mapAttrRefs(doc, ownRefs));
+	for (const path of copied("/vmlDrawing")) await editXml(path, (xml) => mapVmlRefs(xml, ownRefs));
 	for (const path of copied("/pivotTable")) await editXml(path, freshUids);
 
 	// Threaded comments get new ids; the note copies for older Excel name their thread by id ("tc={…}").
@@ -270,9 +281,22 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	el.setAttribute("sheetId", String(Math.max(0, ...list.map((s) => Number(s.el.getAttribute("sheetId")) || 0)) + 1));
 	el.setAttributeNS(NS_REL, `${wb.documentElement.lookupPrefix(NS_REL) ?? "r"}:id`, `rId${k}`);
 	sheetsEl.insertBefore(el, list[i + 1]?.el ?? null);
-	for (const d of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) {
+	const allNames = Array.from(wb.getElementsByTagNameNS("*", "definedName"));
+	const nameOf = (d: Element) => (d.getAttribute("name") ?? "").toLowerCase();
+	const kept = new Set(allNames.filter((d) => d.getAttribute("localSheetId") === String(i)).map(nameOf));
+	for (const d of allNames) {
 		const id = d.getAttribute("localSheetId");
-		if (id === null) continue;
+		if (id === null) {
+			// A name for the whole workbook that reads the sheet: the copy gets one of its own that reads the copy, as Excel
+			// gives it, unless the sheet's own name of that name is copied. Excel's hidden names (_xlchart, _xlnm) aren't.
+			const text = d.textContent ?? "", own = tableNames(ownRefs(text));
+			if (own === text || kept.has(nameOf(d)) || nameOf(d).startsWith("_xl")) continue;
+			const copy = d.cloneNode(true) as Element;
+			copy.setAttribute("localSheetId", String(i + 1));
+			copy.textContent = own;
+			d.parentNode!.insertBefore(copy, d.nextSibling);
+			continue;
+		}
 		const n = Number(id);
 		if (n > i) d.setAttribute("localSheetId", String(n + 1));
 		else if (n === i) {

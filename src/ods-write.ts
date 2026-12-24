@@ -1181,10 +1181,12 @@ class OdsDoc {
 			const plain = fmt.replace(/"[^"]*"|\\.|\[(?![hms]+\])[^\]]*\]|am\/pm|a\/p/gi, "").replace(/[[\]]/g, "");
 			// A date has a year, a month or a day; "m" next to hours or seconds is minutes.
 			const dated = /[dy]/i.test(plain) || /m/i.test(plain.replace(/h+[^a-z]*m+|m+[^a-z]*s+/gi, ""));
-			if (isDateFormat(fmt) && dated && value >= 0) {
+			// Past the last day Excel has (31 December 9999) it's a number that shows as ####, which no date can hold.
+			const day = value >= 0 && value < 2958466 - (this.date1904 ? 1462 : 0);
+			if (isDateFormat(fmt) && dated && day) {
 				type("date");
 				this.set(cell, OFFICE, "date-value", isoDate(value, this.date1904));
-			} else if (isDateFormat(fmt) && value >= 0) {
+			} else if (isDateFormat(fmt) && !dated && value >= 0) {
 				type("time");
 				this.set(cell, OFFICE, "time-value", isoTime(value));
 			} else {

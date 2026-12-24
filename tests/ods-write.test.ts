@@ -577,3 +577,26 @@ test("a chart inserted in an .ods file is saved as an embedded chart object read
 	const y = (await insertChart(await odsToXlsx(original, parseXml), "Budget", "Budget!A1:B4", "waterfall", "", await readWorkbook(x, parseXml), parseXml, serialize)).bytes;
 	await assert.rejects(saveOds(original, y, parseXml, serialize), /column, bar, line, area, pie and doughnut/);
 });
+
+test("a blank run takes each column's own format, and a number in a TRUE or FALSE cell stays a number", async () => {
+	const styles = '<number:currency-style style:name="N1"><number:currency-symbol>$</number:currency-symbol><number:number number:decimal-places="2" number:min-integer-digits="1"/></number:currency-style><number:boolean-style style:name="N2"><number:boolean/></number:boolean-style>'
+		+ '<style:style style:name="money" style:family="table-cell" style:data-style-name="N1"/><style:style style:name="yes" style:family="table-cell" style:data-style-name="N2"/>';
+	const cell = (v: string) => `<table:table-cell table:style-name="yes" office:value-type="float" office:value="${v}"><text:p>${v}</text:p></table:table-cell>`;
+	const wb = await read(await ods('<table:table table:name="S"><table:table-column table:default-cell-style-name="money"/><table:table-column table:number-columns-repeated="3"/>'
+		+ '<table:table-row><table:table-cell table:number-columns-repeated="2"/><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row>'
+		+ `<table:table-row>${cell("620.5")}${cell("1")}${cell("0")}${cell("5")}</table:table-row></table:table>`, styles));
+	const s = wb.sheets[0]!;
+	assert.match(look(wb, 0, "A1")?.fmt ?? "", /\$/);
+	assert.equal(look(wb, 0, "B1")?.fmt ?? "General", "General");
+	assert.deepEqual(["A2", "B2", "C2", "D2"].map((r) => s.cells.get(r)?.value), [620.5, true, false, 5]);
+});
+
+test("a number past the last date is saved as a number, not a date LibreOffice can't read", async () => {
+	const bytes = await ods('<table:table table:name="S"><table:table-row><table:table-cell table:style-name="d" office:value-type="date" office:date-value="2026-01-31"><text:p>2026-01-31</text:p></table:table-cell></table:table-row></table:table>',
+		'<number:date-style style:name="N1"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style><style:style style:name="d" style:family="table-cell" style:data-style-name="N1"/>');
+	for (const [value, saved] of [[2958465, /office:date-value="9999-12-31T00:00:00"/], [2958466, /office:value="2958466"/], [5551234567, /office:value="5551234567"/]] as const) {
+		const out = await saveOds(bytes, await applyEdits(await odsToXlsx(bytes, parseXml), [{ sheet: "S", ref: "A1", value }], parseXml, serialize), parseXml, serialize);
+		assert.match(await (await JSZip.loadAsync(out)).file("content.xml")!.async("string"), saved);
+		assert.equal((await read(out)).sheets[0]!.cells.get("A1")?.value, value);
+	}
+});

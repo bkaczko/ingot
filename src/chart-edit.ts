@@ -10,7 +10,7 @@ import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { indexToCol, parseTarget } from "./xlsx";
 import { isDateFormat } from "./format";
-import type { Workbook } from "./xlsx";
+import type { CellValue, Workbook } from "./xlsx";
 import { newerKindOf, remakeChart } from "./chart-kind";
 import { fromStrict, isStrict, transitionally } from "./strict";
 
@@ -403,8 +403,9 @@ const LABEL_POS: Record<ChartKind, string[]> = {
 	doughnut: [],
 };
 
-function fixLabels(el: Element, kind: ChartKind): void {
-	for (const pos of Array.from(el.getElementsByTagNameNS(C, "dLblPos"))) if (!LABEL_POS[kind].includes(val(pos) ?? "")) drop(pos);
+/** `stacked`: bars on top of each other have no outside end to label. */
+function fixLabels(el: Element, kind: ChartKind, stacked = false): void {
+	for (const pos of Array.from(el.getElementsByTagNameNS(C, "dLblPos"))) if (!LABEL_POS[kind].includes(val(pos) ?? "") || (stacked && val(pos) === "outEnd")) drop(pos);
 	if (!ROUND(kind)) for (const l of Array.from(el.getElementsByTagNameNS(C, "showLeaderLines"))) l.setAttribute("val", "0");
 }
 
@@ -428,8 +429,8 @@ function setKind(doc: Document, kind: ChartKind): void {
 		if (name === "barDir") group.appendChild(make(doc, C, "barDir", { val: kind === "bar" ? "bar" : "col" }));
 		else if (name === "grouping") group.appendChild(make(doc, C, "grouping", { val: stacked ?? (shape.tag === "barChart" ? "clustered" : "standard") }));
 		else if (name === "varyColors") group.appendChild(make(doc, C, "varyColors", { val: round ? "1" : "0" }));
-		else if (name === "ser") kids(old, C, "ser").forEach((s, i) => group.appendChild(reshapeSeries(doc, s, kind, round !== wasRound, i)));
-		else if (name === "dLbls") for (const d of keep("dLbls")) { fixLabels(d, kind); group.appendChild(d); }
+		else if (name === "ser") kids(old, C, "ser").forEach((s, i) => group.appendChild(reshapeSeries(doc, s, kind, round !== wasRound, i, !!stacked)));
+		else if (name === "dLbls") for (const d of keep("dLbls")) { fixLabels(d, kind, !!stacked); group.appendChild(d); }
 		else if (name === "gapWidth") group.appendChild(kid(old, C, "gapWidth")?.cloneNode(true) as Element ?? make(doc, C, "gapWidth", { val: "150" }));
 		else if (name === "overlap") { if (stacked) group.appendChild(make(doc, C, "overlap", { val: "100" })); }
 		else if (name === "marker" && kind === "line") group.appendChild(make(doc, C, "marker", { val: "1" }));
@@ -477,7 +478,7 @@ function axisIds(doc: Document, area: Element, old: Element, kind: ChartKind): s
 
 /** A series rebuilt with only the parts the new kind has, in its order. Between round and straight kinds its colour goes,
  *  as a pie's slices each take their own. */
-function reshapeSeries(doc: Document, ser: Element, kind: ChartKind, dropLook: boolean, at: number): Element {
+function reshapeSeries(doc: Document, ser: Element, kind: ChartKind, dropLook: boolean, at: number, stacked = false): Element {
 	const out = make(doc, C, "ser");
 	for (const name of SHAPES[kind].ser) {
 		// A series some app saved without its number or place gets them, as Excel needs both.
@@ -506,7 +507,7 @@ function reshapeSeries(doc: Document, ser: Element, kind: ChartKind, dropLook: b
 			const copy = k.cloneNode(true) as Element;
 			// A data point's look in one kind (a marker, a bubble) isn't another's.
 			if (name === "dPt") for (const sub of kids(copy, C).filter((x) => !["idx", "spPr", "explosion"].includes(x.localName) || (x.localName === "explosion" && !ROUND(kind)))) drop(sub);
-			if (name === "dLbls") fixLabels(copy, kind);
+			if (name === "dLbls") fixLabels(copy, kind, stacked);
 			if (name === "errBars" && kids(out, C, "errBars").length && kind !== "area") continue;
 			out.appendChild(copy);
 		}
@@ -579,7 +580,10 @@ function labelRange(ser: Element, valsRef: string, wb: Workbook): Element | null
 export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } = {}): { name?: { ref: string; text: string }; cats?: { ref: string; texts: string[]; numbers: boolean; values: (number | null)[]; format: string }; vals: { ref: string; values: (number | null)[]; format: string } }[] {
 	const rows = g.r1 - g.r0 + 1, cols = g.c1 - g.c0 + 1;
 	// A chart whose cells change keeps its series running the way they did, and its labels, as Excel's Select Data does.
-	const byCol = hint.byCol ?? rows >= cols;
+	// Columns of words beside the numbers don't count towards which way they run.
+	const wordy = (vs: CellValue[]) => vs.some((v) => typeof v === "string" && v !== "" && !/^#[A-Z][A-Z0-9/_]*[!?A]$/.test(v)) && !vs.some((v) => typeof v === "number" || typeof v === "boolean");
+	const notes = Array.from({ length: cols - 1 }, (_, i) => g.c0 + 1 + i).filter((c) => wordy(Array.from({ length: rows - 1 }, (_, i) => g.value(g.r0 + 1 + i, c)))).length;
+	const byCol = hint.byCol ?? rows >= cols - notes;
 	const isText = (r: number, c: number) => typeof g.value(r, c) === "string";
 	const blank = (r: number, c: number) => g.value(r, c) === null;
 	// The corner blank, or text across the first row (down the first column), means it holds headings.
@@ -597,18 +601,29 @@ export function seriesFrom(g: Grid, hint: { byCol?: boolean; labels?: boolean } 
 		if (byCol) headCol = hint.labels && cols > 1;
 		else headRow = hint.labels && rows > 1;
 	}
+	// Columns (rows) of words aren't series. Before the numbers they're labels, of which the last, the innermost, is
+	// used (Excel shows them all, a level each). An empty one stays: it may be formulas with no saved results yet.
+	const wordsIn = (byCol: boolean) => (line: number) => wordy(byCol
+		? from(g.r0 + (headRow ? 1 : 0), g.r1).map((r) => g.value(r, line))
+		: from(g.c0 + (headCol ? 1 : 0), g.c1).map((c) => g.value(line, c)));
+	const lastLabel = (at: number, end: number, words: (line: number) => boolean) => {
+		while (at + 1 < end && words(at + 1)) at++;
+		return at;
+	};
+	const labelCol = headCol ? lastLabel(g.c0, g.c1, wordsIn(true)) : g.c0;
+	const labelRow = headRow && !byCol ? lastLabel(g.r0, g.r1, wordsIn(false)) : g.r0;
 	const ref = (ra: number, ca: number, rb: number, cb: number) => `${quoteSheet(g.sheet)}!$${indexToCol(ca)}$${ra}${ra === rb && ca === cb ? "" : `:$${indexToCol(cb)}$${rb}`}`;
-	const dr0 = g.r0 + (headRow ? 1 : 0), dc0 = g.c0 + (headCol ? 1 : 0);
+	const dr0 = headRow ? labelRow + 1 : g.r0, dc0 = headCol ? labelCol + 1 : g.c0;
 	if (dr0 > g.r1 || dc0 > g.c1) throw new ChartEditError("Those cells have headings but no values to chart.");
 	const out: ReturnType<typeof seriesFrom> = [];
-	const lines = byCol ? Array.from({ length: g.c1 - dc0 + 1 }, (_, i) => dc0 + i) : Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => dr0 + i);
+	const lines = (byCol ? from(dc0, g.c1) : from(dr0, g.r1)).filter((line) => !wordsIn(byCol)(line));
 	if (lines.length > 255) throw new ChartEditError("A chart can have at most 255 series.");
 	const anyNumber = lines.some((line) => (byCol ? Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => g.value(dr0 + i, line)) : Array.from({ length: g.c1 - dc0 + 1 }, (_, i) => g.value(line, dc0 + i))).some((v) => typeof v === "number"));
 	if (!anyNumber) throw new ChartEditError("Those cells have no numbers to chart.");
 	for (const line of lines) {
 		const pts = byCol ? Array.from({ length: g.r1 - dr0 + 1 }, (_, i) => [dr0 + i, line] as const) : Array.from({ length: g.c1 - dc0 + 1 }, (_, i) => [line, dc0 + i] as const);
-		const head = byCol ? (headRow ? [g.r0, line] as const : null) : (headCol ? [line, g.c0] as const : null);
-		const catCells = byCol ? (headCol ? pts.map(([r]) => [r, g.c0] as const) : null) : (headRow ? pts.map(([, c]) => [g.r0, c] as const) : null);
+		const head = byCol ? (headRow ? [g.r0, line] as const : null) : (headCol ? [line, labelCol] as const : null);
+		const catCells = byCol ? (headCol ? pts.map(([r]) => [r, labelCol] as const) : null) : (headRow ? pts.map(([, c]) => [labelRow, c] as const) : null);
 		const first = pts[0]!, last = pts[pts.length - 1]!;
 		out.push({
 			name: head ? { ref: ref(head[0], head[1], head[0], head[1]), text: g.text(head[0], head[1]) } : undefined,
@@ -1034,6 +1049,7 @@ export function setNames(xml: string, set: Map<string, string>, parseXml: ParseX
 const AFTER_SPPR = ["invertIfNegative", "pictureOptions", "marker", "explosion", "dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"];
 const AFTER_DPT = ["dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "shape", "smooth", "bubbleSize", "bubble3D", "extLst"];
 const AFTER_DLBLS = AFTER_DPT.slice(1);
+const AFTER_AXIS_TITLE = ["numFmt", "majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx", "crosses", "crossesAt", "crossBetween", "auto", "lblAlgn", "lblOffset", "baseTimeUnit", "majorUnit", "majorTimeUnit", "minorUnit", "minorTimeUnit", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "dispUnits", "extLst"];
 /** Kinds whose series are lines, coloured by their outline rather than a fill. */
 const LINES = ["lineChart", "scatterChart", "radarChart", "stockChart"];
 const ROUND_GROUPS = ["pieChart", "pie3DChart", "doughnutChart", "ofPieChart"];
@@ -1072,14 +1088,17 @@ function seriesName(ser: Element, i: number): string {
 
 /** The colour a look element sets, as "#rrggbb", or "" when it leaves it to Excel. */
 function colorIn(spPr: Element | undefined, line: boolean): string {
-	const holder = line ? kid(spPr, A, "ln") : spPr;
-	const rgb = kid(kid(holder, A, "solidFill"), A, "srgbClr");
-	const v = rgb?.getAttribute("val");
+	return hexOf(kid(line ? kid(spPr, A, "ln") : spPr, A, "solidFill"));
+}
+
+function hexOf(fill: Element | undefined): string {
+	const v = kid(fill, A, "srgbClr")?.getAttribute("val");
 	return v && /^[0-9A-Fa-f]{6}$/.test(v) ? `#${v.toLowerCase()}` : "";
 }
 
-/** Puts a solid colour into an <a:spPr> (or its outline, for a line), in place of the fill it had. */
-function paint(doc: Document, spPr: Element, color: string, line: boolean): void {
+/** Puts a solid colour ("#rrggbb", or a fill to copy) into an <a:spPr> (or its outline, for a line), in place of the
+ *  fill it had. */
+function paint(doc: Document, spPr: Element, color: string | Element, line: boolean): void {
 	let holder = spPr;
 	if (line) {
 		let ln = kid(spPr, A, "ln");
@@ -1092,8 +1111,21 @@ function paint(doc: Document, spPr: Element, color: string, line: boolean): void
 		holder = ln;
 	}
 	for (const k of kids(holder, A)) if (FILLS.includes(k.localName)) drop(k);
-	const fill = make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: color.replace("#", "").toUpperCase() }));
+	const fill = typeof color === "string" ? make(doc, A, "solidFill", {}, make(doc, A, "srgbClr", { val: color.replace("#", "").toUpperCase() })) : color.cloneNode(true) as Element;
 	insertBefore(holder, fill, line ? ["prstDash", "custDash", "round", "bevel", "miter", "headEnd", "tailEnd", "extLst"] : ["ln", "effectLst", "effectDag", "scene3d", "sp3d", "extLst"]);
+}
+
+/** Colours a series: its fill, or for a line its outline and the markers it draws. */
+function paintSeries(doc: Document, ser: Element, group: Element, color: string | Element): void {
+	const line = LINES.includes(group.localName);
+	paint(doc, spPrOf(doc, ser, AFTER_SPPR), color, line);
+	// A line's markers take its colour too, where they're drawn.
+	const marker = kid(ser, C, "marker");
+	if (line && marker && val(kid(marker, C, "symbol")) !== "none") {
+		const spPr = spPrOf(doc, marker, ["extLst"]);
+		paint(doc, spPr, color, false);
+		paint(doc, spPr, color, true);
+	}
 }
 
 function spPrOf(doc: Document, parent: Element, after: string[]): Element {
@@ -1152,7 +1184,7 @@ function lookOf(doc: Document): ChartLook {
 		const points = new Map(kids(slices.ser, C, "dPt").map((p) => [Number(val(kid(p, C, "idx"))), p]));
 		colors = Array.from({ length: slices.count }, (_, i) => ({ name: slices.names[i] || `Slice ${i + 1}`, color: colorIn(kid(points.get(i), C, "spPr"), false) }));
 	} else {
-		colors = allSeries(doc).map(({ ser, group }, i) => ({ name: seriesName(ser, i), color: colorIn(kid(ser, C, "spPr"), LINES.includes(group.localName)) }));
+		colors = allSeries(doc).map(({ ser, group }, i) => ({ name: seriesName(ser, i), color: hexOf(colourOf(ser, group)) }));
 	}
 	const legend = kid(kid(doc.documentElement, C, "chart"), C, "legend");
 	const pos = legend ? val(kid(legend, C, "legendPos")) ?? "r" : null;
@@ -1195,6 +1227,8 @@ function setStacking(doc: Document, stacking: Stacking): void {
 		insertBefore(group, grouping, ["varyColors", "ser", "dLbls", "gapWidth", "overlap", "serLines", "dropLines", "hiLowLines", "upDownBars", "marker", "smooth", "axId", "extLst"]);
 	}
 	grouping.setAttribute("val", now);
+	// Bars on top of each other have no outside end: Excel repairs a file that puts labels there.
+	if (bars && stacking !== "clustered") for (const pos of Array.from(group.getElementsByTagNameNS(C, "dLblPos"))) if (val(pos) === "outEnd") drop(pos);
 	if (bars) {
 		drop(kid(group, C, "overlap"));
 		insertBefore(group, make(doc, C, "overlap", { val: stacking === "clustered" ? "-27" : "100" }), ["serLines", "axId", "extLst"]);
@@ -1256,16 +1290,7 @@ function setLook(doc: Document, change: ChartChange, look: ChartLook): void {
 		} else {
 			allSeries(doc).forEach(({ ser, group }, i) => {
 				const color = change.colors![i];
-				if (!color) return;
-				const line = LINES.includes(group.localName);
-				paint(doc, spPrOf(doc, ser, AFTER_SPPR), color, line);
-				// A line's markers take its colour too, where they're drawn.
-				const marker = kid(ser, C, "marker");
-				if (line && marker && val(kid(marker, C, "symbol")) !== "none") {
-					const spPr = spPrOf(doc, marker, ["extLst"]);
-					paint(doc, spPr, color, false);
-					paint(doc, spPr, color, true);
-				}
+				if (color) paintSeries(doc, ser, group, color);
 			});
 		}
 	}
@@ -1275,6 +1300,87 @@ function setLook(doc: Document, change: ChartChange, look: ChartLook): void {
 	}
 	if (change.legend && change.legend !== look.legend) setLegend(doc, change.legend);
 	if (change.axes) setAxes(doc, change.axes, look);
+}
+
+/** A series' own colour: its fill or line, or its markers' when it's markers alone. */
+function colourOf(ser: Element, group: Element): Element | undefined {
+	const spPr = kid(ser, C, "spPr");
+	if (!LINES.includes(group.localName)) return kid(spPr, A, "solidFill");
+	const ln = kid(spPr, A, "ln");
+	return ln && kid(ln, A, "noFill") ? kid(kid(kid(ser, C, "marker"), C, "spPr"), A, "solidFill") : kid(ln, A, "solidFill");
+}
+
+/**
+ * Gives a chart made again as another kind the look its old part had, as Excel's Change Chart Type keeps it: each
+ * series' colour, its data labels, the legend, and the axes' titles and limits, where the new kind has them.
+ */
+export function carryLook(from: Document, to: Document): void {
+	const olds = allSeries(from), news = allSeries(to);
+	const round = (x: { group: Element }[]) => x.length > 0 && ROUND_GROUPS.includes(x[0]!.group.localName);
+	const kind = news[0] ? kindOf(news[0].group) ?? "line" : null;
+	if (!kind) return;
+	// A pie's colours are its slices', not its series'.
+	const alike = round(olds) === round(news);
+	// The same cells keep their look (a scatter chart may take the first series as its X values); other cells, by place.
+	const valuesOf = (ser: Element) => (kid(ser, C, "val") ?? kid(ser, C, "yVal"))?.getElementsByTagNameNS(C, "f")[0]?.textContent ?? "";
+	const cells = new Map(olds.map((o) => [valuesOf(o.ser), o]));
+	const same = news.some((n) => cells.has(valuesOf(n.ser)));
+	news.forEach(({ ser, group }, i) => {
+		const old = same ? cells.get(valuesOf(ser)) : olds[i];
+		if (!old) return;
+		const count = Number(val((kid(ser, C, "val") ?? kid(ser, C, "yVal"))?.getElementsByTagNameNS(C, "ptCount")[0])) || 0;
+		const colour = alike && !round(news) ? colourOf(old.ser, old.group) : undefined;
+		if (colour) paintSeries(to, ser, group, to.importNode(colour, true));
+		const points = alike && round(news) ? kids(old.ser, C, "dPt") : [];
+		for (const p of points) {
+			if (Number(val(kid(p, C, "idx"))) >= count) continue;
+			const copy = to.importNode(p, true);
+			for (const k of kids(copy, C)) if (!["idx", "bubble3D", "explosion", "spPr"].includes(k.localName)) drop(k);
+			insertBefore(ser, copy, AFTER_DPT);
+		}
+		const labels = kid(old.ser, C, "dLbls") ?? kid(old.group, C, "dLbls");
+		if (!labels) return;
+		const copy = to.importNode(labels, true);
+		// Labels that show cells of their own need Excel's extension, which names the old series.
+		for (const l of kids(copy, C, "dLbl")) if (l.getElementsByTagNameNS(A, "fld").length || Number(val(kid(l, C, "idx"))) >= count) drop(l);
+		for (const e of [...Array.from(copy.getElementsByTagNameNS(C, "extLst")), ...round(news) ? [] : Array.from(copy.getElementsByTagNameNS(C, "leaderLines"))]) drop(e);
+		fixLabels(copy, kind);
+		drop(kid(ser, C, "dLbls"));
+		insertBefore(ser, copy, AFTER_DLBLS);
+	});
+	const chart = kid(to.documentElement, C, "chart")!;
+	const legend = kid(kid(from.documentElement, C, "chart"), C, "legend");
+	drop(kid(chart, C, "legend"));
+	if (legend) {
+		const copy = to.importNode(legend, true);
+		// Its entries are numbered by series, or by slices on a pie.
+		if (!alike || olds.length !== news.length) for (const e of kids(copy, C, "legendEntry")) drop(e);
+		drop(kid(copy, C, "extLst"));
+		insertBefore(chart, copy, ["plotVisOnly", "dispBlanksAs", "showDLblsOverMax", "extLst"]);
+	}
+	const was = axesOf(from), now = axesOf(to);
+	const percents = olds.some(({ group }) => val(kid(group, C, "grouping")) === "percentStacked");
+	for (const [a, b, isValue] of [[was.category, now.category, false], [was.value, now.value, true]] as const) {
+		if (!a || !b) continue;
+		const title = kid(a, C, "title");
+		if (title) {
+			const copy = to.importNode(title, true);
+			drop(kid(b, C, "title"));
+			insertBefore(b, copy, AFTER_AXIS_TITLE);
+			// Turned the way the new axis runs.
+			const body = copy.getElementsByTagNameNS(A, "bodyPr")[0], up = upright(to, b, isValue);
+			if (body && up !== upright(from, a, isValue)) {
+				if (up) { body.setAttribute("rot", "-5400000"); body.setAttribute("vert", "horz"); } else body.setAttribute("rot", "0");
+			}
+		}
+		// Limits only between axes of numbers, and not from a 100% chart's percents.
+		const scale = kid(b, C, "scaling");
+		if (percents || !scale || a.localName !== "valAx" || b.localName !== "valAx") continue;
+		for (const name of ["max", "min"]) {
+			const v = val(kid(kid(a, C, "scaling"), C, name));
+			if (v !== null) insertBefore(scale, make(to, C, name, { val: v }), name === "max" ? ["min", "extLst"] : ["extLst"]);
+		}
+	}
 }
 
 function setLegend(doc: Document, place: LegendPlace): void {
@@ -1350,7 +1456,7 @@ function setAxes(doc: Document, change: AxisChange, look: ChartLook): void {
 			bodyPr.setAttribute("vert", "horz");
 		}
 		if (was) axis.replaceChild(title, was);
-		else insertBefore(axis, title, ["numFmt", "majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx", "crosses", "crossesAt", "crossBetween", "auto", "lblAlgn", "lblOffset", "baseTimeUnit", "majorUnit", "majorTimeUnit", "minorUnit", "minorTimeUnit", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "dispUnits", "extLst"]);
+		else insertBefore(axis, title, AFTER_AXIS_TITLE);
 	}
 }
 

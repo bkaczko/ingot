@@ -1,6 +1,8 @@
 // What GETPIVOTDATA reads: the values a pivot table shows, each with the field items and value field it shows them for.
 // Ingot doesn't refresh pivot tables, so they show what Excel last saved, and GETPIVOTDATA answers from those cells.
 
+import { unescapeText } from "./xlsx";
+
 /** One pivot table's answers to GETPIVOTDATA, each the cell holding it. */
 export interface PivotData {
 	sheet: string;
@@ -30,7 +32,7 @@ function itemText(el: El | undefined): string | null {
 	if (!el) return null;
 	const v = el.getAttribute("v");
 	switch (el.localName) {
-		case "s": case "e": return v;
+		case "s": case "e": return v === null ? null : unescapeText(v);
 		// As IronCalc joins a number to text, so an item typed as a number finds it.
 		case "n": return v === null ? null : String(Number(v));
 		case "b": return v === "1" || v === "true" ? "TRUE" : "FALSE";
@@ -53,7 +55,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 	const dataRow = top + num(loc.getAttribute("firstDataRow")), dataCol = left + num(loc.getAttribute("firstDataCol"));
 
 	const cacheFields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
-	const names = cacheFields.map((f) => f.getAttribute("name") ?? "");
+	const names = cacheFields.map((f) => unescapeText(f.getAttribute("name") ?? ""));
 	// Each cache field's items, by index: grouped fields name their groups instead.
 	const shared = cacheFields.map((f) => {
 		const group = kid(kid(f, "fieldGroup"), "groupItems");
@@ -64,11 +66,11 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 	// A pivot field's items (its `x`) as text.
 	const items = pivotFields.map((pf, f) => kids(kid(pf, "items"), "item").map((it) => {
 		const caption = it.getAttribute("n");
-		if (caption) return caption;
+		if (caption) return unescapeText(caption);
 		const x = it.getAttribute("x");
 		return x === null ? null : itemText(shared[f]?.[Number(x)]);
 	}));
-	const dataFields = kids(kid(root, "dataFields"), "dataField").map((d) => ({ name: d.getAttribute("name") ?? "", fld: num(d.getAttribute("fld")) }));
+	const dataFields = kids(kid(root, "dataFields"), "dataField").map((d) => ({ name: unescapeText(d.getAttribute("name") ?? ""), fld: num(d.getAttribute("fld")) }));
 	if (!dataFields.length) return null;
 
 	const axis = (fieldsName: string, itemsName: string) => {

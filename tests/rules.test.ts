@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { findSheet, readWorkbook } from "../src/xlsx";
-import { addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, listSource, rectMinus, renameTable, RuleError, setValidation, tableHeadings } from "../src/rules";
+import { addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectMinus, renameTable, RuleError, setValidation, tableHeadings, typedFormula } from "../src/rules";
 import { renameNames } from "../src/file-formula";
 import { validationAt } from "../src/cond";
 
@@ -173,7 +173,7 @@ test("Rules Manager: a single rule edited in its place, given other cells, or de
 	// Its cells: a block of its own, after the one it left; its formula follows its new top left.
 	wb = await changeCondition(wb, "Budget", 2, { ranges: [rect(5, 5, 9, 5), rect(2, 7, 2, 7)] }, parseXml, serialize);
 	xml = await part(wb, "xl/worksheets/sheet1.xml");
-	assert.match(xml, /<conditionalFormatting sqref="B2:B4"><cfRule type="cellIs"[^>]*priority="1"[^>]*>[^]*?<\/cfRule><\/conditionalFormatting><conditionalFormatting sqref="E5:E9 G2"><cfRule type="beginsWith"[^>]*priority="2"><formula>LEFT\(E5,LEN\("F"\)\)="F"<\/formula><\/cfRule><\/conditionalFormatting>/);
+	assert.match(xml, /<conditionalFormatting sqref="B2:B4"><cfRule type="cellIs"[^>]*priority="1"[^>]*>[^]*?<\/cfRule><\/conditionalFormatting><conditionalFormatting sqref="E5:E9 G2"><cfRule type="beginsWith"[^>]*priority="2"><formula>LEFT\(E2,LEN\("F"\)\)="F"<\/formula><\/cfRule><\/conditionalFormatting>/);
 	// A rule alone in its block just takes the cells.
 	wb = await changeCondition(wb, "Budget", 5, { ranges: [rect(2, 3, 9, 3)] }, parseXml, serialize);
 	assert.match(await part(wb, "xl/worksheets/sheet1.xml"), /<conditionalFormatting sqref="C2:C9"><cfRule type="dataBar" priority="5">/);
@@ -253,4 +253,54 @@ test("date periods, icon sets and scales or bars with stops of their own are wri
 	assert.deepEqual(draft(3), { kind: "iconSet", iconSet: "3Arrows", reverse: true, iconOnly: true, stops: [{ type: "percent", val: "0" }, { type: "num", val: "5" }, { type: "formula", val: "=$C$1" }] });
 	assert.deepEqual(draft(2)?.stops, [{ type: "num", val: "0" }, { type: "percentile", val: "50" }, { type: "percentile", val: "90" }]);
 	assert.deepEqual(draft(1)?.stops, [{ type: "percent", val: "10" }, { type: "max" }]);
+});
+
+test("a formula typed in a window is saved only as Excel can read it", () => {
+	assert.equal(typedFormula("=SUM(a1:a3"), "SUM(A1:A3)");
+	assert.equal(typedFormula("XLOOKUP(A1,B:B,C:C)>2"), "_xlfn.XLOOKUP(A1,B:B,C:C)>2");
+	for (const f of ["A1+", "5 apples", "A1;A2", "SUM()", "", "{1;2,3}", "[@Qty]", "Sales[Qty]"]) assert.equal(typedFormula(f), null, f);
+	assert.equal(typedFormula("Sales[Qty]", true), "Sales[Qty]");
+	assert.equal(readsTable("SUM(Sales[Qty])"), true);
+	for (const f of ["[1]Sheet1!A1", '"a[b]"', "'x[1]'!A1"]) assert.equal(readsTable(f), false, f);
+	assert.equal(onItsSheet("$A$1+Rate+Jan!B2+SUM(C:C)", "My sheet"), "'My sheet'!$A$1+Rate+Jan!B2+SUM('My sheet'!C:C)");
+});
+
+test("a check's dates and times show only as what reads back the same", () => {
+	assert.equal(limitShown("46387", "date", false), "2026-12-31");
+	assert.equal(limitShown("1", "date", false), "1900-01-01");
+	assert.equal(limitTyped("1900-01-01", "date", false), 1);
+	assert.equal(limitShown("46387.5", "date", false), "2026-12-31 12:00");
+	assert.equal(limitShown("0.5625", "time", false), "13:30");
+	assert.equal(limitShown(String(34215 / 86400), "time", false), "09:30:15");
+	assert.equal(limitShown("0.123456789", "time", false), null);
+	assert.equal(limitShown("6.9444444444444447E-4", "time", false), "00:01");
+	assert.equal(limitShown("1.5", "time", false), null);
+	assert.equal(limitTyped("2026-02-30", "date", false), null);
+	assert.equal(limitTyped("13:30", "date", false), null);
+	assert.equal(limitTyped("2026-12-31", "date", true), 46387 - 1462);
+});
+
+test("rules and checks keep reading the same cells when their own top left moves", async () => {
+	const zip = await JSZip.loadAsync(fixture("openpyxl-budget.xlsx"));
+	const name = "xl/worksheets/sheet1.xml", xm = "http://schemas.microsoft.com/office/excel/2006/main", x14 = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+	const xml = (await zip.file(name)!.async("string")).replace("</sheetData>", `</sheetData><conditionalFormatting sqref="H1:H5"><cfRule type="expression" priority="50"><formula>$A1="x"</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="J1:J5"><formula1>K1&gt;0</formula1></dataValidation></dataValidations>`)
+		.replace("</worksheet>", `<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="${x14}"><x14:dataValidations xmlns:xm="${xm}" count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>Other!A1:C1</xm:f></x14:formula1><xm:sqref>L1:L5</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>`);
+	zip.file(name, xml);
+	const book = await zip.generateAsync({ type: "uint8array" });
+	const cut = await part(await clearConditions(book, "Budget", [rect(1, 8, 2, 8)], parseXml, serialize), name);
+	assert.match(cut, /sqref="H3:H5"><cfRule[^>]*><formula>\$A3="x"/);
+	const off = await part(await setValidation(book, "Budget", [rect(1, 10, 1, 12)], null, parseXml, serialize), name);
+	assert.match(off, /sqref="J2:J5"[^>]*><formula1>K2&gt;0/);
+	assert.match(off, /<xm:f>Other!A2:C2<\/xm:f><\/x14:formula1><xm:sqref>L2:L5</);
+	const moved = await part(await changeCondition(book, "Budget", 50, { ranges: [rect(4, 8, 6, 8)] }, parseXml, serialize), name);
+	assert.match(moved, /sqref="H4:H6"><cfRule[^>]*><formula>\$A4="x"/);
+});
+
+test("editing a data bar keeps the settings the window doesn't show", async () => {
+	const zip = await JSZip.loadAsync(fixture("openpyxl-budget.xlsx"));
+	const name = "xl/worksheets/sheet1.xml";
+	zip.file(name, (await zip.file(name)!.async("string")).replace("</sheetData>", '</sheetData><conditionalFormatting sqref="B2:B4"><cfRule type="dataBar" priority="50"><dataBar showValue="0" minLength="5" maxLength="80"><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>'));
+	const out = await part(await changeCondition(await zip.generateAsync({ type: "uint8array" }), "Budget", 50, { spec: { kind: "dataBar", color: "#ff0000" } } as never, parseXml, serialize), name);
+	assert.match(out, /<dataBar showValue="0" minLength="5" maxLength="80">/);
+	assert.match(out, /<color rgb="FFFF0000"\/>/);
 });

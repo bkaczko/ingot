@@ -192,3 +192,38 @@ test("nested column fields with their subtotals, and Excel's other summary funct
 	assert.deepEqual(wide(s3, 5, 6), [[null, "Values", null, null, null, null], ["Row Labels", "StdDevp of Amt", "Var of Amt", "Varp of Amt", "Product of Amt", "Count of Amt"],
 		["A", 2.828427, 10, 8, 945, 5], ["B", 3.44093, 14.8, 11.84, 4608, 5], ["Grand Total", 3.226453, 11.566667, 10.41, 4354560, 10]]);
 });
+
+test("a new pivot table leaves the workbook's others alone, even one that can't be refreshed", async () => {
+	const JSZip = (await import("jszip")).default;
+	const spec = { sheet: "Net Worth", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" as const }] };
+	const first = await createPivot(await source(), spec, parseXml, serialize);
+	const edited = await applyEdits(first.bytes, [{ sheet: "Net Worth", ref: "L2", value: 500 }], parseXml, serialize);
+	const both = await createPivot(edited, { ...spec, rows: [1] }, parseXml, serialize);
+	const total = async (b: Uint8Array, sheet: string, ref: string) => (await readWorkbook(b, parseXml)).sheets.find((s) => s.name === sheet)!.cells.get(ref)!.value;
+	assert.deepEqual([await total(both.bytes, first.sheet, "B8"), await total(both.bytes, both.sheet, "B6")], [31, 526]);
+	const zip = await JSZip.loadAsync(edited);
+	const cache = "xl/pivotCache/pivotCacheDefinition1.xml";
+	zip.file(cache, (await zip.file(cache)!.async("string")).replace(/<cacheSource.*?<\/cacheSource>/, '<cacheSource type="external" connectionId="1"/>'));
+	assert.equal(await total((await createPivot(await zip.generateAsync({ type: "uint8array" }), { ...spec, rows: [1] }, parseXml, serialize)).bytes, both.sheet, "B6"), 526);
+});
+
+test("a date over a column names its field as it shows, and a value's name isn't a heading's", async () => {
+	const { applyNumberFormats } = await import("../src/styles");
+	const rows: (string | number)[][] = [["Region", 45292, "Sum of 1/1/2024"], ["North", 5, 1], ["South", 2, 1]];
+	let data = await applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Net Worth", ref: `${"JKL"[j]}${i + 1}`, value }))), parseXml, serialize);
+	data = await applyNumberFormats(data, "Net Worth", new Map([["K1", "m/d/yyyy"]]), parseXml, serialize);
+	const { bytes, sheet } = await createPivot(data, { sheet: "Net Worth", rect: { r1: 1, c1: 10, r2: 3, c2: 12 }, rows: [0], cols: [], values: [{ field: 1, fn: "sum" }] }, parseXml, serialize);
+	const s = (await readWorkbook(bytes, parseXml)).sheets.find((x) => x.name === sheet)!;
+	assert.deepEqual(grid(s, 4, 2), [["Row Labels", "Sum of 1/1/20242"], ["North", 5], ["South", 2], ["Grand Total", 7]]);
+	const { report } = await refreshPivots(bytes, parseXml, serialize);
+	assert.deepEqual([report.changed, report.skipped], [0, []]);
+	// The field an earlier version named by the bare number is still found.
+	const zip = await (await import("jszip")).default.loadAsync(bytes);
+	const cache = "xl/pivotCache/pivotCacheDefinition1.xml";
+	zip.file(cache, (await zip.file(cache)!.async("string")).replace('cacheField name="1/1/2024"', 'cacheField name="45292"'));
+	assert.deepEqual((await refreshPivots(await zip.generateAsync({ type: "uint8array" }), parseXml, serialize)).report.skipped, []);
+	const { pivotFieldsAt } = await import("../src/pivot-change");
+	const f = await pivotFieldsAt(bytes, sheet, 3, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	assert.deepEqual(f.headings, ["Region", "1/1/2024", "Sum of 1/1/2024"]);
+});

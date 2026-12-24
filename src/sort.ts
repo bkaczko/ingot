@@ -1,7 +1,7 @@
 // Sorting a block of rows by one column, as Excel's Sort A to Z and Sort Z to A do. The rows move whole: their values,
 // formulas (which change as if each row were copied to its new place, as in Excel) and formats.
 import JSZip from "jszip";
-import type { Cell, Sheet } from "./xlsx";
+import type { Cell, Sheet, TableDef } from "./xlsx";
 import { indexToCol, parseA1, relsPath, resolveTarget } from "./xlsx";
 import { standardVmlPrefixes } from "./xml";
 
@@ -23,7 +23,8 @@ export function sortOrder(keys: (Cell | undefined)[], descending: boolean): numb
  */
 export function sortOrderBy(keys: (Cell | undefined)[][], descending: boolean[]): number[] {
 	const rank = (c: Cell | undefined) => {
-		if (!c || (c.value === null && !c.formula) || c.value === "") return 4;
+		// A formula that gives "" is text, before any other, as in Excel; only a cell with nothing in it is empty.
+		if (!c || (!c.formula && (c.value === null || c.value === ""))) return 4;
 		if (c.error) return 3;
 		return typeof c.value === "number" ? 0 : typeof c.value === "string" ? 1 : typeof c.value === "boolean" ? 2 : 4;
 	};
@@ -91,6 +92,28 @@ export function hasHeader(sheet: Sheet, r: Rect, keyCol: number, bold: (cell: Ce
 		boldBelow ||= bold(at(r.r1 + 1, c));
 	}
 	return boldHead && !boldBelow;
+}
+
+/**
+ * The rows a sort works on when the selection is in a table, headings included: all its data, without the totals row, as
+ * Excel sorts a table wherever in it the selection is. Null outside tables; `mixed` when cells beside the table are
+ * selected with it.
+ */
+export function tableBlock(tables: TableDef[], sheet: Sheet, sel: Rect): { block: Rect; header: boolean; table: string } | { mixed: string } | null {
+	for (const t of tables) {
+		if (t.sheet !== sheet.name) continue;
+		const [a, b] = t.ref.split("$").join("").split(":");
+		const p = parseA1(a ?? ""), q = parseA1(b ?? a ?? "");
+		if (!p || !q || p.row > sel.r2 || sel.r1 > q.row || p.col > sel.c2 || sel.c1 > q.col) continue;
+		// A whole column picked takes in empty cells around the table; only ones with something in them count.
+		if (sel.r1 < p.row || sel.r2 > q.row || sel.c1 < p.col || sel.c2 > q.col) for (const [ref, c] of sheet.cells) {
+			const at = parseA1(ref);
+			if (!at || at.row < sel.r1 || at.row > sel.r2 || at.col < sel.c1 || at.col > sel.c2) continue;
+			if ((at.row < p.row || at.row > q.row || at.col < p.col || at.col > q.col) && (c.formula || (c.value !== null && c.value !== ""))) return { mixed: t.name };
+		}
+		return { block: { r1: p.row, c1: p.col, r2: q.row - t.totalsRows, c2: q.col }, header: t.headerRows > 0, table: t.name };
+	}
+	return null;
 }
 
 /** Why the block can't be sorted, as in Excel, or null. */

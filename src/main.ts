@@ -14,6 +14,7 @@ import { LinkIndex } from "./links";
 import { NoteRefIndex } from "./note-refs";
 import { LinkedCellsView, VIEW_TYPE_LINKED_CELLS } from "./linked-cells";
 import { FormulaGraphView, VIEW_TYPE_GRAPH } from "./graph-view";
+import { settle } from "./newest";
 import { CSV_EXTENSIONS, Locked, ODS_EXTENSIONS, READ_ONLY_EXTENSIONS, SHEET_EXTENSIONS, UNLOCKED, convertToXlsx, hasPassword, isCsv, isOdsFile, isReadOnly, isSheetFile, isSheetPath, readSheetFile } from "./files";
 import { PasswordModal } from "./password-modal";
 import { parseXml } from "./xml";
@@ -145,13 +146,21 @@ export default class IngotPlugin extends Plugin {
 	/** Saves a copy of a CSV file as .xlsx, which can keep formatting, and opens it in place of the CSV file. */
 	async convertToXlsx(file: TFile): Promise<void> {
 		try {
+			const views = this.sheetViews();
+			// The copy is made from the file, so what's typed has to be in it first.
+			await settle(views.filter((v) => v.file === file), this.editor);
 			const copy = await convertToXlsx(this.app.vault, file);
-			const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).find((l) => (l.view as XlsxView).file === file) ?? this.app.workspace.getLeaf(false);
+			const leaf = views.find((v) => v.file === file)?.leaf ?? this.app.workspace.getLeaf(false);
 			await leaf.openFile(copy);
 			new Notice(`Saved a copy as ${copy.name}. ${file.name} is unchanged.`);
 		} catch (e) {
 			new Notice(`Couldn't convert ${file.name}: ${(e as Error).message}`);
 		}
+	}
+
+	/** The open spreadsheets; a tab not looked at yet this session has none. */
+	private sheetViews(): XlsxView[] {
+		return this.app.workspace.getLeavesOfType(VIEW_TYPE_XLSX).map((l) => l.view).filter((v): v is XlsxView => v instanceof XlsxView);
 	}
 
 	/** Whether the file is a workbook that can have a password (not a CSV, flat .fods or .xls file). */
@@ -276,6 +285,8 @@ export default class IngotPlugin extends Plugin {
 				return true;
 			},
 		});
+		// Quitting saves what's being typed, and waits for the saves under way where Obsidian does (not on a phone that ends it).
+		this.registerEvent(this.app.workspace.on("quit", (tasks) => tasks.add(() => settle(this.sheetViews(), this.editor))));
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
 			if (file instanceof TFile && this.canHavePassword(file)) {
 				menu.addItem((item) => item.setTitle(hasPassword(file) ? "Change password" : "Set password").setIcon("lock").onClick(() => void this.changePassword(file)));

@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser } from "@xmldom/xmldom";
-import { conditionalLooks, formulaJobs, listItems, onSheet, sheetConditions, sheetValidations, validationAt } from "../src/cond";
+import { conditionalLooks, checkAllows, formulaJobs, listChoices, onSheet, originOf, pickedInput, sheetConditions, sheetValidations, validationAt } from "../src/cond";
 import { Calculator } from "../src/calc";
 import { findSheet, readWorkbook } from "../src/xlsx";
+import type { CheckBook, Validation } from "../src/cond";
 import type { Sheet } from "../src/xlsx";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -15,6 +16,9 @@ function sheetOf(values: Record<string, number | string | null>, extra: Partial<
 	const cells = new Map(Object.entries(values).map(([ref, v]) => [ref, { value: v, text: v === null ? "" : String(v) }]));
 	return { name: "S", cells, rows: 10, cols: 5, ...extra } as Sheet;
 }
+
+const listed = (v: Validation, sheet: Sheet, sheets: Sheet[], names: CheckBook["names"] = [], tables: CheckBook["tables"] = []) => listChoices(v, sheet, { sheets, names, tables }).map((c) => c.text);
+const check = (type: string, extra: Partial<Validation> = {}): Validation => ({ ranges: [{ r1: 1, c1: 1, r2: 9, c2: 1 }], type, noArrow: false, allowBlank: true, errorStyle: "stop", ...extra });
 
 const CF = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xr="urn:xr"><sheetData/>
 <conditionalFormatting sqref="A1:A5" xr:uid="{1}"><cfRule type="cellIs" dxfId="0" priority="2" operator="greaterThan"><formula>30</formula></cfRule>
@@ -86,8 +90,8 @@ test("dropdown lists are read, with their items written out or from cells", () =
 	const sheet = sheetOf({ D1: "apple", D2: "pear", D3: "fig" });
 	sheet.validations = sheetValidations(CF, parseXml);
 	assert.equal(sheet.validations.length, 2);
-	assert.deepEqual(listItems(validationAt(sheet, "C3")!, sheet, [sheet], []), ["Yes", "No", "Maybe"]);
-	assert.deepEqual(listItems(validationAt(sheet, "C6")!, sheet, [sheet], []), ["apple", "pear", "fig"]);
+	assert.deepEqual(listed(validationAt(sheet, "C3")!, sheet, [sheet]), ["Yes", "No", "Maybe"]);
+	assert.deepEqual(listed(validationAt(sheet, "C6")!, sheet, [sheet]), ["apple", "pear", "fig"]);
 	assert.equal(validationAt(sheet, "C6")!.error, "Pick a fruit");
 	assert.equal(validationAt(sheet, "C1"), undefined);
 });
@@ -117,7 +121,7 @@ test("an .ods file's conditional formats and validity lists look as the .xlsx th
 	assert.deepEqual(formulaJobs(findSheet(b, "Budget")!).map((j) => j.formula), ["$D2<500", "$D3<500", "$D4<500"]);
 	const items = (wb: typeof a) => {
 		const s = findSheet(wb, "Budget")!;
-		return (s.validations ?? []).map((v) => [listItems(v, s, wb.sheets, wb.names), v.error ?? null]);
+		return (s.validations ?? []).map((v) => [listed(v, s, wb.sheets, wb.names), v.error ?? null]);
 	};
 	assert.deepEqual(items(b), items(a));
 	assert.deepEqual(items(b), [[["Yes", "No"], null], [["Rent", "Food", "Fun"], "Pick one"]]);
@@ -142,4 +146,64 @@ test("an .ods file with conditional formats and validity lists saves an edit and
 	s = findSheet(wb, "Budget")!;
 	assert.equal(conditionalLooks(s, wb.dxfs!, false).get("B3")?.fill, "#ffc7ce", "the rule moved down with its cells");
 	assert.deepEqual(s.validations?.[0]?.ranges.map((r) => r.r1), [3, 4, 5]);
+});
+
+test("a rule over several ranges is written for their top left together, as Excel saves it", () => {
+	const ranges = [{ r1: 3, c1: 2, r2: 6, c2: 3 }, { r1: 1, c1: 6, r2: 2, c2: 7 }];
+	assert.deepEqual(originOf(ranges), { row: 1, col: 2 });
+	const sheet = sheetOf({ B3: "x" }, { conditions: [{ ranges, rules: [{ type: "expression", priority: 1, formulas: ["B1=1"] }] }] as Sheet["conditions"] });
+	assert.equal(formulaJobs(sheet).find((j) => j.at === "B3")?.formula, "B3=1");
+});
+
+test("dropdown choices come from whole columns, names of the sheet's own, tables and INDIRECT, and move with the cell", () => {
+	const sheet = sheetOf({ C1: "Fruit", D1: "Item", D2: "apple", D3: "pear", E1: "Pick", E2: "fig", E3: "plum" });
+	const other = { ...sheetOf({ A1: "one", A2: "two" }), name: "Other list" };
+	const names = [{ name: "Fruit", formula: "'Other list'!$A$1:$A$2" }, { name: "Fruit", formula: "S!$D$2:$D$3", scope: 0 }];
+	const tables = [{ name: "Stock", sheet: "S", ref: "D1:E3", columns: ["Item", "Pick"], headerRows: 1, totalsRows: 0 }];
+	const items = (formula1: string) => listed(check("list", { formula1 }), sheet, [sheet, other], names, tables);
+	assert.deepEqual(items("$D:$D"), ["Item", "apple", "pear"]);
+	assert.deepEqual(items("$1:$1"), ["Fruit", "Item", "Pick"]);
+	assert.deepEqual(items("'Other list'!$A:$A"), ["one", "two"]);
+	assert.deepEqual(items("Fruit"), ["apple", "pear"]);
+	assert.deepEqual(items('INDIRECT("Stock[Pick]")'), ["fig", "plum"]);
+	assert.deepEqual(items("INDIRECT($C$1)"), ["apple", "pear"]);
+	assert.deepEqual(items("OFFSET($D$1,1,0,2)"), []);
+	// Written for A1 at the check's top left, so A2 reads one row down.
+	const v = check("list", { formula1: "D1:E1" });
+	assert.deepEqual(listChoices(v, sheet, { sheets: [sheet], names: [] }, { row: 2, col: 1 }).map((c) => c.text), ["apple", "fig"]);
+});
+
+test("a check goes by the value typed, dates and times too, and lets in what it can't tell", () => {
+	const sheet = sheetOf({ C1: 10, C2: "text", D1: null });
+	const ok = (v: Validation, input: string, shown = input) => checkAllows(v, sheet, { sheets: [sheet], names: [] }, { row: 1, col: 1 }, input, shown, { today: new Date(2026, 5, 15) });
+	const date = check("date", { operator: "greaterThanOrEqual", formula1: "46023" }); // 2026-01-01
+	assert.equal(ok(date, "2026-01-01"), true);
+	assert.equal(ok(date, "2025-12-31"), false);
+	assert.equal(ok(date, "soon"), false);
+	const time = check("time", { formula1: "0.375", formula2: String(17 / 24) });
+	assert.equal(ok(time, "17:00"), true);
+	assert.equal(ok(time, "17:01"), false);
+	const whole = check("whole", { formula1: "1", formula2: "2000" });
+	assert.equal(ok(whole, "1,500"), true);
+	assert.equal(ok(whole, "$20"), true);
+	assert.equal(ok(whole, "1.5"), false);
+	assert.equal(ok(check("decimal", { formula1: "0", formula2: "1" }), "50%"), true);
+	assert.equal(ok(check("whole", { operator: "lessThan", formula1: "$C$1" }), "12"), false);
+	assert.equal(ok(check("date", { operator: "lessThanOrEqual", formula1: "TODAY()" }), "2026-06-16"), false);
+	assert.equal(ok(check("date", { operator: "lessThanOrEqual", formula1: "TODAY()+1" }), "2026-06-16"), true);
+	assert.equal(ok(check("textLength", { operator: "lessThanOrEqual", formula1: "3" }), "'007"), true);
+	// An empty or text limit, a formula, a rule of its own: not Ingot's to refuse.
+	for (const formula1 of ["$C$2", "$D$1", "SUM($C$1:$C$2)"]) assert.equal(ok(check("whole", { operator: "lessThan", formula1 }), "12"), undefined, formula1);
+	assert.equal(ok(check("custom", { formula1: "A1>5" }), "1"), undefined);
+	assert.equal(ok(check("list", { formula1: '"0.5,1"' }), "0.5", "0,5"), true);
+});
+
+test("a choice picked is its cell's value, not what the cell shows", () => {
+	const pick = (value: number | string | boolean, text: string, fmt?: string, text2 = false) => pickedInput({ text, cell: { value, text } }, fmt, { text: text2 });
+	assert.deepEqual(pick(0.125, "13%", "0%"), { typed: "0.125" });
+	assert.deepEqual(pick(46023, "1-Jan", "d-mmm"), { typed: "2026-01-01" });
+	assert.deepEqual(pick(46023.123456789, "1-Jan", "d-mmm"), { typed: "46023.123456789" });
+	assert.deepEqual(pick("007", "007"), { typed: "'007" });
+	assert.deepEqual(pick(5, "5", undefined, true), { value: 5 });
+	assert.equal(pickedInput({ text: "Yes" }, undefined, {}), null);
 });

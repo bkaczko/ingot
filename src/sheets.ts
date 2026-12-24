@@ -7,7 +7,7 @@
 import JSZip from "jszip";
 import { WORKBOOK_ORDER, insertInOrder } from "./xlsx-write";
 import { colToIndex, newElement, relsPath, resolveTarget } from "./xlsx";
-import { mapRefs, mapSheetNames } from "./refs";
+import { mapAttrRefs, mapRefs, mapSheetNames, mapVmlRefs, plainRefErrors } from "./refs";
 import { tableRefs } from "./file-formula";
 import type { TablePlace } from "./file-formula";
 
@@ -134,6 +134,20 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 					if (out !== loc) h.setAttribute("location", out);
 				}
 			}
+			// A scale's ends, form controls' linked cells and text boxes that show a cell name theirs in attributes.
+			const linked = (f: string) => fn(f, s.name, { kind: "cell" });
+			mapAttrRefs(doc, linked);
+			for (const r of await rels(s.path)) {
+				if (r.external) continue;
+				if (r.type.endsWith("/drawing") || r.type.endsWith("/ctrlProp")) {
+					const part = await load(r.target);
+					if (part) mapAttrRefs(part, linked);
+				} else if (r.type.endsWith("/vmlDrawing")) {
+					const name = find(r.target), xml = name ? await zip.file(name)!.async("string") : "";
+					const out = mapVmlRefs(xml, linked);
+					if (out !== xml) zip.file(name!, out);
+				}
+			}
 			for (const r of (await rels(s.path)).filter((x) => x.type.endsWith("/table"))) {
 				const t = await load(r.target);
 				for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of t ? Array.from(t.getElementsByTagNameNS("*", n)) : []) set(el, s.name);
@@ -143,7 +157,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		for (const [path, name] of names) {
 			if (!/^xl\/(charts\/chart(ex)?\d*|chartsheets\/[^/]*)\.xml$/.test(path)) continue;
 			const doc = await load(name);
-			for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", "f")) : []) set(el, "", { kind: "chart", part: path });
+			// A chart with series or categories filtered out keeps all its cells in a c15:sqref.
+			for (const n of ["f", "sqref"]) for (const el of doc ? Array.from(doc.getElementsByTagNameNS("*", n)) : []) set(el, "", { kind: "chart", part: path });
 		}
 	};
 	/** Pivot caches' sources on a sheet, by name. */
@@ -153,7 +168,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			const doc = await load(name);
 			for (const src of doc ? Array.from(doc.getElementsByTagNameNS("*", "worksheetSource")) : []) {
 				const sheet = src.getAttribute("sheet");
-				if (sheet === null) continue;
+				// One with a relationship reads another workbook, whose sheet may have the same name.
+				if (sheet === null || src.getAttributeNS(NS_REL, "id") || src.getAttribute("r:id")) continue;
 				const to = fn(sheet);
 				if (to !== null) src.setAttribute("sheet", to);
 			}
@@ -200,8 +216,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			const run = ends.map((e) => (same(e) ? name : e));
 			return (run.length === 2 ? runPrefix(run[0]!, run[1]!) : sheetPrefix(name)) + t.body;
 		}));
-		// A name kept on the sheet (Data!Rate) follows it too.
-		await eachFormula((f) => mapSheetNames(f, (s, n) => (same(s) ? sheetPrefix(name) + n : null)));
+		// A name kept on the sheet (Data!Rate) follows it too, and a lost reference (Data!#REF!) no longer names it.
+		await eachFormula((f) => plainRefErrors(mapSheetNames(f, (s, n) => (same(s) ? sheetPrefix(name) + n : null)), same));
 		await pivotSources((s) => (same(s) ? name : null));
 		for (const t of titles(await load("docProps/app.xml"))) if (t.textContent === old) t.textContent = name;
 	} else if (change.kind === "add") {
@@ -266,7 +282,7 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			if (!/^xl\/pivotcache\/pivotcachedefinition[^/]*\.xml$/.test(path)) continue;
 			const doc = await load(name);
 			const src = doc ? Array.from(doc.getElementsByTagNameNS("*", "worksheetSource"))[0] : undefined;
-			if (!src || !(same(src.getAttribute("sheet") ?? "\u0000") || tableNames.has((src.getAttribute("name") ?? "").toLowerCase()))) continue;
+			if (!src || src.getAttributeNS(NS_REL, "id") || !(same(src.getAttribute("sheet") ?? "\u0000") || tableNames.has((src.getAttribute("name") ?? "").toLowerCase()))) continue;
 			doc!.documentElement.removeAttribute("refreshOnLoad");
 		}
 		const pivotCaches: string[] = [];
@@ -307,7 +323,7 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) if (!scoped.includes(el)) for (const n of uses(el.textContent ?? "")) used.add(n);
 		await eachFormula((f, at, where) => {
 			if (where.kind === "cell" ? !same(at) : where.kind === "chart" && !goneCharts.has(where.part)) for (const n of uses(f)) used.add(n);
-			return where.kind === "link" ? f : mapSheetNames(f, (s, n) => (same(s) ? `[0]!${n}` : null));
+			return where.kind === "link" ? f : plainRefErrors(mapSheetNames(f, (s, n) => (same(s) ? `[0]!${n}` : null)), same);
 		});
 		const bookNames = new Set(Array.from(wb.getElementsByTagNameNS("*", "definedName")).filter((el) => el.getAttribute("localSheetId") === null).map(key));
 		// A name it keeps keeps the names it uses.
@@ -346,6 +362,12 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		dropAppTitles(await load("docProps/app.xml"));
 		// Its part, and the parts only it used (drawings, comments, charts, pictures, tables, pivot tables).
 		if (gone.path) await removePart(gone.path, zip, names, find, load, docs);
+		// The calculation chain lists its formula cells, and Excel repairs a file whose chain names a missing sheet. Excel
+		// makes another.
+		for (const r of wbRels.filter((x) => x.type.endsWith("/calcChain"))) {
+			r.el.parentNode?.removeChild(r.el);
+			await removePart(r.target, zip, names, find, load, docs);
+		}
 		await dropOrphans({ sheetId: gone.el.getAttribute("sheetId") ?? "", tableIds, pivotCaches, wb, wbPath, zip, names, find, load, docs, rels });
 		calcOnLoad(wb);
 	} else if (change.kind === "move") {

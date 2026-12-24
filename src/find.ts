@@ -10,6 +10,8 @@ export interface FindHost {
 	workbook(): Workbook | null;
 	/** The sheet on screen, for searching only it. */
 	sheet(): number;
+	/** How formulas are shown to edit, when that isn't as they're kept. */
+	formulas?(): ((formula: string) => string) | undefined;
 	/** Shows a match: switches sheet if needed, scrolls to it and selects it. */
 	show(m: Match): void;
 	/** Marks the matches on the sheet on screen. */
@@ -98,7 +100,7 @@ export class FindBar {
 
 	private search(jump: boolean): void {
 		const wb = this.host.workbook();
-		this.matches = wb ? findAll(wb, this.input.value, this.findOptions()) : [];
+		this.matches = wb ? findAll(wb, this.input.value, { ...this.findOptions(), shown: this.host.formulas?.() }) : [];
 		this.at = this.matches.length ? 0 : -1;
 		this.update();
 		if (jump && this.matches[0]) this.host.show(this.matches[0]);

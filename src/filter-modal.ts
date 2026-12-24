@@ -10,6 +10,8 @@ export interface FilterChoice {
 	sort: (descending: boolean) => void;
 	/** The column's new filter, or null to clear it. */
 	apply: (filter: ColumnFilter | null) => void;
+	/** A saved condition's value as it's typed in the reader's language (1,5 in German). */
+	typed?: (val: string) => string;
 	/** No average, date period or icon filters (an .ods file has no form for them). */
 	basic?: boolean;
 	/** The column has dates, so it can be filtered by a date period. */
@@ -106,7 +108,7 @@ export class FilterModal extends Modal {
 
 		// A condition, or two joined by And or Or, as Excel's Custom AutoFilter.
 		const saved = now && "custom" in now ? now.custom.map(conditionShown) : [];
-		const rules = [0, 1].map((i) => ({ kind: saved[i]?.kind ?? (i ? "" : "equal"), text: saved[i]?.text ?? "" }));
+		const rules = [0, 1].map((i) => ({ kind: saved[i]?.kind ?? (i ? "" : "equal"), text: saved[i] ? c.typed?.(saved[i].text) ?? saved[i].text : "" }));
 		let and = now && "custom" in now ? now.and : true;
 		rules.forEach((rule, i) => {
 			const s = new Setting(customPane).setName(i ? "" : "Show rows where the value");

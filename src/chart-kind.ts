@@ -6,7 +6,7 @@ import type { ParseXml, Workbook } from "./xlsx";
 import { relsPath, resolveTarget } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import {
-	AnyKind, CX, ChartEditError, NewerKind, WORKBOOK_PART, blockOf, chartExRefs, chartFacts, chartNames, editChartXml, isNewerKind,
+	AnyKind, CX, ChartEditError, NewerKind, WORKBOOK_PART, blockOf, carryLook, chartExRefs, chartFacts, chartNames, editChartXml, isNewerKind,
 	setChartExData, setNames, setTitle,
 } from "./chart-edit";
 import { blankChart, scatterXml } from "./chart-insert";
@@ -36,7 +36,7 @@ export function newerKindOf(doc: Document): NewerKind | null {
 }
 
 const uid = () => `{${crypto.randomUUID().toUpperCase()}}`;
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 
 /** A newer chart of `kind` with one series and no cells yet, as Excel starts one; the cells are set after. */
 function newerTemplate(kind: NewerKind, title: string): string {
@@ -160,6 +160,8 @@ export async function remakeChart(bytes: Uint8Array, part: string, kind: AnyKind
 		newPath = free(zip, "xl/charts/chart", ".xml");
 		const fixed = parseXml(doc);
 		if (title) setTitle(fixed, title);
+		// Its colours, labels, legend and axes stay, between the older kinds.
+		if (!wasNewer) carryLook(oldDoc, fixed);
 		newXml = serialize(fixed);
 		await contentTypes(zip, parseXml, serialize, [[newPath, CT_CHART]], []);
 	}
@@ -229,6 +231,9 @@ function placeAs(xml: string, rid: string, newer: boolean, parseXml: ParseXml, s
 		? `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:cx1="http://schemas.microsoft.com/office/drawing/2015/9/8/chartex" Requires="cx1">${frameXml(CX, "cx")}</mc:Choice><mc:Fallback><xdr:sp xmlns:xdr="${XDR}" xmlns:a="${NS_A}" macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="${id}" name="${esc(name)}"/><xdr:cNvSpPr><a:spLocks noTextEdit="1"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="2743200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1100"/><a:t>This chart isn't available in your version of Excel.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent>`
 		: frameXml(NS_C, "c");
 	const el = doc.importNode(parseXml(made).documentElement, true);
+	// The chart's name, alt text and link stay as they were.
+	const put = Array.from(el.getElementsByTagNameNS(XDR, "cNvPr"))[0];
+	if (label && put) put.parentNode!.replaceChild(label.cloneNode(true), put);
 	anchor.replaceChild(el, holder);
 	return serialize(doc);
 }

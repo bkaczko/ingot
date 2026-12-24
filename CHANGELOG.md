@@ -17,6 +17,21 @@
 - **Print…** (in the file's menu or the command palette, on a computer) prints the selection, the print area or the sheet with its formatting, charts and pictures, using the sheet's page setup (paper, orientation, margins, scale, fit to pages, gridlines, headings, centring, title rows and columns, page breaks and page order, headers and footers with their pictures), each range of a print area on its own pages, and the print window can save it as a PDF.
 - Formulas, numbers and dates can be typed and shown as Excel does in the UK, Germany, France, Italy or Spain (`=SUMME(1,5;2)`, `25.12.2026`): choose in Ingot's settings. The rules, validation and names dialogs follow it too. Files are saved the same way whichever you choose.
 - Slicers can be deleted: like Excel, Ingot also removes the slicer's settings once no other slicer uses them, and the pivot table stays filtered as the slicer left it.
+- Fixed: inserting or deleting rows, columns, cells or sheets left totals at their old values until Excel opened the file; they're now worked out at once.
+- Fixed: sorting part of a table moved only the selected cells and split its rows; the whole table is now sorted, as in Excel.
+- Fixed: a pivot table's totals ignored errors in its data; they now show the error, as in Excel.
+- Fixed: with a filter on, deleting, clearing, copying, filling and formatting also reached the rows it hid; they now leave them alone, as in Excel.
+- Fixed: a change from Sync or another app that landed while Ingot was saving could be overwritten; Ingot now saves on top of it.
+- Cutting and pasting cells moves what refers to them (formulas, names, charts, rules), and their notes, links and validation, as in Excel.
+- Fixed: numbers too wide for their cell printed cut off; they print as ####, long text runs over empty cells, and chart sheets can be printed.
+- Fixed: in `.ods` files, a number formatted as TRUE or FALSE lost its value, and newer functions in `.xls` and `.xlsb` files showed #NAME? in Excel after converting.
+- The fill handle continues months, years, times, quarters and long numbers as Excel does, and counts down when dragged up or left.
+- Fixed: a file with a calculation chain could need repair in Excel after a sheet with formulas was deleted, or formulas were merged away.
+- Rows inserted in a table get its calculated columns' formulas, and linked cells, text boxes, scenarios and formatting scales follow inserted and deleted rows and renamed sheets.
+- Fixed: changing or clearing part of a formatting rule's or validation's cells could leave its formula reading the wrong cells.
+- Dropdowns can take their list from whole columns, table columns and INDIRECT, picking an item saves the cell's exact value, and dates and times are checked as they're typed.
+- In German, French, Italian, Spanish or UK English, amounts with a currency, brackets or a percent sign, and dates with dashes or month names, are read as typed, and Find searches formulas as they're shown.
+- Changing a pivot table's fields keeps its options and the order you gave its items, and changing a chart's kind keeps its colours, labels and axis settings.
 
 ## 0.3.1
 

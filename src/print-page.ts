@@ -136,3 +136,53 @@ export function partRuns(part: HeaderPart, page: number, pages: number): ({ text
 	}
 	return out;
 }
+
+/** Paper as Excel numbers its sizes, in inches; Letter for one that isn't here. */
+export function paperSize(paper: number | undefined, landscape: boolean | undefined): [width: number, height: number] {
+	const PAPER: Record<number, [number, number]> = {
+		1: [8.5, 11], 2: [8.5, 11], 3: [11, 17], 4: [17, 11], 5: [8.5, 14], 6: [5.5, 8.5], 7: [7.25, 10.5], 8: [11.69, 16.54], 9: [8.27, 11.69], 10: [8.27, 11.69],
+		11: [5.83, 8.27], 12: [10.12, 14.33], 13: [7.17, 10.12], 14: [8.5, 13], 15: [8.46, 10.83], 16: [10, 14], 17: [11, 17], 18: [8.5, 11], 19: [3.88, 8.88], 20: [4.13, 9.5],
+		27: [4.33, 8.66], 28: [6.38, 9.02], 34: [6.93, 9.84], 37: [3.88, 7.5], 41: [8.5, 13], 66: [16.54, 23.39], 70: [4.13, 5.83],
+	};
+	const [w, h] = PAPER[paper ?? 1] ?? PAPER[1]!;
+	return landscape ? [h, w] : [w, h];
+}
+
+/**
+ * What prints of a number `need` pixels wide in `room`: never part of it, which would read as another number. One
+ * without a format (`general`) loses decimals first, then goes scientific, as Excel's does; the rest is ####.
+ * `narrower` is how much narrower the workbook's own font is than the one there is to print with: a number that would
+ * have fitted in that is made smaller (`size`) instead.
+ */
+export function fitNumber(text: string, need: number, room: number, value?: number, general = false, narrower = 1): { text: string; size?: number } {
+	const each = need / Math.max(1, text.length);
+	const fit = (t: string, w: number) => (w <= room ? { text: t } : w * narrower <= room ? { text: t, size: room / w } : null);
+	const whole = fit(text, need);
+	if (whole) return whole;
+	if (general && value !== undefined) {
+		const shown = (t: string) => fit(text.includes(",") ? t.replace(".", ",") : t, t.length * each);
+		const decimals = /[.,](\d+)$/.exec(text)?.[1]?.length ?? 0;
+		for (let d = decimals - 1; d >= 0; d--) {
+			const t = value.toFixed(d);
+			const ok = Number(t) !== 0 && shown(t);
+			if (ok) return ok;
+		}
+		for (let d = 5; d >= 0; d--) {
+			const ok = shown(value.toExponential(d).toUpperCase().replace(/E([+-])(\d)$/, "E$10$2"));
+			if (ok) return ok;
+		}
+	}
+	return { text: "#".repeat(Math.max(1, Math.floor(room / Math.max(1, each)))) };
+}
+
+/**
+ * How far text `need` pixels wide runs out of a cell with `room` for it, over the empty cells beside it (`before` and
+ * `after`, in pixels): the pixels to each side, and where in all that the text starts. Null when it fits, or can't.
+ */
+export function spill(need: number, room: number, align: "left" | "center" | "right" | undefined, before: number, after: number): { left: number; right: number; start: number } | null {
+	const over = need - room;
+	if (over <= 0) return null;
+	const wants = align === "right" ? [over, 0] : align === "center" ? [over / 2, over / 2] : [0, over];
+	const left = Math.min(wants[0]!, before), right = Math.min(wants[1]!, after);
+	return left || right ? { left, right, start: left - wants[0]! } : null;
+}

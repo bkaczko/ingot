@@ -96,8 +96,8 @@ test("filters and sorts follow columns, and a table's totals row can be deleted"
 });
 
 test("what isn't a formula is told from one left unfinished", () => {
-	for (const f of ["= Totals ==", "5 apples", "A1+", '"abc', "SUM(", "SUM()", "A1;A2", "A1)", "()", "A1 5", "SUM(A1;A2)", "$100", "A1×2", "?", "$A"]) assert.equal(completeFormula(f), null, f);
-	for (const f of ["A1", "-A1%", "IF(A1,,2)", "NOW()", "SUM (A1)", "A1:A3 B2", "{1,2;3,4}", "LAMBDA(x,x)(1)", "'a b'!A1#", "@A1:A3", "1E+5", "Größe*2", "[1]Sheet1!A1", "'a':'b'!A1", "T[[#This Row],[a]]", "$A:$B", "$1:$3", "$A$1", "é_1?", "#N/A", "+ milk", 'A1<>""']) assert.equal(completeFormula(f), f, f);
+	for (const f of ["= Totals ==", "5 apples", "A1+", '"abc', "SUM(", "SUM()", "A1;A2", "A1)", "()", "A1 5", "SUM(A1;A2)", "$100", "A1×2", "?", "$A", "{1;2,3}", "{A1,2}", "{1.2.3}", "{1,}"]) assert.equal(completeFormula(f), null, f);
+	for (const f of ["A1", "-A1%", "IF(A1,,2)", "NOW()", "SUM (A1)", "A1:A3 B2", "{1,2;3,4}", '{"a;b",-1;TRUE,#N/A}', "LAMBDA(x,x)(1)", "'a b'!A1#", "@A1:A3", "1E+5", "Größe*2", "[1]Sheet1!A1", "'a':'b'!A1", "T[[#This Row],[a]]", "$A:$B", "$1:$3", "$A$1", "é_1?", "#N/A", "+ milk", 'A1<>""']) assert.equal(completeFormula(f), f, f);
 	assert.equal(completeFormula("IF(SUM(A1:A3"), "IF(SUM(A1:A3))");
 	assert.equal(withTable("[@Qty]*[Price]+T[x]", "Sales"), "Sales[@Qty]*Sales[Price]+T[x]");
 	assert.equal(completeFormula("IF(A1=“yes”,1,—A2)"), 'IF(A1="yes",1,--A2)');

@@ -1,12 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
-import { DOMParser } from "@xmldom/xmldom";
+import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { readWorkbook } from "../src/xlsx";
-import { Calculator, freezeTime, fromFileFormula, resultEdits, toFileFormula } from "../src/calc";
+import { Calculator, freezeTime, fromFileFormula, movedEdits, resultEdits, sameValue, toFileFormula } from "../src/calc";
+import { shiftedFrom } from "../src/refs";
+import { changeSheets } from "../src/sheets";
+import { saveResults, shiftStructure } from "../src/structure";
+import { TABLE_PART, rowsXml, salesTable, smallBook } from "./small-book";
 import type { Cell, Workbook } from "../src/xlsx";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
+const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
 const load = (name: string) => readWorkbook(readFileSync(`tests/fixtures/${name}`), parseXml);
 
 test("agrees with the values Excel-compatible apps saved", async () => {
@@ -395,4 +400,78 @@ test("RAND() and RANDBETWEEN() start at the numbers Excel saved, then draw new o
 	assert.ok(Math.abs((b1.value as number) - (a1.value as number) * 4) < 1e-12);
 	assert.deepEqual(changed.get("C1"), { sheet: "S", ref: "C1", value: 10, trusted: true });
 	assert.deepEqual(changed.get("D1"), { sheet: "S", ref: "D1", value: 11, trusted: true });
+});
+
+/** What the editor saves after a change to the whole file: each formula's result, from engines on either side of it. */
+async function reworked(before: Uint8Array, after: Uint8Array, from: (sheet: string, ref: string) => string | null): Promise<Workbook> {
+	const was = new Calculator(await readWorkbook(before, parseXml)), wb = await readWorkbook(after, parseXml), now = new Calculator(wb);
+	const edits = movedEdits(was.results(false), now.results(), wb, from);
+	was.free();
+	now.free();
+	return readWorkbook(edits.length ? await saveResults(after, edits, parseXml, serialize) : after, parseXml);
+}
+const same = (sheet: string, ref: string) => `${sheet}!${ref}`;
+
+test("totals are worked out again after rows are deleted; one Excel had another result for keeps it", async () => {
+	const book = await smallBook({ S: rowsXml({ 1: { A: 10 }, 2: { A: 20 }, 3: { A: 30, C: ["A2*2", 40] }, 4: { A: ["SUM(A1:A3)", 60], B: ["SUM(A1:A3)+1", 999] }, 5: { A: ["A4/(A2-20)", 1], B: ["A4*2", 120] } }) });
+	const shift = { sheet: "S", axis: "row" as const, at: 2, count: -1 };
+	const wb = await reworked(book, await shiftStructure(book, shift, parseXml, serialize), shiftedFrom([shift])), s = wb.sheets[0]!;
+	assert.equal(s.cells.get("A3")?.value, 40);
+	assert.equal(s.cells.get("B4")?.value, 80, "and what reads it");
+	assert.equal(s.cells.get("B3")?.value, 999, "IronCalc and the file disagreed on it before");
+	assert.deepEqual([s.cells.get("C2")?.value, s.cells.get("C2")?.error], ["#REF!", true]);
+	assert.equal(s.cells.get("A4")?.value, "#REF!");
+	// The next edit's results are trusted again.
+	const calc = new Calculator(wb);
+	calc.set("S", "A1", "1000");
+	assert.equal(resultEdits(calc.changedFormulaCells(), wb, () => false).edits.find((e) => e.ref === "A3")?.value, 1030);
+	calc.free();
+});
+
+test("a run of sheets adds up again when one in it is deleted, and new table rows get their results", async () => {
+	const one = (v: number) => rowsXml({ 1: { A: v } });
+	const book = await smallBook({ Jan: one(1), Feb: one(10), Mar: one(100), Tot: rowsXml({ 1: { A: ["SUM(Jan:Mar!A1)", 111] } }) });
+	const wb = await reworked(book, await changeSheets(book, { kind: "delete", sheet: "Feb" }, parseXml, serialize), same);
+	assert.equal(wb.sheets.find((s) => s.name === "Tot")!.cells.get("A1")?.value, 101);
+	const f = "Sales[[#This Row],[Qty]]*2+1";
+	const table = await smallBook({ S: rowsXml({ 1: { A: "Qty", B: "Dbl" }, 2: { A: 2, B: [f, 5] }, 3: { A: 3, B: [f, 7] } }) + TABLE_PART }, salesTable("A1:B3", ["Qty", "Dbl"], { Dbl: f }));
+	const shift = { sheet: "S", axis: "row" as const, at: 3, count: 1 };
+	const s = (await reworked(table, await shiftStructure(table, shift, parseXml, serialize), shiftedFrom([shift]))).sheets[0]!;
+	assert.deepEqual(["B2", "B3", "B4"].map((r) => s.cells.get(r)?.value), [5, 1, 7]);
+});
+
+test("filtering rows out works out what reads a SUBTOTAL again too", async () => {
+	const rows = { 1: { A: "Qty" }, 2: { A: 2 }, 3: { A: 3 }, 4: { A: 4 }, 6: { A: ["SUBTOTAL(109,A2:A4)", 9] as [string, number], B: ["A6*2", 18] as [string, number] } };
+	const hide = ' hidden="1"';
+	const s = (await reworked(await smallBook({ S: rowsXml(rows) }), await smallBook({ S: rowsXml(rows, { 3: hide, 4: hide }) }), same)).sheets[0]!;
+	assert.deepEqual([s.cells.get("A6")?.value, s.cells.get("B6")?.value], [2, 4]);
+});
+
+test("very small results are told apart, and keep their digits", async () => {
+	assert.equal(sameValue(1e-15, 2e-15), false);
+	assert.equal(sameValue(0.1 + 0.2, 0.3), true);
+	assert.equal(sameValue(0, 1e-14), false);
+	assert.equal(sameValue(5.5e-17, 0, true), true, "Excel's 0 for =0.1+0.2-0.3");
+	assert.equal(sameValue(6.12323e-17, 6.12574e-17, true), true, "COS(PI()/2) in two apps");
+	assert.equal(sameValue(1e-13, 5e-13, true), false);
+	const calc = new Calculator(await load("ironcalc-budget.xlsx"));
+	calc.set("Budget", "B2", "1.23456789012345E-14");
+	calc.set("Budget", "H1", "=B2*2");
+	assert.ok(Math.abs((calc.value("Budget", "H1") as number) / 2.4691357802469e-14 - 1) < 1e-12);
+	calc.free();
+});
+
+test("results are saved as applyEdits saves them, and thousands take no time to find", async () => {
+	const rows: Parameters<typeof rowsXml>[0] = {};
+	for (let r = 1; r <= 20000; r++) rows[r] = { A: ["ROW()", 0] };
+	const book = await smallBook({ S: rowsXml(rows) });
+	const start = Date.now();
+	const s = (await readWorkbook(await saveResults(book, Object.keys(rows).map((r) => ({ sheet: "S", ref: `A${r}`, value: Number(r), resultOnly: true })), parseXml, serialize), parseXml)).sheets[0]!;
+	assert.ok([...s.cells.values()].every((c, i) => c.value === i + 1 && c.formula === "ROW()"));
+	assert.ok(Date.now() - start < 10_000);
+	const { applyEdits } = await import("../src/xlsx-write");
+	const small = await smallBook({ S: rowsXml({ 1: { A: ["B1", 1], B: ["C1", 1], C: ["D1", 1], D: ["E1", 1], E: ["F1", 1], F: 3 } }) });
+	const edits = [" a <b>", true, "#DIV/0!", null, 2.5, 9].map((value, i) => ({ sheet: "S", ref: `${"ABCDEF"[i]}1`, value, resultOnly: true }));
+	const cells = async (b: Uint8Array) => [...(await readWorkbook(b, parseXml)).sheets[0]!.cells];
+	assert.deepEqual(await cells(await saveResults(small, edits, parseXml, serialize)), await cells(await applyEdits(small, edits, parseXml, serialize)));
 });

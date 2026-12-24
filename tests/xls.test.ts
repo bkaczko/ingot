@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
-import { XlsError, xlsToXlsx } from "../src/xls";
+import JSZip from "jszip";
+import { XlsError, xlsToXlsx, xlsbToXlsx } from "../src/xls";
 import { readWorkbook } from "../src/xlsx";
 import { writeCompound } from "../src/crypt/cfb";
 
@@ -104,4 +105,20 @@ test("an .xls workbook keeps its fonts, fills, borders and alignment, and styled
 	// An empty cell with borders, which SheetJS on its own leaves out.
 	assert.deepEqual(style("B3").border, { left: { style: "thin", color: "#0000ff" }, right: { style: "medium", color: "#000000" }, top: { style: "dashed", color: "#000000" }, bottom: { style: "double", color: "#000000" } });
 	assert.equal(style("A1").baseFont, "Arial");
+});
+
+// tests/fixtures/calamine-formula-values.xlsb has =CONCAT("A", "b"), stored as _xlfn.CONCAT.
+test("newer functions keep the prefix Excel stores them with, in an .xlsb workbook", async () => {
+	const xlsx = xlsbToXlsx(new Uint8Array(readFileSync("tests/fixtures/calamine-formula-values.xlsb")));
+	const sheet = await (await JSZip.loadAsync(xlsx)).file("xl/worksheets/sheet1.xml")!.async("string");
+	assert.match(sheet, /<f>_xlfn\.CONCAT\(/);
+});
+
+// tests/fixtures/libreoffice-newer-functions.xls: CONCAT, STDEV.S and IFS in cells and CONCAT in a name, saved as .xls by LibreOffice.
+test("newer functions in an .xls workbook, a name's too, keep the prefix Excel stores them with", async () => {
+	const zip = await JSZip.loadAsync(xlsToXlsx(new Uint8Array(readFileSync("tests/fixtures/libreoffice-newer-functions.xls"))));
+	const formulas = [...(await zip.file("xl/worksheets/sheet1.xml")!.async("string")).matchAll(/<f>([^(]*)/g)].map((m) => m[1]);
+	assert.deepEqual(formulas, ["_xlfn.CONCAT", "_xlfn.STDEV.S", "_xlfn.IFS", "IFERROR"]);
+	const names = [...(await zip.file("xl/workbook.xml")!.async("string")).matchAll(/<definedName [^>]*name="([^"]*)"[^>]*>([^<(]*)/g)].map((m) => [m[1], m[2]]);
+	assert.deepEqual(names, [["Joined", "_xlfn.CONCAT"]]);
 });

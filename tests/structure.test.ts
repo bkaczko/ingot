@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
-import { moveFormula, shiftFormula, shiftRefBody, shiftSqref, upperRefs } from "../src/refs";
+import { moveFormula, shiftFormula, shiftRefBody, shiftSqref, shiftedFrom, upperRefs, withoutHidden } from "../src/refs";
 import { parseTsv, toTsv } from "../src/clipboard";
-import { dropColumnRefs, shiftStructure, StructureError } from "../src/structure";
+import { dropColumnRefs, reanchor, shiftStructure, StructureError } from "../src/structure";
 import { readWorkbook } from "../src/xlsx";
+import { NS, TABLE_PART, linkedBook, linkedRefs, rowsXml, salesTable, smallBook } from "./small-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
 const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+const part = async (data: Uint8Array, name: string) => (await (await JSZip.loadAsync(data)).file(name)?.async("string")) ?? "";
 
 test("a pasted formula's relative references move with it; absolute ones stay", () => {
 	assert.equal(moveFormula("SUM(B4:D4)*$A$1+B$2+$C3", 2, 1), "SUM(C6:E6)*$A$1+C$2+$C5");
@@ -380,4 +382,76 @@ test("columns of a table a query fills, a slicer filters or a pivot table reads 
 	// The slicer filters Item: that column can't go, but the others can.
 	await assert.rejects(run(book, 1, -1), /slicer filters its column "Item"/);
 	assert.match(await xml(await run(book, 2, -1), "xl/tables/table1.xml"), /<tableColumns count="3">/);
+});
+
+test("scale ends, scenarios, text boxes, form controls and filtered charts follow the cells they name", async () => {
+	const out = await shiftStructure(await linkedBook(), { sheet: "S", axis: "row", at: 4, count: 2 }, parseXml, serialize);
+	assert.deepEqual(await linkedRefs(out), { bar: "S!$A$7", scenario: "A7", textBox: "S!$A$7", control: "S!$A$7", vml: "S!$A$7", chart: "S!$A$1:$A$7" });
+	// A scenario whose only cell is deleted goes, and so does the list with it.
+	const gone = await shiftStructure(await linkedBook(), { sheet: "S", axis: "row", at: 5, count: -1 }, parseXml, serialize);
+	assert.doesNotMatch(await part(gone, "xl/worksheets/sheet1.xml"), /scenario/);
+});
+
+test("rows inserted in a table get its calculated columns' formulas, relative references right for each row", async () => {
+	const book = (formula: (r: number) => string, column: string) => smallBook({ S: rowsXml({ 1: { A: "Qty", B: "Dbl" }, 2: { A: 2, B: [formula(2), 4] }, 3: { A: 3, B: [formula(3), 6] } }) + TABLE_PART }, salesTable("A1:B3", ["Qty", "Dbl"], { Dbl: column }));
+	const formulas = async (b: Uint8Array, at: number, count: number) => {
+		const s = (await readWorkbook(await shiftStructure(b, { sheet: "S", axis: "row", at, count }, parseXml, serialize), parseXml)).sheets[0]!;
+		return Array.from({ length: s.rows - 1 }, (_, i) => s.cells.get(`B${i + 2}`)?.formula);
+	};
+	const named = "Sales[[#This Row],[Qty]]*2";
+	assert.deepEqual(await formulas(await book(() => named, named), 3, 1), [named, named, named]);
+	assert.deepEqual(await formulas(await book((r) => `A${r}*2`, "A2*2"), 3, 2), ["A2*2", "A3*2", "A4*2", "A5*2"]);
+	// Above the first row of data, the cells below say what the formula is.
+	assert.deepEqual(await formulas(await book((r) => `A${r}*2`, "A2*2"), 2, 1), ["A2*2", "A3*2", "A4*2"]);
+});
+
+test("a column named like a number format's color can be deleted", async () => {
+	const t = salesTable("A1:B2", ["Red", "Dbl"]);
+	const book = await smallBook({ S: rowsXml({ 1: { A: "Red", B: "Dbl" }, 2: { A: 1, B: 2 } }) + TABLE_PART }, { ...t, parts: { ...t.parts, "xl/styles.xml": `<styleSheet ${NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0;[Red]-#,##0"/></numFmts></styleSheet>` } });
+	assert.match(await part(await shiftStructure(book, { sheet: "S", axis: "col", at: 1, count: -1 }, parseXml, serialize), "xl/tables/table1.xml"), /ref="A1:A2"/);
+});
+
+test("a pivot table of another workbook's data keeps its source when a sheet of the same name changes", async () => {
+	const path = "xl/pivotCache/pivotCacheDefinition1.xml";
+	const book = await smallBook({ S: "<sheetData/>" }, { parts: { [path]: `<pivotCacheDefinition ${NS}><cacheSource type="worksheet"><worksheetSource ref="A1:B9" sheet="S" r:id="rId2"/></cacheSource></pivotCacheDefinition>` } });
+	assert.match(await part(await shiftStructure(book, { sheet: "S", axis: "row", at: 3, count: 2 }, parseXml, serialize), path), /ref="A1:B9" sheet="S"/);
+});
+
+test("rows inserted under a drawing stretch it only if it sizes with cells", async () => {
+	const ends = async (editAs: string) => {
+		const book = await smallBook({ S: `${rowsXml({ 1: { A: 1 } })}<drawing r:id="rId1"/>` }, {
+			rels: { "xl/worksheets/_rels/sheet1.xml.rels": [["rId1", "drawing", "../drawings/drawing1.xml"]] },
+			parts: { "xl/drawings/drawing1.xml": `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor${editAs}><xdr:from><xdr:col>1</xdr:col><xdr:row>3</xdr:row></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:row>8</xdr:row></xdr:to><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>` },
+		});
+		const rows = async (at: number) => [...(await part(await shiftStructure(book, { sheet: "S", axis: "row", at, count: 2 }, parseXml, serialize), "xl/drawings/drawing1.xml")).matchAll(/<xdr:row>(\d+)/g)].map((m) => Number(m[1]));
+		return [await rows(6), await rows(2)]; // inside it, above it
+	};
+	assert.deepEqual(await ends(""), [[3, 10], [5, 10]]);
+	assert.deepEqual(await ends(' editAs="oneCell"'), [[3, 8], [5, 10]]);
+	assert.deepEqual(await ends(' editAs="absolute"'), [[3, 8], [3, 8]]);
+});
+
+test("deleting rows around ones a filter hides leaves those, in one save", async () => {
+	const hidden = new Set([3, 4, 6]);
+	const shifts = withoutHidden({ sheet: "S", axis: "row", at: 2, count: -6 }, (r) => hidden.has(r));
+	assert.deepEqual(shifts.map((s) => [s.at, s.count]), [[7, -1], [5, -1], [2, -1]]);
+	assert.deepEqual(withoutHidden({ sheet: "S", axis: "row", at: 3, count: -2 }, (r) => hidden.has(r)), []);
+	const book = await smallBook({ S: rowsXml({ 1: { A: 1 }, 2: { A: 2 }, 3: { A: 3 }, 4: { A: 4 }, 5: { A: 5 }, 6: { A: 6 }, 7: { A: 7 }, 8: { A: ["SUM(A1:A7)", 28] } }) });
+	const s = (await readWorkbook(await shiftStructure(book, shifts, parseXml, serialize), parseXml)).sheets[0]!;
+	assert.deepEqual([1, 2, 3, 4].map((r) => s.cells.get(`A${r}`)?.value), [1, 3, 4, 6]);
+	assert.equal(s.cells.get("A5")?.formula, "SUM(A1:A4)");
+	const from = shiftedFrom(shifts);
+	assert.deepEqual([from("S", "A2"), from("S", "A4"), from("S", "A5"), from("T", "A2")], ["S!A3", "S!A6", "S!A8", "T!A2"]);
+	assert.equal(shiftedFrom([{ sheet: "S", axis: "row", at: 3, count: 1 }])("S", "A3"), null);
+});
+
+test("a rule over several ranges keeps its formula written for the top left of them all", () => {
+	// B3:C6 and F1:G2 together start at B1, which is what the formula is for.
+	const rows = (at: number, count: number) => ({ sheet: "S", axis: "row" as const, at, count });
+	// Two rows in at the top: everything moves down by two.
+	assert.equal(reanchor("B1>5", "B3:C6 F1:G2", rows(1, 2), "S"), "B3>5");
+	// A row in between the ranges: the top left stays B1.
+	assert.equal(reanchor("B1>5", "B3:C6 F1:G2", rows(3, 1), "S"), "B1>5");
+	// The top range deleted: B3:C6 is now B1:C4, and its own cells are still what it reads.
+	assert.equal(reanchor("B1>5", "B3:C6 F1:G2", rows(1, -2), "S"), "B1>5");
 });
