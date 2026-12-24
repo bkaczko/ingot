@@ -177,10 +177,11 @@ export async function readTimeline(zip: JSZip, name: string, parseXml: ParseXml)
 	const cacheName = timeline.getAttribute("cache");
 	const cache = (await partsUnder(zip, /^xl\/timelineCaches\/[^/]+\.xml$/i, parseXml)).map((d) => d.documentElement).find((c) => c.getAttribute("name") === cacheName);
 	const state = cache ? els(cache, "state")[0] : undefined;
-	// Excel's end date is the day after the last one (a day is never cut), so a day is taken off.
-	const range = (el: Element | undefined) => {
+	// The strip's end is the day after its last. A pick's end is its last day itself, but Ingot 0.3.1 and before saved the
+	// day after, a first of the month where every pick of whole months ends on a last.
+	const range = (el: Element | undefined, pick = false) => {
 		const start = isoDate(el?.getAttribute("startDate") ?? null), end = isoDate(el?.getAttribute("endDate") ?? null);
-		return start && end ? { start, end: end > start ? new Date(end.getTime() - 86_400_000) : end } : null;
+		return start && end ? { start, end: end > start && (!pick || (timeline.getAttribute("level") !== "3" && end.getUTCDate() === 1)) ? new Date(end.getTime() - 86_400_000) : end } : null;
 	};
 	const bounds = range(state ? els(state, "bounds")[0] : undefined);
 	if (!bounds) return null;
@@ -190,7 +191,7 @@ export async function readTimeline(zip: JSZip, name: string, parseXml: ParseXml)
 		level: Math.min(3, Math.max(0, Number(timeline.getAttribute("level") ?? 2))),
 		bounds,
 		// A span is picked when the cache's filter is set (an unfiltered timeline may still keep its last selection).
-		picked: state && (state.getAttribute("filterType") ?? "unknown") !== "unknown" ? range(els(state, "selection")[0]) : null,
+		picked: state && (state.getAttribute("filterType") ?? "unknown") !== "unknown" ? range(els(state, "selection")[0], true) : null,
 		showHeader: flag("showHeader"), showSelectionLabel: flag("showSelectionLabel"), showTimeLevel: flag("showTimeLevel"),
 		...(cacheName ? { cache: cacheName } : {}),
 	};

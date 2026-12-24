@@ -93,6 +93,7 @@
 - **Print…** and **Convert to .xlsx** follow an `.ods` file's page setup: paper, margins, scale, headers and footers, print ranges, repeated rows and columns, and page breaks.
 - In `.ods` files, formatting on part of a cell's text is shown, and stays when the cell is moved or copied. Resizing a row or column keeps its page break.
 - Fixed: a conditional formatting rule couldn't be added to a workbook with no styles in it, as some programs write them.
+- Fixed: after picking dates on a timeline, Excel could open the file with the dates picked but its pivot table unfiltered.
 
 ## 0.3.1
 

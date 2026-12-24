@@ -1185,8 +1185,6 @@ export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: 
 	const wbPart = await read("xl/workbook.xml");
 	if (!wbPart) throw new Error("The workbook's part is missing.");
 	const date1904 = Array.from(wbPart.doc.getElementsByTagNameNS("*", "workbookPr")).some((p) => /^(1|true)$/.test(p.getAttribute("date1904") ?? ""));
-	// Excel keeps the day after the last one.
-	const after = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
 	let selection = Array.from(state.getElementsByTagNameNS("*", "selection"))[0];
 	if (start && end) {
 		if (!selection) {
@@ -1194,9 +1192,11 @@ export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: 
 			state.insertBefore(selection, state.firstChild);
 		}
 		selection.setAttribute("startDate", `${start}T00:00:00`);
-		selection.setAttribute("endDate", `${after(end)}T00:00:00`);
+		selection.setAttribute("endDate", `${end}T00:00:00`);
 		state.setAttribute("filterType", "dateBetween");
 	} else state.setAttribute("filterType", "unknown");
+	// With these, Excel drops the filter when it refreshes on opening; it saves none itself.
+	for (const a of ["filterId", "filterPivotName", "filterTabId"]) state.removeAttribute(a);
 
 	const links = Array.from(root.getElementsByTagNameNS("*", "pivotTable")).map((p) => ({ tab: p.getAttribute("tabId") ?? "", name: p.getAttribute("name") ?? "" }));
 	const wbRels = await relsOf("xl/workbook.xml");
@@ -1230,12 +1230,9 @@ export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: 
 				}
 				if (!filter) {
 					const id = Math.max(0, ...kids(filters, "filter").map((x) => num(x.getAttribute("id")))) + 1;
-					filter = parseXml(`<filter xmlns="${ns}" fld="${f}" type="dateBetween" evalOrder="-1" id="${id}" name="${cacheName.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"><autoFilter ref="A1"><filterColumn colId="0"><customFilters and="1"><customFilter operator="greaterThanOrEqual" val="0"/><customFilter operator="lessThanOrEqual" val="0"/></customFilters></filterColumn></autoFilter><extLst><ext xmlns:x15="${NS_X15}" uri="{0605FD5F-26C8-4aeb-8148-2DB25E43C511}"><x15:pivotFilter useWholeDay="1"/></ext></extLst></filter>`).documentElement;
+					filter = parseXml(`<filter xmlns="${ns}" fld="${f}" type="dateBetween" evalOrder="-1" id="${id}" name="${source.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"><autoFilter ref="A1"><filterColumn colId="0"><customFilters and="1"><customFilter operator="greaterThanOrEqual" val="0"/><customFilter operator="lessThanOrEqual" val="0"/></customFilters></filterColumn></autoFilter><extLst><ext xmlns:x15="${NS_X15}" uri="{0605FD5F-26C8-4aeb-8148-2DB25E43C511}"><x15:pivotFilter useWholeDay="1"/></ext></extLst></filter>`).documentElement;
 					filter = def.doc.importNode<El>(filter, true);
 					filters.appendChild(filter);
-					state.setAttribute("filterId", String(id));
-					state.setAttribute("filterPivotName", pivotName ?? "");
-					state.setAttribute("filterTabId", s.getAttribute("sheetId") ?? "");
 				}
 				filter.setAttribute("type", "dateBetween");
 				filters.setAttribute("count", String(kids(filters, "filter").length));
