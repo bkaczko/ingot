@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
 - Pivot tables can group dates by year, quarter, month or day: a date column's groups are fields to pick ("Date (years)"), saved as Excel saves them. The fields of a pivot table with dates grouped in Excel can be changed too.
 - Pivot tables can show only the top or bottom items, or those picked by a value or a label, and can have calculated fields (`=(Amount-Cost)/Amount`). Their items can be collapsed and expanded from the cell menu, and the fields of pivot tables that have any of these can be changed.

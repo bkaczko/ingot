@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-ingot",
-	"version": "0.3.2",
+	"version": "0.3.3",
 	"description": "Open, edit and format Excel (.xlsx), CSV and TSV spreadsheets with live formulas and charts, and trace them in a formula graph. Edit .ods files and view .xls files. Link to cells and show live cell values and tables in your notes.",
 	"main": "main.js",
 	"type": "module",
