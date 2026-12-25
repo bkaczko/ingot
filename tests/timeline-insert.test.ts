@@ -9,7 +9,7 @@ import { createPivot } from "../src/pivot-create";
 import { pickTimeline, refreshPivots } from "../src/pivot-refresh";
 import { insertPivotSlicers } from "../src/slicer-insert";
 import { deleteTimeline } from "../src/timeline-delete";
-import { insertTimeline, timelineFields, timelineLevels, usualLevel } from "../src/timeline-insert";
+import { insertTimeline, timelineFields, usualLevel } from "../src/timeline-insert";
 import { indexToCol, readWorkbook } from "../src/xlsx";
 import type { PivotSpec } from "../src/pivot-create";
 import { NS, rowsXml, smallBook } from "./small-book";
@@ -106,7 +106,7 @@ test("a second timeline of the same dates shares the first one's cache; with a s
 	assert.deepEqual((await shownOf(left)).map((p) => p.slicer!.buttons.length), [1]);
 });
 
-test("only columns that hold nothing but dates can have one, at levels that fit", async () => {
+test("only columns that hold nothing but dates can have one, which starts at the finest level that fits", async () => {
 	const { bytes, sheet } = await pivot({}, (s) => s.replace(/<c r="A3" s="1"><v>[^<]*<\/v><\/c>/, `<c r="A3" t="inlineStr"><is><t>soon</t></is></c>`));
 	assert.match(String(await timelineFields(bytes, sheet, 4, 1, parseXml)), /no column of dates/);
 	await assert.rejects(insertTimeline(bytes, sheet, 4, 1, 0, 2, parseXml, serialize), /column of dates/);
@@ -116,5 +116,36 @@ test("only columns that hold nothing but dates can have one, at levels that fit"
 	// An empty cell among the dates is fine.
 	const gap = await pivot({}, (s) => s.replace(/<c r="A3" s="1"><v>[^<]*<\/v><\/c>/, ""));
 	assert.match(await part(await insertTimeline(gap.bytes, gap.sheet, 4, 1, 0, 2, parseXml, serialize), "xl/pivotCache/pivotCacheDefinition1.xml"), /name="When" numFmtId="14"><sharedItems containsNonDate="0" containsDate="1" containsString="0" containsBlank="1" minDate/);
-	assert.deepEqual([1, 2, 3, 4, 9, 40].map((n) => [timelineLevels({ from: 2000, to: 1999 + n }).length, usualLevel({ from: 2000, to: 1999 + n })]), [[3, 2], [3, 1], [3, 1], [2, 0], [2, 0], [1, 0]]);
+	assert.deepEqual([1, 2, 3, 4, 9, 40].map((n) => usualLevel({ from: 2000, to: 1999 + n })), [2, 1, 1, 0, 0, 0]);
+	await assert.rejects(insertTimeline(ok.bytes, ok.sheet, 4, 1, 0, 4, parseXml, serialize), /Pick years, quarters, months or days/);
+});
+
+test("a timeline of days opens at the first date, scrolls, and picks a day or a span of them", async () => {
+	const { bytes, sheet } = await pivot({}, (s) => s.replace("<v>45371</v>", "<v>45371.6</v>"));
+	const b = await insertTimeline(bytes, sheet, 4, 1, 0, 3, parseXml, serialize);
+	assert.match(await part(b, "xl/timelines/timeline1.xml"), /level="3" selectionLevel="3" scrollPosition="2024-01-15T00:00:00"\/>/);
+	const [p] = await shownOf(b);
+	assert.equal(p!.width, 408);
+	assert.deepEqual(p!.slicer!.buttons.map((x) => x.start), Array.from({ length: 14 }, (_, i) => `2024-01-${15 + i}`));
+	assert.equal(p!.slicer!.buttons[0]!.text, "15 Jan 2024");
+	// 20 March, at 2:24 pm, is a day's click away.
+	const r = await pickTimeline(b, "NativeTimeline_When", "2024-03-20", "2024-03-20", parseXml, serialize);
+	assert.deepEqual((await lines(r.bytes, sheet)).slice(1), ["Apple 3", "Grand Total 3"]);
+	assert.match(await part(r.bytes, "xl/timelineCaches/timelineCache1.xml"), /<selection startDate="2024-03-20T00:00:00" endDate="2024-03-20T00:00:00"\/>/);
+	// Shown again, it's scrolled to what's picked.
+	assert.deepEqual((await shownOf(r.bytes))[0]!.slicer!.buttons.map((x) => [x.start, x.picked]).slice(0, 2), [["2024-03-20", true], ["2024-03-21", false]]);
+	const span = await pickTimeline(b, "NativeTimeline_When", "2024-03-10", "2024-03-20", parseXml, serialize);
+	assert.deepEqual((await lines(span.bytes, sheet)).slice(1), ["Apple 3", "Pear 2", "Grand Total 5"]);
+	assert.equal((await shownOf(span.bytes))[0]!.slicer!.buttons.filter((x) => x.picked).length, 11);
+	// Months fit whole, so there's nothing to scroll.
+	assert.doesNotMatch(await part(await insertTimeline(bytes, sheet, 4, 1, 0, 2, parseXml, serialize), "xl/timelines/timeline1.xml"), /scrollPosition/);
+});
+
+test("a pick of days that ends on the 1st shows whole on a timeline of months too", async () => {
+	const { bytes, sheet } = await pivot();
+	let b = await insertTimeline(bytes, sheet, 4, 1, 0, 3, parseXml, serialize);
+	b = await insertTimeline(b, sheet, 4, 1, 0, 2, parseXml, serialize);
+	const r = await pickTimeline(b, "NativeTimeline_When", "2024-01-15", "2024-03-01", parseXml, serialize);
+	const months = (await shownOf(r.bytes))[1]!.slicer!;
+	assert.deepEqual(months.buttons.filter((x) => x.picked).map((x) => x.start), ["2024-01-01", "2024-02-01", "2024-03-01"]);
 });

@@ -760,7 +760,7 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "All", "Sum", "Jan", "As they are", "Compact", "At the top"]);
+		expect(r.picked).toEqual(["Category", "All", "Label", "Sum", "Jan", "As they are", "Compact", "At the top"]);
 		expect(r.sheets).toEqual(["Budget", "Sheet3", "Net Worth"]);
 		expect(r.cells).toEqual(["Row Labels", "Sum of Jan", "Food", 420.5, "Grand Total", 2120.5]);
 		expect(r.shown).toBe("Row Labels");
@@ -806,7 +806,7 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		expect(r.picked).toEqual(["Category", "All", "Jan", "All", "Sum", "Jan", "As they are", "Feb", "Compact", "At the top"]);
+		expect(r.picked).toEqual(["Category", "All", "Label", "Jan", "All", "Label", "Sum", "Jan", "As they are", "Feb", "Compact", "At the top"]);
 		// Category, then Jan within it, compact as Excel lays it out; the filter above, showing (All).
 		expect(r.cells).toEqual(["Feb", "(All)", "Row Labels", "Sum of Jan", "Food", 420.5, 420.5, 420.5, "Grand Total", 2120.5]);
 		expect(r.errors).toEqual([]);
@@ -842,10 +842,10 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 				await choose(0, "Date (years)");
 				press("Add row field");
 				await (window as any).__ingotSettle(200);
-				await choose(2, "Date (months)");
+				await choose(3, "Date (months)");
 				// A value is summed as it is, not by its groups.
-				out.values = [...dropdowns()[5]!.options].map((o) => o.text);
-				await choose(5, "Amt");
+				out.values = [...dropdowns()[7]!.options].map((o) => o.text);
+				await choose(7, "Amt");
 				press("Save");
 				await (window as any).__ingotSettle(300);
 				await p.editor.idle();
@@ -902,13 +902,16 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 				type("Filter by", "1");
 				press("Add row field");
 				await (window as any).__ingotSettle(200);
-				await choose(2, "Region");
+				await choose(3, "Region");
 				press("Add calculated field");
 				await (window as any).__ingotSettle(200);
 				type("Name", "Twice");
 				type("Formula", "=Amt*2");
 				const value = dropdowns().findIndex((x) => [...x.options].some((o) => o.text === "Amt") && ![...x.options].some((o) => o.text === "Date (years)"));
 				await choose(value, "Amt");
+				// Region's own, the last of the two; the top filter's choice of value sits between them now.
+				const sorted = dropdowns().map((x, i) => ([...x.options].some((o) => o.text === "Sum of Amt, smallest first") ? i : -1)).filter((i) => i >= 0);
+				await choose(sorted[sorted.length - 1]!, "Sum of Amt, smallest first");
 				press("Save");
 				await (window as any).__ingotSettle(300);
 				await p.editor.idle();
@@ -929,8 +932,8 @@ describe("Rich text, find options, the Sort window and condition filters", funct
 			return out;
 		}, book);
 		expect(r.failed).toBeUndefined();
-		// 2025 is the top year; its regions inside it, then collapsed.
-		expect(r.cells).toEqual(["2025", 112, 224, "N", 80, "S", "Grand Total", 112]);
+		// 2025 is the top year; its regions inside it, the smallest first, then collapsed.
+		expect(r.cells).toEqual(["2025", 112, 224, "S", 32, "N", "Grand Total", 112]);
 		expect(r.shut).toEqual(["2025", 112, 224, "Grand Total", 112, null, null, null]);
 		expect(r.errors).toEqual([]);
 	});

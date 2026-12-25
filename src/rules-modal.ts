@@ -3,7 +3,7 @@ import { DATE_UNITS, calcAt, calcNumber, fieldLabel, fieldUnit, groupField } fro
 import { App, Modal, Setting } from "obsidian";
 import { savedStops, type ConditionLook, type ConditionSpec, type Stop, type ValidationSpec } from "./rules";
 import { ICON_SETS, PERIODS, STOP_KINDS, iconStops, type ConditionDraft, type RuleKind } from "./rules-draft";
-import { PIVOT_FILTERS, PIVOT_FNS, PIVOT_SHOWS, filterKind, filterText, makeFilter, valueName, type PivotCalc, type PivotFilter, type PivotFn, type PivotForm, type PivotSubtotals, type PivotValue } from "./pivot-create";
+import { PIVOT_FILTERS, PIVOT_FNS, PIVOT_SHOWS, filterKind, filterText, makeFilter, valueName, type PivotCalc, type PivotFilter, type PivotFn, type PivotForm, type PivotSort, type PivotSubtotals, type PivotValue } from "./pivot-create";
 export { conditionDraft, type ConditionDraft } from "./rules-draft";
 import { iconsOf, type CondRule } from "./cond";
 
@@ -492,6 +492,8 @@ export interface PivotDraft {
 	filters: number[];
 	/** Which items its row and column fields show: by label, by a value's totals, or the top ones. */
 	shows: PivotFilter[];
+	/** How its fields are sorted, when not left as they are. */
+	sorts: PivotSort[];
 	calculated: PivotCalc[];
 	/** Its layout; no `subtotals` when its fields each have them their own way. */
 	layout: PivotForm;
@@ -541,7 +543,22 @@ export class PivotModal extends Modal {
 				dd.setValue(String(kind)).onChange((x) => { const k = Number(x); if (k !== -1) put(k < 0 ? null : makeFilter(f, k, has && kind >= 0 && PIVOT_FILTERS[k]!.by === PIVOT_FILTERS[kind]!.by ? filterText(has) : PIVOT_FILTERS[k]!.type === "count" ? "10" : "", has?.measure ?? 0)); this.draw(); });
 			});
 			s.settingEl.addClass("ingot-pivot-shown");
-			if (!has || kind < 0) return;
+			if (has && kind >= 0) typed(s, f, has, kind);
+			// By label, or by a value's totals, as Excel's More Sort Options.
+			const sort = d.sorts.find((x) => x.field === f), key = (x: PivotSort) => `${x.measure ?? ""}:${x.down ? 1 : 0}`;
+			const o = new Setting(el).setName("Sorted by").addDropdown((dd) => {
+				dd.addOption("", this.changing ? "The order they're in" : "Label");
+				for (const down of [false, true]) dd.addOption(key({ field: f, down }), down ? "Label, last first" : "Label, first to last");
+				d.values.forEach((v, measure) => { for (const down of [true, false]) dd.addOption(key({ field: f, down, measure }), `${valueName(v.fn, named(v.field))}, ${down ? "largest" : "smallest"} first`); });
+				dd.setValue(sort ? key(sort) : "").onChange((x) => {
+					const [m, down] = x.split(":");
+					d.sorts = [...d.sorts.filter((y) => y.field !== f), ...(x ? [{ field: f, down: down === "1", ...(m ? { measure: Number(m) } : {}) }] : [])];
+				});
+			});
+			o.settingEl.addClass("ingot-pivot-shown");
+		};
+		const typed = (s: Setting, f: number, has: PivotFilter, kind: number) => {
+			const put = (next: PivotFilter) => { d.shows = [...d.shows.filter((x) => x.field !== f), next]; };
 			const by = PIVOT_FILTERS[kind]!.by;
 			let text = filterText(has), measure = has.measure ?? 0;
 			s.addText((t) => { t.setValue(text).onChange((v) => { text = v; put(makeFilter(f, kind, text, measure)); }); t.inputEl.setAttribute("aria-label", "Filter by"); if (by) t.inputEl.inputMode = "decimal"; });
@@ -551,8 +568,12 @@ export class PivotModal extends Modal {
 			});
 		};
 		const named = (n: number) => d.calculated[calcAt(width, n)]?.name || (calcAt(width, n) >= 0 ? "Calculated field" : fieldLabel(this.fields, n));
-		/** A field no longer in the rows or columns has no filter. */
-		const placed = () => { d.shows = d.shows.filter((x) => d.rows.includes(x.field) || d.cols.includes(x.field)); };
+		/** A field no longer in the rows or columns has no filter, and no order. */
+		const placed = () => {
+			const has = (x: { field: number }) => d.rows.includes(x.field) || d.cols.includes(x.field);
+			d.shows = d.shows.filter(has);
+			d.sorts = d.sorts.filter(has);
+		};
 		const add = (text: string, run: () => void) => new Setting(el).addButton((b) => {
 			b.setButtonText(text).onClick(() => { run(); this.draw(); });
 			b.buttonEl.type = "button";
@@ -582,8 +603,10 @@ export class PivotModal extends Modal {
 			});
 			pick(s, v.field, false, (x) => { v.field = x; if (calcAt(width, x) >= 0) v.fn = "sum"; });
 			if (d.values.length > 1) remove(s, "value", d.values, i, () => {
-				// Filters by a value after it follow it; one by the value itself goes.
-				d.shows = d.shows.flatMap((x) => (x.measure === undefined || x.measure < i ? [x] : x.measure === i ? [] : [{ ...x, measure: x.measure - 1 }]));
+				// Filters and orders by a value after it follow it; one by the value itself goes.
+				const follow = <T extends { measure?: number }>(list: T[]) => list.flatMap((x) => (x.measure === undefined || x.measure < i ? [x] : x.measure === i ? [] : [{ ...x, measure: x.measure - 1 }]));
+				d.shows = follow(d.shows);
+				d.sorts = follow(d.sorts);
 			});
 			// Excel's Show Values As, and the row or column field it goes along.
 			const as = v.show?.as ?? "normal", along = (x: string) => !!PIVOT_SHOWS.find((k) => k.as === x)?.along;

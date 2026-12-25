@@ -246,6 +246,22 @@ export function lineBleed(sp: Element): number | null {
 	return Math.max(8, Math.ceil((Number(kid(spPr, "ln")?.getAttribute("w") ?? 0) / EMU_PER_PX || 2) * 4));
 }
 
+/** A shape's colours as CSS, its own or else its style's (null for none): `line` when it's only a line, with no inside. */
+export function shapePaint(sp: Element, theme: Record<string, string>): { line: boolean; fill: string | null; stroke: string | null; font: string | null } {
+	const spPr = kid(sp, "spPr"), style = kid(sp, "style"), ln = kid(spPr, "ln");
+	const line = sp.localName === "cxnSp" || isLinePreset(kid(spPr, "prstGeom")?.getAttribute("prst") ?? "");
+	const refColor = (name: string) => {
+		const ref = kid(style, name);
+		// A font's is "major" or "minor"; the others count from 1.
+		return ref && (name === "fontRef" ? ref.getAttribute("idx") !== "none" : Number(ref.getAttribute("idx") ?? 0) > 0) ? drawingColor(Array.from(ref.childNodes).find((n): n is Element => n.nodeType === 1) ?? null, theme) : null;
+	};
+	// Filled as its group is.
+	let filled = spPr;
+	for (let g = sp.parentNode as Element | null; g && kid(filled, "grpFill"); g = g.parentNode as Element | null) if (g.localName === "grpSp") filled = kid(g, "grpSpPr");
+	const own = fillOf(filled, theme), edge = fillOf(ln, theme);
+	return { line, fill: line || own === null ? null : own ?? refColor("fillRef"), stroke: edge === null ? null : edge ?? refColor("lnRef"), font: refColor("fontRef") };
+}
+
 /**
  * A shape (xdr:sp) or connector (xdr:cxnSp) as an SVG document w by h pixels; null when there's nothing to draw. Excel
  * slicers and timelines are drawn elsewhere, so their stand-in text boxes aren't passed here.
@@ -262,23 +278,15 @@ export function shapeSvg(sp: Element, boxW: number, boxH: number, opts: ShapeOpt
 	const xfrm = kid(spPr, "xfrm");
 	const flipH = xfrm?.getAttribute("flipH") === "1", flipV = xfrm?.getAttribute("flipV") === "1";
 	const rot = Number(xfrm?.getAttribute("rot") ?? 0) / 60000;
-	const refColor = (name: string) => {
-		const ref = kid(style, name);
-		return ref && Number(ref.getAttribute("idx") ?? 0) > 0 ? drawingColor(Array.from(ref.childNodes).find((n): n is Element => n.nodeType === 1) ?? null, theme) : null;
-	};
-	const connector = sp.localName === "cxnSp";
 	const geom = kid(spPr, "prstGeom"), cust = kid(spPr, "custGeom");
 	const prst = geom?.getAttribute("prst") ?? (cust ? "" : "rect");
-	const line = connector || isLinePreset(prst);
-	const fill = line ? null : fillOf(spPr, theme) ?? (fillOf(spPr, theme) === null ? null : refColor("fillRef"));
+	const { line, fill, stroke, font } = shapePaint(sp, theme);
 	const ln = kid(spPr, "ln");
-	const lnFill = fillOf(ln, theme);
-	const stroke = lnFill === null ? null : lnFill ?? refColor("lnRef");
 	const lnRefIdx = Number(kid(style, "lnRef")?.getAttribute("idx") ?? 0);
 	const width = ln?.getAttribute("w") ? Number(ln.getAttribute("w")) / EMU_PER_PX : stroke ? STYLE_LINE[Math.min(3, lnRefIdx)] || 1 : 0;
 	const dashVal = kid(ln, "prstDash")?.getAttribute("val");
 	const dash = !dashVal || dashVal === "solid" ? "" : /dot/i.test(dashVal) && !/dash/i.test(dashVal) ? ` stroke-dasharray="${width},${width * 2}"` : ` stroke-dasharray="${width * 4},${width * 3}"`;
-	const fontColor = refColor("fontRef") ?? `#${theme.dk1 ?? "000000"}`;
+	const fontColor = font ?? `#${theme.dk1 ?? "000000"}`;
 	const defs: string[] = [];
 	const parts: string[] = [];
 	if (line) {

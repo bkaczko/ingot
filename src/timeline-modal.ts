@@ -1,5 +1,5 @@
 import { App, Modal, Setting } from "obsidian";
-import { TIMELINE_LEVELS, timelineLevels, usualLevel, type TimelineField } from "./timeline-insert";
+import { TIMELINE_LEVELS, usualLevel, type TimelineField } from "./timeline-insert";
 
 /** Insert › Timeline: which of a pivot table's columns of dates gets one, and what it shows. `save` answers with why it
  *  couldn't be made, or null once it was; the window stays open on a reason. */
@@ -15,23 +15,22 @@ export class TimelineModal extends Modal {
 		const form = this.contentEl.createEl("form", { cls: "ingot-timeline-form" });
 		form.createEl("p", { text: `A strip of periods beside ${this.of}. Clicking one keeps only its dates.`, cls: "setting-item-description" });
 		let field = this.fields[0]!, level = usualLevel(field);
-		let fill = () => {};
+		let show = () => {};
 		new Setting(form).setName("Dates").addDropdown((d) => {
 			for (const f of this.fields) d.addOption(String(f.field), f.name || "(no heading)");
 			d.setValue(String(field.field)).onChange((v) => {
 				field = this.fields.find((f) => String(f.field) === v)!;
-				fill();
+				show();
 			});
 			d.selectEl.setAttr("aria-label", "Dates");
 		});
 		new Setting(form).setName("Show").addDropdown((d) => {
-			fill = () => {
-				d.selectEl.empty();
-				for (const l of timelineLevels(field)) d.addOption(String(l), TIMELINE_LEVELS[l]!);
+			TIMELINE_LEVELS.forEach((name, l) => d.addOption(String(l), name));
+			show = () => {
 				level = usualLevel(field);
 				d.setValue(String(level));
 			};
-			fill();
+			show();
 			d.onChange((v) => { level = Number(v); });
 			d.selectEl.setAttr("aria-label", "Show");
 		});

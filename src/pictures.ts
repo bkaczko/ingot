@@ -7,7 +7,8 @@ import { relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import { ptToPx, sheetColumns, themeColors } from "./styles";
 import { lineBleed, shapeSvg } from "./shapes";
-import { readSlicer, readTimeline, slicerLayout, slicerSvg, timelineLayout, timelineSvg } from "./slicers";
+import { readSlicer, readTimeline, slicerLayout, slicerSvg, timelineView } from "./slicers";
+import type { TimelineData } from "./slicers";
 import type { Workbook } from "./xlsx";
 
 export interface Turn { rot: number; flipH: boolean; flipV: boolean; width: number; height: number }
@@ -31,9 +32,12 @@ export interface Picture {
 	index?: number;
 	/** The ids and names of what that anchor draws, to find it again if the anchors moved since. */
 	key?: string;
+	/** A shape, text box, line or group, whose text and colours can be changed. */
+	shape?: true;
 	/** A slicer: what it filters (a table's column, or the pivot tables of a slicer cache), and where each of its buttons
-	 *  is in the picture (`item` is a pivot slicer's item in its pivot cache). */
-	slicer?: { table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
+	 *  is in the picture (`item` is a pivot slicer's item in its pivot cache). A slicer's own name is `name`;
+	 *  a timeline's `strip` is what it's drawn from, to draw another part of it. */
+	slicer?: { name?: string; table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; strip?: { data: TimelineData; accent?: string }; buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
 }
 
 const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml", webp: "image/webp" };
@@ -80,6 +84,12 @@ export function turnOf(xfrm: Element | null | undefined): { rot: number; flipH: 
 
 /** What a drawing's anchor (or mc:AlternateContent) draws, by its shapes' ids and names: it stays as other anchors move. */
 export const drawingKey = (top: Element): string => all(top, "cNvPr").map((c) => `${c.getAttribute("id") ?? ""}:${c.getAttribute("name") ?? ""}`).join("|");
+
+/** A theme's colours by their names in a drawing. */
+export function themeMap(doc: Document | null): Record<string, string> {
+	const colors = themeColors(doc);
+	return Object.fromEntries(["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"].map((n, i) => [n, colors[i]!]));
+}
 
 async function rels(zip: JSZip, part: string, parseXml: ParseXml): Promise<Map<string, { type: string; target: string; external: boolean }>> {
 	const out = new Map<string, { type: string; target: string; external: boolean }>();
@@ -189,28 +199,25 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						const name = all(el, "timeslicer")[0]!.getAttribute("name");
 						const timeline = name ? await readTimeline(zip, name, parseXml).catch(() => null) : null;
 						if (!timeline) continue;
-						const svg = timelineSvg(timeline, w, h, (await themeOf()).accent1);
-						const day = (d: Date) => d.toISOString().slice(0, 10);
-						// Each period's bar is a button: a click picks that period.
-						const buttons = timelineLayout(timeline, w, h).map((b) => ({ text: b.period.label, picked: !timeline.picked || (b.period.end >= timeline.picked.start && b.period.start <= timeline.picked.end), x: b.x, y: b.y, w: b.w, h: b.h, start: day(b.period.start), end: day(b.period.end) }));
+						const accent = (await themeOf()).accent1, { svg, buttons } = timelineView(timeline, w, h, accent);
 						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: timeline.caption, ...at,
-							...(timeline.cache ? { slicer: { timeline: timeline.cache, buttons } } : {}) });
+							...(timeline.cache ? { slicer: { timeline: timeline.cache, strip: { data: timeline, accent }, buttons } } : {}) });
 						continue;
 					}
 					if (el.localName === "graphicFrame") {
 						const name = all(el, "slicer")[0]?.getAttribute("name");
 						const slicer = name ? await readSlicer(zip, name, parseXml, workbook).catch(() => null) : null;
 						if (!slicer) continue;
-						const svg = slicerSvg(slicer, w, h, (await themeOf()).accent1);
+						const svg = slicerSvg(slicer, w, h, await themeOf());
 						const buttons = slicerLayout(slicer, w, h).map((b) => ({ text: b.item.text, picked: b.item.picked, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.item.x !== undefined ? { item: b.item.x } : {}) }));
 						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: slicer.caption, ...at,
-							...(slicer.table ? { slicer: { table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons } } : slicer.pivot ? { slicer: { pivot: slicer.pivot, buttons } } : {}) });
+							...(slicer.table ? { slicer: { name: name!, table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons } } : slicer.pivot ? { slicer: { name: name!, pivot: slicer.pivot, buttons } } : {}) });
 						continue;
 					}
 					// A shape, line or group, drawn as SVG.
 					const svg = el.localName === "grpSp" ? await groupSvg(el, w, h, await themeOf(), image) : shapeSvg(el, w, h, { theme: await themeOf(), inner: ext, ...(bleed !== null ? { bleed } : {}) });
 					if (!svg) continue;
-					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}), ...(bleed !== null ? { bleed } : {}), ...at });
+					out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), ...(name ? { name } : {}), ...(bleed !== null ? { bleed } : {}), shape: true, ...at });
 				}
 			}
 		}

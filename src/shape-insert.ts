@@ -1,5 +1,6 @@
 // Insert › Shapes and Text box: a rectangle, oval, line or arrow, or a box of text, at a cell, written in the sheet's
-// drawing as Excel writes a new one. shapes.ts draws them; drawings.ts moves, resizes and deletes them.
+// drawing as Excel writes a new one. shapes.ts draws them; shape-edit.ts changes their text and colours; drawings.ts moves,
+// resizes and deletes them.
 import { freeShapeId, openDrawing, saveDrawing } from "./drawing-add";
 import { DrawingError, EMU_PER_PX, cornerToPx, pxToCorner } from "./drawings";
 import { sheetGrid } from "./pictures";
@@ -42,7 +43,8 @@ function sizeOf(s: NewShape): { w: number; h: number } {
 
 /** Text as XML can hold it: with no control characters. */
 // eslint-disable-next-line no-control-regex -- the characters XML can't hold
-const xmlText = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\ufffe\uffff]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+export const plainText = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\ufffe\uffff]/g, "");
+const xmlText = (s: string) => plainText(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 /** Black or white, whichever reads better on a fill. */
 function onFill(fill: string | null): string {

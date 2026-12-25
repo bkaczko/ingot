@@ -279,6 +279,26 @@ export function placeDrawing(data: Uint8Array, target: DrawingTarget, p: Placeme
 	});
 }
 
+/**
+ * Changes what one of a sheet's drawings draws: `edit` is given the anchor holding it (or the mc:AlternateContent round it)
+ * and the workbook's parts, and says false when it only looked. A picture nothing in the drawing uses any more goes.
+ */
+export function editDrawing(data: Uint8Array, target: DrawingTarget, edit: (top: Element, pkg: Pkg) => Promise<boolean>, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	return change(data, parseXml, async (pkg) => {
+		const o = await openSheet(pkg, target.sheet, parseXml, false);
+		const { top } = locate(o, target), had = ridsIn(top);
+		if (!(await edit(top, pkg))) return data;
+		const still = new Set(ridsIn(o.drawingDoc.documentElement)), gone: string[] = [];
+		for (const r of all(o.drawingRels, "Relationship").filter((x) => had.includes(x.getAttribute("Id") ?? "") && !still.has(x.getAttribute("Id") ?? ""))) {
+			if (r.getAttribute("TargetMode") !== "External") gone.push(resolveTarget(o.drawingPath, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")));
+			r.parentNode?.removeChild(r);
+		}
+		await write(o, parseXml, serialize);
+		for (const part of gone) await dropIfUnused(pkg, part, parseXml, serialize);
+		return save(pkg.zip);
+	});
+}
+
 /** Brings a chart, picture or shape in front of the others on its sheet, or sends it behind them. */
 export function orderDrawing(data: Uint8Array, target: DrawingTarget, to: "front" | "back", parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return change(data, parseXml, async (pkg) => {

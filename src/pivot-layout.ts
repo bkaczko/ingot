@@ -52,11 +52,13 @@ export interface PivotWords {
 	row: string;
 	col: string;
 	values: string;
+	/** Over the only value's cells in the classic layout. */
+	single: string;
 	/** Around an item in its total's label, and before a value's name in its grand total's. */
 	total: [string, string];
 	grandOf: [string, string];
 }
-export const WORDS: PivotWords = { grand: "Grand Total", row: "Row Labels", col: "Column Labels", values: "Values", total: ["", " Total"], grandOf: ["Total ", ""] };
+export const WORDS: PivotWords = { grand: "Grand Total", row: "Row Labels", col: "Column Labels", values: "Values", single: "Total", total: ["", " Total"], grandOf: ["Total ", ""] };
 
 export interface LayoutOptions {
 	form: PivotForm;
@@ -76,6 +78,8 @@ export interface LayoutOptions {
 	headers: boolean;
 	/** Several values without a column field have a row over them that says "Values". */
 	valuesRow: boolean;
+	/** Excel's classic layout: the tabular one, but one value without a column field has its name over the row labels and "Total" over its cells. */
+	classic?: boolean;
 	words: PivotWords;
 }
 
@@ -179,7 +183,9 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	if (o.cols.length && o.grandCol) cols.push(...each({ path: [], t: "grand" }));
 	if (many && o.cols.length && partial(cols, o.cols.length)) return "it has collapsed columns with several values";
 	const valuesRow = many && !o.cols.length && o.valuesRow;
-	const heads = 1 + o.cols.length + (many && o.cols.length ? 1 : 0) + (valuesRow ? 1 : 0);
+	if (o.classic && o.form !== "tabular") return "it has Excel's classic layout with fields in compact or outline form";
+	const single = !!o.classic && !many && !o.cols.length;
+	const heads = 1 + o.cols.length + (many && o.cols.length ? 1 : 0) + (valuesRow || single ? 1 : 0);
 	const labelCols = compact ? 1 : o.rows.length;
 	const cells: LayoutCell[] = [];
 
@@ -191,7 +197,8 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	const c0 = labelCols + 1;
 	if (!o.cols.length) {
 		if (valuesRow) cells.push({ r: 1, c: c0, value: o.words.values, word: "values" });
-		o.values.forEach((name, d) => cells.push({ r: heads, c: c0 + d, value: name }));
+		if (single) cells.push({ r: 1, c: 1, value: o.values[0]! }, { r: heads, c: c0, value: o.words.single, word: "single" });
+		else o.values.forEach((name, d) => cells.push({ r: heads, c: c0 + d, value: name }));
 	} else {
 		if (!many) cells.push({ r: 1, c: 1, value: o.values[0]! });
 		if (o.colCompact) cells.push({ r: 1, c: c0, value: o.words.col, word: "col" });
@@ -234,7 +241,7 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 		cells.push(at(last));
 		prev = line.path;
 	});
-	return { rows, cols, heads, labelCols, height: heads + rows.length, width: labelCols + cols.length, firstHeaderRow: many && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows, false), colXml: linesXml(cols, many) };
+	return { rows, cols, heads, labelCols, height: heads + rows.length, width: labelCols + cols.length, firstHeaderRow: single ? 2 : many && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows, false), colXml: linesXml(cols, many) };
 }
 
 /** Whether a pivot table's repeated labels would share a line with an inner item's subtotal, which Ingot hasn't seen Excel do. */

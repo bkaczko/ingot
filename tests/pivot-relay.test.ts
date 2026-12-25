@@ -291,7 +291,10 @@ test("an item picked in a filter stays picked when the fields change, and items 
 	await sound(sorted);
 	const r = await refresh(await set(sorted, { M5: 14 }));
 	assert.deepEqual(await shown(r.bytes, byTotal.sheet), ["Row Labels|Sum of Amt", "North|15", "East|14", "South|13", "Grand Total|42"]);
-	assert.match(String(await pivotFieldsAt(sorted, byTotal.sheet, 4, 1, parseXml)), /sorted by a value/);
+	const g = await pivotFieldsAt(sorted, byTotal.sheet, 4, 1, parseXml);
+	assert.ok(typeof g !== "string", String(g));
+	const kept = await changePivot(sorted, byTotal.sheet, 4, 1, { ...g.spec, grandRow: false }, parseXml, serialize);
+	assert.deepEqual(await shown(kept.bytes, byTotal.sheet), ["Row Labels|Sum of Amt", "North|15", "South|13", "East|3"]);
 });
 
 test("a pivot table with dates or a blank in its rows is one the grid knows, and GETPIVOTDATA keeps what it can't look up", async () => {

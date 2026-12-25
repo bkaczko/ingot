@@ -4,10 +4,14 @@
 
 - Pivot tables can group dates by year, quarter, month or day: a date column's groups are fields to pick ("Date (years)"), saved as Excel saves them. The fields of a pivot table with dates grouped in Excel can be changed too.
 - Pivot tables can show only the top or bottom items, or those picked by a value or a label, and can have calculated fields (`=(Amount-Cost)/Amount`). Their items can be collapsed and expanded from the cell menu, and the fields of pivot tables that have any of these can be changed.
+- Pivot tables can be sorted by a value's totals or by label (**Sorted by** in the pivot window), and the fields of those sorted by a value, with cell formats kept with them, or in Excel's classic layout can be changed.
 - Refreshing a pivot table with dates grouped by year adds the years that are new, as Excel does.
-- **Insert timeline** adds a timeline for a pivot table's dates, and **Insert text box** and **Insert shape** add text boxes, rectangles, ellipses, lines and arrows.
+- **Insert timeline** adds a timeline for a pivot table's dates, by year, quarter, month or day; timelines scroll when their periods don't all fit, and dragging across them picks a span.
+- **Insert text box** and **Insert shape** add text boxes, rectangles, ellipses, lines and arrows.
+- **Edit shape** changes the text, fill and outline of text boxes, shapes, lines and arrows, Excel's own and those in groups included, and **Slicer settings** changes a slicer's caption, columns, button height and style. Slicers are drawn in their style's colours.
 - Sheets open at the zoom they were saved with, and **Zoom…** in the cell menu changes it while the file is open.
 - Sheets with their headings turned off show without them; **Show headings** and **Hide headings** in the cell menu save the choice as Excel does.
+- Fixed: a shape's text that takes its colour from the shape's style was drawn black.
 - Fixed: perfectly horizontal or vertical lines and arrows weren't drawn.
 - EUROCONVERT and DBCS (JIS) are worked out.
 - Fixed: `GROUPBY` and `PIVOTBY` over whole columns (`A:A`) read only the first rows.

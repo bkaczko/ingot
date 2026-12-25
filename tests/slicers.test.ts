@@ -4,7 +4,7 @@ import { readFileSync } from "fs";
 import { DOMParser } from "@xmldom/xmldom";
 import JSZip from "jszip";
 import { readPictures } from "../src/pictures";
-import { readSlicer, readTimeline, slicerSvg, timelineLabel, timelinePeriods, timelineSvg } from "../src/slicers";
+import { readSlicer, readTimeline, slicerSvg, periodCount, timelineLabel, timelinePeriods, timelineSvg, timelineView, timelineWindow } from "../src/slicers";
 import { readWorkbook } from "../src/xlsx";
 import { tableSlicerBook } from "./slicer-book";
 
@@ -54,6 +54,30 @@ test("a timeline shows its periods, the picked span shaded, and says what's pick
 	const all = (await readTimeline(zip, "Date", parseXml))!;
 	assert.equal(timelineLabel(all), "All Periods");
 	assert.equal(timelinePeriods(all).length, 24);
+});
+
+test("a timeline of a century of days makes only the ones in view, and scrolls to any", () => {
+	const d = (s: string) => new Date(`${s}T00:00:00Z`);
+	const t = { caption: "When", level: 3, bounds: { start: d("1925-01-01"), end: d("2024-12-31") }, picked: null, showHeader: true, showSelectionLabel: true, showTimeLevel: true };
+	assert.equal(periodCount(t), 36525);
+	const v = timelineView(t, 352, 144);
+	assert.deepEqual([v.buttons.length, v.buttons[0]!.start, v.bar], [12, "1925-01-01", { y: 104, h: 34, first: 0, last: 36513, page: 12 }]);
+	assert.ok(v.svg.length < 6000);
+	// Past either end is the end.
+	assert.deepEqual([timelineView(t, 352, 144, undefined, 1e9).buttons.at(-1)!.start, timelineView(t, 352, 144, undefined, -5).buttons[0]!.start], ["2024-12-31", "1925-01-01"]);
+	assert.equal(timelineView({ ...t, scroll: d("2024-02-27") }, 352, 144).buttons[2]!.start, "2024-02-29");
+	assert.deepEqual([timelineWindow({ ...t, picked: { start: d("2000-01-05"), end: d("2000-01-06") } }, 352).first, timelineWindow({ ...t, scroll: d("2000-01-01"), picked: { start: d("2000-01-05"), end: d("2000-01-06") } }, 352).first], [27397, 27393]);
+	// Every level counts its periods as it lists them, whatever day the dates start on.
+	for (const level of [0, 1, 2, 3]) for (const start of ["2023-01-01", "2023-05-17", "2022-12-31"]) {
+		const x = { ...t, level, bounds: { start: d(start), end: d("2024-08-09") } }, all = timelinePeriods(x);
+		assert.equal(all.length, periodCount(x));
+		assert.ok(all[0]!.start <= x.bounds.start && all[0]!.end >= x.bounds.start && all.at(-1)!.start <= x.bounds.end && all.at(-1)!.end >= x.bounds.end, `${level} ${start}`);
+		assert.ok(all.every((p, i) => !i || p.start.getTime() === all[i - 1]!.end.getTime() + 86_400_000));
+	}
+	// The month that's nearly over doesn't write over the next one's name; a timeline too short for its bar has none.
+	const at = (first: number) => [...timelineView(t, 352, 144, undefined, first).svg.matchAll(/>([A-Z]{3} \d{4})</g)].map((m) => m[1]);
+	assert.deepEqual([at(0), at(30), at(25)], [["JAN 1925"], ["FEB 1925"], ["JAN 1925", "FEB 1925"]]);
+	assert.equal(timelineView(t, 352, 110).bar, null);
 });
 
 test("a slicer on a grouped field shows its groups, not the dates under them", async () => {

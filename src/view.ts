@@ -51,11 +51,14 @@ import { hasCharts } from "./chart-detect";
 import { ChartEditError, chartFactsIn, editChart } from "./chart-edit";
 import { insertChart } from "./chart-insert";
 import { SlicerError, insertPivotSlicers, insertTableSlicers, pivotSlicerFields } from "./slicer-insert";
-import { SlicerModal } from "./slicer-modal";
+import { editSlicer, slicerLook } from "./slicer-edit";
+import { SlicerEditModal, SlicerModal } from "./slicer-modal";
+import { timelineView } from "./slicers";
 import { insertTimeline, timelineFields } from "./timeline-insert";
 import { TimelineModal } from "./timeline-modal";
 import { insertShape, type ShapeKind } from "./shape-insert";
-import { ShapeModal } from "./shape-modal";
+import { editShape, shapeFacts } from "./shape-edit";
+import { ShapeEditModal, ShapeModal } from "./shape-modal";
 import { SparklineChange, SparklineError, beside, changeSparklines, clearSparklines, insertSparklines, newLook, sparklineBlock, sparklinesIn } from "./sparkline-edit";
 import { SparklineModal } from "./sparkline-modal";
 import { deleteTimeline } from "./timeline-delete";
@@ -309,6 +312,8 @@ export class XlsxView extends FileView {
 	/** Pictures over the cells of each sheet, read with the charts. */
 	private pictures: Picture[] = [];
 	private chartsShown: Shown[] = [];
+	/** The first period each scrolled timeline shows, by its file and drawing. */
+	private stripsAt = new Map<string, number>();
 	/** Removes the last print's frame and its pictures' addresses. */
 	private printCleanup?: () => void;
 	/** The chart, picture or shape picked on the sheet, as Excel selects one: its key (see `objectKey`). */
@@ -1172,13 +1177,59 @@ export class XlsxView extends FileView {
 		}).open();
 	}
 
+	/** Slicer settings: the caption, columns, style and button height of the slicer named `name`. */
+	private async editSlicerAsk(name: string): Promise<void> {
+		const file = this.file, sheet = this.currentSheet();
+		if (!file || !sheet || this.cantChange("slicers")) return;
+		if (this.refuseProtected(sheet, "objects", "change slicers")) return;
+		let look;
+		try {
+			look = await slicerLook(await readSheetFile(this.app.vault, file), name, parseXml);
+		} catch (e) {
+			new Notice(e instanceof SlicerError ? e.message : `Couldn't read the slicer: ${(e as Error).message}`);
+			return;
+		}
+		new SlicerEditModal(this.app, look, async (change) => {
+			if (this.file !== file) return "The workbook isn't open here anymore.";
+			try {
+				await this.plugin.editor.replace(file, (before) => editSlicer(before, name, change, parseXml, serialize));
+				return null;
+			} catch (e) {
+				return e instanceof SlicerError ? e.message : `Couldn't change the slicer: ${(e as Error).message}`;
+			}
+		}).open();
+	}
+
+	/** Edit shape: the text and colours of a shape, or of one in a group. */
+	private async editShapeAsk(shown: Shown): Promise<void> {
+		const file = this.file, sheet = this.currentSheet(), target = shown.target;
+		if (!file || !sheet || !target || this.cantChange("shapes")) return;
+		if (this.refuseProtected(sheet, "objects", "change shapes")) return;
+		let shapes;
+		try {
+			shapes = await shapeFacts(await readSheetFile(this.app.vault, file), target, parseXml, serialize);
+		} catch (e) {
+			new Notice(e instanceof DrawingError ? e.message : `Couldn't read the shape: ${(e as Error).message}`);
+			return;
+		}
+		new ShapeEditModal(this.app, shapes, async (key, change) => {
+			if (this.file !== file) return "The workbook isn't open here anymore.";
+			try {
+				await this.plugin.editor.replace(file, (before) => editShape(before, target, key, change, parseXml, serialize));
+				return null;
+			} catch (e) {
+				return e instanceof DrawingError ? e.message : `Couldn't change the shape: ${(e as Error).message}`;
+			}
+		}).open();
+	}
+
 	/** Lets a drawn chart, picture or shape be picked, dragged and resized, and given its menu, by mouse or finger. */
 	private objectEvents(shown: Shown): void {
 		const el = shown.el;
 		el.addClass("is-movable");
 		let tap: { x: number; y: number; t: number } | null = null;
 		el.addEventListener("pointerdown", (evt) => {
-			if ((evt.target as HTMLElement).closest(".ingot-chart-edit, .ingot-slicer-item, .ingot-object-handle, .ingot-object-more")) return;
+			if ((evt.target as HTMLElement).closest(".ingot-chart-edit, .ingot-slicer-item, .ingot-strip-bar, .ingot-object-handle, .ingot-object-more, .ingot-object-edit")) return;
 			tap = null;
 			if (evt.pointerType === "mouse" && evt.button !== 0) return;
 			this.editing?.finish();
@@ -1200,7 +1251,7 @@ export class XlsxView extends FileView {
 		});
 		el.addEventListener("pointercancel", () => { tap = null; });
 		el.addEventListener("contextmenu", (evt) => {
-			if ((evt.target as HTMLElement).closest(".ingot-slicer-item")) return;
+			if ((evt.target as HTMLElement).closest(".ingot-slicer-item, .ingot-strip-bar")) return;
 			evt.preventDefault();
 			evt.stopPropagation();
 			this.pickObject(shown);
@@ -1233,13 +1284,31 @@ export class XlsxView extends FileView {
 			evt.stopPropagation();
 			this.objectMenu(shown, evt);
 		});
+		// Its window opens from a pencil, as a chart's does, where there's room beside the menu's button.
+		const edit = this.objectEdit(shown);
+		if (!edit || shown.chart.width * this.zoom < 110) return;
+		const pencil = frame.createEl("button", { cls: "ingot-object-edit clickable-icon", attr: { type: "button", "aria-label": edit.label } });
+		setIcon(pencil, "pencil");
+		pencil.addEventListener("pointerdown", (evt) => evt.stopPropagation());
+		pencil.addEventListener("click", (evt) => {
+			evt.stopPropagation();
+			edit.open();
+		});
 	}
 
-	/** A picked object's menu: delete it, or bring it in front of the others or send it behind them. */
+	/** The window that changes what a picked object shows, if it has one. */
+	private objectEdit(shown: Shown): { label: string; open: () => void } | null {
+		if (shown.editable) return { label: "Edit shape", open: () => void this.editShapeAsk(shown) };
+		if (shown.slicer) return { label: "Slicer settings", open: () => void this.editSlicerAsk(shown.slicer!) };
+		return null;
+	}
+
+	/** A picked object's menu: edit it, delete it, or bring it in front of the others or send it behind them. */
 	private objectMenu(shown: Shown, evt: MouseEvent): void {
 		const target = shown.target;
 		if (!target) return;
-		const menu = new Menu();
+		const menu = new Menu(), edit = this.objectEdit(shown);
+		if (edit) menu.addItem((i) => i.setTitle(`${edit.label}…`).setIcon("pencil").onClick(edit.open));
 		menu.addItem((i) => i.setTitle("Delete").setIcon("trash-2").onClick(() => this.deleteObject(shown)));
 		menu.addItem((i) => i.setTitle("Bring to front").setIcon("bring-to-front").onClick(() => {
 			this.changeObject(shown, "move it", (b) => orderDrawing(b, target, "front", parseXml, serialize), "chart" in target);
@@ -1636,7 +1705,7 @@ export class XlsxView extends FileView {
 		for (const p of pictures) {
 			const el = layer.createDiv({ cls: "ingot-chart ingot-picture" });
 			el.setCssStyles({ width: `${p.width}px`, height: `${p.height}px` });
-			const url = URL.createObjectURL(new Blob([p.data as Uint8Array<ArrayBuffer>], { type: p.mime }));
+			let url = URL.createObjectURL(new Blob([p.data as Uint8Array<ArrayBuffer>], { type: p.mime }));
 			const img = el.createEl("img", { attr: { src: url, alt: p.name ?? "Picture", draggable: "false" } });
 			// Turned about the middle of its box, which a quarter turn has made as wide as it was tall.
 			if (p.turn) {
@@ -1650,10 +1719,20 @@ export class XlsxView extends FileView {
 				img.addClass("is-turned");
 				img.setCssStyles({ left: `${-p.bleed}px`, top: `${-p.bleed}px`, width: `calc(100% + ${2 * p.bleed}px)`, height: `calc(100% + ${2 * p.bleed}px)` });
 			}
-			if (p.slicer) this.slicerButtons(el, p.slicer);
 			const stand: ChartResult = { part: "", sheet: p.sheet, anchor: null, from: p.from, name: p.name ?? null, title: null, width: p.width, height: p.height, types: [], warnings: [], option: null };
 			const target: DrawingTarget | undefined = p.drawing !== undefined && p.index !== undefined ? { sheet: p.sheet, drawing: p.drawing, index: p.index, ...(p.key !== undefined ? { key: p.key } : {}) } : undefined;
-			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture", ...(p.slicer?.timeline ? { timeline: p.slicer.timeline } : {}), ...(p.bleed ? { bleed: p.bleed } : {}) });
+			if (p.slicer?.strip) this.timelineStrip(el, p, target, (svg) => {
+				URL.revokeObjectURL(url);
+				img.src = url = URL.createObjectURL(new Blob([svg], { type: p.mime }));
+				// Its copies in the frozen rows and columns scroll with it.
+				for (const pane of this.chartsShown.find((s) => s.el === el)?.panes ?? []) {
+					pane.querySelector("img")!.src = url;
+					const bar = pane.querySelector("input"), own = el.querySelector("input");
+					if (bar && own) bar.value = own.value;
+				}
+			});
+			else if (p.slicer) this.slicerButtons(el, p.slicer);
+			this.chartsShown.push({ el, chart: stand, free: () => URL.revokeObjectURL(url), panes: [], target, kind: p.mime === "image/svg+xml" ? "shape" : "picture", ...(p.slicer?.timeline ? { timeline: p.slicer.timeline } : {}), ...(p.bleed ? { bleed: p.bleed } : {}), ...(p.shape ? { editable: true } : {}), ...(p.slicer?.name ? { slicer: p.slicer.name } : {}) });
 		}
 		for (const chart of charts) {
 			const el = layer.createDiv({ cls: "ingot-chart", attr: { "aria-label": chart.title ?? chart.name ?? "Chart" } });
@@ -1672,13 +1751,16 @@ export class XlsxView extends FileView {
 	 * A table slicer's buttons, over its picture: a click shows only that value, and Ctrl or Cmd adds or takes one away,
 	 * as in Excel. Picking every value clears the filter.
 	 */
-	private slicerButtons(el: HTMLElement, slicer: NonNullable<Picture["slicer"]>): void {
+	private slicerButtons(el: HTMLElement, slicer: NonNullable<Picture["slicer"]>, target?: DrawingTarget): void {
 		if (slicer.pivot ?? slicer.timeline) el.dataset.slicerCache = slicer.pivot ?? slicer.timeline;
 		for (const b of slicer.buttons) {
 			const button = el.createEl("button", { cls: "ingot-slicer-item", attr: { type: "button", "aria-label": b.text, "aria-pressed": String(b.picked) } });
 			button.setCssProps({ "--ingot-x": `${b.x}px`, "--ingot-y": `${b.y}px`, "--ingot-w": `${b.w}px`, "--ingot-h": `${b.h}px` });
+			let dragged = false;
+			if (slicer.timeline) this.dragPeriods(button, slicer, b, target, (v) => { dragged = v; });
 			button.addEventListener("click", (evt) => {
 				evt.stopPropagation();
+				if (dragged) return;
 				if (slicer.pivot) {
 					this.pickPivot(slicer, b, evt.ctrlKey || evt.metaKey);
 					return;
@@ -1708,16 +1790,89 @@ export class XlsxView extends FileView {
 		}
 	}
 
+	/** A drag from one of a timeline's periods to another picks all of them, as in Excel. A finger's scrolls the sheet until
+	 *  the timeline is picked, as with any drawing. `did` is told whether one was, as a click follows it. */
+	private dragPeriods(button: HTMLElement, slicer: NonNullable<Picture["slicer"]>, b: { start?: string; end?: string }, target: DrawingTarget | undefined, did: (dragged: boolean) => void): void {
+		button.addEventListener("pointerdown", (evt) => {
+			did(false);
+			if (evt.pointerType === "mouse" ? evt.button !== 0 : !target || this.pickedKey !== objectKey(target)) return;
+			const end = (e: PointerEvent) => {
+				button.removeEventListener("pointerup", end);
+				button.removeEventListener("pointercancel", end);
+				if (e.type !== "pointerup") return;
+				const all = Array.from(button.parentElement?.querySelectorAll<HTMLElement>(".ingot-slicer-item") ?? []);
+				const to = slicer.buttons[all.findIndex((x) => { const r = x.getBoundingClientRect(); return e.clientX >= r.left && e.clientX < r.right; })];
+				if (!to?.start || !to.end || !b.start || !b.end || to.start === b.start) return;
+				did(true);
+				this.pickPeriod(slicer, { start: b.start < to.start ? b.start : to.start, end: b.end > to.end ? b.end : to.end }, false);
+			};
+			try {
+				button.setPointerCapture(evt.pointerId);
+			} catch {
+				// a pointer the browser no longer tracks
+			}
+			button.addEventListener("pointerup", end);
+			button.addEventListener("pointercancel", end);
+		});
+	}
+
+	/** A timeline's periods, over its picture, and under them, when more than fit, a bar that scrolls to the rest. Only the
+	 *  periods in view are drawn (`redraw` shows another image): years of days are thousands. */
+	private timelineStrip(el: HTMLElement, p: Picture, target: DrawingTarget | undefined, redraw: (svg: string) => void): void {
+		const slicer = p.slicer!, { data, accent } = slicer.strip!;
+		const key = `${this.file?.path ?? ""}|${target ? objectKey(target) : slicer.timeline}`;
+		let view = timelineView(data, p.width, p.height, accent), slider: HTMLInputElement | null = null;
+		const buttons = () => {
+			el.querySelectorAll(".ingot-slicer-item").forEach((b) => b.remove());
+			this.slicerButtons(el, { ...slicer, buttons: view.buttons }, target);
+			slider?.setAttr("aria-valuetext", view.buttons[0]?.text ?? "");
+		};
+		const go = (first: number) => {
+			view = timelineView(data, p.width, p.height, accent, first);
+			this.stripsAt.set(key, view.bar?.first ?? 0);
+			if (slider) slider.value = String(view.bar?.first ?? 0);
+			redraw(view.svg);
+			buttons();
+		};
+		const { bar } = view;
+		if (bar) {
+			const row = el.createDiv({ cls: "ingot-strip-bar" });
+			row.setCssProps({ "--ingot-y": `${bar.y}px`, "--ingot-h": `${bar.h}px` });
+			// The grid's own keys and picks aren't for these.
+			for (const type of ["pointerdown", "keydown", "dblclick"]) row.addEventListener(type, (evt) => evt.stopPropagation());
+			const arrow = (icon: string, label: string, by: number) => {
+				const b = row.createEl("button", { cls: "clickable-icon", attr: { type: "button", "aria-label": label } });
+				setIcon(b, icon);
+				b.addEventListener("click", (evt) => {
+					evt.stopPropagation();
+					go((view.bar?.first ?? 0) + by);
+					this.placeCharts();
+				});
+			};
+			arrow("chevron-left", "Earlier dates", -bar.page);
+			slider = row.createEl("input", { type: "range", attr: { min: "0", max: String(bar.last), step: "1", "aria-label": "Dates in view" } });
+			slider.value = String(bar.first);
+			slider.addEventListener("input", () => go(Number(slider!.value)));
+			slider.addEventListener("change", () => this.placeCharts());
+			arrow("chevron-right", "Later dates", bar.page);
+		}
+		// Where it was scrolled to, when the sheet is drawn again.
+		const at = this.stripsAt.get(key);
+		if (bar && at !== undefined && at !== bar.first) go(at);
+		else buttons();
+	}
+
 	/** A click on a timeline's period: its pivot tables keep only that period's dates (with Shift, the span from those
 	 *  picked to it), and are refreshed, as in Excel. */
-	private pickPeriod(slicer: NonNullable<Picture["slicer"]>, b: NonNullable<Picture["slicer"]>["buttons"][number], extending: boolean): void {
+	private pickPeriod(slicer: NonNullable<Picture["slicer"]>, b: { start?: string; end?: string }, extending: boolean): void {
 		const file = this.file;
 		if (!file || !b.start || !b.end || this.cantChange() || this.pivotsLocked("change its pivot tables")) return;
 		let start = b.start, end = b.end;
-		const on = slicer.buttons.filter((x) => x.picked && x.start && x.end);
-		if (extending && on.length && on.length < slicer.buttons.length) {
-			start = [start, ...on.map((x) => x.start!)].sort()[0]!;
-			end = [end, ...on.map((x) => x.end!)].sort().reverse()[0]!;
+		// The picked dates may be scrolled out of view.
+		const on = slicer.strip?.data.picked;
+		if (extending && on) {
+			start = [start, on.start.toISOString().slice(0, 10)].sort()[0]!;
+			end = [end, on.end.toISOString().slice(0, 10)].sort()[1]!;
 		}
 		let report: RefreshReport | null = null;
 		this.plugin.editor.replace(file, async (before) => {
@@ -2469,8 +2624,8 @@ export class XlsxView extends FileView {
 		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
-		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2518,8 +2673,8 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
 		const r = spec.rect;
 		const where = `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
@@ -6085,6 +6240,10 @@ interface Shown {
 	/** Where it is in the file, for moving, resizing and deleting it; none for one Ingot can't change. */
 	target?: DrawingTarget;
 	kind?: "chart" | "picture" | "shape";
+	/** A shape, line or group, whose text and colours can be changed. */
+	editable?: true;
+	/** A slicer's name, when it's one. */
+	slicer?: string;
 	/** A timeline's cache, when it's one. */
 	timeline?: string;
 	/** A line or arrow, which can be flat: how far its image goes past its box. */

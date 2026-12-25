@@ -165,7 +165,7 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 		form: [...forms][0]!, colCompact: [...colForms][0] ?? true, rows: rowOrder.map(field), cols: colOrder.map(field),
 		rowLeaves: leaves(rows, rowOrder), colLeaves: leaves(cols, colOrder), values: data.map((d) => nameOf(d, "name") ?? ""),
 		grandRow: !off(root.getAttribute("rowGrandTotals")), grandCol: !off(root.getAttribute("colGrandTotals")), headers: !off(root.getAttribute("showHeaders")),
-		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", words: learnt.words,
+		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", classic: on(root.getAttribute("gridDropZones")), words: learnt.words,
 	};
 	// Blank rows under more than one level of items: Ingot hasn't seen how Excel joins them.
 	if (opts.rows.slice(0, -1).filter((f) => f.blank).length > 1) return "it has blank rows after the items of several fields";

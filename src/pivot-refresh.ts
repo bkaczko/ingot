@@ -791,8 +791,8 @@ export function lockedPivots(wb: Workbook): Sheet | undefined {
 }
 
 /** The workbook with every pivot table's values worked out again from its cells (Excel's Refresh All), or only those of
- *  the pivot table whose part is `only`. Those whose parts are in `must` are laid out again if they need it, or it throws. */
-export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { fromCache?: boolean; only?: string; must?: Set<string> } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+ *  the pivot table whose part is `only` (`sorted`: it has to end up in the order of its values). Those whose parts are in `must` are laid out again if they need it, or it throws. */
+export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { fromCache?: boolean; only?: string; must?: Set<string>; sorted?: boolean } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
 	const zip = await JSZip.loadAsync(bytes);
 	const wb = await readWorkbook(bytes, parseXml);
 	const report: RefreshReport = { tables: 0, changed: 0, newItems: [], skipped: [], refiltered: [], relaid: [], charts: [] };
@@ -911,6 +911,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			if (got.kept.length && (!same || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
 				const others = (await Promise.all((await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable") && x.target !== r.target).map((x) => text(x.target)))).flatMap((x) => (x ? pivotAreas(parseXml(x)) : []));
 				const re = relayPivot({ def, cache, plan, recs: got.kept, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml });
+				if ("why" in re && opts.sorted) { report.skipped.push(re.why); continue; }
 				if (("same" in re && re.same) || ("why" in re && same)) {
 					// Sorted by a value, and in that order still (or in one Ingot can't tell).
 					def = parseXml(defXml);

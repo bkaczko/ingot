@@ -1,4 +1,4 @@
-// Insert › Timeline: a strip of years, quarters or months for a pivot table's column of dates, beside it on its sheet.
+// Insert › Timeline: a strip of years, quarters, months or days for a pivot table's column of dates, beside it on its sheet.
 // Excel keeps one as it does a slicer: its look (xl/timelines), what it filters (xl/timelineCaches), its frame in the
 // sheet's drawing, and lists of both in the sheet and the workbook. slicers.ts reads and draws them; pivot-refresh.ts filters.
 import { SHEET_ORDER, addContentType, addRel, freePath, relativeTarget } from "./comments";
@@ -25,21 +25,20 @@ const NS_TIME = "http://schemas.microsoft.com/office/drawing/2012/timeslicer";
 const HEAD = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`;
 const SHEET_URI = "{7E03D99C-DC04-49d9-9315-930204A7B6E9}", WORKBOOK_URI = "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}";
 
-/** A new timeline's height as Excel makes one, and its width: Excel's, or wider so every period has room, since what
- *  doesn't fit isn't drawn. */
+/** A new timeline's height as Excel makes one, and its width: Excel's, or wider so that up to LONGEST periods (or two
+ *  weeks of days) have room; it scrolls to the rest. */
 const HEIGHT = 144, WIDTH = 352, PERIOD = 28, GAP = 12;
-const LONGEST = 36;
+const LONGEST = 36, DAYS = 14;
 
-/** What a timeline shows a bar for: Excel's level 0, 1 or 2. (Its level 3, days, wouldn't fit without scrolling.) */
-export const TIMELINE_LEVELS = ["Years", "Quarters", "Months"];
+/** What a timeline shows a bar for: Excel's level 0, 1, 2 or 3. */
+export const TIMELINE_LEVELS = ["Years", "Quarters", "Months", "Days"];
 
 /** A column of dates that can have a timeline: the years it covers. */
 export interface TimelineField { field: number; name: string; from: number; to: number }
 
-const count = (f: { from: number; to: number }, level: number) => (f.to - f.from + 1) * [1, 4, 12][level]!;
-/** The levels short enough to draw whole, and the one a new timeline starts with: the finest that fits Excel's size. */
-export const timelineLevels = (f: { from: number; to: number }): number[] => [0, 1, 2].filter((l) => !l || count(f, l) <= LONGEST);
-export const usualLevel = (f: { from: number; to: number }): number => timelineLevels(f).filter((l) => !l || count(f, l) * PERIOD <= WIDTH - 16).at(-1)!;
+const count = (f: { from: number; to: number }, level: number) => (f.to - f.from + 1) * [1, 4, 12, 365][level]!;
+/** The level a new timeline starts with: the finest that shows whole at Excel's size. */
+export const usualLevel = (f: { from: number; to: number }): number => [2, 1].find((l) => count(f, l) * PERIOD <= WIDTH - 16) ?? 0;
 
 const kids = (el: Element | null | undefined, name?: string): Element[] => (el ? Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (!name || (n as Element).localName === name)) : []);
 const kid = (el: Element | null | undefined, name: string): Element | undefined => kids(el, name)[0];
@@ -164,9 +163,10 @@ function asDates(p: PivotParts, field: Element, d: { min: string; max: string; b
 }
 
 /** Insert › Timeline: one for the field of dates `field` (by its place in the pivot table's data), with a bar for each
- *  year, quarter or month (`level`), right of the pivot table. A field that has one shares its cache, so both show the
+ *  year, quarter, month or day (`level`), right of the pivot table. A field that has one shares its cache, so both show the
  *  same pick. */
 export async function insertTimeline(data: Uint8Array, sheet: string, row: number, col: number, field: number, level: number, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	if (!TIMELINE_LEVELS[level]) throw new SlicerError("Pick years, quarters, months or days.");
 	const pkg = await openPackage(data, parseXml);
 	if (pkg.strict) return transitionally(data, (plain) => insertTimeline(plain, sheet, row, col, field, level, parseXml, serialize));
 	const p = await pivotParts(data, pkg, sheet, row, col, parseXml, "timeline");
@@ -188,7 +188,6 @@ export async function insertTimeline(data: Uint8Array, sheet: string, row: numbe
 		const bounds = kid(kid(el, "state"), "bounds"), min = bounds?.getAttribute("startDate"), max = bounds?.getAttribute("endDate");
 		if (min && max) span = yearsOf({ min, max });
 	}
-	if (!timelineLevels(span).includes(level)) throw new SlicerError(`${unescapeText(source)} covers too many years to show ${TIMELINE_LEVELS[level]?.toLowerCase() ?? "that"}. Pick a longer period.`);
 	if (!cache) {
 		cache = freeName(`NativeTimeline_${unescapeText(source).replace(/[^\p{L}\p{N}_.]/gu, "_")}`.slice(0, 240), caches, "");
 		if (dates.plain) asDates(p, of, dates, book.date1904);
@@ -227,11 +226,14 @@ export async function insertTimeline(data: Uint8Array, sheet: string, row: numbe
 	const name = freeName(unescapeText(caption).replace(/\s+/g, " ").trim() || "Timeline", names, " ");
 	const el = doc.createElementNS(NS_X15, doc.documentElement.prefix ? `${doc.documentElement.prefix}:timeline` : "timeline");
 	for (const [k, v] of [["name", name], ["cache", cache], ["caption", caption], ["level", String(level)], ["selectionLevel", String(level)]] as const) el.setAttribute(k, v);
+	// Where all of it doesn't fit, it opens at the first date there is.
+	const width = Math.max(WIDTH, Math.min(count(span, level), level === 3 ? DAYS : LONGEST) * PERIOD + 16);
+	if (count(span, level) * PERIOD + 16 > width) el.setAttribute("scrollPosition", `${dates.min.slice(0, 10)}T00:00:00`);
 	doc.documentElement.appendChild(el);
 	put(part, doc);
 
 	const start = cornerToPx(grid, { col: p.place.col, colOff: 0, row: p.place.row - 1, rowOff: 0 });
-	const at = { x: start.x + GAP, y: start.y, w: Math.max(WIDTH, count(span, level) * PERIOD + 16), h: HEIGHT };
+	const at = { x: start.x + GAP, y: start.y, w: width, h: HEIGHT };
 	const corner = (tag: string, x: number, y: number) => { const c = pxToCorner(grid, x, y); return `<xdr:${tag}><xdr:col>${c.col}</xdr:col><xdr:colOff>${c.colOff}</xdr:colOff><xdr:row>${c.row}</xdr:row><xdr:rowOff>${c.rowOff}</xdr:rowOff></xdr:${tag}>`; };
 	const frame = parseXml(frameXml(freeShapeId(drawing), name, corner("from", at.x, at.y) + corner("to", at.x + at.w, at.y + at.h), at)).documentElement;
 	drawing.doc.documentElement.appendChild(drawing.doc.importNode(frame, true));

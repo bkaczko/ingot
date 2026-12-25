@@ -971,8 +971,11 @@
 .ingot-chart.is-movable.is-line > img { pointer-events: auto; }
 .ingot-chart.is-movable .ingot-chart-edit,
 .ingot-chart.is-movable .ingot-slicer-item,
+.ingot-chart.is-movable .ingot-strip-bar,
+.ingot-chart.is-movable .ingot-strip-bar > *,
 .ingot-chart.is-movable .ingot-object-handle,
-.ingot-chart.is-movable .ingot-object-more { pointer-events: auto; }
+.ingot-chart.is-movable .ingot-object-more,
+.ingot-chart.is-movable .ingot-object-edit { pointer-events: auto; }
 
 /* The picked one: a frame, handles to resize it by, and a button for its menu. Once picked a finger drags it. */
 .ingot-chart.is-picked {
@@ -1018,6 +1021,17 @@
 	transform-origin: 0 0;
 }
 .is-mobile .ingot-object-more { top: calc(22px / var(--ingot-zoom, 1)); left: calc(22px / var(--ingot-zoom, 1)); }
+/* A picked shape's or slicer's pencil, across from the menu's button. */
+.ingot-object-edit {
+	position: absolute;
+	top: calc(14px / var(--ingot-zoom, 1));
+	right: calc(14px / var(--ingot-zoom, 1));
+	background: var(--background-primary);
+	--icon-size: var(--icon-s);
+	transform: scale(calc(1 / var(--ingot-zoom, 1)));
+	transform-origin: 100% 0;
+}
+.is-mobile .ingot-object-edit { top: calc(22px / var(--ingot-zoom, 1)); right: calc(22px / var(--ingot-zoom, 1)); }
 
 .ingot-chart.is-hidden {
 	display: none;
@@ -1296,7 +1310,26 @@
 	pointer-events: auto;
 	cursor: pointer;
 }
+/* Obsidian pads buttons on a tablet, which would widen these past the next one. */
+.ingot-charts .ingot-chart .ingot-slicer-item { padding: 0; }
 .ingot-slicer-item:hover { background: rgba(0, 0, 0, 0.06); }
+/* Under a timeline with more periods than fit: arrows a page at a time, and a slider over all of them. */
+.ingot-strip-bar {
+	position: absolute;
+	left: 4px;
+	right: 4px;
+	top: var(--ingot-y);
+	height: var(--ingot-h);
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	pointer-events: auto;
+	touch-action: none;
+	/* The timeline is drawn on white whatever the theme. */
+	--icon-color: #595959;
+}
+.ingot-strip-bar .clickable-icon { flex: none; width: 36px; height: 100%; padding: 0; justify-content: center; }
+.ingot-strip-bar input[type="range"] { flex: 1; min-width: 0; margin: 0; }
 
 /* Outline groups (Data › Group): a bar along the grouped headings, a step in for each level, and the summary heading's
    button that collapses or expands its group. */
