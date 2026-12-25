@@ -126,7 +126,7 @@ export class ShapeEditModal extends Modal {
 		};
 		if (this.shapes.length > 1) {
 			const pick = new Setting(form).setName("Shape in the group").addDropdown((d) => {
-				this.shapes.forEach((s, i) => d.addOption(String(i), s.text.trim() ? `${s.name}: ${s.text.trim().replace(/\s+/g, " ").slice(0, 30)}` : s.name));
+				this.shapes.forEach((s, i) => { d.addOption(String(i), s.text.trim() ? `${s.name}: ${s.text.trim().replace(/\s+/g, " ").slice(0, 30)}` : s.name); });
 				d.onChange((v) => {
 					shape = this.shapes[Number(v)]!;
 					draw();

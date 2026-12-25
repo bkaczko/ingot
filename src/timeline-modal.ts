@@ -25,7 +25,7 @@ export class TimelineModal extends Modal {
 			d.selectEl.setAttr("aria-label", "Dates");
 		});
 		new Setting(form).setName("Show").addDropdown((d) => {
-			TIMELINE_LEVELS.forEach((name, l) => d.addOption(String(l), name));
+			TIMELINE_LEVELS.forEach((name, l) => { d.addOption(String(l), name); });
 			show = () => {
 				level = usualLevel(field);
 				d.setValue(String(level));

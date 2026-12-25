@@ -40,4 +40,12 @@ export default defineConfig(
 		},
 	},
 	...obsidianmd.configs.recommended,
+	{
+		// Obsidian's own review warns about these, though the recommended rules leave them off.
+		files: ['src/**/*.ts'],
+		rules: {
+			'@typescript-eslint/no-misused-promises': 'error',
+			'obsidianmd/prefer-create-el': 'error',
+		},
+	},
 );
