@@ -11,6 +11,8 @@
 - **Edit shape** changes the text, fill and outline of text boxes, shapes, lines and arrows, Excel's own and those in groups included, and **Slicer settings** changes a slicer's caption, columns, button height and style. Slicers are drawn in their style's colours.
 - Sheets open at the zoom they were saved with, and **Zoom…** in the cell menu changes it while the file is open.
 - Sheets with their headings turned off show without them; **Show headings** and **Hide headings** in the cell menu save the choice as Excel does.
+- Fixed: Obsidian's button colour covered a slicer's buttons, hiding their text.
+- Fixed: on a phone or tablet, dragging a picked chart, picture or shape, a column's edge or the fill handle could swipe Obsidian's sidebar open.
 - Fixed: a shape's text that takes its colour from the shape's style was drawn black.
 - Fixed: perfectly horizontal or vertical lines and arrows weren't drawn.
 - EUROCONVERT and DBCS (JIS) are worked out.

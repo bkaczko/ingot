@@ -1296,23 +1296,28 @@
 	background-image: linear-gradient(color-mix(in srgb, var(--interactive-accent) 15%, transparent), color-mix(in srgb, var(--interactive-accent) 15%, transparent)), var(--ingot-sparkline);
 }
 
-/* A table slicer's buttons, over its picture, take clicks where the rest of it lets them through. */
-.ingot-slicer-item {
+/* A table slicer's buttons, over its picture, take clicks where the rest of it lets them through. They're clear, so what's
+   drawn under them shows: Obsidian fills, rounds and pads every button, more so on a phone or tablet. */
+.ingot-charts button.ingot-slicer-item.ingot-slicer-item {
 	position: absolute;
 	left: var(--ingot-x);
 	top: var(--ingot-y);
 	width: var(--ingot-w);
 	height: var(--ingot-h);
+	min-width: 0;
+	min-height: 0;
 	padding: 0;
 	background: transparent;
 	border: none;
+	border-radius: 0;
 	box-shadow: none;
 	pointer-events: auto;
 	cursor: pointer;
 }
-/* Obsidian pads buttons on a tablet, which would widen these past the next one. */
-.ingot-charts .ingot-chart .ingot-slicer-item { padding: 0; }
-.ingot-slicer-item:hover { background: rgba(0, 0, 0, 0.06); }
+@media (hover: hover) {
+	.ingot-charts button.ingot-slicer-item.ingot-slicer-item:hover { background: rgba(0, 0, 0, 0.06); }
+}
+.ingot-charts button.ingot-slicer-item.ingot-slicer-item:focus-visible { box-shadow: 0 0 0 2px var(--interactive-accent); }
 /* Under a timeline with more periods than fit: arrows a page at a time, and a slider over all of them. */
 .ingot-strip-bar {
 	position: absolute;

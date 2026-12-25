@@ -3,7 +3,7 @@
 // lay out again without losing anything Excel would keep (groups, calculated fields, label filters…).
 import { ALONG, PivotError, createPivot, isPercent, keyOf, lineKey, order, valueKey } from "./pivot-create";
 import type { PivotCalc, PivotFilter, PivotFn, PivotForm, PivotPlace, PivotShow, PivotSort, PivotSpec, PivotSubtotals } from "./pivot-create";
-import { calcNumber, dateColumns, fieldKey, groupField, groupItemKey, readDateGroups } from "./pivot-dates";
+import { calcAt, calcNumber, dateColumns, fieldKey, fieldUnit, groupField, groupItemKey, readDateGroups } from "./pivot-dates";
 import type { DateUnit } from "./pivot-dates";
 import { headingIndexes, headingOf } from "./pivot-refresh";
 import { followPivots } from "./pivot-chart";
@@ -363,6 +363,23 @@ async function findPivot(data: Uint8Array, sheetName: string, row: number, col: 
 	return "Select a cell of a pivot table first.";
 }
 
+/** The items `L` levels into `paths`, in one order for all the groups they're in: each group's own, where they agree. */
+function inOneOrder(paths: number[][], L: number): number[] {
+	const groups = new Map<string, number[]>();
+	for (const p of paths) if (p.length > L) {
+		const k = p.slice(0, L).join(","), g = groups.get(k) ?? [];
+		if (!g.includes(p[L]!)) groups.set(k, [...g, p[L]!]);
+	}
+	let lists = [...groups.values()];
+	const out: number[] = [];
+	while (lists.length) {
+		const next = (lists.find((l) => lists.every((x) => x.indexOf(l[0]!) <= 0)) ?? lists[0]!)[0]!;
+		out.push(next);
+		lists = lists.map((l) => l.filter((x) => x !== next)).filter((l) => l.length);
+	}
+	return out;
+}
+
 const shapeFor = (was: ReadLayout): PivotShape => ({ layout: was.layout, rowOrder: was.shape.rowOrder, colOrder: was.shape.colOrder, compact: was.shape.opts.form === "compact" });
 
 /** The fields of the pivot table at (row, col), for the pivot window, or why Ingot can't change them. */
@@ -410,6 +427,17 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		if (list && was && isPercent(was.show?.as) !== isPercent(v.show?.as)) list[n] = undefined;
 	});
 	place.valueFormats = formats;
+	// A field no longer sorted by a value keeps its items in the order they were shown.
+	const was = found.was, listed = found.index();
+	const keyOfField = (n: number) => { const u = fieldUnit(width, n); return fieldKey(fields.headings[u.field] ?? "", u.unit); };
+	const loose = new Set((fields.spec.sorts ?? []).filter((s) => s.measure !== undefined && !wants.sorts?.some((x) => x.field === s.field)).map((s) => keyOfField(s.field)));
+	if (loose.size && typeof was !== "string") {
+		place.itemOrder = new Map(place.itemOrder);
+		for (const [lines, axis] of [[was.shape.rows, was.shape.rowOrder], [was.shape.cols, was.shape.colOrder]] as const) axis.forEach((f, L) => {
+			const at = listed[f];
+			if (at && loose.has(at.key)) place.itemOrder!.set(at.key, inOneOrder(lines.map((l) => l.path), L).flatMap((k) => at.items[k] ?? []));
+		});
+	}
 
 	// The old pivot table and its cache go.
 	const pkg = await openPackage(data, parseXml);
@@ -490,13 +518,25 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		const next = await findPivot(bytesNow, sheet, now.r1, now.c1, parseXml);
 		if (typeof next === "string" || typeof next.was === "string") throw new PivotError("Ingot can't put the pivot table's own formats back after this change. Change it in Excel.");
 		const before = found.index(), after = next.index();
+		// A value summarised another way is still that value, unless another is a closer match.
+		const from = fields.spec.values, to = wants.values, goes = new Map<number, number>();
+		from.forEach((_, d) => { const i = to.findIndex((_x, j) => valueKey(wants, j, width) === valueKey(fields.spec, d, width) && nth(wants, j) === nth(fields.spec, d)); if (i >= 0) goes.set(d, i); });
+		from.forEach((v, d) => { if (goes.has(d)) return; const taken = new Set(goes.values()), i = to.findIndex((x, j) => x.field === v.field && !taken.has(j)); if (i >= 0 && calcAt(width, v.field) < 0) goes.set(d, i); });
+		const root = parseXml((await (await openPackage(bytesNow, parseXml)).read(made.path))!).documentElement, shape = shapeFor(next.was);
+		const axes: [string, number[]][] = [["axisRow", shape.rowOrder], ["axisCol", shape.colOrder], ["axisPage", kids(kid(root, "pageFields"), "pageField").map((p) => Number(p.getAttribute("fld")))]];
+		const at = (f: number) => { const old = before[f]; return old ? after.findIndex((x) => x?.key === old.key) : -1; };
+		const wasCompact = typeof found.was !== "string" && shapeFor(found.was).compact;
 		const xml = carryFormats(found.formats.areas, (f) => {
-			const old = before[f], at = old ? after.findIndex((x) => x?.key === old.key) : -1;
-			return at < 0 ? null : { field: at, item: (k) => { const i = after[at]!.items.findIndex((ks) => ks.some((x) => old!.items[k]?.includes(x))); return i < 0 ? null : i; } };
-		}, (d) => {
-			if (!fields.spec.values[d]) return null;
-			const key = valueKey(fields.spec, d, width), n = nth(fields.spec, d), i = wants.values.findIndex((_, j) => valueKey(wants, j, width) === key && nth(wants, j) === n);
-			return i < 0 ? null : i;
+			const old = before[f], now = at(f);
+			return now < 0 ? null : { field: now, item: (k) => { const i = after[now]!.items.findIndex((ks) => ks.some((x) => old!.items[k]?.includes(x))); return i < 0 ? null : i; } };
+		}, (d) => goes.get(d) ?? null, (f, axis, was) => {
+			// The compact form has one heading for all of an axis: its first field's.
+			const all = axes.find(([a]) => a === axis)?.[1] ?? [];
+			if (shape.compact && wasCompact && axis !== "axisPage" && was === 0 && all.length) return { field: all[0]!, axis, at: 0 };
+			const now = at(f), [name, order] = axes.find(([, fs]) => fs.includes(now)) ?? [];
+			if (now < 0 || !name || !order) return null;
+			const k = order.indexOf(now);
+			return shape.compact && name !== "axisPage" && k > 0 ? null : { field: now, axis: name, at: k };
 		});
 		if (xml) {
 			const p = await openPackage(bytesNow, parseXml), def = (await p.read(made.path))!, root = parseXml(def.replace("</dataFields>", `</dataFields>${xml}`));

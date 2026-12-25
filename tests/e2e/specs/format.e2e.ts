@@ -633,6 +633,7 @@ describe("Formatting, column widths and CSV files", function () {
 			const wb = await p.workbooks.get(file);
 			// Convert it: a copy as .xlsx opens in its place, and the CSV file stays as it was.
 			(app as any).commands.executeCommandById("ingot:convert-to-xlsx");
+			for (let i = 0; i < 65 && !/\.xlsx$/.test(app.workspace.getActiveFile()?.path ?? ""); i++) await new Promise((done) => window.setTimeout(done, 200));
 			await (window as any).__ingotSettle(2000);
 			const active = app.workspace.getActiveFile();
 			const copy = active ? await p.workbooks.get(active) : null;

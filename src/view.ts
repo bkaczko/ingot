@@ -227,6 +227,12 @@ const filteredOut = (sheet: Sheet, row: number) => !!sheet.hiddenRows?.has(row) 
 /** What a notice says of pivot tables whose charts were left alone. */
 const chartsLeft = (names: string[]) => `The chart of ${names.slice(0, 3).join(", ")}${names.length > 3 ? "…" : ""} still shows what it did. Excel draws it again when it opens the file.`;
 
+/** Marks something dragged by its own code, so that on a phone or tablet the drag doesn't also swipe Obsidian's sidebar open. */
+function ownDrag<T extends HTMLElement>(el: T): T {
+	el.dataset.ignoreSwipe = "true";
+	return el;
+}
+
 export class XlsxView extends FileView {
 	private workbook: Workbook | null = null;
 	/** Files picked for links to other workbooks when several have the name, by workbook and the link's target. */
@@ -1263,11 +1269,13 @@ export class XlsxView extends FileView {
 	private pickObject(shown: Shown | null): void {
 		for (const x of this.chartsShown) {
 			x.el.removeClass("is-picked");
+			delete x.el.dataset.ignoreSwipe;
 			x.el.querySelector(".ingot-object-frame")?.remove();
 		}
 		this.pickedKey = shown?.target ? objectKey(shown.target) : null;
 		if (!shown?.target) return;
 		shown.el.addClass("is-picked");
+		ownDrag(shown.el);
 		const frame = shown.el.createDiv({ cls: "ingot-object-frame" });
 		for (const h of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
 			const handle = frame.createDiv({ cls: `ingot-object-handle is-${h}`, attr: { "aria-hidden": "true" } });
@@ -1793,6 +1801,7 @@ export class XlsxView extends FileView {
 	/** A drag from one of a timeline's periods to another picks all of them, as in Excel. A finger's scrolls the sheet until
 	 *  the timeline is picked, as with any drawing. `did` is told whether one was, as a click follows it. */
 	private dragPeriods(button: HTMLElement, slicer: NonNullable<Picture["slicer"]>, b: { start?: string; end?: string }, target: DrawingTarget | undefined, did: (dragged: boolean) => void): void {
+		ownDrag(button);
 		button.addEventListener("pointerdown", (evt) => {
 			did(false);
 			if (evt.pointerType === "mouse" ? evt.button !== 0 : !target || this.pickedKey !== objectKey(target)) return;
@@ -1801,7 +1810,9 @@ export class XlsxView extends FileView {
 				button.removeEventListener("pointercancel", end);
 				if (e.type !== "pointerup") return;
 				const all = Array.from(button.parentElement?.querySelectorAll<HTMLElement>(".ingot-slicer-item") ?? []);
-				const to = slicer.buttons[all.findIndex((x) => { const r = x.getBoundingClientRect(); return e.clientX >= r.left && e.clientX < r.right; })];
+				// The nearest in view: let go past either end, it's the last one there.
+				const away = all.map((x) => { const r = x.getBoundingClientRect(); return Math.max(r.left - e.clientX, e.clientX - r.right, 0); });
+				const to = slicer.buttons[away.indexOf(Math.min(...away))];
 				if (!to?.start || !to.end || !b.start || !b.end || to.start === b.start) return;
 				did(true);
 				this.pickPeriod(slicer, { start: b.start < to.start ? b.start : to.start, end: b.end > to.end ? b.end : to.end }, false);
@@ -1836,7 +1847,7 @@ export class XlsxView extends FileView {
 		};
 		const { bar } = view;
 		if (bar) {
-			const row = el.createDiv({ cls: "ingot-strip-bar" });
+			const row = ownDrag(el.createDiv({ cls: "ingot-strip-bar" }));
 			row.setCssProps({ "--ingot-y": `${bar.y}px`, "--ingot-h": `${bar.h}px` });
 			// The grid's own keys and picks aren't for these.
 			for (const type of ["pointerdown", "keydown", "dblclick"]) row.addEventListener(type, (evt) => evt.stopPropagation());
@@ -1909,6 +1920,27 @@ export class XlsxView extends FileView {
 		}).catch((e: Error) => new Notice(`Couldn't filter with the slicer: ${e.message}`));
 	}
 
+	/** A copy's slicer or timeline buttons, arrows and slider cover the original's in the frozen cells, and work them. */
+	private standIn(copy: HTMLElement, el: HTMLElement): void {
+		const own = el.querySelectorAll<HTMLElement>(".ingot-slicer-item, .ingot-strip-bar button");
+		copy.querySelectorAll<HTMLElement>(".ingot-slicer-item, .ingot-strip-bar button").forEach((b, i) => {
+			b.setAttr("tabindex", "-1");
+			b.addEventListener("click", (evt) => {
+				evt.stopPropagation();
+				own[i]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: evt.ctrlKey, metaKey: evt.metaKey, shiftKey: evt.shiftKey }));
+			});
+		});
+		const bar = copy.querySelector<HTMLElement>(".ingot-strip-bar"), slider = bar?.querySelector("input"), to = el.querySelector<HTMLInputElement>(".ingot-strip-bar input");
+		if (!bar || !slider || !to) return;
+		for (const type of ["pointerdown", "keydown", "dblclick"]) bar.addEventListener(type, (evt) => evt.stopPropagation());
+		slider.setAttr("tabindex", "-1");
+		slider.value = to.value;
+		for (const type of ["input", "change"]) slider.addEventListener(type, () => {
+			to.value = slider.value;
+			to.dispatchEvent(new Event(type));
+		});
+	}
+
 	/** Puts each drawn chart at its cell, and as far into it as Excel does, as the grid is laid out now. As in Excel, the
 	 *  part of a chart in the frozen rows or columns stays put with them: a copy of it, cut to them, that the browser pins
 	 *  itself (on a phone, code that moves it as the grid scrolls falls behind a flick). */
@@ -1953,6 +1985,7 @@ export class XlsxView extends FileView {
 				const p = el.cloneNode(true) as HTMLElement;
 				p.removeClass("ingot-chart");
 				p.removeClass("is-picked");
+				delete p.dataset.ignoreSwipe;
 				p.addClass("ingot-chart-pane");
 				p.querySelector(".ingot-object-frame")?.remove();
 				p.setAttr("aria-hidden", "true");
@@ -1963,6 +1996,7 @@ export class XlsxView extends FileView {
 					evt.stopPropagation();
 					el.querySelector<HTMLElement>(".ingot-chart-edit")?.click();
 				});
+				this.standIn(p, el);
 				p.toggleClass("is-frozen-row", rows);
 				p.toggleClass("is-frozen-col", cols);
 				p.setCssStyles({
@@ -3790,7 +3824,7 @@ export class XlsxView extends FileView {
 		if (!sel) return;
 		td.querySelector(".ingot-fill-handle")?.remove();
 		td.addClass("ingot-fill-corner");
-		const handle = td.createDiv({ cls: "ingot-fill-handle", attr: { "aria-label": "Drag to fill" } });
+		const handle = ownDrag(td.createDiv({ cls: "ingot-fill-handle", attr: { "aria-label": "Drag to fill" } }));
 		handle.addEventListener("click", (e) => e.stopPropagation());
 		handle.addEventListener("dblclick", (e) => {
 			e.stopPropagation();
@@ -5145,7 +5179,7 @@ export class XlsxView extends FileView {
 
 	/** A handle on a column letter's right edge: drag it to change the column's width, double-click to fit the contents. */
 	private addGrip(th: HTMLElement, c: number): void {
-		const grip = th.createDiv({ cls: "ingot-col-grip", attr: { "aria-label": `Resize column ${indexToCol(c)}` } });
+		const grip = ownDrag(th.createDiv({ cls: "ingot-col-grip", attr: { "aria-label": `Resize column ${indexToCol(c)}` } }));
 		grip.addEventListener("click", (evt) => evt.stopPropagation());
 		grip.addEventListener("pointerdown", (evt) => {
 			if (evt.button !== 0) return;
@@ -5188,7 +5222,7 @@ export class XlsxView extends FileView {
 
 	/** A handle on a row number's bottom edge: drag it to change the row's height, double-click to fit the contents. */
 	private addRowGrip(th: HTMLElement, r: number): void {
-		const grip = th.createDiv({ cls: "ingot-row-grip", attr: { "aria-label": `Resize row ${r}` } });
+		const grip = ownDrag(th.createDiv({ cls: "ingot-row-grip", attr: { "aria-label": `Resize row ${r}` } }));
 		grip.addEventListener("click", (evt) => evt.stopPropagation());
 		grip.addEventListener("pointerdown", (evt) => {
 			if (evt.button !== 0) return;
@@ -5505,7 +5539,7 @@ export class XlsxView extends FileView {
 			if (home) while (td.firstChild) text.appendChild(td.firstChild);
 			else {
 				// Carried on from another page: in its own cell's look, not this one's.
-				const from = page.createElement("td");
+				const from = createEl("td");
 				paintStyle(from, withLook(s.own, s.look));
 				if (s.cell.rich) paintRuns(from, s.cell.rich, s.own, s.own?.size ?? s.own?.baseSize ?? baseSize);
 				else from.setText(s.cell.text);
@@ -5633,8 +5667,7 @@ export class XlsxView extends FileView {
 		const measure = page.body.createDiv();
 		for (const b of blocks) tableOf(measure, [], [...new Set([...titles, ...b.rows])].sort((x, y) => x - y), [...new Set([...titleCols, ...b.cols])].sort((x, y) => x - y));
 		const measured = doc.importNode(measure, true);
-		const digits = doc.createElement("span");
-		digits.textContent = "0000000000";
+		const digits = createSpan({ text: "0000000000" });
 		doc.body.append(measured, digits);
 		// Excel's usual fonts have digits about half as wide as they're tall (Calibri's 0.507); one standing in for them may not.
 		narrower = Math.min(1, (0.507 * 10 * baseSize * 96) / 72 / Math.max(1, digits.getBoundingClientRect().width));
@@ -5759,8 +5792,7 @@ export class XlsxView extends FileView {
 			const from = fromOf(chart);
 			if (!from) continue;
 			const x = leftAt(from.col) + (sheet.hiddenCols?.has(from.col) ? 0 : Math.min(from.x, width(from.col))), y = topAt(from.row) + (sheet.hiddenRows?.has(from.row) ? 0 : Math.min(from.y, height(from.row)));
-			const box = page.createElement("div");
-			box.className = "ingot-print-object";
+			const box = createDiv({ cls: "ingot-print-object" });
 			const svg = shown.el.querySelector("svg"), img = shown.el.querySelector("img"), canvas = shown.el.querySelector("canvas");
 			if (img) {
 				const { left, top, width, height, transform } = img.style;
@@ -5863,10 +5895,8 @@ export class XlsxView extends FileView {
 			return null;
 		}
 		doc.title = `${this.file?.basename ?? "Sheet"} - ${name}`;
-		const style = doc.createElement("style");
 		// The pages are laid out here, margins, headers and footers and all, so the paper has none of its own.
-		style.textContent = `${PRINT_CSS}@page { size: ${paperW}in ${paperH}in; margin: 0; }`;
-		doc.head.appendChild(style);
+		doc.head.appendChild(createEl("style", { text: `${PRINT_CSS}@page { size: ${paperW}in ${paperH}in; margin: 0; }` }));
 		return frame;
 	}
 

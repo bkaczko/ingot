@@ -348,7 +348,7 @@ export class ConditionModal extends Modal {
 			const three = this.kind === "colorScale3";
 			const at = three ? [0, 1, 2] : [0, 2];
 			const names = three ? ["Lowest", "Middle", "Highest"] : ["Lowest", "Highest"];
-			at.forEach((k, i) => stopSetting(names[i]!, this.scaleStops[k]!, k === 0 ? "min" : k === 2 ? "max" : null, (s) => color(s, this.colors[k]!, `${names[i]} colour`, (v) => { this.colors[k] = v; })));
+			at.forEach((k, i) => stopSetting(names[i]!, this.scaleStops[k]!, k === 0 ? "min" : k === 2 ? "max" : null, (s) => { color(s, this.colors[k]!, `${names[i]} colour`, (v) => { this.colors[k] = v; }); }));
 		} else if (this.kind === "dataBar") {
 			stopSetting("Shortest bar", this.barStops[0]!, "min");
 			stopSetting("Longest bar", this.barStops[1]!, "max");

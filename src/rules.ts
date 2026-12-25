@@ -771,7 +771,7 @@ export async function changeCondition(data: ArrayBuffer | Uint8Array, sheetName:
 		if (rule.getAttribute("stopIfTrue")) fresh.setAttribute("stopIfTrue", rule.getAttribute("stopIfTrue")!);
 		if (to14) {
 			const styles = !own && was !== null ? pkg.find("xl/styles.xml") : null;
-			const old = own ?? (styles ? kids(kids(parseXml((await pkg.read(styles)) ?? "").documentElement, "dxfs")[0] ?? doc.createElement("none"), "dxf")[Number(was)] : undefined);
+			const old = own ?? (styles ? kids(parseXml((await pkg.read(styles)) ?? "").documentElement, "dxfs").flatMap((d) => kids(d, "dxf"))[Number(was)] : undefined);
 			const made = toX14(doc, fresh, isScale(change.spec) ? null : lookDxf(doc, change.look, old ? doc.importNode(old, true) : undefined));
 			if (x14) block.replaceChild(made, rule);
 			else {

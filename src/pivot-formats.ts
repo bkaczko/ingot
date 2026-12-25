@@ -151,8 +151,9 @@ export function formatChanges(areas: FormatArea[], looks: Partial<CellStyle>[], 
 }
 
 /** The formats kept with a pivot table as XML for it laid out again: its fields' and items' new places by their old
- *  ones (null when gone, and the format with them), and its values' likewise. */
-export function carryFormats(areas: FormatArea[], field: (f: number) => { field: number; item: (k: number) => number | null } | null, value: (d: number) => number | null): string {
+ *  ones (null when gone, and the format with them), and its values' likewise. `heading`: where a field's own heading is
+ *  now, by the field's old place and how far along its axis it was. */
+export function carryFormats(areas: FormatArea[], field: (f: number) => { field: number; item: (k: number) => number | null } | null, value: (d: number) => number | null, heading: (f: number, axis: string, at: number) => { field: number; axis: string; at: number } | null): string {
 	const out: string[] = [];
 	for (const a of areas) {
 		const refs: string[] = [];
@@ -164,9 +165,11 @@ export function carryFormats(areas: FormatArea[], field: (f: number) => { field:
 			const more = Array.from(el.attributes).filter((x) => ["selected", "defaultSubtotal"].includes(x.name)).map((x) => ` ${x.name}="${on(x.value) ? 1 : 0}"`).join("");
 			refs.push(`<reference field="${to.field}" count="${xs.length}"${more}${xs.length ? `>${xs.map((x) => (x ? `<x v="${x}"/>` : "<x v=\"0\"/>")).join("")}</reference>` : "/>"}`);
 		}
-		const button = a.el.getAttribute("field"), its = button === null || Number(button) < 0 || Number(button) === VALUES ? null : field(Number(button));
-		if (gone || (button !== null && Number(button) >= 0 && Number(button) !== VALUES && !its)) continue;
-		const attrs = Array.from(a.el.attributes).filter((x) => /^(type|dataOnly|labelOnly|grandRow|grandCol|outline|collapsedLevelsAreSubtotals|axis|fieldPosition|field)$/.test(x.name)).map((x) => ` ${x.name}="${x.name === "field" && its ? its.field : x.value}"`).join("");
+		const button = a.el.getAttribute("field"), named = button !== null && Number(button) >= 0 && Number(button) !== VALUES;
+		const its = named ? heading(Number(button), a.el.getAttribute("axis") ?? "", Number(a.el.getAttribute("fieldPosition") ?? 0)) : null;
+		if (gone || (named && !its)) continue;
+		const now: Record<string, string> = its ? { field: String(its.field), ...(its.axis ? { axis: its.axis, fieldPosition: String(its.at) } : {}) } : {};
+		const attrs = Array.from(a.el.attributes).filter((x) => /^(type|dataOnly|labelOnly|grandRow|grandCol|outline|collapsedLevelsAreSubtotals|axis|fieldPosition|field)$/.test(x.name) && !(x.name in now)).map((x) => ` ${x.name}="${x.value}"`).join("") + Object.entries(now).map(([k, v]) => ` ${k}="${v}"`).join("");
 		out.push(`<format dxfId="${a.dxf}"><pivotArea${attrs}${refs.length ? `><references count="${refs.length}">${refs.join("")}</references></pivotArea>` : "/>"}</format>`);
 	}
 	return out.length ? `<formats count="${out.length}">${out.join("")}</formats>` : "";

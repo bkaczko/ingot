@@ -614,6 +614,8 @@ export class FormulaGraphView extends ItemView {
 			bar.createSpan({ cls: "ingot-graph-title", text: `Tracing ${node ? displayName(node) : this.focus}` });
 			const depth = bar.createEl("label", { cls: "ingot-graph-depth", text: "Steps " });
 			const slider = depth.createEl("input", { attr: { type: "range", min: "1", max: "6", step: "1", "aria-label": "Steps to trace" } });
+			// On a phone or tablet its drag is its own, not a swipe that opens Obsidian's sidebar.
+			slider.dataset.ignoreSwipe = "true";
 			slider.value = String(this.depth);
 			const shown = depth.createSpan({ text: String(this.depth) });
 			slider.oninput = () => shown.setText(slider.value);

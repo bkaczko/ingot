@@ -41,7 +41,11 @@ test("rows sorted by a value, each level in its own group, kept by Refresh and a
 	const more = await refreshPivots(await put(bytes, 6, [["South", "B", 100, 3]]), parseXml, serialize);
 	assert.deepEqual((await grid(more.bytes, sheet)).slice(1, 3), [["South", 100], ["B", 100]]);
 	const none = await changePivot(bytes, sheet, 4, 1, { ...f.spec, sorts: [] }, parseXml, serialize);
-	assert.deepEqual((await grid(none.bytes, sheet)).map((r) => r[0]), ["Row Labels", "East", "A", "B", "North", "A", "C", "South", "B", "West", "A", "B", "Grand Total"]);
+	assert.deepEqual((await grid(none.bytes, sheet)).map((r) => r[0]), ["Row Labels", "West", "B", "A", "East", "B", "A", "North", "A", "C", "South", "B", "Grand Total"], "its items stay in the order they were in");
+	await quiet(none.bytes);
+	const next = await at(none.bytes, sheet), kept = await changePivot(none.bytes, sheet, 4, 1, { ...next.spec, grandRow: false }, parseXml, serialize);
+	assert.equal(next.spec.sorts, undefined);
+	assert.deepEqual((await grid(kept.bytes, sheet)).map((r) => r[0]).slice(0, 4), ["Row Labels", "West", "B", "A"]);
 	const down = await changePivot(bytes, sheet, 4, 1, { ...f.spec, rows: [0], sorts: [{ field: 0, down: true }] }, parseXml, serialize);
 	assert.deepEqual((await grid(down.bytes, sheet)).map((r) => r[0]), ["Row Labels", "West", "South", "North", "East", "Grand Total"]);
 	await quiet(down.bytes);

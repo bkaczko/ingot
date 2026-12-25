@@ -84,3 +84,42 @@ test("a kept format on empty cells moves with its item and leaves no colour behi
 	const gone = await changePivot(moved.bytes, sheet, 5, 1, { ...again.spec, rows: [1], cols: [], sorts: [] }, parseXml, serialize);
 	assert.deepEqual(await yellow(gone.bytes), []);
 });
+
+/** One format of `look` kept with a pivot table of `over`, as `area`, on the cells `refs`. */
+async function keeping(over: Partial<PivotSpec>, kept: string, refs: string[]): Promise<{ bytes: Uint8Array; sheet: string }> {
+	const { bytes, sheet, path } = await createPivot(await source(), { ...spec, ...over }, parseXml, serialize);
+	const look = await applyCellFormats(bytes, sheet, new Map(refs.map((ref) => [ref, { change: { fill: "#ffff00" } }])), parseXml, serialize);
+	const z = await JSZip.loadAsync(look), styles = await z.file("xl/styles.xml")!.async("string"), own = `<dxfs count="1">${DXFS[0]}</dxfs>`;
+	z.file("xl/styles.xml", /<dxfs\b[^>]*\/>/.test(styles) ? styles.replace(/<dxfs\b[^>]*\/>/, own) : /<dxfs/.test(styles) ? styles.replace(/<dxfs[\s\S]*?<\/dxfs>/, own) : styles.replace("</cellStyles>", `</cellStyles>${own}`));
+	z.file(path, (await z.file(path)!.async("string")).replace("</dataFields>", `</dataFields><formats count="1"><format dxfId="0">${kept}</format></formats>`));
+	return { bytes: await z.generateAsync({ type: "uint8array" }), sheet };
+}
+const BUTTON = (field: number, at: number) => `<pivotArea field="${field}" type="button" dataOnly="0" labelOnly="1" outline="0" axis="axisRow" fieldPosition="${at}"/>`;
+
+test("a heading's own format goes where its field goes", async () => {
+	const tab = { layout: "tabular", subtotals: "off" } as const;
+	const { bytes, sheet } = await keeping(tab, BUTTON(1, 1), ["B4"]), f = await fields(bytes, sheet);
+	assert.deepEqual(await marks(bytes, sheet), ["B4 Kind #ffff00"]);
+	const change = async (over: Partial<PivotSpec>) => { const r = await changePivot(bytes, sheet, 5, 1, { ...f.spec, ...over }, parseXml, serialize); await fields(r.bytes, sheet); assert.equal((await refreshPivots(r.bytes, parseXml, serialize)).report.changed, 0); return marks(r.bytes, sheet); };
+	assert.deepEqual(await change({ rows: [1] }), ["A4 Kind #ffff00"]);
+	assert.deepEqual(await change({ rows: [1, 0] }), ["A4 Kind #ffff00"]);
+	assert.deepEqual(await change({ rows: [0], cols: [1], values: [f.spec.values[0]!] }), ["B3 Kind #ffff00"]);
+	assert.deepEqual(await change({ rows: [0] }), []);
+	assert.deepEqual(await change({ rows: [0], pages: [1] }), []);
+	// Compact has one heading, its first field's: it stays with the rows.
+	assert.deepEqual(await change({ layout: "compact" }), []);
+	const c = await keeping({}, BUTTON(0, 0), ["A4"]), g = await fields(c.bytes, c.sheet);
+	const swapped = await changePivot(c.bytes, c.sheet, 5, 1, { ...g.spec, rows: [1, 0] }, parseXml, serialize);
+	assert.deepEqual(await marks(swapped.bytes, c.sheet), ["A4 Row Labels #ffff00"]);
+	await fields(swapped.bytes, c.sheet);
+});
+
+test("a value summarised another way keeps its formats; one that's gone doesn't leave them to another", async () => {
+	const { bytes, sheet } = await formatted(), f = await fields(bytes, sheet), [amt, cost] = f.spec.values;
+	const as = async (values: PivotSpec["values"]) => { const r = await changePivot(bytes, sheet, 5, 1, { ...f.spec, values }, parseXml, serialize); await fields(r.bytes, sheet); return marks(r.bytes, sheet); };
+	assert.deepEqual(await as([amt!, { ...cost!, fn: "average" }]), ["A7 B #ff0000", "B4 Sum of Amt bold", "C8 4 #ffff00"]);
+	assert.deepEqual(await as([{ ...amt!, fn: "max" }, cost!]), ["A7 B #ff0000", "B4 Max of Amt bold", "C8 8 #ffff00"]);
+	// Another value of the same field: the one that's the same takes them.
+	assert.deepEqual(await as([amt!, { ...cost!, fn: "count" }, cost!]), ["A7 B #ff0000", "B4 Sum of Amt bold", "D8 8 #ffff00"]);
+	assert.deepEqual(await as([amt!, { ...amt!, fn: "count" }]), ["A7 B #ff0000", "B4 Sum of Amt bold"]);
+});

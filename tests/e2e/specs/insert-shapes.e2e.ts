@@ -303,12 +303,20 @@ describe("inserting shapes and timelines", function () {
 			w.__fire(days()[0]!, "pointerup", z.left + 5, z.top + 5);
 			await w.__until(() => total() === 5);
 			out.span = total();
+			// Let go past the last day in view, it takes them all to there.
+			await w.__until(() => days()[13]?.getAttribute("aria-pressed") === "false");
+			const from = days()[1]!.getBoundingClientRect(), last = days()[13]!.getBoundingClientRect();
+			w.__fire(days()[1]!, "pointerdown", from.left + 5, from.top + 5);
+			w.__fire(days()[1]!, "pointerup", last.right + 30, last.top + 5);
+			await w.__until(() => days()[0]?.getAttribute("aria-pressed") === "false");
+			out.past = days().map((d) => (d.getAttribute("aria-pressed") === "true" ? 1 : 0)).join("");
 			return out;
 		}, b64(made.bytes), made.sheet);
 		expect(r.first).toEqual([14, "15 Jan 2024"]);
 		expect(r.later).toBe("29 Jan 2024");
 		expect(r.slid).toEqual([14, "10 Mar 2024"]);
 		expect(r.day).toEqual([2, "10 Mar 2024"]);
+		expect(r.past).toBe("01111111111111");
 		// No wider than drawn, or they'd overlap and a drag would end a day early.
 		expect(r.wide).toBe(28);
 		expect(r.span).toBe(5);
@@ -328,8 +336,66 @@ describe("inserting shapes and timelines", function () {
 			const src = (el: HTMLElement) => el.querySelector("img")!.src, before = src(copy()!), slider = own().querySelector<HTMLInputElement>("input")!;
 			slider.value = "20";
 			slider.dispatchEvent(new Event("input"));
-			return { moved: src(copy()!) !== before, same: src(copy()!) === src(own()), bar: copy()!.querySelector("input")!.value };
+			const out: Record<string, unknown> = { moved: src(copy()!) !== before, same: src(copy()!) === src(own()), bar: copy()!.querySelector("input")!.value };
+			// The copy covers the timeline, so its own arrows, slider and days are the ones pressed.
+			const first = () => own().querySelector(".ingot-slicer-item")!.getAttribute("aria-label");
+			// Clear, so the days drawn under them show.
+			out.clear = [own(), copy()!].map((el) => { const c = getComputedStyle(el.querySelector(".ingot-slicer-item")!); return [c.backgroundColor, c.boxShadow, c.borderTopLeftRadius, c.paddingLeft].join(" "); });
+			copy()!.querySelector<HTMLElement>(".ingot-strip-bar button")!.click();
+			out.arrow = own().querySelector("input")!.value;
+			const drag = copy()!.querySelector("input")!;
+			drag.value = "55";
+			drag.dispatchEvent(new Event("input", { bubbles: true }));
+			drag.dispatchEvent(new Event("change", { bubbles: true }));
+			out.slid = [own().querySelector("input")!.value, copy()!.querySelector("input")!.value, src(copy()!) === src(own()), first()];
+			copy()!.querySelector<HTMLElement>(".ingot-slicer-item")!.click();
+			await w.__until(() => own().querySelectorAll(".ingot-slicer-item")[1]?.getAttribute("aria-pressed") === "false");
+			out.picked = Array.from(own().querySelectorAll(".ingot-slicer-item")).filter((d) => d.getAttribute("aria-pressed") === "true").length;
+			return out;
 		}, b64(await zip.generateAsync({ type: "uint8array" })), made.sheet);
-		expect(r).toEqual({ moved: true, same: true, bar: "20" });
+		expect(r).toEqual({ moved: true, same: true, bar: "20", arrow: "6", clear: Array(2).fill("rgba(0, 0, 0, 0) none 0px 0px"), slid: ["55", "55", true, "25 Feb 2024"], picked: 1 });
+	});
+
+	it("drags a timeline, a shape and a column's edge on a phone or tablet without swiping the sidebar open", async function () {
+		const made = await datedPivot();
+		const book = await insertShape(await insertTimeline(made.bytes, made.sheet, 4, 1, 0, 3, parseXml, serialize), made.sheet, { row: 10, col: 0 }, { kind: "rect", text: "Hi", fill: "#4472c4", outline: "#2f528f" }, parseXml, serialize);
+		const r = await browser.executeObsidian(async ({ app, obsidian }, data, sheet) => {
+			if (!obsidian.Platform.isMobile) return null;
+			const w = window as any, wait = (ms: number) => new Promise((done) => window.setTimeout(done, ms));
+			const { root }: { root: HTMLElement } = await w.__open("Swipes.xlsx", data, sheet);
+			const left = (app.workspace as any).leftSplit;
+			left.collapse();
+			await wait(600);
+			await w.__until(() => root.querySelector(".ingot-strip-bar input") && root.querySelector(".ingot-shape, .ingot-chart.is-movable:not(.ingot-picture)"));
+			// A quick swipe to the right, as Obsidian listens for it: does its sidebar come out?
+			const opens = async (el: Element) => {
+				el.scrollIntoView({ block: "nearest", inline: "nearest" });
+				root.querySelectorAll<HTMLElement>("*").forEach((x) => { if (x.scrollLeft) x.scrollLeft = 0; });
+				const b = el.getBoundingClientRect(), x = Math.min(b.left + b.width / 2, window.innerWidth - 90), y = b.top + b.height / 2;
+				const send = (type: string, dx: number) => {
+					const t = new Touch({ identifier: 7, target: el, clientX: x + dx, clientY: y });
+					el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: type === "touchend" ? [] : [t], changedTouches: [t] }));
+				};
+				send("touchstart", 0);
+				for (const dx of [15, 40, 80]) { await wait(16); send("touchmove", dx); }
+				send("touchend", 80);
+				await wait(600);
+				const open = !left.collapsed;
+				left.collapse();
+				await wait(500);
+				return open;
+			};
+			const shape = Array.from(root.querySelectorAll<HTMLElement>(".ingot-chart.is-movable")).find((el) => !el.querySelector(".ingot-strip-bar"))!;
+			const cell = root.querySelector('td[data-ref="A2"]') ?? root.querySelectorAll("tbody td")[2]!;
+			const out: Record<string, boolean> = { cell: await opens(cell), slider: await opens(root.querySelector(".ingot-strip-bar input")!), day: await opens(root.querySelector(".ingot-slicer-item")!), edge: await opens(root.querySelector(".ingot-col-grip")!), shape: await opens(shape) };
+			const b = shape.getBoundingClientRect(), at = { bubbles: true, pointerId: 1, pointerType: "touch", clientX: b.left + 20, clientY: b.top + 20 };
+			shape.dispatchEvent(new PointerEvent("pointerdown", at));
+			shape.dispatchEvent(new PointerEvent("pointerup", at));
+			out.picked = shape.hasClass("is-picked");
+			out.pickedShape = await opens(shape);
+			return out;
+		}, b64(book), made.sheet);
+		// Over a cell or a shape not picked yet, a swipe is still Obsidian's.
+		if (r) expect(r).toEqual({ cell: true, slider: false, day: false, edge: false, shape: true, picked: true, pickedShape: false });
 	});
 });
