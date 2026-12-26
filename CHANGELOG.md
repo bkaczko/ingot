@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5
 
 - **Duplicate** copies a sheet with a timeline, and the copy's timeline filters its own pivot table.
 - Charts, pictures, shapes, slicers and timelines in frozen rows or columns can be picked, moved, resized and changed there while the sheet is scrolled.
