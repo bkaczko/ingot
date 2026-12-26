@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.6
 
 - Pivot tables with their values in rows, before other fields, or with no row field can be refreshed with new items and have their fields changed, and **Values go in** in the pivot window puts several values in columns or rows. Checked against Excel.
 - Fixed: refreshing a pivot table with its values in rows could put a total on a heading line Excel leaves empty, or one value's grand total on another's, and `GETPIVOTDATA` could read that empty line.
