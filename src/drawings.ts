@@ -31,8 +31,24 @@ export class DrawingError extends Error {}
 /** A chart (by its part) or another object (by its drawing and which of its anchors) on a sheet. */
 export type DrawingTarget = { sheet: string; chart: string } | { sheet: string; drawing: string; index: number; key?: string };
 
-/** A move or resize, in pixels: how far the top-left corner goes, and how much wider and taller it gets. */
-export interface Placement { dx: number; dy: number; dw: number; dh: number }
+/** A cell, counted from 1, and how many pixels into it. */
+export interface Spot { col: number; row: number; x: number; y: number }
+
+/** A move or resize, in pixels: how far the top-left corner goes, and how much wider and taller it gets. A move says the
+ *  cells it goes `from` and `to` too, which count instead of how far: on screen, rows and columns aren't quite as big as in
+ *  the file. */
+export interface Placement { dx: number; dy: number; dw: number; dh: number; from?: Spot; to?: Spot }
+
+/** How far a move goes in the file's own pixels. */
+function moveIn(p: Placement, grid: Grid): Placement {
+	if (!p.from || !p.to) return p;
+	const at = (s: Spot) => {
+		const c = cornerToPx(grid, { col: s.col - 1, colOff: 0, row: s.row - 1, rowOff: 0 });
+		return { x: c.x + Math.min(s.x, Math.max(0, grid.col(s.col) - 1)), y: c.y + Math.min(s.y, Math.max(0, grid.row(s.row) - 1)) };
+	};
+	const from = at(p.from), to = at(p.to);
+	return { dx: p.dx ? Math.round(to.x - from.x) : 0, dy: p.dy ? Math.round(to.y - from.y) : 0, dw: p.dw, dh: p.dh };
+}
 
 /** A corner of an anchor as the file has it: a column and row from 0, and how far into each, in EMUs. */
 export interface Corner { col: number; colOff: number; row: number; rowOff: number }
@@ -268,6 +284,7 @@ export function placeDrawing(data: Uint8Array, target: DrawingTarget, p: Placeme
 	return change(data, parseXml, async (pkg) => {
 		const o = await openSheet(pkg, target.sheet, parseXml, false);
 		const { top, piece } = locate(o, target);
+		p = moveIn(p, o.grid);
 		if (piece) {
 			// A chart in a group moves alone in it, and the group's box follows what it holds.
 			const anchor = anchorOf(piece), by = placeInGroup(piece, p, anchorBox(anchor, o.grid));

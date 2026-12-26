@@ -67,7 +67,7 @@ import { headingOf, lockedPivots, pickPivotSlicer, pickTimeline, refreshPivots }
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
 import { DrawingError, deleteDrawing, insertPicture, orderDrawing, placeDrawing } from "./drawings";
-import type { DrawingTarget, Placement } from "./drawings";
+import type { DrawingTarget, Placement, Spot } from "./drawings";
 import { PicturePickModal } from "./picture-modal";
 import { RuleError, addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectText, renameTable, setValidation, tableHeadings, typedFormula } from "./rules";
 import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
@@ -324,6 +324,8 @@ export class XlsxView extends FileView {
 	private printCleanup?: () => void;
 	/** The chart, picture or shape picked on the sheet, as Excel selects one: its key (see `objectKey`). */
 	private pickedKey: string | null = null;
+	/** Has a frozen copy of a timeline's period drag as the period itself does. */
+	private periodDrags = new WeakMap<HTMLElement, (copy: HTMLElement, did: (dragged: boolean) => void) => void>();
 	/** Charts read while a cell was being typed in, to draw when the edit ends. */
 	private chartsWaiting = false;
 
@@ -1229,9 +1231,9 @@ export class XlsxView extends FileView {
 		}).open();
 	}
 
-	/** Lets a drawn chart, picture or shape be picked, dragged and resized, and given its menu, by mouse or finger. */
-	private objectEvents(shown: Shown): void {
-		const el = shown.el;
+	/** Lets a drawn chart, picture or shape be picked, dragged and resized, and given its menu, by mouse or finger: by
+	 *  itself, or by a copy of it in the frozen cells (`el`). */
+	private objectEvents(shown: Shown, el = shown.el): void {
 		el.addClass("is-movable");
 		let tap: { x: number; y: number; t: number } | null = null;
 		el.addEventListener("pointerdown", (evt) => {
@@ -1268,15 +1270,21 @@ export class XlsxView extends FileView {
 	/** Picks a drawn object (or none): a frame round it with handles to resize it by, and a button for its menu. */
 	private pickObject(shown: Shown | null): void {
 		for (const x of this.chartsShown) {
-			x.el.removeClass("is-picked");
-			delete x.el.dataset.ignoreSwipe;
-			x.el.querySelector(".ingot-object-frame")?.remove();
+			for (const el of [x.el, ...x.panes]) {
+				el.removeClass("is-picked");
+				delete el.dataset.ignoreSwipe;
+				el.querySelector(".ingot-object-frame")?.remove();
+			}
 		}
 		this.pickedKey = shown?.target ? objectKey(shown.target) : null;
-		if (!shown?.target) return;
-		shown.el.addClass("is-picked");
-		ownDrag(shown.el);
-		const frame = shown.el.createDiv({ cls: "ingot-object-frame" });
+		if (shown?.target) for (const el of [shown.el, ...shown.panes]) this.frameObject(shown, el);
+	}
+
+	/** The picked object's frame, handles and buttons, on it or on a copy of it in the frozen cells. */
+	private frameObject(shown: Shown, el: HTMLElement): void {
+		el.addClass("is-picked");
+		ownDrag(el);
+		const frame = el.createDiv({ cls: "ingot-object-frame" });
 		for (const h of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
 			const handle = frame.createDiv({ cls: `ingot-object-handle is-${h}`, attr: { "aria-hidden": "true" } });
 			handle.addEventListener("pointerdown", (evt) => {
@@ -1358,6 +1366,9 @@ export class XlsxView extends FileView {
 		}
 		const x0 = evt.clientX, y0 = evt.clientY;
 		const left0 = parseFloat(el.style.marginLeft) || 0, top0 = parseFloat(el.style.marginTop) || 0;
+		// Taken hold of in the frozen cells, it's drawn where its copy is: past them, that's as far on as the sheet is scrolled.
+		const pane = shown.panes.find((p) => p.contains(grip)), grid = this.gridEl;
+		const past = { x: pane?.hasClass("is-frozen-col") ? grid?.scrollLeft ?? 0 : 0, y: pane?.hasClass("is-frozen-row") ? grid?.scrollTop ?? 0 : 0 };
 		const w0 = shown.chart.width, h0 = shown.chart.height, zoom = this.zoom;
 		// A line can be drawn out flat, and is when it's nearly so.
 		const MIN = shown.bleed ? 0 : 8;
@@ -1371,8 +1382,14 @@ export class XlsxView extends FileView {
 			if (!moved) {
 				moved = true;
 				shown.held = true;
-				shown.panes.forEach((p) => p.remove());
-				shown.panes = [];
+				if (pane) {
+					// The copy held keeps the pointer, so it's hidden rather than taken away.
+					shown.panes.forEach((p) => p.addClass("is-held"));
+					el.addClass("is-lifted");
+				} else {
+					shown.panes.forEach((p) => p.remove());
+					shown.panes = [];
+				}
 			}
 			let l = left0, t = top0, w = w0, h = h0;
 			if (!handle) {
@@ -1394,7 +1411,7 @@ export class XlsxView extends FileView {
 				if (handle.includes("n")) t = top0 + h0 - h;
 			}
 			place = { dx: Math.round(l - left0), dy: Math.round(t - top0), dw: Math.round(w - w0), dh: Math.round(h - h0) };
-			el.setCssStyles({ marginLeft: `${left0 + place.dx * zoom}px`, marginTop: `${top0 + place.dy * zoom}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
+			el.setCssStyles({ marginLeft: `${left0 + past.x + place.dx * zoom}px`, marginTop: `${top0 + past.y + place.dy * zoom}px`, width: `${w0 + place.dw}px`, height: `${h0 + place.dh}px` });
 			this.fitTurned(shown);
 		};
 		const end = () => {
@@ -1408,6 +1425,16 @@ export class XlsxView extends FileView {
 				return;
 			}
 			const target = shown.target!;
+			const from = handle ? null : spotOf(shown.chart);
+			if (from) {
+				let x = left0 + p.dx * zoom, y = top0 + p.dy * zoom;
+				// Dropped past the frozen cells it was in, it's on the cells showing there.
+				const ends = this.frozenEnds();
+				if (x >= ends.x) x += past.x;
+				if (y >= ends.y) y += past.y;
+				const to = this.spotAt(x, y, from);
+				if (to) Object.assign(p, { from, to });
+			}
 			this.changeObject(shown, handle ? "resize it" : "move it", (b) => placeDrawing(b, target, p, parseXml, serialize), true);
 		};
 		const cancel = () => {
@@ -1424,6 +1451,7 @@ export class XlsxView extends FileView {
 	/** Puts a dragged object back where the file has it. */
 	private putBack(shown: Shown): void {
 		shown.held = false;
+		shown.el.removeClass("is-lifted");
 		shown.el.setCssStyles({ width: `${shown.chart.width}px`, height: `${shown.chart.height}px` });
 		this.fitTurned(shown);
 		this.placeCharts();
@@ -1611,7 +1639,7 @@ export class XlsxView extends FileView {
 		this.registerDomEvent(window, "pointerup", () => { this.dragging = false; });
 		// A press anywhere else on the grid lets a picked chart or picture go.
 		wrap.addEventListener("pointerdown", (evt) => {
-			if (this.pickedKey && !(evt.target as HTMLElement | null)?.closest?.(".ingot-chart.is-movable")) this.pickObject(null);
+			if (this.pickedKey && !(evt.target as HTMLElement | null)?.closest?.(".ingot-charts .is-movable")) this.pickObject(null);
 		}, { capture: true });
 		return wrap;
 	}
@@ -1765,7 +1793,11 @@ export class XlsxView extends FileView {
 			const button = el.createEl("button", { cls: "ingot-slicer-item", attr: { type: "button", "aria-label": b.text, "aria-pressed": String(b.picked) } });
 			button.setCssProps({ "--ingot-x": `${b.x}px`, "--ingot-y": `${b.y}px`, "--ingot-w": `${b.w}px`, "--ingot-h": `${b.h}px` });
 			let dragged = false;
-			if (slicer.timeline) this.dragPeriods(button, slicer, b, target, (v) => { dragged = v; });
+			if (slicer.timeline) {
+				const drag = (on: HTMLElement, did: (dragged: boolean) => void) => this.dragPeriods(on, slicer, b, target, did);
+				drag(button, (v) => { dragged = v; });
+				this.periodDrags.set(button, drag);
+			}
 			button.addEventListener("click", (evt) => {
 				evt.stopPropagation();
 				if (dragged) return;
@@ -1925,9 +1957,11 @@ export class XlsxView extends FileView {
 		const own = el.querySelectorAll<HTMLElement>(".ingot-slicer-item, .ingot-strip-bar button");
 		copy.querySelectorAll<HTMLElement>(".ingot-slicer-item, .ingot-strip-bar button").forEach((b, i) => {
 			b.setAttr("tabindex", "-1");
+			let dragged = false;
+			if (own[i]) this.periodDrags.get(own[i])?.(b, (v) => { dragged = v; });
 			b.addEventListener("click", (evt) => {
 				evt.stopPropagation();
-				own[i]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: evt.ctrlKey, metaKey: evt.metaKey, shiftKey: evt.shiftKey }));
+				if (!dragged) own[i]?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: evt.ctrlKey, metaKey: evt.metaKey, shiftKey: evt.shiftKey }));
 			});
 		});
 		const bar = copy.querySelector<HTMLElement>(".ingot-strip-bar"), slider = bar?.querySelector("input"), to = el.querySelector<HTMLInputElement>(".ingot-strip-bar input");
@@ -1950,33 +1984,23 @@ export class XlsxView extends FileView {
 		if (!grid || !table || !heads || !layer || !this.chartsShown.length) return;
 		// The panes are pinned within the layer, so it spans the whole grid.
 		layer.setCssStyles({ width: `${table.offsetLeft + table.offsetWidth}px`, height: `${table.offsetTop + table.offsetHeight}px` });
-		const lastRow = this.frozen.rows ? table.querySelector<HTMLElement>("thead tr.is-last-frozen") : null;
-		const rowsEnd = lastRow ? table.offsetTop + lastRow.offsetTop + lastRow.offsetHeight : 0;
-		const lastCol = this.frozen.cols ? heads[this.frozen.cols] as HTMLElement | undefined : undefined;
-		const colsEnd = lastCol ? table.offsetLeft + (this.frozenLefts[this.frozen.cols] ?? lastCol.offsetLeft) + lastCol.offsetWidth : 0;
+		const { x: colsEnd, y: rowsEnd } = this.frozenEnds();
 		// On a wide sheet a chart's column may not be drawn: where columns are comes from their widths instead.
 		const lefts = this.colWindow ? this.columnLefts() : null;
 		// At a zoom each is drawn at its own size and scaled whole, so its text and lines scale with it.
 		const zoom = this.zoom;
 		for (const shown of this.chartsShown) {
 			const { el, chart } = shown;
-			shown.panes.forEach((p) => p.remove());
-			shown.panes = [];
 			// Being dragged, or saved where it was dropped: stays where it is until it's drawn again.
 			if (shown.held) continue;
-			const from = chart.from ?? (() => {
-				const at = parseA1(chart.anchor!.split(":")[0]!);
-				return at ? { col: at.col, row: at.row, x: 0, y: 0 } : null;
-			})();
-			const head = from && !lefts ? heads[from.col] as HTMLElement | undefined : undefined;
-			const colAt = from ? (lefts ? (from.col < lefts.length - 1 ? { left: lefts[from.col]!, width: lefts[from.col + 1]! - lefts[from.col]! } : null) : head ? { left: head.offsetLeft, width: head.offsetWidth } : null) : null;
+			shown.panes.forEach((p) => p.remove());
+			shown.panes = [];
+			const from = spotOf(chart), colAt = from ? this.colBox(heads, lefts, from.col) : null;
 			const top = from ? this.rowTop(table, from.row) : null;
 			el.toggleClass("is-hidden", !from || !colAt || top === null);
 			if (!from || !colAt || top === null) continue;
-			// A frozen column header is pinned, so its offset moves as the grid scrolls; where it's pinned doesn't.
-			const left = from.col <= this.frozen.cols ? this.frozenLefts[from.col] ?? colAt.left : colAt.left;
 			const rowH = table.querySelector<HTMLElement>(`tr[data-row="${from.row}"]`)?.offsetHeight ?? this.window?.rowH ?? 0;
-			const x = table.offsetLeft + left + Math.min(from.x * zoom, colAt.width), y = top + Math.min(from.y * zoom, rowH);
+			const x = table.offsetLeft + colAt.left + Math.min(from.x * zoom, colAt.width), y = top + Math.min(from.y * zoom, rowH);
 			el.setCssStyles({ marginLeft: `${x}px`, marginTop: `${y}px`, transform: zoom === 1 ? "" : `scale(${zoom})` });
 			const w = el.offsetWidth, h = el.offsetHeight, over = shown.bleed ?? 0;
 			const inRows = y < rowsEnd, inCols = x < colsEnd;
@@ -2003,6 +2027,10 @@ export class XlsxView extends FileView {
 					top: rows ? `${y}px` : "", left: cols ? `${x}px` : "",
 					clipPath: `inset(${-over}px ${cols ? Math.max(-over, w - (colsEnd - x) / zoom) : -over}px ${rows ? Math.max(-over, h - (rowsEnd - y) / zoom) : -over}px ${-over}px)`,
 				});
+				if (shown.target) {
+					this.objectEvents(shown, p);
+					if (objectKey(shown.target) === this.pickedKey) this.frameObject(shown, p);
+				}
 				layer.appendChild(p);
 				shown.panes.push(p);
 			};
@@ -2010,6 +2038,50 @@ export class XlsxView extends FileView {
 			if (inCols) pane(false, true);
 			if (inRows && inCols) pane(true, true);
 		}
+	}
+
+	/** Where a column starts in the grid's table, and its width, or null past the last. `lefts`: where columns are on a wide sheet. */
+	private colBox(heads: HTMLCollection, lefts: number[] | null, col: number): { left: number; width: number } | null {
+		const head = lefts ? undefined : heads[col] as HTMLElement | undefined;
+		const at = lefts ? (col < lefts.length - 1 ? { left: lefts[col]!, width: lefts[col + 1]! - lefts[col]! } : null) : head ? { left: head.offsetLeft, width: head.offsetWidth } : null;
+		// A frozen column header is pinned, so its offset moves as the grid scrolls; where it's pinned doesn't.
+		return at && col <= this.frozen.cols ? { ...at, left: this.frozenLefts[col] ?? at.left } : at;
+	}
+
+	/** The cell at a place in the grid, from its top left, and how far into it, in the sheet's own pixels; looked for outwards
+	 *  from the cell `near`. */
+	private spotAt(x: number, y: number, near: Spot): Spot | null {
+		const table = this.gridEl?.querySelector<HTMLElement>("table.ingot-grid"), heads = table?.querySelector("thead tr")?.children;
+		if (!table || !heads) return null;
+		const lefts = this.colWindow ? this.columnLefts() : null;
+		// The last line that starts at or before a place; hidden ones have none.
+		const find = (at: number, from: number, last: number, start: (n: number) => number | null) => {
+			let n = from;
+			while (n > 1 && (start(n) ?? Infinity) > at) n--;
+			for (let k = n + 1; k <= last; k++) {
+				const s = start(k);
+				if (s === null) continue;
+				if (s > at) break;
+				n = k;
+			}
+			const s = start(n);
+			return s === null ? null : { n, off: Math.max(0, Math.round((at - s) / this.zoom)) };
+		};
+		const c = find(x, near.col, lefts ? lefts.length - 2 : heads.length - 1, (n) => { const b = this.colBox(heads, lefts, n); return b ? table.offsetLeft + b.left : null; });
+		const r = find(y, near.row, this.size.rows, (n) => this.rowTop(table, n));
+		return c && r ? { col: c.n, row: r.n, x: c.off, y: r.off } : null;
+	}
+
+	/** Where the frozen columns and rows end, from the grid's top left; 0 without any. */
+	private frozenEnds(): { x: number; y: number } {
+		const table = this.gridEl?.querySelector<HTMLElement>("table.ingot-grid"), heads = table?.querySelector("thead tr")?.children;
+		if (!table || !heads) return { x: 0, y: 0 };
+		const lastRow = this.frozen.rows ? table.querySelector<HTMLElement>("thead tr.is-last-frozen") : null;
+		const lastCol = this.frozen.cols ? heads[this.frozen.cols] as HTMLElement | undefined : undefined;
+		return {
+			x: lastCol ? table.offsetLeft + (this.frozenLefts[this.frozen.cols] ?? lastCol.offsetLeft) + lastCol.offsetWidth : 0,
+			y: lastRow ? table.offsetTop + lastRow.offsetTop + lastRow.offsetHeight : 0,
+		};
 	}
 
 	/** Where a row starts, down from the top of the grid's scroll box, whether or not a long sheet has drawn it. */
@@ -6280,6 +6352,13 @@ interface Shown {
 	bleed?: number;
 	/** Dragged, or dropped and being saved: placeCharts leaves it where it is. */
 	held?: boolean;
+}
+
+/** The cell a drawn chart, picture or shape starts in, and how far into it. */
+function spotOf(chart: ChartResult): Spot | null {
+	if (chart.from) return chart.from;
+	const at = chart.anchor ? parseA1(chart.anchor.split(":")[0]!) : null;
+	return at ? { col: at.col, row: at.row, x: 0, y: 0 } : null;
 }
 
 /** What a drawn object is known by while the sheet is drawn again: its chart part, or its drawing and anchor. */

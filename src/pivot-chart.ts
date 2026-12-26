@@ -6,6 +6,7 @@ import type { ParseXml, Sheet, Workbook } from "./xlsx";
 import { colToIndex, indexToCol, readWorkbook, relsPath, resolveTarget, unescapeText } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { quoteSheet } from "./chart-edit";
+import { NO_ITEM } from "./pivot-layout";
 
 type El = Element;
 const elements = (el: El | null | undefined): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1) : []);
@@ -64,9 +65,11 @@ function shownBy(root: El, sheet: Sheet, wb: Workbook): Shown | null {
 			// An outer item's own line in outline or compact form isn't a point of its own.
 			const within = lines[n + 1];
 			if (!l.data || (within && within.path.length > l.path.length && l.path.every((x, k) => within.path[k] === x))) continue;
-			const labels = l.path.map((_, k) => labelAt(first.get(l.path.slice(0, k + 1).join(","))!, k));
+			// (A collapsed column has none of the fields inside it, only which value it is.)
+			const its = l.path.flatMap((x, k) => (x === NO_ITEM ? [] : [k]));
+			const labels = its.map((k) => labelAt(first.get(l.path.slice(0, k + 1).join(","))!, k));
 			if (labels.some((x) => !x) || (fields.length && !l.path.length)) return null;
-			out.push({ at: n, labels: labels as string[], refs: l.path.map((x, k): [number, number] => [fields[k]!, x]) });
+			out.push({ at: n, labels: labels as string[], refs: its.map((k): [number, number] => [fields[k]!, l.path[k]!]) });
 		}
 		return out;
 	};

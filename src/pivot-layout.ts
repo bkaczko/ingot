@@ -83,6 +83,9 @@ export interface LayoutOptions {
 	words: PivotWords;
 }
 
+/** What a collapsed column's line has for each field inside it, when its last entry says which value it is. */
+export const NO_ITEM = 1048832;
+
 /** One row or column: the items it's for, and which value (`d`). */
 export interface PivotLine { path: number[]; t: "data" | "default" | "grand" | "blank"; d: number }
 
@@ -137,13 +140,15 @@ function nest(fields: LayoutField[], leaves: number[][], own: boolean, rows: boo
 			let j = i;
 			while (j < part.length && part[j]![level] === k) j++;
 			const here = [...path, k];
-			if (last || f.closed?.(k)) out.push({ path: here, t: "data" });
+			const shut = !last && f.closed?.(k);
+			if (last || shut) out.push({ path: here, t: "data" });
 			else {
 				if (own) out.push({ path: here, t: "data" });
 				go(part.slice(i, j), level + 1, here);
 				if (f.subtotal && !(own && f.top)) out.push({ path: here, t: "default" });
-				if (rows && f.blank) out.push({ path: here, t: "blank" });
 			}
+			// One blank row where an inner item's is right above it.
+			if (rows && !last && f.blank && out.at(-1)?.t !== "blank") out.push({ path: here, t: "blank" });
 			i = j;
 		}
 	};
@@ -153,12 +158,12 @@ function nest(fields: LayoutField[], leaves: number[][], own: boolean, rows: boo
 
 const xs = (ks: number[]) => ks.map((k) => (k ? `<x v="${k}"/>` : "<x/>")).join("");
 /** Lines as Excel saves them, each without the items it shares with the line before (r says how many). */
-function linesXml(lines: PivotLine[], many: boolean): string {
+function linesXml(lines: PivotLine[], many: boolean, depth = 0): string {
 	let prev: number[] = [];
 	return lines.map((line) => {
 		const i = line.d ? ` i="${line.d}"` : "";
 		if (line.t === "grand") return `<i t="grand"${i}><x/></i>`;
-		const vec = line.t === "data" && many ? [...line.path, line.d] : line.path;
+		const vec = line.t === "data" && many ? [...line.path, ...Array<number>(Math.max(0, depth - line.path.length)).fill(NO_ITEM), line.d] : line.path;
 		let r = 0;
 		while (r < vec.length - 1 && prev[r] === vec[r]) r++;
 		prev = vec;
@@ -172,16 +177,9 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	const compact = o.form === "compact", many = o.values.length > 1;
 	const rows: PivotLine[] = nest(o.rows, o.rowLeaves, o.form !== "tabular", true).map((l) => ({ ...l, d: 0 }));
 	if (o.grandRow) rows.push({ path: [], t: "grand", d: 0 });
-	const partial = (ls: Omit<PivotLine, "d">[], n: number) => ls.some((l) => l.t === "data" && l.path.length < n && l.path.length > 0);
-	// How Excel lays these out isn't known from a file it saved.
-	if (o.rows.slice(0, -1).some((f, L) => o.rowLeaves.some((p) => f.closed?.(p[L]!)))) {
-		if (o.form === "tabular") return "it has collapsed items in tabular form";
-		if (o.rows.some((f) => f.blank)) return "it has collapsed items and blank rows after items";
-	}
 	const each = (l: Omit<PivotLine, "d">) => o.values.map((_, d) => ({ ...l, d }));
 	const cols: PivotLine[] = o.cols.length ? nest(o.cols, o.colLeaves, false, false).flatMap(each) : each({ path: [], t: "data" });
 	if (o.cols.length && o.grandCol) cols.push(...each({ path: [], t: "grand" }));
-	if (many && o.cols.length && partial(cols, o.cols.length)) return "it has collapsed columns with several values";
 	const valuesRow = many && !o.cols.length && o.valuesRow;
 	if (o.classic && o.form !== "tabular") return "it has Excel's classic layout with fields in compact or outline form";
 	const single = !!o.classic && !many && !o.cols.length;
@@ -241,10 +239,10 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 		cells.push(at(last));
 		prev = line.path;
 	});
-	return { rows, cols, heads, labelCols, height: heads + rows.length, width: labelCols + cols.length, firstHeaderRow: single ? 2 : many && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows, false), colXml: linesXml(cols, many) };
+	return { rows, cols, heads, labelCols, height: heads + rows.length, width: labelCols + cols.length, firstHeaderRow: single ? 2 : many && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows, false), colXml: linesXml(cols, many, o.cols.length) };
 }
 
 /** Whether a pivot table's repeated labels would share a line with an inner item's subtotal, which Ingot hasn't seen Excel do. */
 export function repeatsOverTotals(o: Pick<LayoutOptions, "form" | "rows">): boolean {
-	return o.form !== "compact" && o.rows.some((f, L) => L > 0 && L < o.rows.length - 1 && f.subtotal && !(o.form === "outline" && f.top) && o.rows.slice(0, L).some((x) => x.fill));
+	return (o.form === "outline" || (o.form === "tabular" && o.rows.some((f) => f.blank))) && o.rows.some((f, L) => L > 0 && L < o.rows.length - 1 && f.subtotal && !(o.form === "outline" && f.top) && o.rows.slice(0, L).some((x) => x.fill));
 }

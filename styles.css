@@ -959,23 +959,23 @@
 
 /* A chart, picture or shape on a sheet Ingot can change: it takes clicks and taps, to pick, drag and resize it as in
    Excel; what's drawn in it doesn't, so a chart's own drawing never holds on to a swipe. */
-.ingot-chart.is-movable {
+.ingot-charts .is-movable {
 	pointer-events: auto;
 	user-select: none;
 	-webkit-user-select: none;
 }
-.ingot-chart.is-movable * { pointer-events: none; }
+.ingot-charts .is-movable * { pointer-events: none; }
 /* A line may be perfectly flat: it shows, and is taken hold of, a little outside its box. */
 .ingot-chart.is-line,
 .ingot-chart-pane.is-line { overflow: visible; }
-.ingot-chart.is-movable.is-line > img { pointer-events: auto; }
-.ingot-chart.is-movable .ingot-chart-edit,
-.ingot-chart.is-movable .ingot-slicer-item,
-.ingot-chart.is-movable .ingot-strip-bar,
-.ingot-chart.is-movable .ingot-strip-bar > *,
-.ingot-chart.is-movable .ingot-object-handle,
-.ingot-chart.is-movable .ingot-object-more,
-.ingot-chart.is-movable .ingot-object-edit { pointer-events: auto; }
+.ingot-charts .is-movable.is-line > img { pointer-events: auto; }
+.ingot-charts .is-movable .ingot-chart-edit,
+.ingot-charts .is-movable .ingot-slicer-item,
+.ingot-charts .is-movable .ingot-strip-bar,
+.ingot-charts .is-movable .ingot-strip-bar > *,
+.ingot-charts .is-movable .ingot-object-handle,
+.ingot-charts .is-movable .ingot-object-more,
+.ingot-charts .is-movable .ingot-object-edit { pointer-events: auto; }
 
 /* The picked one: a frame, handles to resize it by, and a button for its menu. Once picked a finger drags it. */
 .ingot-chart.is-picked {
@@ -985,6 +985,16 @@
 	cursor: move;
 	z-index: 1;
 }
+/* Its copy in the frozen cells is picked and dragged as it is; cut to them, its frame goes inside. While the copy is
+   dragged, the object itself shows, over everything. */
+.ingot-chart-pane.is-picked {
+	outline: calc(2px / var(--ingot-zoom, 1)) solid var(--interactive-accent);
+	outline-offset: calc(-2px / var(--ingot-zoom, 1));
+	touch-action: none;
+	cursor: move;
+}
+.ingot-chart-pane.is-held { opacity: 0; }
+.ingot-chart.is-lifted { z-index: 7; }
 .ingot-object-frame {
 	position: absolute;
 	inset: 0;

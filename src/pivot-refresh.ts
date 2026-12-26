@@ -9,7 +9,7 @@ import type { CellEdit, SerializeXml } from "./xlsx-write";
 import { applyEdits } from "./xlsx-write";
 import { formatNumber } from "./format";
 import { followPivots } from "./pivot-chart";
-import { sameNumber, secondsOf } from "./pivot-layout";
+import { NO_ITEM, sameNumber, secondsOf } from "./pivot-layout";
 import { pivotAreas, relayPivot } from "./pivot-relay";
 
 import { growYears } from "./pivot-dates";
@@ -257,17 +257,17 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 			const upto = t === "grand" ? 0 : now.length;
 			const path: string[] = [];
 			for (let k = 0; k < upto; k++) {
-				if (order[k] === undefined || order[k] === -2) continue;
+				if (order[k] === undefined || order[k] === -2 || now[k] === NO_ITEM) continue;
 				path.push(pfItems[order[k]!]?.[now[k]!]?.getAttribute("x") ?? "");
 				paths.add(path.join(","));
 			}
 			// An outer item's own line in compact or outline form: its subtotal only when shown at the top.
 			const inner = order.filter((f) => f !== -2).length;
-			const named = now.slice(0, upto).filter((_, k) => order[k] !== -2).length;
+			const named = now.slice(0, upto).filter((x, k) => order[k] !== -2 && x !== NO_ITEM).length;
 			if (t === "data" && named < inner) {
 				const pf = pivotFields[order.filter((f) => f !== -2)[named - 1] ?? -1];
 				const on = pf && pf.getAttribute("defaultSubtotal") !== "0" && pf.getAttribute("defaultSubtotal") !== "false" && pf.getAttribute("subtotalTop") !== "0" && pf.getAttribute("subtotalTop") !== "false";
-				const last = order[now.length - 1], shut = last !== undefined && last >= 0 && closed[own.indexOf(last)]?.has(num(pfItems[last]?.[now.at(-1)!]?.getAttribute("x"), -1));
+				const items = order.flatMap((f, k) => (f !== -2 && k < now.length && now[k] !== NO_ITEM ? [[f, now[k]!] as const] : [])), last = items.at(-1), shut = !!last && closed[own.indexOf(last[0])]?.has(num(pfItems[last[0]]?.[last[1]]?.getAttribute("x"), -1));
 				// A collapsed item shows its total whatever its subtotals.
 				if (!on && named > 0 && !shut) { lines.push({ match: [], data: -1, skip: true }); continue; }
 			}
@@ -277,6 +277,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 				const f = order[k];
 				if (f === undefined) break;
 				if (f === -2) { data = now[k]!; continue; }
+				if (now[k] === NO_ITEM) continue;
 				const x = pfItems[f]?.[now[k]!]?.getAttribute("x");
 				const el = x === null || x === undefined ? undefined : shared[f]?.[Number(x)];
 				if (!el) return null;

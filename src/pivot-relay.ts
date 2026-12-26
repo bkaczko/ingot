@@ -3,7 +3,7 @@
 // Everything else in the file stays. Ingot does this only when laying out the lines the file has now gives exactly
 // what the file and its cells have; any other pivot table is left with its rows and columns.
 import { formatNumber } from "./format";
-import { WORDS, keyOf, layoutPivot, order, orderDown, repeatsOverTotals, sameNumber, secondsOf } from "./pivot-layout";
+import { NO_ITEM, WORDS, keyOf, layoutPivot, order, orderDown, repeatsOverTotals, sameNumber, secondsOf } from "./pivot-layout";
 import type { Layout, LayoutField, LayoutOptions, PivotLine, PivotWords } from "./pivot-layout";
 import type { PivotPlan, PivotRecord } from "./pivot-refresh";
 import type { Rect } from "./styles";
@@ -112,7 +112,7 @@ function linesOf(root: El, list: string, fields: number[]): PivotLine[] {
 		prev.splice(0, prev.length, ...now);
 		if (values >= 0 && now.length > values) d = now[values]!;
 		else if (fields.length === 1 && values === 0) d = n;
-		return { path: values >= 0 ? now.filter((_, k) => k !== values) : now, t, d };
+		return { path: values >= 0 ? now.filter((x, k) => k !== values && x !== NO_ITEM) : now, t, d };
 	});
 }
 
@@ -167,8 +167,6 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 		grandRow: !off(root.getAttribute("rowGrandTotals")), grandCol: !off(root.getAttribute("colGrandTotals")), headers: !off(root.getAttribute("showHeaders")),
 		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", classic: on(root.getAttribute("gridDropZones")), words: learnt.words,
 	};
-	// Blank rows under more than one level of items: Ingot hasn't seen how Excel joins them.
-	if (opts.rows.slice(0, -1).filter((f) => f.blank).length > 1) return "it has blank rows after the items of several fields";
 	// Items sorted by a value are in the order the file has them.
 	for (const [fields, order, lines] of [[opts.rows, rowOrder, rows], [opts.cols, colOrder, cols]] as const) {
 		const at = new Map<string, number>();

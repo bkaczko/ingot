@@ -531,7 +531,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const grandRow = spec.grandRow ?? !isOff(place?.options?.["rowGrandTotals"]), grandCol = spec.grandCol ?? !isOff(place?.options?.["colGrandTotals"]);
 	const pathOf = (fields: number[]) => kept.map((rec) => fields.map((f) => posOf[f]!.get(keyAt(rec, f))!));
 	const lay = { form, colCompact: form === "compact", rows: spec.rows.map(layoutField), cols: cols.map(layoutField), rowLeaves: pathOf(spec.rows), colLeaves: cols.length ? pathOf(cols) : [], values: valueNames, grandRow, grandCol, headers: !isOff(place?.options?.["showHeaders"]), valuesRow: !place?.noValuesRow, classic, words };
-	const layout = repeatsOverTotals(lay) ? "it repeats labels beside subtotals" : lay.rows.slice(0, -1).filter((f) => f.blank).length > 1 ? "it has blank rows after the items of several fields" : cols.slice(0, -1).some((f) => place?.fill?.has(lower[f]!)) ? "it repeats a column field's labels" : layoutPivot(lay);
+	const layout = repeatsOverTotals(lay) ? "it repeats labels beside subtotals" : cols.slice(0, -1).some((f) => place?.fill?.has(lower[f]!)) ? "it repeats a column field's labels" : layoutPivot(lay);
 	if (typeof layout === "string") throw new PivotError(`Ingot can't lay the pivot table out with these fields: ${layout}. Change them in Excel.`);
 	for (const cell of layout.cells) {
 		const r = top - 1 + cell.r, at = cell.item;

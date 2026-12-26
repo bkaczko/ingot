@@ -8,6 +8,7 @@ import { readPictures } from "../src/pictures";
 import { createPivot } from "../src/pivot-create";
 import { pickTimeline, refreshPivots } from "../src/pivot-refresh";
 import { insertPivotSlicers } from "../src/slicer-insert";
+import { duplicateSheet } from "../src/sheet-copy";
 import { deleteTimeline } from "../src/timeline-delete";
 import { insertTimeline, timelineFields, usualLevel } from "../src/timeline-insert";
 import { indexToCol, readWorkbook } from "../src/xlsx";
@@ -148,4 +149,30 @@ test("a pick of days that ends on the 1st shows whole on a timeline of months to
 	const r = await pickTimeline(b, "NativeTimeline_When", "2024-01-15", "2024-03-01", parseXml, serialize);
 	const months = (await shownOf(r.bytes))[1]!.slicer!;
 	assert.deepEqual(months.buttons.filter((x) => x.picked).map((x) => x.start), ["2024-01-01", "2024-02-01", "2024-03-01"]);
+});
+
+test("a copied sheet's timeline filters the copy's own pivot table, and the sheet's own timeline the sheet's", async () => {
+	const { bytes, sheet } = await pivot();
+	const one = await insertTimeline(await insertPivotSlicers(bytes, sheet, 4, 1, [1], parseXml, serialize), sheet, 4, 1, 0, 2, parseXml, serialize);
+	const { bytes: b, name } = await duplicateSheet(one, sheet, parseXml, serialize);
+	const shown = await shownOf(b);
+	assert.deepEqual(shown.map((p) => [p.sheet, p.name, p.slicer!.timeline]), [[sheet, "When", "NativeTimeline_When"], [name, "When", "NativeTimeline_When1"]]);
+	assert.deepEqual((await readPictures(b, parseXml, await readWorkbook(b, parseXml))).filter((p) => p.slicer?.pivot).map((p) => [p.sheet, p.slicer!.pivot]), [[sheet, "Slicer_Fruit"], [name, "Slicer_Fruit1"]]);
+	const wb = await part(b, "xl/workbook.xml");
+	assert.equal(wb.match(/<x15:timelineCacheRef /g)!.length, 2);
+	assert.match(wb, /<definedName name="NativeTimeline_When">#N\/A<\/definedName><definedName name="NativeTimeline_When1">#N\/A/);
+	assert.match(await part(b, "xl/timelines/timeline2.xml"), /<timeline name="When 1" cache="NativeTimeline_When1" caption="When"/);
+	const types = await part(b, "[Content_Types].xml"), ids = [...(await part(b, "xl/_rels/workbook.xml.rels")).matchAll(/ Id="([^"]+)"/g)].map((m) => m[1]);
+	assert.ok(["timelines/timeline2.xml", "timelineCaches/timelineCache2.xml"].every((n) => types.includes(`/xl/${n}"`)) && new Set(ids).size === ids.length);
+	const tab = (n: string) => new RegExp(`name="${n.replace(/[()]/g, "\\$&")}" sheetId="(\\d+)"`).exec(wb)![1];
+	assert.match(await part(b, "xl/timelineCaches/timelineCache2.xml"), new RegExp(`<pivotTable tabId="${tab(name)}"`));
+	const all = await lines(b, sheet);
+	const picked = (await pickTimeline(b, "NativeTimeline_When1", "2024-03-01", "2024-03-31", parseXml, serialize)).bytes;
+	assert.deepEqual(await lines(picked, sheet), all);
+	assert.notDeepEqual(await lines(picked, name), all);
+	assert.deepEqual((await lines(picked, name)).slice(1), ["Apple 3", "Pear 2", "Grand Total 5"]);
+	// A copy of the copy, filtered as it is.
+	const again = await duplicateSheet(picked, name, parseXml, serialize);
+	assert.deepEqual(await lines(again.bytes, again.name), await lines(picked, name));
+	assert.equal(new Set((await shownOf(again.bytes)).map((p) => p.slicer!.timeline)).size, 3);
 });

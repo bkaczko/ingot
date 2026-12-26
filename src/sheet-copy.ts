@@ -2,8 +2,7 @@
 // sheet, named "Budget (2)", with its own copies of what the sheet owns (drawings and charts, notes, threaded comments,
 // tables, pivot tables, printer settings). Pictures and pivot caches are shared, as Excel shares them. References in
 // the copy to its own sheet point to the copy, and its tables get new names, which its formulas follow. Names that
-// belong to the sheet are copied for the new one, and its slicers filter the copy's tables and pivot tables. Sheets with
-// timelines are refused.
+// belong to the sheet are copied for the new one, and its slicers and timelines filter the copy's tables and pivot tables.
 import JSZip from "jszip";
 import { SheetError, badSheetName, sheetPrefix } from "./sheets";
 import { renameNames } from "./file-formula";
@@ -26,7 +25,7 @@ const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.s
 /** Parts a copied sheet gets its own copy of, by the end of their relationship's type. The rest (pictures, pivot
  *  caches, embedded files, people) are shared with the sheet, as Excel shares them. */
 const OWN = ["/drawing", "/chart", "/chartUserShapes", "/chartStyle", "/chartColorStyle", "/chartEx", "/vmlDrawing", "/comments",
-	"/threadedComment", "/table", "/pivotTable", "/printerSettings", "/ctrlProp", "/customProperty", "/queryTable", "/slicer"];
+	"/threadedComment", "/table", "/pivotTable", "/printerSettings", "/ctrlProp", "/customProperty", "/queryTable", "/slicer", "/timeline"];
 const owned = (type: string) => OWN.some((k) => type.endsWith(k));
 
 /** The name Excel gives a copy of `name`: "Budget (2)", or the next number free, cut to fit 31 characters. */
@@ -121,11 +120,6 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	if ((!isChart && !src.rel?.type.endsWith("/worksheet")) || !src.rel || !find(src.rel.target)) throw new SheetError(`${src.name} isn't a worksheet or a chart sheet. Copy it in Excel.`);
 	const kind = isChart ? CHARTSHEET_REL : WORKSHEET_REL;
 	const srcPath = find(src.rel.target)!;
-	const sheetXml = (await text(srcPath))!;
-	const srcRels = await relsOf(srcPath);
-	if (srcRels.some((r) => /\/timeline$/.test(r.type)) || /<(?:\w+:)?timelineRefs\b/.test(sheetXml)) {
-		throw new SheetError(`${src.name} has a timeline, which Ingot can't copy. Copy the sheet in Excel.`);
-	}
 	const name = copyName(src.name, list.map((s) => s.name));
 	if (badSheetName(name, list.map((s) => s.name))) throw new SheetError(`Can't name the copy of ${src.name}.`);
 
@@ -334,14 +328,18 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 			d.parentNode!.insertBefore(copy, d.nextSibling);
 		}
 	}
-	// Slicers: names of their own, and for those that filter a table or pivot table of the sheet, a cache that filters the
+	// Slicers and timelines: names of their own, and for those that filter a table or pivot table of the sheet, a cache that filters the
 	// copy's. One that filters another sheet's shares its cache, as two slicers on one column do.
-	if (copied("/slicer").length) {
+	const filters = [
+		{ parts: copied("/slicer"), caches: /^xl\/slicercaches\/[^/]+\.xml$/, entry: "slicerCache", frame: "slicer" },
+		{ parts: copied("/timeline"), caches: /^xl\/timelinecaches\/[^/]+\.xml$/, entry: "timelineCacheRef", frame: "timeslicer" },
+	].filter((k) => k.parts.length);
+	if (filters.length) {
 		const roots = async (folder: RegExp) => Promise.all([...names.keys()].filter((n) => folder.test(n)).map(async (n) => ({ path: n, root: parseXml((await text(n))!).documentElement })));
-		const own = new Set(copied("/slicer").map((p) => p.toLowerCase()));
+		const own = new Set(filters.flatMap((k) => k.parts).map((p) => p.toLowerCase()));
 		const kidsOf = (e: Element) => Array.from(e.childNodes).filter((x): x is Element => x.nodeType === 1);
 		const takenNames = new Set((await roots(/^xl\/(?:slicers|timelines)\/[^/]+\.xml$/)).filter((r) => !own.has(r.path)).flatMap((r) => kidsOf(r.root)).map((s) => (s.getAttribute("name") ?? "").toLowerCase()));
-		const cacheParts = await roots(/^xl\/slicercaches\/[^/]+\.xml$/);
+		const cacheParts = (await Promise.all(filters.map(async (k) => (await roots(k.caches)).map((c) => ({ ...c, entry: k.entry }))))).flat();
 		const takenCaches = new Set([...allNames.map(nameOf), ...cacheParts.map((c) => (c.root.getAttribute("name") ?? "").toLowerCase())]);
 		const free = (base: string, set: Set<string>, gap: string) => {
 			let to = base;
@@ -358,14 +356,14 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 				newCaches.set(s.getAttribute("cache") ?? "", "");
 			}
 		});
-		for (const { path, root } of cacheParts) {
+		for (const { path, root, entry: listed } of cacheParts) {
 			const was = root.getAttribute("name") ?? "";
 			if (!newCaches.has(was)) continue;
 			const tables = Array.from(root.getElementsByTagNameNS("*", "tableSlicerCache")), pivots = Array.from(root.getElementsByTagNameNS("*", "pivotTable"));
 			const here = pivots.filter((p) => p.getAttribute("tabId") === sheetIds[0]);
 			if (!here.length && !tables.some((t) => newIds.has(t.getAttribute("tableId") ?? ""))) continue;
 			const cacheRel = wbRels.find((r) => r.target.toLowerCase() === path);
-			const entry = cacheRel && Array.from(wb.getElementsByTagNameNS("*", "slicerCache")).find((c) => (c.getAttributeNS(NS_REL, "id") || c.getAttribute("r:id")) === cacheRel.id);
+			const entry = cacheRel && Array.from(wb.getElementsByTagNameNS("*", listed)).find((c) => (c.getAttributeNS(NS_REL, "id") || c.getAttribute("r:id")) === cacheRel.id);
 			if (!cacheRel || !entry) continue;
 			const to = free(was, takenCaches, "");
 			newCaches.set(was, to);
@@ -386,7 +384,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 			const e = entry.cloneNode(true) as Element;
 			e.setAttributeNS(NS_REL, entry.getAttributeNodeNS(NS_REL, "id")?.name ?? "r:id", `rId${n}`);
 			entry.parentNode!.insertBefore(e, entry.nextSibling);
-			// Excel names each slicer's cache in the workbook's names, so nothing else takes its name.
+			// Excel names each one's cache in the workbook's names, so nothing else takes its name.
 			const d = allNames.find((x) => x.getAttribute("name") === was && !x.hasAttribute("localSheetId"));
 			if (d) {
 				const copy = d.cloneNode(true) as Element;
@@ -399,7 +397,7 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 		});
 		for (const path of own) await editXml(find(path)!, freshUids);
 		for (const path of copied("/drawing")) await editDoc(path, (doc) => {
-			for (const s of Array.from(doc.getElementsByTagNameNS("*", "slicer"))) {
+			for (const s of filters.flatMap((k) => Array.from(doc.getElementsByTagNameNS("*", k.frame)))) {
 				const was = s.getAttribute("name") ?? "", to = newNames.get(was);
 				if (to === undefined) continue;
 				s.setAttribute("name", to);

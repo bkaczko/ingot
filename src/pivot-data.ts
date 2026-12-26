@@ -1,6 +1,7 @@
 // What GETPIVOTDATA reads: the values a pivot table shows, each with the field items and value field it shows them for.
 // GETPIVOTDATA answers from the cells as they are, so it changes when the pivot table is refreshed.
 
+import { NO_ITEM } from "./pivot-layout";
 import { unescapeText } from "./xlsx";
 
 /** One pivot table's answers to GETPIVOTDATA, each the cell holding it. */
@@ -103,6 +104,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			for (let k = 0; k < upto; k++) {
 				const f = fields[k];
 				if (f === undefined) break;
+				if (now[k] === NO_ITEM) continue;
 				if (f === -2) { data = now[k]!; continue; } // the values themselves, when they're a row or column
 				const text = items[f]?.[now[k]!];
 				if (text === undefined) return null;

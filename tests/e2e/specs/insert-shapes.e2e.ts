@@ -398,4 +398,78 @@ describe("inserting shapes and timelines", function () {
 		// Over a cell or a shape not picked yet, a swipe is still Obsidian's.
 		if (r) expect(r).toEqual({ cell: true, slider: false, day: false, edge: false, shape: true, picked: true, pickedShape: false });
 	});
+
+	it("picks, moves and resizes a shape by its copy in the frozen rows, and drops it past them on the rows showing", async function () {
+		const rows = rowsXml(Object.fromEntries(Array.from({ length: 80 }, (_, i) => [i + 1, { A: i + 1 }])));
+		const zip = await JSZip.loadAsync(await insertShape(await smallBook({ S: rows }), "S", { row: 1, col: 1 }, { kind: "rect", text: "Hi", fill: "#4472c4", outline: "#2f528f" }, parseXml, serialize));
+		const part = Object.keys(zip.files).find((n) => /worksheets\/sheet\d+\.xml$/.test(n))!, xml = await zip.file(part)!.async("string");
+		const pane = `<sheetViews><sheetView workbookViewId="0"><pane ySplit="8" topLeftCell="A9" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`;
+		zip.file(part, /<sheetViews>/.test(xml) ? xml.replace(/<sheetViews>.*?<\/sheetViews>/s, pane) : xml.replace(/<sheetFormatPr|<cols>|<sheetData/, (m) => pane + m));
+		const r = await browser.executeObsidian(async (_, data) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Held.xlsx", data, "S");
+			const grid = root.querySelector<HTMLElement>(".ingot-grid-wrap")!;
+			const own = () => root.querySelector<HTMLElement>(".ingot-chart.ingot-picture")!, copy = () => root.querySelector<HTMLElement>(".ingot-chart-pane.is-frozen-row")!;
+			await w.__until(() => copy()?.querySelector("img")?.complete);
+			const rowH = root.querySelector<HTMLElement>("tbody tr[data-row='20'], tr[data-row='20']")!.offsetHeight, scrolled = rowH * 10;
+			grid.scrollTop = scrolled;
+			await w.__until(() => Math.abs(grid.scrollTop - scrolled) < 2);
+			await w.__ingotSettle(300);
+			const drag = async (el: HTMLElement, x: number, y: number, dy: number) => {
+				w.__fire(el, "pointerdown", x, y);
+				w.__fire(el, "pointermove", x, y + dy / 2);
+				w.__fire(el, "pointermove", x, y + dy);
+				out.under = Math.abs(own().getBoundingClientRect().top - at.top - (el === copy() ? dy : 0)) < 3;
+				w.__fire(el, "pointerup", x, y + dy);
+			};
+			let at = copy().getBoundingClientRect();
+			/** How far to drag it to sit 3 pixels into a row. */
+			const down = (row: number) => root.querySelector<HTMLElement>(`tr[data-row="${row}"] td`)!.getBoundingClientRect().top + 3 - at.top;
+			// What's under the pointer there is the copy, not the cell beneath.
+			out.hit = copy().contains(document.elementFromPoint(at.left + 12, at.top + 12));
+			await drag(copy(), at.left + 12, at.top + 12, down(2));
+			await w.__until(() => view.pictures[0]?.from.row === 2);
+			out.within = [view.pictures[0].from.row, out.under];
+			await w.__until(() => copy()?.hasClass("is-picked") && copy().querySelectorAll(".ingot-object-handle").length === 8);
+			out.framed = [copy().hasClass("is-picked"), Math.abs(grid.scrollTop - scrolled) < 2];
+			const tall = view.pictures[0].height, handle = copy().querySelector<HTMLElement>(".ingot-object-handle.is-n")!;
+			at = copy().getBoundingClientRect();
+			w.__fire(handle, "pointerdown", at.left + 20, at.top);
+			w.__fire(handle, "pointermove", at.left + 20, at.top - 10);
+			w.__fire(handle, "pointerup", at.left + 20, at.top - 10);
+			await w.__until(() => view.pictures[0]?.height !== tall);
+			out.taller = Math.round(view.pictures[0].height - tall);
+			await w.__until(() => copy()?.hasClass("is-picked"));
+			at = copy().getBoundingClientRect();
+			const far = down(22);
+			await drag(copy(), at.left + 12, at.top + 12, far);
+			await w.__until(() => view.pictures[0]?.from.row > 9);
+			out.past = [view.pictures[0].from.row, out.under];
+			await w.__until(() => !copy() && own()?.hasClass("is-picked"));
+			out.free = [!copy(), Math.abs(own().getBoundingClientRect().top - at.top - far) < 3];
+			return out;
+		}, b64(await zip.generateAsync({ type: "uint8array" })));
+		expect(r).toEqual({ hit: true, under: true, within: [2, true], framed: [true, true], taller: 10, past: [22, true], free: [true, true] });
+	});
+
+	it("drops a shape dragged down many rows on the row it was dropped on", async function () {
+		const rows = rowsXml(Object.fromEntries(Array.from({ length: 40 }, (_, i) => [i + 1, { A: i + 1 }])));
+		const book = await insertShape(await smallBook({ S: rows }), "S", { row: 2, col: 2 }, { kind: "rect", text: "Hi", fill: "#4472c4", outline: "#2f528f" }, parseXml, serialize);
+		const r = await browser.executeObsidian(async (_, data) => {
+			const w = window as any;
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Far.xlsx", data, "S");
+			const pic = () => root.querySelector<HTMLElement>(".ingot-chart.ingot-picture")!;
+			await w.__until(() => pic()?.querySelector("img")?.complete);
+			const cell = root.querySelector<HTMLElement>("td[data-ref=B22]")!.getBoundingClientRect(), at = pic().getBoundingClientRect();
+			const x = at.left + 12, y = at.top + 12, dy = cell.top + 5 - at.top;
+			w.__fire(pic(), "pointerdown", x, y);
+			w.__fire(pic(), "pointermove", x, y + dy / 2);
+			w.__fire(pic(), "pointermove", x, y + dy);
+			w.__fire(pic(), "pointerup", x, y + dy);
+			await w.__until(() => view.pictures[0]?.from.row > 2);
+			await w.__until(() => pic()?.hasClass("is-picked"));
+			return [view.pictures[0].from.col, view.pictures[0].from.row, Math.abs(pic().getBoundingClientRect().top - at.top - dy) < 2];
+		}, b64(book));
+		expect(r).toEqual([2, 22, true]);
+	});
 });

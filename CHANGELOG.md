@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Duplicate** copies a sheet with a timeline, and the copy's timeline filters its own pivot table.
+- Charts, pictures, shapes, slicers and timelines in frozen rows or columns can be picked, moved, resized and changed there while the sheet is scrolled.
+- Fixed: a chart, picture or shape dragged down many rows landed further than where it was dropped.
+- Pivot tables with collapsed items in tabular form, in columns with several values or beside blank rows, with blank rows after several fields' items, or with labels repeated beside subtotals in tabular form can be refreshed with new items and have their fields changed. Checked against Excel.
+
 ## 0.3.4
 
 - Small code cleanup for Obsidian's plugin review. Nothing changes in how Ingot works.

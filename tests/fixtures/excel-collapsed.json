@@ -1,0 +1,249 @@
+{
+	"cols3two": {
+		"ref": "A3:U10",
+		"heads": 5,
+		"rows": "<i><x/></i><i><x v=\"1\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i><x/><x v=\"1048832\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i><x v=\"1\"/><x/><x/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"default\" r=\"1\" i=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i t=\"default\" i=\"1\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"default\" r=\"1\" i=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"default\" i=\"1\"><x v=\"2\"/></i><i t=\"grand\"><x/></i><i t=\"grand\" i=\"1\"><x/></i>",
+		"cells": [
+			"B3:Column Labels",
+			"B4:East D4:North J4:North Sum of Amt K4:North Sum of Qty L4:South R4:South Sum of Amt S4:South Sum of Qty T4:Total Sum of Amt U4:Total Sum of Qty",
+			"D5:A F5:A Sum of Amt G5:A Sum of Qty H5:B L5:A N5:A Sum of Amt O5:A Sum of Qty P5:B",
+			"D6:L L6:S",
+			"A7:Row Labels B7:Sum of Amt C7:Sum of Qty D7:Sum of Amt E7:Sum of Qty H7:Sum of Amt I7:Sum of Qty L7:Sum of Amt M7:Sum of Qty P7:Sum of Amt Q7:Sum of Qty",
+			"A8:X B8:15 C8:4 H8:1 I8:5 J8:1 K8:5 L8:2 M8:7 N8:2 O8:7 R8:2 S8:7 T8:18 U8:16",
+			"A9:Y B9:20 C9:2 D9:7 E9:4 F9:7 G9:4 H9:40 I9:6 J9:47 K9:10 P9:3 Q9:8 R9:3 S9:8 T9:70 U9:20",
+			"A10:Grand Total B10:35 C10:6 D10:7 E10:4 F10:7 G10:4 H10:41 I10:11 J10:48 K10:15 L10:2 M10:7 N10:2 O10:7 P10:3 Q10:8 R10:5 S10:15 T10:88 U10:36"
+		]
+	},
+	"cols3one": {
+		"ref": "A3:K9",
+		"heads": 4,
+		"rows": "<i><x/></i><i><x v=\"1\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cells": [
+			"A3:Sum of Amt B3:Column Labels",
+			"B4:East C4:North F4:North Total G4:South J4:South Total K4:Grand Total",
+			"C5:A D5:A Total E5:B G5:A H5:A Total I5:B",
+			"A6:Row Labels C6:L G6:S",
+			"A7:X B7:15 E7:1 F7:1 G7:2 H7:2 J7:2 K7:18",
+			"A8:Y B8:20 C8:7 D8:7 E8:40 F8:47 I8:3 J8:3 K8:70",
+			"A9:Grand Total B9:35 C9:7 D9:7 E9:41 F9:48 G9:2 H9:2 I9:3 J9:5 K9:88"
+		]
+	},
+	"cols3twotab": {
+		"ref": "A3:U10",
+		"heads": 5,
+		"rows": "<i><x/></i><i><x v=\"1\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i><x/><x v=\"1048832\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i><x v=\"1\"/><x/><x/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"default\" r=\"1\" i=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i t=\"default\" i=\"1\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"default\" r=\"1\" i=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1048832\"/><x/></i><i r=\"3\" i=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"default\" i=\"1\"><x v=\"2\"/></i><i t=\"grand\"><x/></i><i t=\"grand\" i=\"1\"><x/></i>",
+		"cells": [
+			"B3:Region C3:Kind D3:Size E3:Values",
+			"B4:East D4:North J4:North Sum of Amt K4:North Sum of Qty L4:South R4:South Sum of Amt S4:South Sum of Qty T4:Total Sum of Amt U4:Total Sum of Qty",
+			"D5:A F5:A Sum of Amt G5:A Sum of Qty H5:B L5:A N5:A Sum of Amt O5:A Sum of Qty P5:B",
+			"D6:L L6:S",
+			"A7:Team B7:Sum of Amt C7:Sum of Qty D7:Sum of Amt E7:Sum of Qty H7:Sum of Amt I7:Sum of Qty L7:Sum of Amt M7:Sum of Qty P7:Sum of Amt Q7:Sum of Qty",
+			"A8:X B8:15 C8:4 H8:1 I8:5 J8:1 K8:5 L8:2 M8:7 N8:2 O8:7 R8:2 S8:7 T8:18 U8:16",
+			"A9:Y B9:20 C9:2 D9:7 E9:4 F9:7 G9:4 H9:40 I9:6 J9:47 K9:10 P9:3 Q9:8 R9:3 S9:8 T9:70 U9:20",
+			"A10:Grand Total B10:35 C10:6 D10:7 E10:4 F10:7 G10:4 H10:41 I10:11 J10:48 K10:15 L10:2 M10:7 N10:2 O10:7 P10:3 Q10:8 R10:5 S10:15 T10:88 U10:36"
+		]
+	},
+	"tabblank3": {
+		"ref": "A3:D30",
+		"heads": 1,
+		"rows": "<i><x/><x/><x/></i><i r=\"2\"><x v=\"1\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x/></i><i t=\"blank\"><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1\"/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i t=\"blank\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"blank\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East B4:A C4:L D4:10",
+			"C5:M D5:20",
+			"B6:A Total D6:30",
+			"B8:B C8:L D8:5",
+			"B9:B Total D9:5",
+			"A11:East Total D11:35",
+			"A13:North B13:A C13:L D13:7",
+			"B14:A Total D14:7",
+			"B16:B C16:M D16:1",
+			"C17:S D17:40",
+			"B18:B Total D18:41",
+			"A20:North Total D20:48",
+			"A22:South B22:A C22:S D22:2",
+			"B23:A Total D23:2",
+			"B25:B C25:L D25:3",
+			"B26:B Total D26:3",
+			"A28:South Total D28:5",
+			"A30:Grand Total D30:88"
+		]
+	},
+	"tabblank3shut": {
+		"ref": "A3:D20",
+		"heads": 1,
+		"rows": "<i><x/></i><i t=\"blank\"><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i t=\"blank\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"blank\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East D4:35",
+			"A6:North B6:A C6:L D6:7",
+			"B7:A Total D7:7",
+			"B9:B D9:41",
+			"A11:North Total D11:48",
+			"A13:South B13:A C13:S D13:2",
+			"B14:A Total D14:2",
+			"B16:B D16:3",
+			"A18:South Total D18:5",
+			"A20:Grand Total D20:88"
+		]
+	},
+	"outblank3bottom": {
+		"ref": "A3:D29",
+		"heads": 1,
+		"rows": "<i><x/></i><i t=\"blank\"><x/></i><i><x v=\"1\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i r=\"2\"><x v=\"1\"/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i t=\"blank\"><x v=\"1\"/></i><i><x v=\"2\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i r=\"2\"><x/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"blank\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East D4:35",
+			"A6:North",
+			"B7:A",
+			"C8:L D8:7",
+			"B9:A Total D9:7",
+			"B11:B",
+			"C12:M D12:1",
+			"C13:S D13:40",
+			"B14:B Total D14:41",
+			"A16:North Total D16:48",
+			"A18:South",
+			"B19:A",
+			"C20:S D20:2",
+			"B21:A Total D21:2",
+			"B23:B",
+			"C24:L D24:3",
+			"B25:B Total D25:3",
+			"A27:South Total D27:5",
+			"A29:Grand Total D29:88"
+		]
+	},
+	"compblank3": {
+		"ref": "A3:B27",
+		"heads": 1,
+		"rows": "<i><x/></i><i r=\"1\"><x/></i><i r=\"2\"><x/></i><i r=\"2\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i r=\"2\"><x/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i><x v=\"1\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i r=\"2\"><x v=\"1\"/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i><x v=\"2\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i r=\"2\"><x/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Row Labels B3:Sum of Amt",
+			"A4:East B4:35",
+			"A5:A B5:30",
+			"A6:L B6:10",
+			"A7:M B7:20",
+			"A9:B B9:5",
+			"A10:L B10:5",
+			"A12:North B12:48",
+			"A13:A B13:7",
+			"A14:L B14:7",
+			"A16:B B16:41",
+			"A17:M B17:1",
+			"A18:S B18:40",
+			"A20:South B20:5",
+			"A21:A B21:2",
+			"A22:S B22:2",
+			"A24:B B24:3",
+			"A25:L B25:3",
+			"A27:Grand Total B27:88"
+		]
+	},
+	"compblankouter": {
+		"ref": "A3:B20",
+		"heads": 1,
+		"rows": "<i><x/></i><i r=\"1\"><x/></i><i r=\"2\"><x/></i><i r=\"2\"><x v=\"1\"/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"blank\"><x/></i><i><x v=\"1\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"blank\"><x v=\"1\"/></i><i><x v=\"2\"/></i><i r=\"1\"><x/></i><i r=\"2\"><x v=\"2\"/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"blank\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Row Labels B3:Sum of Amt",
+			"A4:East B4:35",
+			"A5:A B5:30",
+			"A6:L B6:10",
+			"A7:M B7:20",
+			"A8:B B8:5",
+			"A10:North B10:48",
+			"A11:A B11:7",
+			"A12:L B12:7",
+			"A13:B B13:41",
+			"A15:South B15:5",
+			"A16:A B16:2",
+			"A17:S B17:2",
+			"A18:B B18:3",
+			"A20:Grand Total B20:88"
+		]
+	},
+	"tabblankinner": {
+		"ref": "A3:D20",
+		"heads": 1,
+		"rows": "<i><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x v=\"1\"/></i><i r=\"2\"><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i t=\"blank\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/><x/></i><i t=\"default\" r=\"1\"><x v=\"1\"/></i><i t=\"blank\" r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East D4:35",
+			"A5:North B5:A C5:L D5:7",
+			"B6:A Total D6:7",
+			"B8:B C8:M D8:1",
+			"C9:S D9:40",
+			"B10:B Total D10:41",
+			"A12:North Total D12:48",
+			"A13:South B13:A C13:S D13:2",
+			"B14:A Total D14:2",
+			"B16:B C16:L D16:3",
+			"B17:B Total D17:3",
+			"A19:South Total D19:5",
+			"A20:Grand Total D20:88"
+		]
+	},
+	"tabfill": {
+		"ref": "A3:D13",
+		"heads": 1,
+		"rows": "<i><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East D4:35",
+			"A5:North B5:A C5:L D5:7",
+			"A6:North B6:A Total D6:7",
+			"A7:North B7:B D7:41",
+			"A8:North Total D8:48",
+			"A9:South B9:A C9:S D9:2",
+			"A10:South B10:A Total D10:2",
+			"A11:South B11:B D11:3",
+			"A12:South Total D12:5",
+			"A13:Grand Total D13:88"
+		]
+	},
+	"tab3two": {
+		"ref": "A3:E14",
+		"heads": 2,
+		"rows": "<i><x/></i><i><x v=\"1\"/><x/><x/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i t=\"default\" r=\"1\"><x/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"default\"><x v=\"2\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i><x/></i><i i=\"1\"><x v=\"1\"/></i>",
+		"cells": [
+			"D3:Values",
+			"A4:Region B4:Kind C4:Size D4:Sum of Amt E4:Sum of Qty",
+			"A5:East D5:35 E5:6",
+			"A6:North B6:A C6:L D6:7 E6:4",
+			"B7:A Total D7:7 E7:4",
+			"B8:B D8:41 E8:11",
+			"A9:North Total D9:48 E9:15",
+			"A10:South B10:A C10:S D10:2 E10:7",
+			"B11:A Total D11:2 E11:7",
+			"B12:B D12:3 E12:8",
+			"A13:South Total D13:5 E13:15",
+			"A14:Grand Total D14:88 E14:36"
+		]
+	},
+	"tab3off": {
+		"ref": "A3:D9",
+		"heads": 1,
+		"rows": "<i><x/></i><i><x v=\"1\"/><x/><x/></i><i r=\"1\"><x v=\"1\"/></i><i><x v=\"2\"/><x/><x v=\"2\"/></i><i r=\"1\"><x v=\"1\"/></i><i t=\"grand\"><x/></i>",
+		"cols": "<i/>",
+		"cells": [
+			"A3:Region B3:Kind C3:Size D3:Sum of Amt",
+			"A4:East D4:35",
+			"A5:North B5:A C5:L D5:7",
+			"B6:B D6:41",
+			"A7:South B7:A C7:S D7:2",
+			"B8:B D8:3",
+			"A9:Grand Total D9:88"
+		]
+	}
+}

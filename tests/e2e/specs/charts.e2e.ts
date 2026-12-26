@@ -132,7 +132,7 @@ describe("Charts", function () {
 		expect(Math.abs(r.top)).toBeLessThanOrEqual(2);
 	});
 
-	it("places a chart as far into its cell as Excel does, keeps it with frozen rows, and lets taps through to the cells", async function () {
+	it("places a chart as far into its cell as Excel does, keeps it with frozen rows, and takes taps there", async function () {
 		const book = await chartBook(400, { offset: true, frozenRows: 3, keepAt: true });
 		const r = await browser.executeObsidian(async ({ app }, book) => {
 			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0));
@@ -154,7 +154,7 @@ describe("Charts", function () {
 			const box = chart.getBoundingClientRect();
 			const g = grid().querySelector<HTMLElement>("thead th:nth-child(8)")!.getBoundingClientRect();
 			const row2 = grid().querySelector<HTMLElement>("tr[data-row='2']")!.getBoundingClientRect();
-			// The cell under the chart is what a tap there reaches.
+			// The chart, by its copy in the frozen rows, is what a tap there reaches, not the cell under it.
 			grid().scrollLeft += box.left - grid().getBoundingClientRect().left - 80; // on a phone it starts off screen
 			await (window as any).__ingotSettle(200);
 			const seen = chart.getBoundingClientRect();
@@ -188,7 +188,7 @@ describe("Charts", function () {
 			await (window as any).__ingotSettle(300);
 			const now = pane.getBoundingClientRect(), wrap = grid().getBoundingClientRect();
 			const band = { left: wrap.left, side, right: Math.min(wrap.right, innerWidth), top: Math.max(now.top, wrap.top), bottom: Math.min(head, wrap.bottom), below: Math.min(now.bottom, wrap.bottom), w: innerWidth };
-			return { editOpened, band, dx: Math.round(box.left - g.left), dy: Math.round(box.top - row2.top), under: (under as HTMLElement | null)?.closest("td")?.dataset.ref ?? under?.className, moved: Math.round(scrolled.top - pinned.top), paneTop: Math.round(pinned.top - box.top), errors: (window as any).__ingotErrors };
+			return { editOpened, band, dx: Math.round(box.left - g.left), dy: Math.round(box.top - row2.top), under: !!under?.closest(".ingot-chart-pane.is-movable"), moved: Math.round(scrolled.top - pinned.top), paneTop: Math.round(pinned.top - box.top), errors: (window as any).__ingotErrors };
 		}, book);
 		const shot = decodePng(Buffer.from(await browser.takeScreenshot(), "base64")), k = shot.width / r.band.w;
 		await browser.execute(() => document.getElementById("ingot-test-red")?.remove());
@@ -209,7 +209,7 @@ describe("Charts", function () {
 		expect(r.errors).toEqual([]);
 		expect(Math.abs(r.dx - 30)).toBeLessThanOrEqual(2);
 		expect(Math.abs(r.dy - 15)).toBeLessThanOrEqual(2);
-		expect(r.under).toMatch(/^[G-Z][0-9]+$/);
+		expect(r.under).toBe(true);
 		expect(r.moved).toBe(0);
 		expect(r.paneTop).toBe(0); // the pinned part lies over the chart
 		expect(red(r.band.left, r.band.right, r.band.bottom, r.band.below)).toBe(0); // and ends with the frozen rows

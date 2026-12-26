@@ -41,12 +41,13 @@ describe("charts and pictures", function () {
 			fire(pic()!, "pointerup", box.left + 20, box.top + 20);
 			out.picked = [pic()!.hasClass("is-picked"), pic()!.querySelectorAll(".ingot-object-handle").length];
 
-			// Dragged one column right and one row down.
+			// Dragged one column right and one row down, as tall as it's drawn.
+			const down = root.querySelector<HTMLElement>("tr[data-row='2']")!.getBoundingClientRect().height;
 			const mtime = file.stat.mtime;
 			fire(pic()!, "pointerdown", box.left + 20, box.top + 20);
 			fire(pic()!, "pointermove", box.left + 52, box.top + 30);
-			fire(pic()!, "pointermove", box.left + 84, box.top + 40);
-			fire(pic()!, "pointerup", box.left + 84, box.top + 40);
+			fire(pic()!, "pointermove", box.left + 84, box.top + 20 + down);
+			fire(pic()!, "pointerup", box.left + 84, box.top + 20 + down);
 			await until(() => file.stat.mtime !== mtime && view.pictures?.[0]?.from?.col === 4);
 			out.moved = view.pictures[0].from;
 			out.movedFile = await saved();
