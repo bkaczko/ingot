@@ -107,6 +107,61 @@ void test("changing a pivot table's fields draws its chart again", async () => {
 	assert.deepEqual((await series(c.bytes)).map((x) => [x.f, x.name, x.cats]), [["B3 A4:A6 B4:B6", "Total", "0:A 1:B"]]);
 });
 
+void test("a chart follows its pivot table's values from the columns to the rows", async () => {
+	const { bytes, sheet } = await crossed();
+	const got = await pivotFieldsAt(bytes, sheet, 5, 1, parseXml);
+	assert.ok(typeof got !== "string", String(got));
+	const c = await changePivot(bytes, sheet, 5, 1, { ...got.spec, cols: [], values: [...got.spec.values, { field: 3, fn: "count" }], valuesOnRows: true }, parseXml, serialize);
+	assert.deepEqual(c.charts, []);
+	const [s, more] = await series(c.bytes);
+	assert.equal(more, undefined);
+	assert.deepEqual([s!.f, s!.name, s!.cats], ["B3 A4:A14 B4:B14", "Total", "0:Sum of Amt 1:Count of Amt 2:Sum of Amt 3:Count of Amt 4:Sum of Amt 5:Count of Amt / 0:East 2:North 4:South"]);
+	assert.match(s!.vals, /^0:3 1:\d/);
+});
+
+/** `crossed` with a look kept for Kind A's series, B's, and B's point for the North. */
+async function keeping() {
+	const { bytes, sheet } = await crossed();
+	const def = Object.keys((await JSZip.loadAsync(bytes)).files).filter((n) => /pivotTables\/pivotTable\d+\.xml$/.test(n)).at(-1)!;
+	const ref = (f: number, x: number) => `<reference field="${f}" count="1" selected="0"><x v="${x}"/></reference>`;
+	const one = (format: number, refs: string[], series = "") => `<chartFormat chart="0" format="${format}"${series}><pivotArea type="data" outline="0" fieldPosition="0"><references count="${refs.length}">${refs.join("")}</references></pivotArea></chartFormat>`;
+	const V = ref(4294967294, 0), kept = `<chartFormats count="3">${one(0, [V, ref(1, 0)], ' series="1"')}${one(1, [V, ref(1, 1)], ' series="1"')}${one(2, [V, ref(1, 1), ref(0, 1)])}</chartFormats>`;
+	const fmt = (i: number, rgb: string) => `<c:pivotFmt><c:idx val="${i}"/><c:spPr><a:solidFill><a:srgbClr val="${rgb}"/></a:solidFill></c:spPr></c:pivotFmt>`;
+	return { sheet, bytes: await patch(bytes, {
+		[def]: (x) => x.replace("<pivotTableStyleInfo", `${kept}<pivotTableStyleInfo`),
+		[CHART]: (x) => x.replace("<c:plotArea>", `<c:pivotFmts>${fmt(0, "FF0000")}${fmt(1, "00FF00")}${fmt(2, "0000FF")}</c:pivotFmts><c:plotArea>`),
+	}) };
+}
+const keptIn = async (b: Uint8Array) => {
+	const zip = await JSZip.loadAsync(b), out: string[] = [];
+	for (const n of Object.keys(zip.files).filter((x) => /pivotTables\/pivotTable\d+\.xml$/.test(x))) for (const m of (await zip.file(n)!.async("string")).matchAll(/<chartFormat chart="(\d+)" format="(\d+)"( series="1")?>.*?<\/chartFormat>/gs)) out.push(`${m[2]}${m[3] ? "s" : ""}:${[...m[0].matchAll(/<reference field="(\d+)"[^>]*><x v="(\d+)"/g)].map((r) => `${r[1] === "4294967294" ? "v" : r[1]}=${r[2]}`).join(",")}`);
+	return out;
+};
+
+void test("a chart's own formats stay with their items when the fields change", async () => {
+	const { bytes, sheet } = await keeping();
+	assert.deepEqual(await keptIn(bytes), ["0s:v=0,1=0", "1s:v=0,1=1", "2:v=0,1=1,0=1"]);
+	const read = async (b: Uint8Array) => { const got = await pivotFieldsAt(b, sheet, 5, 1, parseXml); assert.ok(typeof got !== "string", String(got)); return got.spec; };
+	const spec = await read(bytes);
+	// The same fields again, and turned round: Excel keeps them all, used or not.
+	const again = await changePivot(bytes, sheet, 5, 1, spec, parseXml, serialize);
+	assert.deepEqual([await keptIn(again.bytes), again.charts], [await keptIn(bytes), []]);
+	const turned = await changePivot(bytes, sheet, 5, 1, { ...spec, rows: [1], cols: [0] }, parseXml, serialize);
+	assert.deepEqual([await keptIn(turned.bytes), turned.charts], [await keptIn(bytes), []]);
+	// Turned back, each series and point has its own colour.
+	const back = await changePivot(turned.bytes, sheet, 5, 1, { ...(await read(turned.bytes)), rows: [0], cols: [1] }, parseXml, serialize);
+	const got = await series(back.bytes);
+	assert.deepEqual(got.map((s) => [s.name, s.color]), [["A", "FF0000"], ["B", "00FF00"]]);
+	// A value put before it: the formats follow theirs.
+	const two = await changePivot(bytes, sheet, 5, 1, { ...spec, values: [{ field: 3, fn: "count" }, ...spec.values] }, parseXml, serialize);
+	assert.deepEqual(await keptIn(two.bytes), ["0s:v=1,1=0", "1s:v=1,1=1", "2:v=1,1=1,0=1"]);
+	// A field taken out takes the formats that name it.
+	const less = await changePivot(bytes, sheet, 5, 1, { ...spec, rows: [1], cols: [] }, parseXml, serialize);
+	assert.deepEqual(await keptIn(less.bytes), ["0s:v=0,1=0", "1s:v=0,1=1"]);
+	const none = await changePivot(bytes, sheet, 5, 1, { ...spec, cols: [] }, parseXml, serialize);
+	assert.deepEqual([await keptIn(none.bytes), none.charts], [[], []]);
+});
+
 void test("a chart that isn't what its pivot table gave is left alone, and said so", async () => {
 	const { bytes } = await crossed();
 	const odd = await patch(bytes, { [CHART]: (x) => x.replace("$C$5:$C$8", "$C$5:$C$7") });

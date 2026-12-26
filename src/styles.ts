@@ -43,6 +43,8 @@ export interface CellStyle {
 	diagonal?: { up?: true; down?: true; line: BorderLine };
 	/** Can be changed on a protected sheet (Format Cells › Protection › Locked turned off). */
 	unlocked?: true;
+	/** In a pivot table's format: the lines between the cells of its area, when they have ones of their own. */
+	inner?: { vertical?: BorderLine; horizontal?: BorderLine };
 }
 
 export type Side = "top" | "right" | "bottom" | "left";
@@ -73,6 +75,8 @@ export interface FormatChange {
 	rotate?: number | null;
 	/** Steps of indent, 0 to 250; null or 0 for none. */
 	indent?: number | null;
+	/** Can't be changed on a protected sheet. */
+	locked?: boolean;
 	numFmt?: string;
 	/** Font size in points, or null for the workbook's usual size. */
 	size?: number | null;
@@ -417,13 +421,14 @@ export function readDxf(dxf: Element, colors: string[]): Partial<CellStyle> {
 	if (nf) out.fmt = nf;
 	const b = children(dxf, "border")[0];
 	for (const c of b ? children(b) : []) {
-		const side = SIDE_NAMES[c.localName];
+		const side = SIDE_NAMES[c.localName], within = c.localName === "vertical" || c.localName === "horizontal" ? c.localName : null;
 		const style = c.getAttribute("style");
-		if (!side || !style || style === "none") continue;
+		if ((!side && !within) || !style || style === "none") continue;
 		const line: BorderLine = { style };
 		const color = cssColor(children(c, "color")[0], colors, "text");
 		if (color) line.color = color;
-		(out.border ??= {})[side] = line;
+		if (side) (out.border ??= {})[side] = line;
+		else if (within) (out.inner ??= {})[within] = line;
 	}
 	return out;
 }
@@ -1477,6 +1482,15 @@ class StyleBook {
 			}
 			if (!al.attributes.length) xf.removeChild(al);
 			xf.setAttribute("applyAlignment", "1");
+		}
+		if (change.locked !== undefined) {
+			let p = children(xf, "protection")[0];
+			if (!p) {
+				p = newElement(this.doc, "protection");
+				insertInOrder(xf, p, XF_ORDER);
+			}
+			p.setAttribute("locked", change.locked ? "1" : "0");
+			xf.setAttribute("applyProtection", "1");
 		}
 		if (change.numFmt !== undefined) {
 			xf.setAttribute("numFmtId", String(this.numFmt(change.numFmt)));

@@ -86,7 +86,7 @@ test("pivot tables Ingot can't lay out again without losing something are refuse
 	const cellsOf = async (d: Uint8Array) => [...(await readWorkbook(d, parseXml)).sheets.find((x) => x.name === dates.sheet)!.cells].filter(([, x]) => x.value !== null).map(([ref, x]) => `${ref}=${typeof x.value === "number" ? x.value.toFixed(6) : String(x.value)}`).sort();
 	assert.deepEqual(await cellsOf(again.bytes), await cellsOf(fixture("pivot-dategroup.xlsx")));
 	assert.match(String(await first("pivot-showas.xlsx")), /aren't laid out as Ingot lays them out/);
-	assert.match(String(await first("pivot-slicer.xlsx")), /slicer or timeline/);
+	assert.ok(typeof (await first("pivot-slicer.xlsx")) !== "string");
 	// Excel's own, plain: the same fields give the same pivot table.
 	const plain = (await wb("poi-getpivotdata.xlsx"))[0]!;
 	const f = await why("poi-getpivotdata.xlsx", plain.sheet, 8, 1);
@@ -184,11 +184,11 @@ test("a pivot table's own options, its items' order by hand and its name are kep
 	assert.match(await partOf(out.bytes, CACHE), /missingItemsLimit="0"/);
 });
 
-test("a pivot table that shows errors or empty values its own way is changed, but not one that shows items with no data", async () => {
+test("a pivot table that shows errors or empty values its own way is changed, and so is one that shows items with no data", async () => {
 	for (const [from, to, why] of [
 		['indent="0"', 'indent="0" showError="1" errorCaption="none"', /^\[object/],
 		['indent="0"', 'indent="0" showMissing="0"', /^\[object/],
-		['axis="axisRow" showAll="0"', 'axis="axisRow"', /no data/],
+		['axis="axisRow" showAll="0"', 'axis="axisRow"', /^\[object/],
 	] as const) {
 		const { bytes, sheet } = await patched((x) => x.replace(from, to));
 		assert.match(String(await pivotFieldsAt(bytes, sheet, 4, 1, parseXml)), why);

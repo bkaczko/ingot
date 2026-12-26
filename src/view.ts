@@ -2731,7 +2731,7 @@ export class XlsxView extends FileView {
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
 		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2779,8 +2779,8 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const r = spec.rect;
 		const where = `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
@@ -2793,7 +2793,7 @@ export class XlsxView extends FileView {
 			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
 				new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 			});
-		}, got.dates, got.name).open();
+		}, got.dates, got.name, got.grouped).open();
 	}
 
 	/** Excel's New Name, or Edit Name for the name at `at` in the workbook's list. */

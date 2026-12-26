@@ -46,6 +46,12 @@ export async function pasteMerges(data: Uint8Array, sheetName: string, rects: Re
 	return rects.length ? (await change(data, sheetName, rects, true, parseXml, serialize, { keep, skip: true })).bytes : data;
 }
 
+/** Moves a pivot table's merged labels: those in `from` go, and `to` are merged. */
+export async function moveMerges(data: Uint8Array, sheetName: string, from: Rect, to: Rect[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const { bytes } = await change(data, sheetName, [from], false, parseXml, serialize, { skip: true });
+	return to.length ? (await change(bytes, sheetName, to, true, parseXml, serialize, { keep: true })).bytes : bytes;
+}
+
 async function change(data: ArrayBuffer | Uint8Array, sheetName: string, rects: Rect[], merge: boolean, parseXml: ParseXml, serialize: SerializeXml, how: { keep?: boolean; skip?: boolean } = {}): Promise<{ bytes: Uint8Array; cleared: string[] }> {
 	const zip = await JSZip.loadAsync(data);
 	const names = new Map<string, string>();
@@ -143,7 +149,7 @@ async function change(data: ArrayBuffer | Uint8Array, sheetName: string, rects: 
 		}
 	} else {
 		const gone = existing.filter((m) => m.rect && rects.some((r) => overlaps(m.rect!, r)));
-		if (!gone.length) throw new MergeError("There are no merged cells here.");
+		if (!gone.length && !how.skip) throw new MergeError("There are no merged cells here.");
 		for (const m of gone) list!.removeChild(m.el);
 	}
 	if (list) {

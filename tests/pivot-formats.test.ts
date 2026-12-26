@@ -24,12 +24,14 @@ const FORMATS = [area("", [VALUE(1), ITEM(0, 1)]), area(`dataOnly="0" labelOnly=
 const DXFS = [`<dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFFFF00"/></patternFill></fill></dxf>`, `<dxf><font><color rgb="FFFF0000"/></font></dxf>`, `<dxf><font><b/></font></dxf>`];
 
 /** A pivot table with formats kept with it, its cells formatted as Excel leaves them. */
-async function formatted(at = { yellow: "C8", red: "A7", bold: "B4" }): Promise<{ bytes: Uint8Array; sheet: string }> {
-	const { bytes, sheet, path } = await createPivot(await source(), spec, parseXml, serialize);
-	const look = await applyCellFormats(bytes, sheet, new Map([[at.yellow, { change: { fill: "#ffff00" } }], [at.red, { change: { color: "#ff0000" } }], [at.bold, { change: { bold: true } }]]), parseXml, serialize);
-	const z = await JSZip.loadAsync(look), styles = await z.file("xl/styles.xml")!.async("string"), own = `<dxfs count="3">${DXFS.join("")}</dxfs>`;
+const formatted = (at = { yellow: "C8", red: "A7", bold: "B4" }) => kept(new Map([[at.yellow, { change: { fill: "#ffff00" } }], [at.red, { change: { color: "#ff0000" } }], [at.bold, { change: { bold: true } }]]), FORMATS, DXFS);
+/** The pivot table with these looks on its cells, and the formats that say so. */
+async function kept(looks: Parameters<typeof applyCellFormats>[2], formats: string[], dxfs: string[], more: Partial<PivotSpec> = {}): Promise<{ bytes: Uint8Array; sheet: string }> {
+	const { bytes, sheet, path } = await createPivot(await source(), { ...spec, ...more }, parseXml, serialize);
+	const look = await applyCellFormats(bytes, sheet, looks, parseXml, serialize);
+	const z = await JSZip.loadAsync(look), styles = await z.file("xl/styles.xml")!.async("string"), own = `<dxfs count="${dxfs.length}">${dxfs.join("")}</dxfs>`;
 	z.file("xl/styles.xml", /<dxfs\b[^>]*\/>/.test(styles) ? styles.replace(/<dxfs\b[^>]*\/>/, own) : /<dxfs/.test(styles) ? styles.replace(/<dxfs[\s\S]*?<\/dxfs>/, own) : styles.replace("</cellStyles>", `</cellStyles>${own}`));
-	z.file(path, (await z.file(path)!.async("string")).replace("</dataFields>", `</dataFields><formats count="3">${FORMATS.map((f, i) => `<format dxfId="${i}">${f}</format>`).join("")}</formats>`));
+	z.file(path, (await z.file(path)!.async("string")).replace("</dataFields>", `</dataFields><formats count="${formats.length}">${formats.map((f, i) => `<format dxfId="${i}">${f}</format>`).join("")}</formats>`));
 	return { bytes: await z.generateAsync({ type: "uint8array" }), sheet };
 }
 /** The formatted cells: what each says, and its look. */
@@ -122,4 +124,45 @@ test("a value summarised another way keeps its formats; one that's gone doesn't 
 	// Another value of the same field: the one that's the same takes them.
 	assert.deepEqual(await as([amt!, { ...cost!, fn: "count" }, cost!]), ["A7 B #ff0000", "B4 Sum of Amt bold", "D8 8 #ffff00"]);
 	assert.deepEqual(await as([amt!, { ...amt!, fn: "count" }]), ["A7 B #ff0000", "B4 Sum of Amt bold"]);
+});
+
+test("formats kept with a pivot table move with their items when it's refreshed", async () => {
+	const { bytes, sheet } = await formatted();
+	// East gets a kind before North, so everything from there is a line further down.
+	const more = await applyEdits(bytes, [{ sheet: S, ref: "K2", value: "D" }], parseXml, serialize);
+	const { bytes: now, report } = await refreshPivots(more, parseXml, serialize);
+	assert.equal(report.relaid.length, 1, report.skipped.join());
+	const got = await marks(now, sheet);
+	assert.equal(got.length, 3, got.join(" | "));
+	assert.ok(got.some((m) => /^A\d+ B #ff0000$/.test(m)) && got.includes("B4 Sum of Amt bold") && got.some((m) => /^C\d+ 8 #ffff00$/.test(m)), got.join(" | "));
+	const two = await applyEdits(bytes, [{ sheet: S, ref: "J4", value: "East" }, { sheet: S, ref: "K4", value: "C" }], parseXml, serialize);
+	const after = await refreshPivots(two, parseXml, serialize);
+	assert.equal(after.report.relaid.length, 1, after.report.skipped.join());
+	assert.deepEqual(await marks(after.bytes, sheet), ["A7 B #ff0000", "B4 Sum of Amt bold", "C9 7 #ffff00"]);
+});
+
+test("a format on part of an area, and its size, turn and lock, follow the fields", async () => {
+	// The part of Sum of Cost's cells on the second line of them; and North's label.
+	const formats = [`<pivotArea outline="0" collapsedLevelsAreSubtotals="1" fieldPosition="0" offset="A2:A2"><references count="1">${VALUE(1)}</references></pivotArea>`, area(`dataOnly="0" labelOnly="1"`, [ITEM(0, 1)])];
+	const dxfs = [`<dxf><fill><patternFill patternType="solid"><bgColor rgb="FFFFFF00"/></patternFill></fill></dxf>`, `<dxf><font><sz val="20"/></font><alignment textRotation="45"/><protection locked="0"/></dxf>`];
+	const { bytes, sheet } = await kept(new Map([["C6", { change: { fill: "#ffff00" } }], ["A8", { change: { size: 20, rotate: 45, locked: false } }]]), formats, dxfs);
+	const f = await fields(bytes, sheet), { bytes: now } = await changePivot(bytes, sheet, 5, 1, { ...f.spec, values: [f.spec.values[1]!, f.spec.values[0]!], sorts: [{ field: 0, down: true }] }, parseXml, serialize);
+	const wb = await readWorkbook(now, parseXml), s = wb.sheets.find((x) => x.name === sheet)!, look = (ref: string) => wb.styles![s.cells.get(ref)?.style ?? 0]!;
+	assert.equal(look("B6").fill, "#ffff00");
+	const turned = [...s.cells].filter(([, c]) => wb.styles![c.style ?? 0]!.rotate);
+	assert.deepEqual(turned.map(([, c]) => c.value), ["North"]);
+	assert.equal(look(turned[0]![0]).size, 20);
+	assert.equal(look(turned[0]![0]).unlocked, true);
+});
+
+test("borders kept on a whole pivot table are on all of it when it grows or shrinks", async () => {
+	const line = { style: "thin", color: "#000000" } as const, edge = (n: string) => `<${n} style="thin"><color rgb="FF000000"/></${n}>`;
+	const dxf = `<dxf><border>${["left", "right", "top", "bottom", "vertical", "horizontal"].map(edge).join("")}</border></dxf>`;
+	const looks = new Map(Array.from({ length: 11 }, (_, r) => ["A", "B", "C"].map((c) => [`${c}${r + 3}`, { change: {}, sides: { left: line, right: line, top: line, bottom: line } }] as const)).flat());
+	const { bytes, sheet } = await kept(looks, [`<pivotArea type="all" dataOnly="0" outline="0" fieldPosition="0"/>`, `<pivotArea type="origin" dataOnly="0" labelOnly="1" outline="0" fieldPosition="0"/>`, `<pivotArea type="topRight" dataOnly="0" labelOnly="1" outline="0" fieldPosition="0"/>`], [dxf, dxf, dxf]);
+	const lined = async (d: Uint8Array) => { const wb = await readWorkbook(d, parseXml), s = wb.sheets.find((x) => x.name === sheet)!; return [...new Map([...[...s.cells].map(([r, c]) => [r, c.style ?? 0] as const), ...(s.blank ?? [])])].filter(([, k]) => { const b = wb.styles![k]!.border; return !!(b?.left && b.right && b.top && b.bottom); }).map(([r]) => r).sort(); };
+	const f = await fields(bytes, sheet);
+	assert.equal((await lined((await changePivot(bytes, sheet, 5, 1, { ...f.spec, rows: [0] }, parseXml, serialize)).bytes)).length, 3 * 6);
+	const across = await lined((await changePivot(bytes, sheet, 5, 1, { ...f.spec, rows: [0], cols: [1], values: [f.spec.values[0]!] }, parseXml, serialize)).bytes);
+	assert.equal(across.length, 5 * 6);
 });

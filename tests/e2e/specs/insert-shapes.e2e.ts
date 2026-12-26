@@ -1,3 +1,4 @@
+import { readFileSync } from "fs";
 // Text boxes, shapes, lines and timelines made in a real Obsidian from the cell menu, then moved, resized, edited and
 // deleted; and a slicer's settings.
 import { browser, expect } from "@wdio/globals";
@@ -7,6 +8,7 @@ import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { insertTimeline } from "../../../src/timeline-insert";
 import { createPivot } from "../../../src/pivot-create";
 import { insertShape } from "../../../src/shape-insert";
+import { pickedGroups } from "../../pivot-book";
 import { NS, rowsXml, smallBook } from "../../small-book";
 import { tableSlicerBook } from "../../slicer-book";
 
@@ -188,6 +190,91 @@ describe("inserting shapes and timelines", function () {
 		expect(r.offered).toEqual(["When", "Months"]);
 		expect([r.before, r.months, r.after]).toEqual([10, 12, 5]);
 		expect(await (await zipOf(r.saved)).file("xl/timelineCaches/timelineCache1.xml")!.async("string")).toMatch(/filterType="dateBetween"/);
+	});
+
+	it("puts a pivot table's values in rows from its fields window, then takes its row field out", async function () {
+		const made = await datedPivot();
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Rows.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const setting = (name: string) => Array.from(document.querySelectorAll<HTMLElement>(".modal .setting-item")).find((s) => s.querySelector(".setting-item-name")?.textContent === name);
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => setting("Values"));
+			out.one = !!setting("Values go in");
+			w.__press("Add value");
+			const go = setting("Values go in")!.querySelector("select")!;
+			out.was = go.value;
+			go.value = "rows";
+			go.dispatchEvent(new Event("change"));
+			w.__press("Save");
+			await w.__until(() => at("A5") === "Sum of Qty" && root.querySelector("td[data-ref=A5]")?.textContent?.trim() === "Sum of Qty");
+			// Phones slide the window out, so the old one is still there for a moment.
+			await w.__until(() => !document.querySelector(".modal"));
+			out.rows = ["A4", "B4", "A5", "B5", "A6", "B6", "A10", "B10", "A11", "B11"].map(at);
+			await w.__menu(root, "A5", "Change pivot table fields…");
+			await w.__until(() => setting("Values go in"));
+			out.now = setting("Values go in")!.querySelector("select")!.value;
+			setting("Rows")!.querySelector<HTMLElement>(".extra-setting-button")!.click();
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Sum of Qty");
+			out.none = ["A3", "A4", "B4", "A5", "B5", "A6"].map(at);
+			out.gone = await w.__until(() => !document.querySelector(".modal"));
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r.gone).toBe(true);
+		expect([r.one, r.was, r.now]).toEqual([false, "cols", "rows"]);
+		expect(r.rows).toEqual(["Apple", null, "Sum of Qty", 4, "Count of Qty", 2, "Total Sum of Qty", 10, "Total Count of Qty", 4]);
+		expect(r.none).toEqual(["Values", "Sum of Qty", 10, "Count of Qty", 4, null]);
+	});
+
+	it("changes the fields of a pivot table with a slicer, which goes on filtering it", async function () {
+		const data = readFileSync("tests/fixtures/pivot-slicer.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async (_, data) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Sliced fields.xlsx", data, "Pie Charts");
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === "Pie Charts").cells.get(ref)?.value ?? null;
+			const buttons = () => [...root.querySelectorAll<HTMLButtonElement>("[data-slicer-cache=Slicer_Team] .ingot-slicer-item")];
+			const pressed = () => buttons().filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.getAttribute("aria-label"));
+			await w.__until(() => buttons().length);
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => document.querySelector(".modal .setting-item"));
+			w.__press("Add value");
+			w.__press("Save");
+			out.changed = !!await w.__until(() => at("C4") !== null);
+			await w.__until(() => !document.querySelector(".modal"));
+			out.kept = pressed();
+			out.before = at("B4");
+			// Its slicer filters the table as it is now.
+			buttons().find((b) => b.getAttribute("aria-label") === "ETV")!.click();
+			out.after = await w.__until(() => at("B4") !== out.before && at("B4"));
+			out.value = at("C4") !== null;
+			await w.__until(() => pressed().includes("ETV"));
+			out.now = pressed();
+			return out;
+		}, data);
+		expect(r).toEqual({ changed: true, kept: ["Opp"], before: 2, after: 6, value: true, now: ["ETV"] });
+	});
+
+	it("puts groups made in Excel in a pivot table's rows from its fields window", async function () {
+		const made = await pickedGroups(parseXml, serialize);
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Groups.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			const rows = () => Array.from(document.querySelectorAll<HTMLElement>(".modal .setting-item")).find((s) => s.querySelector(".setting-item-name")?.textContent === "Rows")?.querySelector("select");
+			const pick = await w.__until(rows), option = Array.from<HTMLOptionElement>(pick.options).find((o) => o.text === "Region (group)");
+			out.listed = !!option;
+			pick.value = option?.value;
+			pick.dispatchEvent(new Event("change"));
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Coast");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.cells = ["A4", "B4", "A5", "B5", "A6", "B6"].map(at);
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r).toEqual({ listed: true, cells: ["Coast", 16, "North", 15, "Grand Total", 31] });
 	});
 
 	it("edits a shape's text and colours from its menu or its pencil, and undo puts them back", async function () {

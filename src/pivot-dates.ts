@@ -16,13 +16,18 @@ const kid = (el: El | null | undefined, name: string): El | undefined => kids(el
 /** What dates can be grouped by, finest first. */
 export const DATE_UNITS = ["days", "months", "quarters", "years"] as const;
 export type DateUnit = (typeof DATE_UNITS)[number];
+/** Groups made in Excel that Ingot keeps as they are (items picked by hand…), by level: fields of their own too. */
+export const OWN_UNITS = ["group", "group 2", "group 3", "group 4"] as const;
+const FIELD_UNITS = [...DATE_UNITS, ...OWN_UNITS] as const;
+export type FieldUnit = (typeof FIELD_UNITS)[number];
+export const isDateUnit = (u: FieldUnit | undefined): u is DateUnit => (DATE_UNITS as readonly string[]).includes(u ?? "");
 
 /** A date column's groups as field numbers, for a source of `width` columns: past the columns' own numbers. */
-export const groupField = (width: number, field: number, unit: DateUnit) => width * (DATE_UNITS.indexOf(unit) + 1) + field;
+export const groupField = (width: number, field: number, unit: FieldUnit) => width * (FIELD_UNITS.indexOf(unit) + 1) + field;
 /** The column a field number reads, and what its dates are grouped by if they are. */
-export const fieldUnit = (width: number, n: number): { field: number; unit?: DateUnit } => (n < width ? { field: n } : { field: n % width, unit: DATE_UNITS[Math.floor(n / width) - 1] });
+export const fieldUnit = (width: number, n: number): { field: number; unit?: FieldUnit } => (n < width ? { field: n } : { field: n % width, unit: FIELD_UNITS[Math.floor(n / width) - 1] });
 /** A calculated field's number, after every group's. */
-export const calcNumber = (width: number, i: number) => width * (DATE_UNITS.length + 1) + i;
+export const calcNumber = (width: number, i: number) => width * (FIELD_UNITS.length + 1) + i;
 /** Which calculated field a number is, or -1. */
 export const calcAt = (width: number, n: number) => n - calcNumber(width, 0);
 /** A field by its number, in words: "Date (years)". */
@@ -31,7 +36,7 @@ export const fieldLabel = (headings: string[], n: number): string => {
 	return `${headings[field] ?? "A field"}${unit ? ` (${unit})` : ""}`;
 };
 /** What a field's own choices (its filter, names, order) are kept by. */
-export const fieldKey = (heading: string, unit?: DateUnit) => `${heading.trim().toLowerCase()}${unit ? `\u0000${unit}` : ""}`;
+export const fieldKey = (heading: string, unit?: FieldUnit) => `${heading.trim().toLowerCase()}${unit ? `\u0000${unit}` : ""}`;
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAY = 86400;
@@ -95,17 +100,25 @@ export function dateColumns(sheet: Sheet, rect: Rect, styles: Workbook["styles"]
 	return out;
 }
 
-/** The cache's date groups, by field: what each is grouped by and the field it groups; or why Ingot can't set them again. */
-export function readDateGroups(cacheFields: El[]): Map<number, { base: number; unit: DateUnit }> | string {
-	const out = new Map<number, { base: number; unit: DateUnit }>();
-	for (const [f, cf] of cacheFields.entries()) {
-		const g = kid(cf, "fieldGroup");
-		if (!g) continue;
-		const range = kid(g, "rangePr"), unit = DATE_UNITS.find((u) => u === range?.getAttribute("groupBy"));
-		if (!range || !unit) return "it has groups other than dates by day, month, quarter or year";
-		if ((range.getAttribute("groupInterval") ?? "1") !== "1") return "its dates are in groups of several days";
-		if ([range.getAttribute("autoStart"), range.getAttribute("autoEnd")].some((v) => v === "0" || v === "false")) return "its date groups start or end at a day of their own";
-		out.set(f, { base: Number(g.getAttribute("base") ?? f), unit });
+/** The cache's groups, by field: what each is grouped by and the field it groups. Those Ingot can't make itself (of
+ *  numbers, of items picked by hand, of several days, or with their own start or end) are `own`, kept as they are: one
+ *  that takes its column's place has no unit. Or why they can't be read. */
+export function readGroups(cacheFields: El[]): Map<number, { base: number; unit?: FieldUnit; own?: "range" | "picked" }> | string {
+	const all = cacheFields.flatMap((cf, f) => {
+		const g = kid(cf, "fieldGroup"), range = kid(g, "rangePr"), unit = DATE_UNITS.find((u) => u === range?.getAttribute("groupBy"));
+		// One that only names the groups made of it.
+		if (!g || !kid(g, "groupItems")) return [];
+		const own = [range?.getAttribute("autoStart"), range?.getAttribute("autoEnd")].some((v) => v === "0" || v === "false");
+		return [{ f, base: Number(g.getAttribute("base") ?? f), unit, range: !!range, picked: !!kid(g, "discretePr"), usual: !!unit && (range?.getAttribute("groupInterval") ?? "1") === "1" && !own }];
+	});
+	const out = new Map<number, { base: number; unit?: FieldUnit; own?: "range" | "picked" }>(), levels = new Map<number, number>();
+	for (const g of all) {
+		if (all.every((x) => x.base !== g.base || x.usual)) { out.set(g.f, { base: g.base, unit: g.unit }); continue; }
+		if (!g.range && !g.picked) return "its groups can't be read";
+		const level = levels.get(g.base) ?? 0;
+		if (g.f !== g.base) levels.set(g.base, level + 1);
+		if (level >= OWN_UNITS.length) return "it has more groups of one field than Ingot follows";
+		out.set(g.f, { base: g.base, own: g.range ? "range" : "picked", ...(g.f === g.base ? {} : { unit: OWN_UNITS[level]! }) });
 	}
 	return out;
 }

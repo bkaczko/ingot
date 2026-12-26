@@ -295,8 +295,8 @@ test("line breaks in items and headings match, as Excel saves them", async () =>
 test("items that come together for the first time are reported when Ingot can't lay the pivot table out, but not under a collapsed or a new item", async () => {
 	const rows = [["Region", "Kind", "Amt"], ["North", "A", 5], ["South", "B", 12], ["North", "B", 8], ["East", "A", 3]];
 	const spec = { rows: [0, 1], values: [{ field: 2, fn: "sum" as const }] };
-	// Page breaks after items: Ingot leaves its rows as they are.
-	const { bytes } = await pivotOf(rows, spec, { def: (x) => x.replace('axis="axisRow"', 'axis="axisRow" insertPageBreak="1"') });
+	// The classic layout with compact fields: Ingot leaves its rows as they are.
+	const { bytes } = await pivotOf(rows, spec, { def: (x) => x.replace("<pivotTableDefinition ", '<pivotTableDefinition gridDropZones="1" ') });
 	const newItems = async (b: Uint8Array, ref: string, v: string) => (await refreshPivots(await applyEdits(b, [{ sheet: "Net Worth", ref, value: v }], parseXml, serialize), parseXml, serialize)).report.newItems;
 	assert.deepEqual(await newItems(bytes, "K5", "B"), ["Region > Kind: East > B"]);
 	assert.deepEqual(await newItems(bytes, "K5", "C"), ["Kind: C"]);

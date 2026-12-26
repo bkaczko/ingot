@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Pivot tables with their values in rows, before other fields, or with no row field can be refreshed with new items and have their fields changed, and **Values go in** in the pivot window puts several values in columns or rows. Checked against Excel.
+- Fixed: refreshing a pivot table with its values in rows could put a total on a heading line Excel leaves empty, or one value's grand total on another's, and `GETPIVOTDATA` could read that empty line.
+- The fields of a pivot table with slicers, timelines or a chart's own formats can be changed: the slicers and timelines go on filtering it, and the chart keeps its items' formats.
+- The fields of a pivot table with groups of numbers, of items picked by hand, of several days or with their own start or end can be changed. The groups stay as Excel made them.
+- Fixed: refreshing a pivot table put a new item in A to Z order where Excel puts it last, unless the field is sorted.
+- Fixed: a pivot table's filter that hides only the blank kept new items out after the blanks were gone from its data. Excel clears it.
+- Pivot tables with subtotals of a field's own (averages, counts and the rest), items with no data shown, a sort by one item's values, fields with different layouts, or merged labels can be refreshed with new items and have their fields changed. Checked against Excel.
+- Cell formats and conditional formatting kept with a pivot table go where its items go when it's refreshed or its fields change.
+- A slicer or timeline shows the items that are new when its pivot table is refreshed.
+- Fixed: refreshing a pivot table gave wrong numbers when a field no longer in it still had a filter and no slicer. Excel ignores that filter.
+
 ## 0.3.5
 
 - **Duplicate** copies a sheet with a timeline, and the copy's timeline filters its own pivot table.

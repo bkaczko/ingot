@@ -500,6 +500,9 @@ export interface PivotDraft {
 	subtotals?: PivotSubtotals;
 	grandRow: boolean;
 	grandCol: boolean;
+	/** Several values are listed along the rows, and where among the fields there when not inside them all. */
+	valuesOnRows?: boolean;
+	valuesAt?: number;
 }
 
 /** Insert › PivotTable: fields for the rows (nested, outer first), for the columns if wanted, the values to
@@ -507,8 +510,8 @@ export interface PivotDraft {
 export class PivotModal extends Modal {
 	private saved = false;
 
-	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place. */
-	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string) {
+	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place; `grouped`: its groups made in Excel, fields too. */
+	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string, private grouped: number[] = []) {
 		super(app);
 	}
 
@@ -527,6 +530,7 @@ export class PivotModal extends Modal {
 			this.fields.forEach((f, i) => {
 				dd.addOption(String(i), f);
 				if (grouped) for (const unit of [...DATE_UNITS].reverse()) { const n = groupField(width, i, unit); if (this.dates.includes(i) || n === value) dd.addOption(String(n), fieldLabel(this.fields, n)); }
+				if (grouped) for (const n of this.grouped) if (fieldUnit(width, n).field === i) dd.addOption(String(n), fieldLabel(this.fields, n));
 			});
 			if (!grouped) d.calculated.forEach((_, i) => { dd.addOption(String(calcNumber(width, i)), named(calcNumber(width, i))); });
 			dd.setValue(String(value)).onChange((v) => { set(Number(v)); placed(); this.draw(); });
@@ -545,12 +549,14 @@ export class PivotModal extends Modal {
 			s.settingEl.addClass("ingot-pivot-shown");
 			if (has && kind >= 0) typed(s, f, has, kind);
 			// By label, or by a value's totals, as Excel's More Sort Options.
-			const sort = d.sorts.find((x) => x.field === f), key = (x: PivotSort) => `${x.measure ?? ""}:${x.down ? 1 : 0}`;
+			const sort = d.sorts.find((x) => x.field === f), key = (x: PivotSort) => (x.at ? "at" : `${x.measure ?? ""}:${x.down ? 1 : 0}`);
 			const o = new Setting(el).setName("Sorted by").addDropdown((dd) => {
 				dd.addOption("", this.changing ? "The order they're in" : "Label");
 				for (const down of [false, true]) dd.addOption(key({ field: f, down }), down ? "Label, last first" : "Label, first to last");
 				d.values.forEach((v, measure) => { for (const down of [true, false]) dd.addOption(key({ field: f, down, measure }), `${valueName(v.fn, named(v.field))}, ${down ? "largest" : "smallest"} first`); });
+				if (sort?.at) dd.addOption("at", "As set in Excel");
 				dd.setValue(sort ? key(sort) : "").onChange((x) => {
+					if (x === "at") { d.sorts = [...d.sorts.filter((y) => y.field !== f), sort!]; return; }
 					const [m, down] = x.split(":");
 					d.sorts = [...d.sorts.filter((y) => y.field !== f), ...(x ? [{ field: f, down: down === "1", ...(m ? { measure: Number(m) } : {}) }] : [])];
 				});
@@ -583,7 +589,7 @@ export class PivotModal extends Modal {
 		d.rows.forEach((r, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Rows" : "Then");
 			pick(s, r, true, (v) => { d.rows[i] = v; });
-			if (d.rows.length > 1) remove(s, "row field", d.rows, i, placed);
+			remove(s, "row field", d.rows, i, placed);
 			shown(r);
 		});
 		add("Add row field", () => d.rows.push(free()));
@@ -614,7 +620,7 @@ export class PivotModal extends Modal {
 				for (const k of PIVOT_SHOWS) dd.addOption(k.as, k.label);
 				if (!PIVOT_SHOWS.some((k) => k.as === as)) dd.addOption(as, "As set in Excel");
 				dd.setValue(as).onChange((x) => {
-					v.show = x === "normal" ? undefined : along(x) ? { as: x, base: v.show?.base ?? d.rows[0] } : { as: x };
+					v.show = x === "normal" ? undefined : along(x) ? { as: x, base: v.show?.base ?? d.rows[0] ?? d.cols[0] } : { as: x };
 					this.draw();
 				});
 			});
@@ -641,6 +647,7 @@ export class PivotModal extends Modal {
 			remove(s, "filter", d.filters, i);
 		});
 		add("Add filter", () => d.filters.push(free()));
+		if (d.values.length > 1) new Setting(el).setName("Values go in").addDropdown((dd) => dd.addOption("cols", "Columns").addOption("rows", "Rows").setValue(d.valuesOnRows ? "rows" : "cols").onChange((v) => { d.valuesOnRows = v === "rows"; d.valuesAt = undefined; }));
 		new Setting(el).setName("Layout").addDropdown((dd) => dd.addOption("compact", "Compact").addOption("outline", "Outline").addOption("tabular", "Tabular").setValue(d.layout).onChange((v) => { d.layout = v as PivotForm; }));
 		new Setting(el).setName("Subtotals").addDropdown((dd) => {
 			if (!d.subtotals) dd.addOption("", "As each field has them");

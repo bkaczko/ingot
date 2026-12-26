@@ -45,13 +45,13 @@ test("a pivot table with a column field", async () => {
 
 test("what a new pivot table can't be", async () => {
 	const h = ["Region", "Kind", "Amt"];
-	assert.match(badPivot({ sheet: "S", rect, rows: [], cols: [], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /rows/);
+	assert.equal(badPivot({ sheet: "S", rect, rows: [], cols: [], values: [{ field: 2, fn: "sum" }] }, h), null);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [] }, h) ?? "", /summarise/);
 	assert.equal(badPivot({ sheet: "S", rect, rows: [0], cols: [1], values: [{ field: 2, fn: "sum" }, { field: 2, fn: "max" }] }, h), null);
 	assert.equal(badPivot({ sheet: "S", rect, rows: [0], cols: [1, 2], values: [{ field: 2, fn: "sum" }] }, h), null);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0, 1], cols: [1], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /Kind is picked twice/);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }], pages: [0] }, h) ?? "", /Region is picked twice/);
-	assert.match(badPivot({ sheet: "S", rect, rows: [], cols: [1], values: [{ field: 2, fn: "sum" }] }, h) ?? "", /rows/);
+	assert.equal(badPivot({ sheet: "S", rect, rows: [], cols: [1], values: [{ field: 2, fn: "sum" }] }, h), null);
 	assert.match(badPivot({ sheet: "S", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }] }, ["Region", "", "Amt"]) ?? "", /no heading/);
 	await assert.rejects(createPivot(await source(), { sheet: "Nope", rect, rows: [0], cols: [], values: [{ field: 2, fn: "sum" }] }, parseXml, serialize), PivotError);
 });

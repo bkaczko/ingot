@@ -1,7 +1,7 @@
 // What GETPIVOTDATA reads: the values a pivot table shows, each with the field items and value field it shows them for.
 // GETPIVOTDATA answers from the cells as they are, so it changes when the pivot table is refreshed.
 
-import { NO_ITEM } from "./pivot-layout";
+import { NO_ITEM, carried } from "./pivot-layout";
 import { unescapeText } from "./xlsx";
 
 /** One pivot table's answers to GETPIVOTDATA, each the cell holding it. */
@@ -87,7 +87,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			const t = i.getAttribute("t") ?? "data";
 			const r = num(i.getAttribute("r"));
 			const xs = kids(i, "x").map((x) => num(x.getAttribute("v")));
-			const now = [...prev.slice(0, r), ...xs];
+			const now = [...carried(prev, r), ...xs];
 			prev.splice(0, prev.length, ...now);
 			// A subtotal line covers the fields it names; a grand total none; a blank line nothing.
 			const upto = t === "grand" ? 0 : t === "blank" ? -1 : now.length;
@@ -97,7 +97,7 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			const heading = t === "data" && now.length < fields.length && deeper;
 			const outer = heading ? pivotFields[fields[now.length - 1]!] : undefined;
 			// The values themselves (-2) as an outer row or column have no subtotals: their heading line is always empty.
-			const emptyHeading = heading && (fields[now.length - 1] === -2 || (!!outer && (outer.getAttribute("subtotalTop") === "0" || outer.getAttribute("defaultSubtotal") === "0")));
+			const emptyHeading = heading && (now.length <= fields.indexOf(-2) + 1 || (!!outer && (outer.getAttribute("subtotalTop") === "0" || outer.getAttribute("defaultSubtotal") === "0")));
 			if (upto < 0 || emptyHeading) { lines.push({ pairs: [], data: -1 }); continue; }
 			let data = num(i.getAttribute("i"));
 			const pairs: [string, string][] = [];

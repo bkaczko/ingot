@@ -69,13 +69,13 @@ const refresh = async (b: Uint8Array) => {
 };
 const at = (name: string, sheet: string, more: Partial<PivotPlace> = {}): PivotPlace => ({ sheet, row: 1, col: 1, name, ...more });
 
-test("Refresh gives new items their rows and columns, sorted in, and takes out those that are gone", async () => {
+test("Refresh gives new items their rows and columns, last, and takes out those that are gone", async () => {
 	const { bytes, sheet } = await salesPivot({ rows: [0, 1], cols: [2], values: SUM }, parseXml, serialize);
 	const start = await shown(bytes, sheet);
-	// East is gone; Midway comes between North and South, with a year and a kind of its own.
+	// East is gone; Midway comes last, with a year and a kind of its own, as no field has a sort saved.
 	const r = await refresh(await set(bytes, { J5: "Midway", K5: "C", L5: 2023 }));
 	assert.deepEqual([r.report.relaid, r.report.newItems], [["PivotTable1"], []]);
-	assert.deepEqual(await shown(r.bytes, sheet), ["Sum of Amt|Column Labels|||", "Row Labels|2023|2024|2025|Grand Total", "Midway|3|||3", "C|3|||3", "North||5|10|15", "A||5|2|7", "B|||8|8", "South||13||13", "A||1||1", "B||12||12", "Grand Total|3|18|10|31"]);
+	assert.deepEqual(await shown(r.bytes, sheet), ["Sum of Amt|Column Labels|||", "Row Labels|2024|2025|2023|Grand Total", "North|5|10||15", "A|5|2||7", "B||8||8", "South|13|||13", "A|1|||1", "B|12|||12", "Midway|||3|3", "C|||3|3", "Grand Total|18|10|3|31"]);
 	// The items keep their places in the cache, where slicers name them.
 	assert.match(await part(r.bytes, CACHE), /<s v="North"\/><s v="South"\/><s v="East"[^>]*\/><s v="Midway"\/>/);
 	// Put back, it's as it was, formats too.
@@ -101,6 +101,15 @@ test("a new item goes last in a field put in order by hand, and a field sorted Z
 	const byHand = await refreshPivots(await set(await set(hand, { A4: "South", B4: 13, A5: "North", B5: 15, A6: "East", B6: 3 }, sheet), { J7: "Alpha" }), parseXml, serialize);
 	assert.deepEqual((await shown(byHand.bytes, sheet)).map((l) => l.split("|")[0]), ["Row Labels", "South", "North", "East", "Alpha", "Grand Total"]);
 	await sound(byHand.bytes);
+	// With no sort saved it's last even when the others are A to Z, and stays there when the fields change; sorted, it's in its place.
+	const plain = await refresh(await set(bytes, { J7: "Alpha" }));
+	assert.deepEqual((await shown(plain.bytes, sheet)).map((l) => l.split("|")[0]), ["Row Labels", "East", "North", "South", "Alpha", "Grand Total"]);
+	const f = await pivotFieldsAt(plain.bytes, sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const across = await changePivot(plain.bytes, sheet, 4, 1, { ...f.spec, cols: [1] }, parseXml, serialize);
+	assert.deepEqual((await shown(across.bytes, sheet)).slice(2).map((l) => l.split("|")[0]), ["East", "North", "South", "Alpha", "Grand Total"]);
+	const sorted = await refresh(await set(await patch(bytes, { [DEF]: (x) => x.replace('<pivotField axis="axisRow"', '<pivotField axis="axisRow" sortType="ascending"') }), { J7: "Alpha" }));
+	assert.deepEqual((await shown(sorted.bytes, sheet)).map((l) => l.split("|")[0]), ["Row Labels", "Alpha", "East", "North", "South", "Grand Total"]);
 	const down = await createPivot(await salesBook(parseXml, serialize), { sheet: "Net Worth", rect: SALES, rows: [0], cols: [], values: SUM }, parseXml, serialize, at("P", "Budget", { row: 40, fieldOptions: new Map([["region", { sortType: "descending" }]]) })).catch((e: Error) => e);
 	assert.ok(!(down instanceof Error), String(down));
 	const r = await refresh(await set(down.bytes, { J7: "Pole" }));
@@ -129,7 +138,7 @@ test("pivot tables that share a cache are each laid out with its new items", asy
 	await sound(both);
 	const r = await refresh(await set(both, { J3: "Alpha" }));
 	assert.deepEqual(r.report.relaid, ["PivotTable1", "Second"]);
-	const want = ["Row Labels|Sum of Amt", "Alpha|12", "East|3", "North|15", "South|1", "Grand Total|31"];
+	const want = ["Row Labels|Sum of Amt", "East|3", "North|15", "South|1", "Alpha|12", "Grand Total|31"];
 	assert.deepEqual([await shown(r.bytes, one.sheet, 0), await shown(r.bytes, one.sheet, 1)], [want, want]);
 });
 
@@ -138,7 +147,7 @@ test("Excel's words in another language stay when the pivot table is laid out ag
 	const german = await set(bytes, { B3: "Spaltenbeschriftungen", A4: "Zeilenbeschriftungen", D4: "Gesamtergebnis", A8: "Gesamtergebnis" }, sheet);
 	await sound(german);
 	const r = await refresh(await set(german, { J5: "", L3: 2023 }));
-	assert.deepEqual(await shown(r.bytes, sheet), ["Sum of Amt|Spaltenbeschriftungen|||", "Zeilenbeschriftungen|2023|2024|2025|Gesamtergebnis", "North||5|10|15", "South|12|1||13", "(blank)|||3|3", "Gesamtergebnis|12|6|13|31"]);
+	assert.deepEqual(await shown(r.bytes, sheet), ["Sum of Amt|Spaltenbeschriftungen|||", "Zeilenbeschriftungen|2024|2025|2023|Gesamtergebnis", "North|5|10||15", "South|1||12|13", "(blank)||3||3", "Gesamtergebnis|6|13|12|31"]);
 	const f = await pivotFieldsAt(german, sheet, 4, 1, parseXml);
 	assert.ok(typeof f !== "string", String(f));
 	const c = await changePivot(german, sheet, 4, 1, { ...f.spec, rows: [1] }, parseXml, serialize);
@@ -158,9 +167,12 @@ test("a slicer on a row field lays the pivot table out with the items picked", a
 	const all = await pickPivotSlicer(south.bytes, "S", [0, 1, 2], parseXml, serialize);
 	assert.deepEqual(await shown(all.bytes, sheet), before);
 	assert.doesNotMatch(await part(all.bytes, DEF), / h="1"/);
-	// Its rows can't be laid out (page breaks after items): refused, and nothing is saved.
-	const breaks = await patch(start, { [DEF]: (x) => x.replace('axis="axisRow"', 'axis="axisRow" insertPageBreak="1"') });
+	// Its rows can't be laid out (page breaks after items, saved in the sheet): refused, and nothing is saved.
+	const field = (x: string) => x.replace('axis="axisRow"', 'axis="axisRow" insertPageBreak="1"'), shown1 = `xl/worksheets/sheet${Object.keys(zip.files).filter((k) => /worksheets\/sheet\d+\.xml$/.test(k)).length}.xml`;
+	const breaks = await patch(start, { [DEF]: field, [shown1]: (x) => x.replace("</worksheet>", '<rowBreaks count="1" manualBreakCount="1"><brk id="5" max="16383" man="1" pt="1"/></rowBreaks></worksheet>') });
 	await assert.rejects(pickPivotSlicer(breaks, "S", [1], parseXml, serialize), /page breaks/);
+	// Without breaks in the sheet, as Excel for the web saves it, there's nothing to move.
+	assert.deepEqual(await shown((await pickPivotSlicer(await patch(start, { [DEF]: field }), "S", [1], parseXml, serialize)).bytes, sheet), ["Row Labels|Sum of Amt", "South|13", "A|1", "B|12", "Grand Total|13"]);
 });
 
 test("a new pivot table can be in outline or tabular form, its totals where they're wanted, and is changed from one to another", async () => {
@@ -184,7 +196,7 @@ test("a new pivot table can be in outline or tabular form, its totals where they
 	await sound(c.bytes);
 	// New items get their lines in each form.
 	const r = await refresh(await set(tabular.bytes, { J5: "Midway" }));
-	assert.deepEqual((await shown(r.bytes, tabular.sheet)).slice(1, 3), ["Midway|A|3", "Midway Total||3"]);
+	assert.deepEqual((await shown(r.bytes, tabular.sheet)).slice(-3), ["Midway|A|3", "Midway Total||3", "Grand Total||31"]);
 });
 
 test("values as shares, running totals, ranks and differences", async () => {

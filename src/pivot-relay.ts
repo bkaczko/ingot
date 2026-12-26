@@ -3,10 +3,13 @@
 // Everything else in the file stays. Ingot does this only when laying out the lines the file has now gives exactly
 // what the file and its cells have; any other pivot table is left with its rows and columns.
 import { formatNumber } from "./format";
-import { NO_ITEM, WORDS, keyOf, layoutPivot, order, orderDown, repeatsOverTotals, sameNumber, secondsOf } from "./pivot-layout";
+import { NO_ITEM, WORDS, keyOf, layoutPivot, lineText, order, orderDown, repeatsOverTotals, SUBTOTALS, subtotalsOf, withEmpty, sameNumber, secondsOf, carried } from "./pivot-layout";
 import type { Layout, LayoutField, LayoutOptions, PivotLine, PivotWords } from "./pivot-layout";
 import type { PivotPlan, PivotRecord } from "./pivot-refresh";
-import type { Rect } from "./styles";
+import { coverage, formatAreas, formatChanges, formatsFit, looksFor } from "./pivot-formats";
+import type { PivotShape } from "./pivot-formats";
+import { dropRules, pivotRules, rulePlaces, rulesFit } from "./pivot-rules";
+import type { CellFormat, Rect } from "./styles";
 import { colToIndex, escapeText, indexToCol, unescapeText } from "./xlsx";
 import type { CellValue, ParseXml, Sheet, Workbook } from "./xlsx";
 
@@ -93,7 +96,7 @@ export function sharedAttrs(vals: CellValue[], list: boolean, count: number): [s
 }
 
 /** What a pivot table's definition says of its layout. */
-interface Shape { opts: LayoutOptions; rowOrder: number[]; colOrder: number[]; items: El[][]; rows: PivotLine[]; cols: PivotLine[]; byValue: Map<number, { d: number; down: boolean }> }
+interface Shape { opts: LayoutOptions; rowOrder: number[]; colOrder: number[]; items: El[][]; rows: PivotLine[]; cols: PivotLine[]; byValue: Map<number, { d: number; down: boolean; at: { f: number; x: string }[] }> }
 
 /** A date's format for a field's items in a total's label ("1/5/2026 Total"), and Excel's words, learnt from the cells. */
 interface Learnt { words: PivotWords; blank: string; fmt: Map<number, string> }
@@ -105,56 +108,72 @@ const nameOf = (el: El | undefined, a: string) => { const v = el?.getAttribute(a
 function linesOf(root: El, list: string, fields: number[]): PivotLine[] {
 	const values = fields.indexOf(-2), prev: number[] = [];
 	return kids(kid(root, list), "i").map((i, n) => {
-		const t = (i.getAttribute("t") ?? "data") as PivotLine["t"];
-		const now = [...prev.slice(0, num(i.getAttribute("r"))), ...kids(i, "x").map((x) => num(x.getAttribute("v")))];
+		const said = i.getAttribute("t") ?? "data", fn = said in SUBTOTALS ? said : undefined, t = (fn ? "default" : said) as PivotLine["t"];
+		const now = [...carried(prev, num(i.getAttribute("r"))), ...kids(i, "x").map((x) => num(x.getAttribute("v")))];
 		let d = num(i.getAttribute("i"));
-		if (t === "grand") return { path: [], t, d };
+		if (t === "grand") return { path: [], t, d, at: [] };
+		if (fields.length === 1 && values === 0 && !now.length) now.push(n);
 		prev.splice(0, prev.length, ...now);
 		if (values >= 0 && now.length > values) d = now[values]!;
-		else if (fields.length === 1 && values === 0) d = n;
-		return { path: values >= 0 ? now.filter((x, k) => k !== values && x !== NO_ITEM) : now, t, d };
+		return { path: values >= 0 ? now.filter((x, k) => k !== values && x !== NO_ITEM) : now, t, d, at: now, ...(fn ? { fn } : {}), ...(values >= 0 && (now.length > values || t === "default") ? { v: true } : {}) };
 	});
 }
+
+/** What a field is sorted by: the value (by its place among them), for which items of the fields across from it. */
+export function sortedBy(scope: El): { d: number; at: { f: number; k: number }[] } | null {
+	let d: number | null = null;
+	const at: { f: number; k: number }[] = [];
+	for (const r of Array.from(scope.getElementsByTagNameNS("*", "reference"))) {
+		const xs = kids(r, "x"), f = num(r.getAttribute("field"), -1);
+		if (xs.length !== 1 || f < 0) return null;
+		const k = num(xs[0]!.getAttribute("v"));
+		if (f !== 4294967294) at.push({ f, k });
+		else if (d === null) d = k;
+		else return null;
+	}
+	return d === null ? null : { d, at };
+}
+
+/** Whether the sheet has the page breaks a pivot table's fields ask for after their items, which Ingot doesn't move (Excel
+ *  for the web saves none). */
+export const breaksPages = (root: El, sheet?: Document): boolean => itemBreaks(root) && Array.from(sheet?.getElementsByTagNameNS("*", "brk") ?? []).some((b) => on(b.getAttribute("pt")));
+export const itemBreaks = (root: El): boolean => kids(kid(root, "pivotFields"), "pivotField").some((pf) => on(pf.getAttribute("insertPageBreak")));
 
 function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boolean): Shape | string {
 	const root = def.documentElement, loc = kid(root, "location");
 	const pivotFields = kids(kid(root, "pivotFields"), "pivotField"), cacheFields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
 	const rowAll = kids(kid(root, "rowFields"), "field").map((f) => num(f.getAttribute("x"))), colAll = kids(kid(root, "colFields"), "field").map((f) => num(f.getAttribute("x")));
-	const rowOrder = rowAll, colOrder = colAll.filter((f) => f >= 0);
+	const rowOrder = rowAll.filter((f) => f >= 0), colOrder = colAll.filter((f) => f >= 0);
 	const data = kids(kid(root, "dataFields"), "dataField");
-	if (!rowAll.length) return "it has no row fields";
-	if (rowAll.includes(-2) || (colAll.includes(-2) && colAll.at(-1) !== -2)) return "its values are in rows or before a column field";
-	if (data.length > 1 !== colAll.includes(-2)) return "its values can't be read";
-	if (on(root.getAttribute("mergeItem"))) return "it merges its labels";
+	const onRows = rowAll.includes(-2), valuesAt = (onRows ? rowAll : colAll).indexOf(-2);
+	if (data.length > 1 !== valuesAt >= 0 || (onRows && colAll.includes(-2))) return "its values can't be read";
 	const items = pivotFields.map(itemsOf);
 	const formOf = (f: number) => (off(pivotFields[f]?.getAttribute("outline")) ? "tabular" : off(pivotFields[f]?.getAttribute("compact")) ? "outline" : "compact");
 	for (const f of [...rowOrder, ...colOrder]) {
 		const pf = pivotFields[f];
 		if (!pf) return "its fields can't be read";
-		if (!off(pf.getAttribute("showAll"))) return "a row or column field shows its items that have no data";
-		if (on(pf.getAttribute("insertPageBreak"))) return "it has page breaks after items";
-		if (items[f]!.some((it) => /^(sum|countA|avg|max|min|product|count|stdDev|stdDevP|var|varP)$/.test(it.getAttribute("t") ?? ""))) return "it has subtotals of its own";
-		if (Array.from(pf.attributes).some((a) => /Subtotal$/.test(a.name) && a.name !== "defaultSubtotal" && on(a.value))) return "it has subtotals of its own";
+		if (!off(pf.getAttribute("showAll")) && kid(root, "filters")) return "a row or column field shows its items that have no data, and another is filtered by its labels or values";
 	}
 	// Fields sorted by a value (its total for each item, over the whole pivot table).
 	const byValue: Shape["byValue"] = new Map();
 	for (const f of [...rowOrder, ...colOrder]) {
 		const scope = kid(pivotFields[f], "autoSortScope");
 		if (!scope) continue;
-		const refs = Array.from(scope.getElementsByTagNameNS("*", "reference")), xs = refs.length === 1 ? kids(refs[0], "x") : [];
-		if (refs[0]?.getAttribute("field") !== "4294967294" || xs.length !== 1 || num(xs[0]!.getAttribute("v")) >= data.length) return "it's sorted by a value of one of its items";
-		byValue.set(f, { d: num(xs[0]!.getAttribute("v")), down: pivotFields[f]!.getAttribute("sortType") === "descending" });
+		const by = sortedBy(scope), across = rowOrder.includes(f) ? colOrder : rowOrder;
+		if (!by || by.d >= data.length || by.at.some((x) => !across.includes(x.f) || !items[x.f]?.[x.k]?.getAttribute("x"))) return "it's sorted in a way Ingot can't read";
+		byValue.set(f, { d: by.d, down: pivotFields[f]!.getAttribute("sortType") === "descending", at: by.at.map((x) => ({ f: x.f, x: items[x.f]![x.k]!.getAttribute("x")! })) });
 	}
 	const forms = new Set(rowOrder.map(formOf)), colForms = new Set(colOrder.map((f) => formOf(f) === "compact"));
-	if (forms.size > 1 || colForms.size > 1) return "its fields have layouts of their own";
+	if (colForms.size > 1) return "its column fields have layouts of their own";
 	const field = (f: number): LayoutField => {
-		const pf = pivotFields[f]!, shared = cacheItems(cacheFields[f]), els = items[f]!.map((it) => ({ own: nameOf(it, "n"), el: shared[num(it.getAttribute("x"), -1)] }));
+		const pf = pivotFields[f]!, fns = subtotalsOf((a) => pf.getAttribute(a)), shared = cacheItems(cacheFields[f]), els = items[f]!.map((it) => ({ own: nameOf(it, "n"), el: shared[num(it.getAttribute("x"), -1)] }));
 		const label = (k: number): CellValue => { const it = els[k]; return it?.own ?? (it?.el?.localName === "m" || !it?.el ? learnt.blank : itemValue(it.el, date1904)); };
 		return {
 			name: nameOf(pf, "name") ?? nameOf(cacheFields[f], "name") ?? "",
 			label, closed: (k) => off(items[f]![k]?.getAttribute("sd")),
 			text: (k) => { const v = label(k), fmt = learnt.fmt.get(f); return typeof v === "number" && fmt ? formatNumber(v, fmt, date1904) : typeof v === "boolean" ? String(v).toUpperCase() : String(v); },
-			subtotal: !off(pf.getAttribute("defaultSubtotal")), top: !off(pf.getAttribute("subtotalTop")), blank: on(pf.getAttribute("insertBlankRow")),
+			subtotal: !!fns.length || !off(pf.getAttribute("defaultSubtotal")), top: !off(pf.getAttribute("subtotalTop")) && fns.length < 2, ...(fns.length ? { fns } : {}),
+			all: !off(pf.getAttribute("showAll")), list: items[f]!.flatMap((it, k) => (it.getAttribute("x") !== null && !on(it.getAttribute("h")) ? [k] : [])), blank: on(pf.getAttribute("insertBlankRow")),
 			fill: Array.from(pf.getElementsByTagNameNS("*", "pivotField")).some((x) => on(x.getAttribute("fillDownLabels"))),
 		};
 	};
@@ -162,10 +181,10 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 	// A collapsed item is a line without the items inside it.
 	const leaves = (lines: PivotLine[], order: number[]) => lines.filter((l) => l.t === "data" && l.path.length > 0 && (l.path.length === order.length || off(items[order[l.path.length - 1]!]?.[l.path.at(-1)!]?.getAttribute("sd")))).map((l) => l.path);
 	const opts: LayoutOptions = {
-		form: [...forms][0]!, colCompact: [...colForms][0] ?? true, rows: rowOrder.map(field), cols: colOrder.map(field),
-		rowLeaves: leaves(rows, rowOrder), colLeaves: leaves(cols, colOrder), values: data.map((d) => nameOf(d, "name") ?? ""),
+		form: [...forms][0] ?? (off(root.getAttribute("compact")) ? (on(root.getAttribute("outline")) ? "outline" : "tabular") : "compact"), colCompact: [...colForms][0] ?? true, rows: rowOrder.map((f) => ({ ...field(f), ...(forms.size > 1 ? { form: formOf(f) } : {}) })), cols: colOrder.map(field),
+		rowLeaves: leaves(rows, rowOrder), colLeaves: leaves(cols, colOrder), values: data.map((d) => nameOf(d, "name") ?? nameOf(cacheFields[num(d.getAttribute("fld"))], "name") ?? ""),
 		grandRow: !off(root.getAttribute("rowGrandTotals")), grandCol: !off(root.getAttribute("colGrandTotals")), headers: !off(root.getAttribute("showHeaders")),
-		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", classic: on(root.getAttribute("gridDropZones")), words: learnt.words,
+		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", classic: on(root.getAttribute("gridDropZones")), merge: on(root.getAttribute("mergeItem")), ...(valuesAt >= 0 ? { valuesOnRows: onRows, valuesAt } : {}), words: learnt.words,
 	};
 	// Items sorted by a value are in the order the file has them.
 	for (const [fields, order, lines] of [[opts.rows, rowOrder, rows], [opts.cols, colOrder, cols]] as const) {
@@ -179,6 +198,14 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 /** A pivot table as it's laid out now, checked: the lines in its definition and the headings in its cells are just what
  *  laying it out gives. */
 export interface ReadLayout { shape: Shape; layout: Layout; where: Rect; learnt: Learnt }
+/** What the formats kept with it go by. */
+export const shapeFor = ({ shape, layout }: { shape: Shape; layout: Layout }): PivotShape => ({
+	layout, rowOrder: shape.rowOrder, colOrder: shape.colOrder, compact: layout.labelCols <= 1 && shape.opts.form === "compact", colCompact: shape.opts.colCompact,
+	...(shape.opts.valuesOnRows && shape.opts.values.length > 1 ? { valuesAt: shape.opts.valuesAt ?? shape.rowOrder.length } : {}),
+});
+
+/** A layout's merged cells on the sheet. */
+export const mergesAt = (l: Layout, at: { r1: number; c1: number }): Rect[] => l.merges.map((m) => ({ r1: at.r1 + m.r1 - 1, c1: at.c1 + m.c1 - 1, r2: at.r1 + m.r2 - 1, c2: at.c1 + m.c2 - 1 }));
 
 export function readLayout(def: Document, cache: Document, sheet: Sheet, styles: Workbook["styles"], date1904: boolean): ReadLayout | string {
 	const root = def.documentElement, loc = kid(root, "location"), where = rectOf(loc?.getAttribute("ref") ?? "");
@@ -198,8 +225,8 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 		if (typeof shape === "string") return shape;
 		const layout = layoutPivot(shape.opts);
 		if (typeof layout === "string") return layout;
-		const lines = (ls: PivotLine[]) => ls.map((l) => `${l.t}:${l.d}:${l.path.join(",")}`).join(";");
-		if (!shape.opts.rowLeaves.length || lines(layout.rows) !== lines(shape.rows) || lines(layout.cols) !== lines(shape.cols)) return odd;
+		const lines = (ls: PivotLine[]) => ls.map(lineText).join(";");
+		if ((shape.rowOrder.length > 0 && !shape.opts.rowLeaves.length) || (shape.colOrder.length > 0 && !shape.opts.colLeaves.length) || lines(layout.rows) !== lines(shape.rows) || lines(layout.cols) !== lines(shape.cols)) return odd;
 		if (layout.height !== where.r2 - where.r1 + 1 || layout.width !== where.c2 - where.c1 + 1) return odd;
 		if (num(loc.getAttribute("firstHeaderRow")) !== layout.firstHeaderRow || num(loc.getAttribute("firstDataRow")) !== layout.heads || num(loc.getAttribute("firstDataCol")) !== layout.labelCols) return odd;
 		let learning = false;
@@ -228,12 +255,16 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 			const v = cellAt(r, c)?.value ?? null;
 			if (v !== null && v !== "" && !seen.has(`${r},${c}`)) return odd;
 		}
+		if (shape.opts.merge) {
+			const text = (ms: Rect[]) => ms.map((m) => [m.r1, m.c1, m.r2, m.c2].join()).sort().join(";"), here = (sheet.merges ?? []).filter((m) => m.r1 <= where.r2 && m.r2 >= where.r1 && m.c1 <= where.c2 && m.c2 >= where.c1);
+			if (text(here) !== text(mergesAt(layout, where))) return "its labels aren't merged as Excel merges them";
+		}
 		if (!learning || pass > 0) return { shape, layout, where, learnt };
 	}
 }
 
 /** A pivot field's list with items added: each where the field's sort puts it (`byPlace`: where the cache lists it, as
- *  groups of dates go), or at the end when they're in an order of their own; whatever names an item by its place in the list (lines, filters' picks, formats) follows. */
+ *  groups of dates go), or at the end when it has none; whatever names an item by its place in the list (lines, filters' picks, formats) follows. */
 export function addItems(def: Document, f: number, added: number[], values: CellValue[], byPlace = false): void {
 	const root = def.documentElement, pf = kids(kid(root, "pivotFields"), "pivotField")[f], list = kid(pf, "items");
 	if (!pf || !list) return;
@@ -244,7 +275,8 @@ export function addItems(def: Document, f: number, added: number[], values: Cell
 	const type = pf.getAttribute("sortType");
 	// A field sorted by a value lists its items A to Z.
 	const cmp = type === "descending" && !kid(pf, "autoSortScope") ? orderDown : order;
-	const byHand = type !== "ascending" && type !== "descending" && real.some((it, i) => i > 0 && order(valueOf(real[i - 1]!), valueOf(it)) > 0);
+	// With no sort saved, Excel puts new items last, even when the ones there are in order. Groups of dates go in time's.
+	const byHand = type !== "ascending" && type !== "descending" && (!byPlace || real.some((it, i) => i > 0 && order(valueOf(real[i - 1]!), valueOf(it)) > 0));
 	// A filter on the field leaves new items out, unless it's set to take them in.
 	const hide = real.some((it) => on(it.getAttribute("h"))) && !on(pf.getAttribute("includeNewItemsInFilter"));
 	const end = old.find((it) => it.getAttribute("t")) ?? null;
@@ -286,6 +318,12 @@ export interface Relaid {
 	areas: Rect[];
 	/** Items new to the cache, by field: their places in its lists. */
 	added: Map<number, number[]>;
+	/** The formats kept with it, for the cells they're on now. */
+	formats?: Map<string, CellFormat>;
+	/** Where the conditional formatting kept with it goes, by its priority. */
+	rules?: Map<string, string>;
+	/** Its merged labels: the area they're taken from, and where they go. */
+	merges?: { from: Rect; to: Rect[] };
 	/** Nothing to move: its lines are the ones it has. */
 	same: boolean;
 }
@@ -295,16 +333,22 @@ export interface Relaid {
  * definition and cache in place. `sharing`: the definitions of other pivot tables on the same cache, whose lists get the
  * new items too. Returns why when it can't be, with `over` when it's what's in the cells it would take.
  */
-export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan; recs: PivotRecord[]; sheet: Sheet; wb: Workbook; others: Rect[]; sharing: Document[]; total: (d: number, recs: PivotRecord[]) => CellValue; parseXml: ParseXml }): Relaid | { why: string; over?: boolean } {
+export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan; recs: PivotRecord[]; sheet: Sheet; wb: Workbook; others: Rect[]; sharing: Document[]; total: (d: number, recs: PivotRecord[]) => CellValue; parseXml: ParseXml; dxfs?: Element[]; sheetDoc?: Document }): Relaid | { why: string; over?: boolean } {
 	const { def, cache, plan, recs, sheet, wb } = o, date1904 = wb.date1904;
 	const root = def.documentElement;
 	const read = readLayout(def, cache, sheet, wb.styles, date1904);
 	if (typeof read === "string") return { why: read };
 	const { shape, layout, where, learnt } = read;
-	if (kids(kid(root, "conditionalFormats"), "conditionalFormat").length) return { why: "it has conditional formats of its own" };
+	if (breaksPages(root, o.sheetDoc)) return { why: "it has page breaks after items" };
+	const rules = pivotRules(root);
+	if (!rules || (rules.length && !(o.sheetDoc && rulesFit(rules, o.sheetDoc, shapeFor(read), where)))) return { why: "it has conditional formats of its own" };
 	if (repeatsOverTotals(shape.opts) && !layout.rows.some((l) => l.t === "default" && l.path.length > 1)) return { why: "it repeats labels beside subtotals" };
 	if (!recs.length) return { why: "it has no data left to show" };
 	const cacheFields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
+	// The formats kept with it, where Ingot reads them as Excel does.
+	const areasWas = o.dxfs ? formatAreas(root) : null, looks = areasWas?.length ? looksFor(areasWas, o.dxfs!, wb.dxfs) : null;
+	const lookAt = (r: number, c: number) => { const ref = `${indexToCol(where.c1 + c - 1)}${where.r1 + r - 1}`; return wb.styles?.[sheet.cells.get(ref)?.style ?? sheet.blank?.get(ref) ?? 0]; };
+	const kept = areasWas && looks && formatsFit(areasWas, looks, shapeFor(read), lookAt) ? { cover: coverage(areasWas, shapeFor(read)), looks } : null;
 
 	// Each record's items, those the cache doesn't list added to it.
 	const added = new Map<number, number[]>(), fresh = new Map<number, { v: CellValue; error: boolean }[]>();
@@ -388,12 +432,16 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 		const by = now.byValue.get(f), was = fields[L]!.rank;
 		if (!by || !was) continue;
 		const groups = new Map<string, { path: number[]; recs: PivotRecord[] }>();
+		// By one item's values: only its records count, and an item without any is a 0 among the others, as in Excel.
+		const across = order === now.rowOrder ? now.colOrder : now.rowOrder, xs = order === now.rowOrder ? colX : rowX;
+		const counts = (i: number) => by.at.every((x) => String(xs[i]![across.indexOf(x.f)]) === x.x);
 		leaves.forEach((leaf, i) => {
 			const path = leaf.slice(0, L + 1), key = path.join(","), g = groups.get(key) ?? { path, recs: [] };
-			g.recs.push(recs[i]!);
+			if (counts(i)) g.recs.push(recs[i]!);
 			groups.set(key, g);
 		});
-		const all = [...groups.values()].map((g) => ({ ...g, v: o.total(by.d, g.recs), at: was(g.path) }));
+		for (const leaf of withEmpty(leaves, fields)) { const path = leaf.slice(0, L + 1); if (!groups.has(path.join(","))) groups.set(path.join(","), { path, recs: [] }); }
+		const all = [...groups.values()].map((g) => ({ ...g, v: g.recs.length ? o.total(by.d, g.recs) : 0, at: was(g.path) }));
 		if (all.some((g) => typeof g.v !== "number")) return { why: "it's sorted by a value some items don't have" };
 		all.sort((a, b) => {
 			const d = (a.v as number) - (b.v as number);
@@ -405,7 +453,7 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 	}
 	const next = layoutPivot({ ...now.opts, rowLeaves, colLeaves });
 	if (typeof next === "string") return { why: next };
-	const words = (ls: PivotLine[]) => ls.map((l) => `${l.t}${l.d}:${l.path.join(",")}`).join(";");
+	const words = (ls: PivotLine[]) => ls.map(lineText).join(";");
 	if (!added.size && words(next.rows) === words(layout.rows) && words(next.cols) === words(layout.cols)) return { cells: new Map(), areas: [], added, same: true };
 
 	// Room for it.
@@ -430,14 +478,18 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 		const row = l.rows[r - l.heads - 1], col = l.cols[c - l.labelCols - 1];
 		// The row of the column fields' own headings (or the word Values), over the rest.
 		if (!row && r === 1 && col && l.heads > 1) return [`T|${Math.min(c - l.labelCols, 1 + now.colOrder.length)}`];
-		const colIs = col ? [`${col.t}|${col.d}|${xsOf(its, now.colOrder, col)}`, `${col.t}|${col.d}|level ${col.path.length}`] : [];
+		const colIs = col ? [`${col.fn ?? col.t}|${col.d}|${xsOf(its, now.colOrder, col)}`, `${col.fn ?? col.t}|${col.d}|level ${col.path.length}`] : [];
 		if (!row) return col ? colIs.map((k) => `H|${r}|${k}`) : [`H|${r}|${c}`];
-		const rowIs = [`${row.t}|${xsOf(its, now.rowOrder, row)}`, `${row.t}|level ${row.path.length}`];
+		const t = row.fn ?? row.t, kind = row.v ? `${t} ${row.d}` : t;
+		const rowIs = [`${kind}|${xsOf(its, now.rowOrder, row)}`, `${kind}|level ${row.at.length}`];
 		if (!col) return rowIs.map((k) => `L|${c}|${k}`);
-		return [`V|${rowIs[0]}|${colIs[0]}`, `V|${rowIs[1]}|${colIs[0]}`, `V|${rowIs[0]}|${colIs[1]}`, `V|${rowIs[1]}|${colIs[1]}`, `V|${col.d}`];
+		return [`V|${rowIs[0]}|${colIs[0]}`, `V|${rowIs[1]}|${colIs[0]}`, `V|${rowIs[0]}|${colIs[1]}`, `V|${rowIs[1]}|${colIs[1]}`, `V|${row.v ? row.d : col.d}`];
 	};
+	// The formats kept with it go where their items are now; a cell takes what's under them from cells they covered alike.
+	const over1 = kept?.cover ?? null, areasNow = kept ? formatAreas(root) : null;
+	const newShape = shapeFor({ shape: now, layout: next }), over2 = kept && areasNow ? coverage(areasNow, newShape) : null;
 	const seen = new Map<string, Map<number, number>>();
-	for (let r = 1; r <= layout.height; r++) for (let c = 1; c <= layout.width; c++) for (const role of roles(layout, shape.items, r, c)) {
+	for (let r = 1; r <= layout.height; r++) for (let c = 1; c <= layout.width; c++) for (const is of roles(layout, shape.items, r, c)) for (const role of over1 ? [is, `${over1.get(`${r},${c}`) ?? ""}/${is}`] : [is]) {
 		const by = seen.get(role) ?? new Map<number, number>(), s = styleOf(spot(r, c));
 		// A cell with a value counts before any number of empty ones, which may have no format.
 		seen.set(role, by.set(s, (by.get(s) ?? 0) + ((sheet.cells.get(spot(r, c))?.value ?? null) === null ? 1 : 1e6)));
@@ -446,9 +498,13 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 	const cells: Relaid["cells"] = new Map();
 	for (let r = 1; r <= layout.height; r++) for (let c = 1; c <= layout.width; c++) if (r > next.height || c > next.width) cells.set(spot(r, c), { value: null, style: 0 });
 	for (let r = 1; r <= next.height; r++) for (let c = 1; c <= next.width; c++) {
-		const has = roles(next, now.items, r, c).map(usual).filter((u) => u !== undefined);
+		const is = roles(next, now.items, r, c), alike = over2 ? is.map((k) => `${over2.get(`${r},${c}`) ?? ""}/${k}`) : [];
+		const has = [...alike, ...is].map(usual).filter((u) => u !== undefined);
 		cells.set(spot(r, c), { value: null, style: (has.find((u) => u[1] >= 1e6) ?? has[0])?.[0] ?? 0 });
 	}
 	for (const cell of next.cells) cells.get(spot(cell.r, cell.c))!.value = cell.value;
-	return { cells, areas, added, same: false };
+	const formats = kept && areasNow ? new Map([...formatChanges(areasNow, kept.looks, newShape)].map(([at, f]) => { const [r, c] = at.split(",").map(Number); return [spot(r!, c!), f]; })) : null;
+	const ruled = rules.length ? rulePlaces(pivotRules(root)!, newShape, where) : null;
+	if (ruled) dropRules(root, ruled);
+	return { cells, areas, added, same: false, ...(formats?.size ? { formats } : {}), ...(ruled ? { rules: ruled } : {}), ...(now.opts.merge ? { merges: { from: where, to: mergesAt(next, where) } } : {}) };
 }

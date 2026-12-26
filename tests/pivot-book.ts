@@ -56,3 +56,37 @@ export async function withFilter(bytes: Uint8Array, filter: string): Promise<Uin
 /** A value filter's or top-10 filter's XML, as Excel saves it. */
 export const valueFilterXml = (fld: number, type: string, measure: number, inner: string) =>
 	`<filter fld="${fld}" type="${type}" iMeasureFld="${measure}"><autoFilter ref="A1"><filterColumn colId="0">${inner}</filterColumn></autoFilter></filter>`;
+
+/** The sales' pivot table by region (East 3, North 15, South 13), with its regions grouped by hand as Excel saves them, in
+ *  a field that isn't in the table yet: Coast (East and South), and North by itself. */
+export async function pickedGroups(parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; sheet: string; group: string }> {
+	const { bytes, sheet } = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize), zip = await JSZip.loadAsync(bytes);
+	const CACHE = "xl/pivotCache/pivotCacheDefinition1.xml", DEF = "xl/pivotTables/pivotTable1.xml";
+	const cache = await zip.file(CACHE)!.async("string"), def = await zip.file(DEF)!.async("string");
+	const items = [.../<cacheField name="Region"[\s\S]*?<\/cacheField>/.exec(cache)![0].matchAll(/<s v="(\w+)"/g)].map((m) => m[1]!);
+	const group = `<cacheField name="Region2" numFmtId="0" databaseField="0"><fieldGroup base="0"><discretePr count="${items.length}">${items.map((v) => `<x v="${v === "North" ? 0 : 1}"/>`).join("")}</discretePr><groupItems count="2"><s v="North"/><s v="Coast"/></groupItems></fieldGroup></cacheField>`;
+	zip.file(CACHE, cache.replace(/(<cacheField name="Region"[\s\S]*?<\/sharedItems>)/, '$1<fieldGroup par="5"/>').replace("</cacheFields>", `${group}</cacheFields>`).replace('<cacheFields count="5">', '<cacheFields count="6">'));
+	zip.file(DEF, def.replace("</pivotFields>", '<pivotField showAll="0" defaultSubtotal="0"/></pivotFields>').replace('<pivotFields count="5">', '<pivotFields count="6">'));
+	return { bytes: await zip.generateAsync({ type: "uint8array" }), sheet, group };
+}
+
+/** The sales by region and kind (Amt and Qty), with three rules kept with the pivot table as Excel saves them: yellow for
+ *  all of Sum of Amt, green for Sum of Qty by region, and red text for East's kinds. `only`: the cells they're on in the
+ *  sheet, instead of their own. */
+export async function ruledPivot(parseXml: ParseXml, serialize: SerializeXml, only?: string, more: Partial<PivotSpec> = {}): Promise<{ bytes: Uint8Array; sheet: string }> {
+	const { bytes, sheet, path } = await createPivot(await salesBook(parseXml, serialize), { sheet: "Net Worth", rect: SALES, rows: [0, 1], cols: [], values: [{ field: 3, fn: "sum" }, { field: 4, fn: "sum" }], ...more }, parseXml, serialize), zip = await JSZip.loadAsync(bytes);
+	const value = (d: number) => `<reference field="4294967294" count="1" selected="0"><x v="${d}"/></reference>`, ref = (f: number, x = "") => `<reference field="${f}" count="${x ? 1 : 0}"${x ? ` selected="0">${x}</reference>` : ' selected="0"/>'}`;
+	const area = (...refs: string[]) => `<pivotArea collapsedLevelsAreSubtotals="1" fieldPosition="0"><references count="${refs.length}">${refs.join("")}</references></pivotArea>`;
+	const RULES = [["data", area(value(0)).replace("<pivotArea ", '<pivotArea outline="0" ')], ["field", area(value(1), ref(0))], ["selection", area(value(0), ref(0, "<x v=\"0\"/>"), ref(1))]];
+	const def = await zip.file(path)!.async("string");
+	zip.file(path, def.replace("</dataFields>", `</dataFields><conditionalFormats count="3">${RULES.map(([scope, a], i) => `<conditionalFormat scope="${scope!}" priority="${i + 1}"><pivotAreas count="1">${a!}</pivotAreas></conditionalFormat>`).join("")}</conditionalFormats>`));
+	const styles = await zip.file("xl/styles.xml")!.async("string"), dxfs = ['<fill><patternFill><bgColor rgb="FFFFFF00"/></patternFill></fill>', '<fill><patternFill><bgColor rgb="FF92D050"/></patternFill></fill>', '<font><color rgb="FFFF0000"/></font>'].map((x) => `<dxf>${x}</dxf>`).join("");
+	const had = Number(/<dxfs count="(\d+)"/.exec(styles)?.[1] ?? 0);
+	zip.file("xl/styles.xml", /<dxfs[^>]*\/>/.test(styles) ? styles.replace(/<dxfs[^>]*\/>/, `<dxfs count="3">${dxfs}</dxfs>`) : /<dxfs/.test(styles) ? styles.replace(/<dxfs count="\d+"/, `<dxfs count="${had + 3}"`).replace("</dxfs>", `${dxfs}</dxfs>`) : styles.replace("</cellStyles>", `</cellStyles><dxfs count="3">${dxfs}</dxfs>`));
+	const rels = await zip.file("xl/_rels/workbook.xml.rels")!.async("string"), wb = await zip.file("xl/workbook.xml")!.async("string");
+	const tag = [...wb.matchAll(/<sheet [^>]*>/g)].map((m) => m[0]).find((t) => t.includes(`name="${sheet}"`))!, id = /r:id="([^"]*)"/.exec(tag)![1]!;
+	const target = [...rels.matchAll(/<Relationship [^>]*>/g)].map((m) => m[0]).find((t) => t.includes(`Id="${id}"`))!, part = `xl/${/Target="(?:\/xl\/)?([^"]*)"/.exec(target)![1]!}`;
+	const at = ["B5:B13", "C5 C7 C10", "B6"], blocks = at.map((sqref, i) => `<conditionalFormatting pivot="1" sqref="${only ?? sqref}"><cfRule type="cellIs" dxfId="${had + i}" priority="${i + 1}" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>`).join("");
+	zip.file(part, (await zip.file(part)!.async("string")).replace("</sheetData>", `</sheetData>${blocks}`));
+	return { bytes: await zip.generateAsync({ type: "uint8array" }), sheet };
+}

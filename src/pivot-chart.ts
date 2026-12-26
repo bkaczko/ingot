@@ -6,7 +6,7 @@ import type { ParseXml, Sheet, Workbook } from "./xlsx";
 import { colToIndex, indexToCol, readWorkbook, relsPath, resolveTarget, unescapeText } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { quoteSheet } from "./chart-edit";
-import { NO_ITEM } from "./pivot-layout";
+import { NO_ITEM, carried } from "./pivot-layout";
 
 type El = Element;
 const elements = (el: El | null | undefined): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1) : []);
@@ -33,7 +33,7 @@ function linesOf(root: El, list: string, fields: number[]): { path: number[]; da
 	const prev: number[] = [];
 	return kids(kid(root, list), "i").map((i, n) => {
 		const t = i.getAttribute("t") ?? "data";
-		const now = [...prev.slice(0, num(i.getAttribute("r"))), ...kids(i, "x").map((x) => num(x.getAttribute("v")))];
+		const now = [...carried(prev, num(i.getAttribute("r"))), ...kids(i, "x").map((x) => num(x.getAttribute("v")))];
 		if (t === "grand" || t === "blank") return { path: [], data: false };
 		prev.splice(0, prev.length, ...now);
 		return { path: fields.length === 1 && fields[0] === VALUES && !now.length ? [n] : now, data: t === "data" };
@@ -75,7 +75,8 @@ function shownBy(root: El, sheet: Sheet, wb: Workbook): Shown | null {
 	};
 	const cats = axis("rowItems", rowFields, (n, k) => cell(top + heads + n, colOf[k]!)?.text);
 	const series = axis("colItems", colFields, (n, k) => cell(headRow + k, left + labelCols + n)?.text);
-	if (!cats || !series) return null;
+	// With no row field and several values there are no labels beside the cells.
+	if (!cats || !series || labelCols < 1) return null;
 	if (!cats.length && !rowFields.length) cats.push({ at: 0, labels: [], refs: [] });
 	if (!series.length && !colFields.length) series.push({ at: 0, labels: [], refs: [] });
 	const depths = new Set(cats.map((c) => c.labels.length));
@@ -165,7 +166,18 @@ function redraw(doc: Document, root: El, was: Shown, now: Shown): boolean {
 	const valueIn = (l: Line) => l.refs.find(([f]) => f === VALUES)?.[1];
 	const parents: El[] = [];
 	const sers = now.series.map((s, k): El => {
-		if (from[k]! >= 0) { parents.push(old[from[k]!]!.parentNode as El); return old[from[k]!]!; }
+		if (from[k]! >= 0) {
+			const ser = old[from[k]!]!;
+			parents.push(ser.parentNode as El);
+			// For other items than before, it takes the look kept for them, unless that's just a colour Excel picked.
+			const its = oldKeys[from[k]!] === keyOf(s) ? undefined : keptFor(s.refs, true), look = kid(its, "spPr");
+			if (look && !accentsIn(look).some((c) => c.getAttribute("val") === "accent1")) {
+				drop(kid(ser, "spPr"));
+				putBefore(ser, look.cloneNode(true) as El, AFTER_LOOK);
+				if (kid(its, "marker") && kid(ser, "marker")) ser.replaceChild(kid(its, "marker")!.cloneNode(true), kid(ser, "marker")!);
+			}
+			return ser;
+		}
 		// A new one is like the last for the same value, in a colour of its own.
 		const like = old[Math.max(0, was.series.map(valueIn).lastIndexOf(valueIn(s)))]!, ser = like.cloneNode(true) as El;
 		parents.push(like.parentNode as El);

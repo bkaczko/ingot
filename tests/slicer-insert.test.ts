@@ -99,7 +99,7 @@ test("a new pivot slicer on a field off the pivot table filters it", async () =>
 	const one = (await readWorkbook((await pickPivotSlicer(onRow, "Slicer_Qty", [0], parseXml, serialize)).bytes, parseXml)).pivots![0]!;
 	assert.equal(one.ref, "A3:B5");
 	const zip = await JSZip.loadAsync(made.bytes), p = "xl/pivotTables/pivotTable1.xml";
-	zip.file(p, (await zip.file(p)!.async("string")).replace('axis="axisRow"', 'axis="axisRow" insertPageBreak="1"'));
+	zip.file(p, (await zip.file(p)!.async("string")).replace("<pivotTableDefinition ", '<pivotTableDefinition gridDropZones="1" '));
 	await assert.rejects(insertPivotSlicers(await zip.generateAsync({ type: "uint8array" }), made.sheet, 4, 1, [1], parseXml, serialize), /row or column field/);
 	assert.match(String(await pivotSlicerFields(src, "S", 1, 1, parseXml)), /Select a cell of a pivot table/);
 });
