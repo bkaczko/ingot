@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.4
+
+- Small code cleanup for Obsidian's plugin review. Nothing changes in how Ingot works.
+
 ## 0.3.3
 
 - Pivot tables can group dates by year, quarter, month or day: a date column's groups are fields to pick ("Date (years)"), saved as Excel saves them. The fields of a pivot table with dates grouped in Excel can be changed too.
