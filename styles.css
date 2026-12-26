@@ -1469,4 +1469,12 @@
 
 /* A chart's or a rule's choices wrap when the window is narrow. */
 .ingot-chart-form .setting-item-control { flex-wrap: wrap; }
+/* How a pivot table's numbers are grouped: three short boxes side by side. */
+.ingot-pivot-group .setting-item-control { min-width: 0; flex-wrap: wrap; }
+.ingot-pivot-group .setting-item-control input { flex: 1 1 6em; width: 6em; min-width: 5em; max-width: 9em; }
 .ingot-icon-pick { max-width: 11em; }
+/* The items of a pivot table's field, to tick. */
+.ingot-pick-items { max-height: 40vh; overflow-y: auto; margin-bottom: var(--size-4-3); border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); padding: var(--size-4-1) var(--size-4-2); }
+.ingot-pick-items label { display: flex; align-items: center; gap: var(--size-4-2); min-height: 2em; overflow-wrap: anywhere; }
+.ingot-pick-items input { flex: none; }
+.ingot-pick-in { color: var(--text-muted); font-size: var(--font-ui-smaller); }

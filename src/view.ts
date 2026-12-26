@@ -71,13 +71,14 @@ import type { DrawingTarget, Placement, Spot } from "./drawings";
 import { PicturePickModal } from "./picture-modal";
 import { RuleError, addCondition, addTable, badName, changeCondition, changeName, clearConditions, convertTable, limitShown, limitTyped, listSource, onItsSheet, readsTable, rectText, renameTable, setValidation, tableHeadings, typedFormula } from "./rules";
 import type { ConditionLook, ConditionSpec, ValidationSpec } from "./rules";
-import { ConditionModal, NameModal, NamesModal, PivotModal, RulesModal, TableStyleModal, TextModal, ValidationModal, conditionDraft, describeRule } from "./rules-modal";
+import { ConditionModal, NameModal, NamesModal, PivotItemsModal, PivotModal, RulesModal, TableStyleModal, TextModal, ValidationModal, conditionDraft, describeRule } from "./rules-modal";
 import { TABLE_STYLES, changeTable, growTable, styleSwatch, tableToGrow, typedRange } from "./table-design";
 import type { TableChange, TableOption } from "./table-design";
 import type { ManagedRule, NameDraft, PivotDraft, ValidationDraft } from "./rules-modal";
 import { PivotError, badPivot, createPivot, tableSource } from "./pivot-create";
-import { changePivot, pivotFieldsAt } from "./pivot-change";
+import { changePivot, pivotFieldsAt, pivotItemsAt } from "./pivot-change";
 import { dateColumns } from "./pivot-dates";
+import { numberColumns } from "./pivot-numbers";
 import { fromFileFormula, toFileFormula } from "./file-formula";
 import { LOCALES, Locale, englishFormula, englishInput, isPlain, localFormula, localInput } from "./locale";
 import { type CellEdit, applyEdits } from "./xlsx-write";
@@ -2730,8 +2731,9 @@ export class XlsxView extends FileView {
 		const numeric = (c: number) => [...Array(Math.min(rect.r2 - rect.r1, 50)).keys()].some((k) => typeof sheet.cells.get(`${indexToCol(rect.c1 + c)}${rect.r1 + 1 + k}`)?.value === "number");
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
-		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
+		const dates = dateColumns(sheet, rect, this.workbook?.styles);
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], numberGroups: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2741,7 +2743,7 @@ export class XlsxView extends FileView {
 				this.pendingSheet = null;
 				new Notice(e instanceof PivotError ? e.message : `Couldn't make the pivot table: ${e.message}`);
 			});
-		}, dateColumns(sheet, rect, this.workbook?.styles)).open();
+		}, dates, undefined, [], numberColumns(sheet, rect, dates)).open();
 	}
 
 	/** Whether (row, col) is in one of the sheet's pivot tables. */
@@ -2767,6 +2769,36 @@ export class XlsxView extends FileView {
 		});
 	}
 
+	/** Excel's Group and Ungroup on a pivot table's labels: the field's items to tick, those selected ticked already. */
+	private async groupPivotItems(sheet: Sheet, sel: Rect): Promise<void> {
+		const file = this.file;
+		if (!file || this.cantChange("pivot tables") || this.refuseProtected(sheet, "pivotTables", "change its pivot tables")) return;
+		const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+		const at = (r: number, c: number) => pivotItemsAt(bytes, sheet.name, r, c, parseXml).catch((e: Error) => e.message);
+		const got = await at(sel.r1, sel.c1);
+		if (typeof got === "string") {
+			new Notice(got);
+			return;
+		}
+		// The labels selected with it, a few at most: each is looked up in the file.
+		const ticked = new Set(got.group === undefined ? (got.item === undefined ? [] : [got.item]) : got.groups[got.group]!.keys), last = Math.min(sel.r2, sel.r1 + 30), side = Math.min(sel.c2, sel.c1 + 30);
+		if (got.group === undefined) for (let r = sel.r1; r <= last; r++) for (let c = sel.c1; c <= side; c++) {
+			const other = r === sel.r1 && c === sel.c1 ? got : this.pivotAt(sheet, r, c) && (c === sel.c1 || r === sel.r1) ? await at(r, c) : "";
+			if (typeof other !== "string" && other.field === got.field && other.item !== undefined) ticked.add(other.item);
+		}
+		new PivotItemsModal(this.app, got, [...ticked], (groups) => {
+			if (this.file !== file) return;
+			let charts: string[] = [];
+			void this.plugin.editor.replace(file, async (before) => {
+				const r = await changePivot(before, sheet.name, sel.r1, sel.c1, { groups }, parseXml, serialize);
+				charts = r.charts;
+				return this.plugin.editor.recalculated(before, r.bytes);
+			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
+				new Notice(e instanceof PivotError ? e.message : `Couldn't group the items: ${e.message}`);
+			});
+		}).open();
+	}
+
 	/** The PivotTable Fields pane: the pivot table's rows, columns, values and filters, changed and laid out again. */
 	private async changePivotFields(sheet: Sheet, sel: Rect): Promise<void> {
 		const file = this.file;
@@ -2779,10 +2811,10 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], numberGroups: (spec.numberGroups ?? []).map((g) => ({ ...g })), calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const r = spec.rect;
-		const where = `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
+		const where = got.away ?? `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
 			if (this.file !== file) return;
 			let charts: string[] = [];
@@ -2793,7 +2825,7 @@ export class XlsxView extends FileView {
 			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
 				new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 			});
-		}, got.dates, got.name, got.grouped).open();
+		}, got.dates, got.name, got.grouped, got.numbers).open();
 	}
 
 	/** Excel's New Name, or Edit Name for the name at `at` in the workbook's list. */
@@ -4511,6 +4543,7 @@ export class XlsxView extends FileView {
 			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
 			if (this.file && !isOdsFile(this.file) && this.pivotAt(sheet, sel.r1, sel.c1)) {
 				item("Change pivot table fields…", "table-properties", () => this.whenFresh(sheet, (s) => void this.changePivotFields(s, sel)));
+				item("Group pivot items…", "group", () => this.whenFresh(sheet, (s) => void this.groupPivotItems(s, sel)));
 				item("Collapse or expand pivot item", "chevrons-down-up", () => this.whenFresh(sheet, (s) => void this.togglePivotItem(s, sel)));
 			}
 			if (this.canUpdateLinks()) item("Update links", "link", () => void this.updateLinks());

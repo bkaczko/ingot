@@ -18,6 +18,9 @@ import type { Relaid } from "./pivot-relay";
 import { moveMerges } from "./merge";
 
 import { growYears } from "./pivot-dates";
+import { awayFor, bringHome } from "./pivot-away";
+import { growPicked } from "./pivot-picked";
+import { growNumbers, numberGroup } from "./pivot-numbers";
 
 type El = Element;
 const kids = (el: El | null | undefined, name: string): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1 && (n as El).localName === name) : []);
@@ -116,11 +119,7 @@ export function groupReader(cacheFields: El[], date1904: boolean) {
 		const last = g.items.length - 1;
 		const by = r.getAttribute("groupBy") ?? "range";
 		if (by === "range") {
-			if (typeof v !== "number") return null;
-			const start = num(r.getAttribute("startNum")), end = num(r.getAttribute("endNum")), step = num(r.getAttribute("groupInterval"), 1);
-			if (v < start) return 0;
-			if (v > end) return last;
-			return Math.min(last - 1, Math.floor((v - start) / step + 1e-9) + 1);
+			return numberGroup(v, num(r.getAttribute("startNum")), num(r.getAttribute("endNum")), num(r.getAttribute("groupInterval"), 1), g.items.length);
 		}
 		// Empty cells go in the first group, before the first date, as Excel puts them.
 		if (v === null || v === "") return 0;
@@ -958,6 +957,10 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const sharing = await sharersOf(cacheRel!.target, r.target);
 			const sliced = new Set<string>();
 			for (const n of Object.keys(zip.files)) if (/^xl\/slicerCaches\/[^/]+\.xml$/i.test(n)) sliced.add(parseXml((await text(n))!).documentElement.getAttribute("sourceName") ?? "");
+			const renamed = growNumbers(cache, [def, ...sharing.map((x) => x.def)], rows, (name) => sliced.has(name)) ?? undefined;
+			if (renamed) plan = replan();
+			const grown = growPicked(cache, [def, ...sharing.map((x) => x.def)], rows, wb.date1904 ?? false);
+			if (grown.size) plan = replan();
 			if (growYears(cache, [def, ...sharing.map((x) => x.def)], rows, wb.date1904, (name) => sliced.has(name))) plan = replan();
 			if (clearBlankFilters(def, cache, rows, sliced)) { defXml = serialize(def); plan = replan(); }
 			let got = evaluate(plan, rows);
@@ -965,9 +968,9 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			// Rows or columns to add or drop: laid out again, as Excel's Refresh does, where Ingot can.
 			let moved: Map<string, { value: CellValue; style: number }> | null = null;
 			const same = sameLines(plan, got.kept);
-			if (got.kept.length && (!same || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
+			if (got.kept.length && (!same || renamed?.size || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
 				const others = (await Promise.all((await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable") && x.target !== r.target).map((x) => text(x.target)))).flatMap((x) => (x ? pivotAreas(parseXml(x)) : []));
-				const re = relayPivot({ def, cache, plan, recs: got.kept, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml, ...(def.getElementsByTagNameNS("*", "format").length ? { dxfs: await dxfsOf() } : {}), ...(def.getElementsByTagNameNS("*", "conditionalFormat").length || itemBreaks(def.documentElement) ? { sheetDoc: parseXml((await text(part)) ?? "<worksheet/>") } : {}) });
+				const re = relayPivot({ def, cache, plan, recs: got.kept, renamed, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml, ...(def.getElementsByTagNameNS("*", "format").length ? { dxfs: await dxfsOf() } : {}), ...(def.getElementsByTagNameNS("*", "conditionalFormat").length || itemBreaks(def.documentElement) ? { sheetDoc: parseXml((await text(part)) ?? "<worksheet/>") } : {}) });
 				if ("why" in re && opts.sorted) { report.skipped.push(re.why); continue; }
 				if (("same" in re && re.same) || ("why" in re && same)) {
 					// Sorted by a value, and in that order still (or in one Ingot can't tell).
@@ -1000,6 +1003,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 					write(r.target, serialize(def));
 					write(cacheRel!.target, serialize(cache));
 					for (const x of sharing) write(x.path, serialize(x.def));
+					for (const [f, xs] of grown) re.added.set(f, [...xs, ...(re.added.get(f) ?? [])]);
 					if (re.added.size) {
 						const tables = [{ def: def.documentElement, tab: s.getAttribute("sheetId") ?? "" }];
 						for (const x of sharing) tables.push({ def: x.def.documentElement, tab: await tabOf(x.path) });
@@ -1121,6 +1125,11 @@ function newLines(plan: PivotPlan, recs: PivotRecord[]): string[] {
  * when a connected pivot table shows the field as rows or columns and can't be laid out again without them.
  */
 export async function pickPivotSlicer(bytes: Uint8Array, cacheName: string, picked: number[], parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+	const away = await awayFor(bytes, cacheName, parseXml), home = away ? await bringHome(bytes, away, parseXml, serialize) : null;
+	if (home) {
+		const r = await pickPivotSlicer(home.bytes, cacheName, picked, parseXml, serialize);
+		return { ...r, bytes: await home.back(r.bytes) };
+	}
 	const zip = await JSZip.loadAsync(bytes);
 	const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 	const read = async (path: string) => {
@@ -1260,6 +1269,11 @@ const serialOf = (day: string, date1904: boolean) => {
  * records, and is refreshed.
  */
 export async function pickTimeline(bytes: Uint8Array, cacheName: string, start: string | null, end: string | null, parseXml: ParseXml, serialize: SerializeXml): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+	const away = await awayFor(bytes, cacheName, parseXml), home = away ? await bringHome(bytes, away, parseXml, serialize) : null;
+	if (home) {
+		const r = await pickTimeline(home.bytes, cacheName, start, end, parseXml, serialize);
+		return { ...r, bytes: await home.back(r.bytes) };
+	}
 	const zip = await JSZip.loadAsync(bytes);
 	const NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 	const read = async (path: string) => {

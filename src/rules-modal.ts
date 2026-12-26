@@ -1,4 +1,6 @@
 // Windows for names, data validation, conditional formatting and table names.
+import type { NumberGroups } from "./pivot-numbers";
+import { nextGroupName, withGroup, type PickedField, type PickedGroup } from "./pivot-picked";
 import { DATE_UNITS, calcAt, calcNumber, fieldLabel, fieldUnit, groupField } from "./pivot-dates";
 import { App, Modal, Setting } from "obsidian";
 import { savedStops, type ConditionLook, type ConditionSpec, type Stop, type ValidationSpec } from "./rules";
@@ -494,6 +496,8 @@ export interface PivotDraft {
 	shows: PivotFilter[];
 	/** How its fields are sorted, when not left as they are. */
 	sorts: PivotSort[];
+	/** Its columns of numbers grouped by range. */
+	numberGroups: NumberGroups[];
 	calculated: PivotCalc[];
 	/** Its layout; no `subtotals` when its fields each have them their own way. */
 	layout: PivotForm;
@@ -510,8 +514,8 @@ export interface PivotDraft {
 export class PivotModal extends Modal {
 	private saved = false;
 
-	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place; `grouped`: its groups made in Excel, fields too. */
-	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string, private grouped: number[] = []) {
+	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place; `grouped`: its groups made in Excel, fields too; `numbers`: the fields that hold numbers, which can be grouped by range. */
+	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string, private grouped: number[] = [], private numbers: number[] = []) {
 		super(app);
 	}
 
@@ -563,6 +567,23 @@ export class PivotModal extends Modal {
 			});
 			o.settingEl.addClass("ingot-pivot-shown");
 		};
+		/** Excel's Group for a field of numbers: by how many, starting and ending where (empty: the least and the most). */
+		const grouping = (f: number) => {
+			if (!this.numbers.includes(f)) return;
+			const s = new Setting(el).setName("Grouped by"), has = () => d.numberGroups.find((g) => g.field === f);
+			const box = (label: string, hint: string, value: number | undefined, set: (g: NumberGroups | undefined, v: number | undefined) => void) => s.addText((t) => {
+				t.setPlaceholder(hint).setValue(value === undefined || Number.isNaN(value) ? "" : String(value)).onChange((v) => { set(has(), v.trim() ? Number(v.trim()) : undefined); });
+				t.inputEl.setAttribute("aria-label", label);
+				t.inputEl.inputMode = "decimal";
+			});
+			let start = has()?.start, end = has()?.end;
+			const ends = () => ({ ...(start === undefined ? {} : { start }), ...(end === undefined ? {} : { end }) });
+			const put = (g: NumberGroups | undefined) => { d.numberGroups = [...d.numberGroups.filter((x) => x.field !== f), ...(g ? [g] : [])]; };
+			box("Grouped by", "Not grouped", has()?.step, (_, step) => put(step === undefined ? undefined : { field: f, step, ...ends() }));
+			box("Starting at", "From: auto", start, (g, v) => { start = v; if (g) put({ field: f, step: g.step, ...ends() }); });
+			box("Ending at", "To: auto", end, (g, v) => { end = v; if (g) put({ field: f, step: g.step, ...ends() }); });
+			s.settingEl.addClasses(["ingot-pivot-shown", "ingot-pivot-group"]);
+		};
 		const typed = (s: Setting, f: number, has: PivotFilter, kind: number) => {
 			const put = (next: PivotFilter) => { d.shows = [...d.shows.filter((x) => x.field !== f), next]; };
 			const by = PIVOT_FILTERS[kind]!.by;
@@ -590,6 +611,7 @@ export class PivotModal extends Modal {
 			const s = new Setting(el).setName(i === 0 ? "Rows" : "Then");
 			pick(s, r, true, (v) => { d.rows[i] = v; });
 			remove(s, "row field", d.rows, i, placed);
+			grouping(r);
 			shown(r);
 		});
 		add("Add row field", () => d.rows.push(free()));
@@ -597,6 +619,7 @@ export class PivotModal extends Modal {
 			const s = new Setting(el).setName(i === 0 ? "Columns" : "Then");
 			pick(s, c, true, (v) => { d.cols[i] = v; });
 			remove(s, "column field", d.cols, i, placed);
+			grouping(c);
 			shown(c);
 		});
 		add("Add column field", () => d.cols.push(free()));
@@ -645,6 +668,7 @@ export class PivotModal extends Modal {
 			const s = new Setting(el).setName(i === 0 ? "Filters" : "And");
 			pick(s, f, true, (v) => { d.filters[i] = v; });
 			remove(s, "filter", d.filters, i);
+			grouping(f);
 		});
 		add("Add filter", () => d.filters.push(free()));
 		if (d.values.length > 1) new Setting(el).setName("Values go in").addDropdown((dd) => dd.addOption("cols", "Columns").addOption("rows", "Rows").setValue(d.valuesOnRows ? "rows" : "cols").onChange((v) => { d.valuesOnRows = v === "rows"; d.valuesAt = undefined; }));
@@ -667,6 +691,46 @@ export class PivotModal extends Modal {
 			this.close();
 			this.done(d);
 		});
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+/** Group pivot items: the items of a pivot table's field to tick, and the group's name. `now`: the items ticked at first. */
+export class PivotItemsModal extends Modal {
+	private saved = false;
+
+	constructor(app: App, private of: PickedField, private now: string[], private done: (groups: PickedGroup[]) => void) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { of } = this, el = this.contentEl, at = of.group, was = at === undefined ? undefined : of.groups[at];
+		this.setTitle(`Group ${of.heading} items`);
+		let name = was?.name ?? nextGroupName(of);
+		const ticked = new Set(this.now);
+		textInput(new Setting(el).setName("Group name"), name, "Group name", (v) => { name = v; });
+		const list = el.createDiv({ cls: "ingot-pick-items", attr: { role: "group", "aria-label": `${of.heading} items` } });
+		for (const it of of.items) {
+			const row = list.createEl("label"), box = row.createEl("input", { attr: { type: "checkbox" } });
+			box.checked = ticked.has(it.key);
+			box.addEventListener("change", () => { if (box.checked) ticked.add(it.key); else ticked.delete(it.key); });
+			row.createSpan({ text: it.label });
+			const other = of.groups.find((g, i) => i !== at && g.keys.includes(it.key));
+			if (other) row.createSpan({ text: `in ${other.name}`, cls: "ingot-pick-in" });
+		}
+		const error = el.createDiv({ cls: "ingot-sheet-error mod-warning" });
+		const save = (keys: string[]) => {
+			if (this.saved) return;
+			const groups = withGroup(of, name, keys, at);
+			if (typeof groups === "string") { error.setText(groups); return; }
+			this.saved = true;
+			this.close();
+			this.done(groups);
+		};
+		buttons(el, () => this.close(), () => save(of.items.map((i) => i.key).filter((k) => ticked.has(k))), was ? { text: "Ungroup", run: () => save([]) } : undefined);
 	}
 
 	onClose(): void {

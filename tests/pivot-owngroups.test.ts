@@ -43,8 +43,10 @@ void test("items grouped by hand stay grouped as the fields change", async () =>
 	const across = await change(both, sheet, { rows: [1], cols: [g] });
 	assert.deepEqual((await lines(across, sheet))[1], "Row Labels|Coast|North|Grand Total");
 	assert.deepEqual(await lines(await change(across, sheet, { rows: [0], cols: [] }), sheet), await lines(bytes, sheet));
-	// A calculated field needs a cache of its own, and an item the groups don't take in isn't guessed at.
-	await assert.rejects(change(bytes, sheet, { rows: [g], calculated: [{ name: "Twice", formula: "Amt*2" }] }), /other groups, calculated fields or columns/);
+	// A calculated field joins its cache, whose groups stay Excel's; an item they don't take in isn't guessed at.
+	const twice = await change(bytes, sheet, { rows: [g], calculated: [{ name: "Twice", formula: "Amt*2" }] });
+	assert.deepEqual(await lines(twice, sheet), ["Row Labels|Sum of Amt", "Coast|16", "North|15", "Grand Total|31"]);
+	assert.ok((await part(twice, CACHE)).includes(group) && /name="Twice"[^>]*formula="Amt\*2"/.test(await part(twice, CACHE)));
 	const more = await applyEdits(bytes, [{ sheet: "Net Worth", ref: "J3", value: "West" }], parseXml, serialize);
 	await assert.rejects(change(more, sheet, { rows: [g] }), /items that the groups of Region don't take in/);
 });

@@ -74,7 +74,8 @@ export const WORDS: PivotWords = { grand: "Grand Total", row: "Row Labels", col:
 
 export interface LayoutOptions {
 	form: PivotForm;
-	/** Column fields' names under one heading (compact), or each named over the columns. */
+	/** The headings are Excel's own words (Row Labels, Column Labels) rather than the fields' names: so when any field of
+	 *  the table is compact, on its rows or columns or not, whatever the others are. */
 	colCompact: boolean;
 	rows: LayoutField[];
 	cols: LayoutField[];
@@ -292,7 +293,7 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	if (o.headers && rowLevels.length) {
 		if (compact && !mixed) cells.push({ r: heads, c: 1, ...(o.rows.length ? { value: o.words.row, word: "row" as const } : valuesWord) });
 		else if (mixed) labelAt.forEach((c, x) => { if (c !== labelAt[x - 1]) cells.push({ r: heads, c, ...(x ? { value: o.rows[x]!.name } : { value: o.words.row, word: "row" as const }) }); });
-		else rowLevels.forEach((L, i) => cells.push({ r: heads, c: 1 + i, ...(L === null ? valuesWord : { value: o.rows[L]!.name }) }));
+		else rowLevels.forEach((L, i) => cells.push({ r: heads, c: 1 + i, ...(!i && o.colCompact ? { value: o.words.row, word: "row" as const } : L === null ? valuesWord : { value: o.rows[L]!.name }) }));
 	}
 	const c0 = labelCols + 1;
 	if (!o.cols.length) {

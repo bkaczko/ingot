@@ -5,6 +5,7 @@ import { browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
+import { insertPivotSlicers } from "../../../src/slicer-insert";
 import { insertTimeline } from "../../../src/timeline-insert";
 import { createPivot } from "../../../src/pivot-create";
 import { insertShape } from "../../../src/shape-insert";
@@ -275,6 +276,107 @@ describe("inserting shapes and timelines", function () {
 			return out;
 		}, b64(made.bytes), made.sheet);
 		expect(r).toEqual({ listed: true, cells: ["Coast", 16, "North", 15, "Grand Total", 31] });
+	});
+
+	it("groups a pivot table's numbers by range from its fields window", async function () {
+		const made = await datedPivot();
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Ranges.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const setting = (name: string) => Array.from(document.querySelectorAll<HTMLElement>(".modal .setting-item")).find((s) => s.querySelector(".setting-item-name")?.textContent === name);
+			const boxes = () => Array.from(setting("Grouped by")?.querySelectorAll<HTMLInputElement>("input") ?? []);
+			const type = (i: number, v: string) => { const el = boxes()[i]!; el.value = v; el.dispatchEvent(new Event("input")); };
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			const pick = await w.__until(() => setting("Rows")?.querySelector("select"));
+			out.text = boxes().length;
+			pick.value = Array.from<HTMLOptionElement>(pick.options).find((o) => o.text === "Qty")!.value;
+			pick.dispatchEvent(new Event("change"));
+			// Each box is on the window, wide enough to type in.
+			const modal = document.querySelector(".modal")!.getBoundingClientRect();
+			out.fit = boxes().map((b) => { const x = b.getBoundingClientRect(); return x.left >= modal.left && x.right <= modal.right + 1 && x.width >= 40; });
+			type(0, "0");
+			w.__press("Save");
+			out.why = document.querySelector(".modal .ingot-sheet-error")?.textContent;
+			// Obsidian takes no second click on a button until its first is done.
+			await w.__ingotSettle(100);
+			type(0, "2");
+			w.__press("Save");
+			await w.__until(() => at("A4") === "1-2");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.cells = ["A4", "B4", "A5", "B5", "A6", "B6"].map(at);
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => boxes().length);
+			out.now = boxes().map((b) => b.value);
+			type(1, "0");
+			w.__press("Save");
+			await w.__until(() => at("A4") === "0-1");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.from = ["A4", "B4", "A5", "B5", "A6", "B6"].map(at);
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r).toEqual({ text: 0, fit: [true, true, true], why: "Group Qty by a number above 0.", cells: ["1-2", 3, "3-4", 7, "Grand Total", 10], now: ["2", "", ""], from: ["0-1", 1, "2-4", 9, "Grand Total", 10] });
+	});
+
+	it("groups a pivot table's items beside a slicer on them, which goes on filtering it", async function () {
+		const made = await datedPivot(), book = await insertPivotSlicers(made.bytes, made.sheet, 4, 1, [1], parseXml, serialize);
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any;
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Sliced groups.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const cells = () => ["A4", "B4", "A5", "B5", "A6", "B6"].map(at), boxes = () => Array.from(document.querySelectorAll<HTMLInputElement>(".modal .ingot-pick-items input"));
+			const buttons = () => Array.from(root.querySelectorAll<HTMLElement>(".ingot-chart:not(.ingot-chart-pane) .ingot-slicer-item"));
+			await w.__until(() => buttons().length);
+			await w.__menu(root, "A4", "Group pivot items…");
+			await w.__until(() => boxes().length);
+			boxes()[1]!.click();
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Group1" && !document.querySelector(".modal"));
+			await w.__ingotSettle(300);
+			const names = buttons().map((b) => b.getAttribute("aria-label")), grouped = cells();
+			buttons().find((b) => b.getAttribute("aria-label") === "Pear")!.click();
+			await w.__until(() => at("A5") === "Pear");
+			return { names, grouped, picked: cells() };
+		}, b64(book), made.sheet);
+		expect(r).toEqual({ names: ["Apple", "Pear"], grouped: ["Group1", 10, "Apple", 4, "Pear", 6], picked: ["Group1", 6, "Pear", 6, "Grand Total", 6] });
+	});
+
+	it("groups a pivot table's items picked by hand, renames the group and ungroups it", async function () {
+		const made = await datedPivot();
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Picked.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const boxes = () => Array.from(document.querySelectorAll<HTMLInputElement>(".modal .ingot-pick-items input")), name = () => document.querySelector<HTMLInputElement>(".modal input[aria-label='Group name']")!;
+			const cells = () => ["A4", "B4", "A5", "B5", "A6", "B6", "A7", "B7"].map(at);
+			await w.__menu(root, "A4", "Group pivot items…");
+			await w.__until(() => boxes().length);
+			out.open = [name().value, ...boxes().map((b) => `${b.parentElement!.textContent} ${b.checked}`)];
+			const modal = document.querySelector(".modal")!.getBoundingClientRect(), list = document.querySelector(".modal .ingot-pick-items")!.getBoundingClientRect();
+			out.fit = list.left >= modal.left && list.right <= modal.right + 1;
+			boxes()[1]!.click();
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Group1" && root.querySelector("td[data-ref=A4]")?.textContent?.includes("Group1"));
+			await w.__until(() => !document.querySelector(".modal"));
+			out.one = cells();
+			await w.__menu(root, "A4", "Group pivot items…");
+			await w.__until(() => boxes().length);
+			out.again = [name().value, ...boxes().map((b) => b.checked)];
+			name().value = "Fruit bowl";
+			name().dispatchEvent(new Event("input"));
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Fruit bowl" && root.querySelector("td[data-ref=A4]")?.textContent?.includes("Fruit bowl"));
+			await w.__until(() => !document.querySelector(".modal"));
+			out.renamed = at("A4");
+			await w.__menu(root, "A4", "Group pivot items…");
+			await w.__until(() => boxes().length);
+			w.__press("Ungroup");
+			await w.__until(() => at("A4") === "Apple");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.none = cells();
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r).toEqual({ open: ["Group1", "Apple true", "Pear false"], fit: true, one: ["Group1", 10, "Apple", 4, "Pear", 6, "Grand Total", 10], again: ["Group1", true, true], renamed: "Fruit bowl", none: ["Apple", 4, "Pear", 6, "Grand Total", 10, null, null] });
 	});
 
 	it("edits a shape's text and colours from its menu or its pencil, and undo puts them back", async function () {

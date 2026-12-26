@@ -98,8 +98,9 @@ export function sharedAttrs(vals: CellValue[], list: boolean, count: number): [s
 /** What a pivot table's definition says of its layout. */
 interface Shape { opts: LayoutOptions; rowOrder: number[]; colOrder: number[]; items: El[][]; rows: PivotLine[]; cols: PivotLine[]; byValue: Map<number, { d: number; down: boolean; at: { f: number; x: string }[] }> }
 
+const ERROR = /^#(N\/A|[A-Z]+[!?]|DIV\/0!|GETTING_DATA)$/;
 /** A date's format for a field's items in a total's label ("1/5/2026 Total"), and Excel's words, learnt from the cells. */
-interface Learnt { words: PivotWords; blank: string; fmt: Map<number, string> }
+interface Learnt { words: PivotWords; blank: string; fmt: Map<number, string>; errors: Map<string, string> }
 
 const itemsOf = (pf: El | undefined) => kids(kid(pf, "items"), "item");
 const cacheItems = (cf: El | undefined) => { const g = elements(kid(kid(cf, "fieldGroup"), "groupItems")); return g.length ? g : elements(kid(cf, "sharedItems")); };
@@ -163,11 +164,10 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 		if (!by || by.d >= data.length || by.at.some((x) => !across.includes(x.f) || !items[x.f]?.[x.k]?.getAttribute("x"))) return "it's sorted in a way Ingot can't read";
 		byValue.set(f, { d: by.d, down: pivotFields[f]!.getAttribute("sortType") === "descending", at: by.at.map((x) => ({ f: x.f, x: items[x.f]![x.k]!.getAttribute("x")! })) });
 	}
-	const forms = new Set(rowOrder.map(formOf)), colForms = new Set(colOrder.map((f) => formOf(f) === "compact"));
-	if (colForms.size > 1) return "its column fields have layouts of their own";
+	const forms = new Set(rowOrder.map(formOf));
 	const field = (f: number): LayoutField => {
 		const pf = pivotFields[f]!, fns = subtotalsOf((a) => pf.getAttribute(a)), shared = cacheItems(cacheFields[f]), els = items[f]!.map((it) => ({ own: nameOf(it, "n"), el: shared[num(it.getAttribute("x"), -1)] }));
-		const label = (k: number): CellValue => { const it = els[k]; return it?.own ?? (it?.el?.localName === "m" || !it?.el ? learnt.blank : itemValue(it.el, date1904)); };
+		const label = (k: number): CellValue => { const it = els[k]; return it?.own ?? (it?.el?.localName === "m" || !it?.el ? learnt.blank : it.el.localName === "e" ? learnt.errors.get(it.el.getAttribute("v") ?? "") ?? itemValue(it.el, date1904) : itemValue(it.el, date1904)); };
 		return {
 			name: nameOf(pf, "name") ?? nameOf(cacheFields[f], "name") ?? "",
 			label, closed: (k) => off(items[f]![k]?.getAttribute("sd")),
@@ -181,7 +181,7 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 	// A collapsed item is a line without the items inside it.
 	const leaves = (lines: PivotLine[], order: number[]) => lines.filter((l) => l.t === "data" && l.path.length > 0 && (l.path.length === order.length || off(items[order[l.path.length - 1]!]?.[l.path.at(-1)!]?.getAttribute("sd")))).map((l) => l.path);
 	const opts: LayoutOptions = {
-		form: [...forms][0] ?? (off(root.getAttribute("compact")) ? (on(root.getAttribute("outline")) ? "outline" : "tabular") : "compact"), colCompact: [...colForms][0] ?? true, rows: rowOrder.map((f) => ({ ...field(f), ...(forms.size > 1 ? { form: formOf(f) } : {}) })), cols: colOrder.map(field),
+		form: [...forms][0] ?? (off(root.getAttribute("compact")) ? (on(root.getAttribute("outline")) ? "outline" : "tabular") : "compact"), colCompact: pivotFields.some((pf) => !off(pf.getAttribute("compact"))), rows: rowOrder.map((f) => ({ ...field(f), ...(forms.size > 1 ? { form: formOf(f) } : {}) })), cols: colOrder.map(field),
 		rowLeaves: leaves(rows, rowOrder), colLeaves: leaves(cols, colOrder), values: data.map((d) => nameOf(d, "name") ?? nameOf(cacheFields[num(d.getAttribute("fld"))], "name") ?? ""),
 		grandRow: !off(root.getAttribute("rowGrandTotals")), grandCol: !off(root.getAttribute("colGrandTotals")), headers: !off(root.getAttribute("showHeaders")),
 		valuesRow: loc?.getAttribute("firstHeaderRow") !== "0", classic: on(root.getAttribute("gridDropZones")), merge: on(root.getAttribute("mergeItem")), ...(valuesAt >= 0 ? { valuesOnRows: onRows, valuesAt } : {}), words: learnt.words,
@@ -207,12 +207,16 @@ export const shapeFor = ({ shape, layout }: { shape: Shape; layout: Layout }): P
 /** A layout's merged cells on the sheet. */
 export const mergesAt = (l: Layout, at: { r1: number; c1: number }): Rect[] => l.merges.map((m) => ({ r1: at.r1 + m.r1 - 1, c1: at.c1 + m.c1 - 1, r2: at.r1 + m.r2 - 1, c2: at.c1 + m.c2 - 1 }));
 
+const onlyCalcsCompact = (root: El, cache: Document) => {
+	const calcs = kids(kid(cache.documentElement, "cacheFields"), "cacheField").map((cf) => cf.getAttribute("formula") !== null);
+	return kids(kid(root, "pivotFields"), "pivotField").every((pf, f) => off(pf.getAttribute("compact")) || calcs[f]);
+};
 export function readLayout(def: Document, cache: Document, sheet: Sheet, styles: Workbook["styles"], date1904: boolean): ReadLayout | string {
 	const root = def.documentElement, loc = kid(root, "location"), where = rectOf(loc?.getAttribute("ref") ?? "");
 	if (!loc || !where) return "its place on the sheet can't be read";
 	const learnt: Learnt = {
 		words: { ...WORDS, values: nameOf(root, "dataCaption") ?? WORDS.values, grand: nameOf(root, "grandTotalCaption") ?? WORDS.grand, row: nameOf(root, "rowHeaderCaption") ?? WORDS.row, col: nameOf(root, "colHeaderCaption") ?? WORDS.col },
-		blank: "(blank)", fmt: new Map(),
+		blank: "(blank)", fmt: new Map(), errors: new Map(),
 	};
 	const cellAt = (r: number, c: number) => sheet.cells.get(`${indexToCol(where.c1 + c - 1)}${where.r1 + r - 1}`);
 	// A date's label can have the part of a second its item in the cache doesn't.
@@ -223,6 +227,11 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 	for (let pass = 0; ; pass++) {
 		const shape = shapeOf(def, cache, learnt, date1904);
 		if (typeof shape === "string") return shape;
+		// Up to 0.3.6 Ingot named the fields over a tabular table with a calculated field, whose own field it left compact.
+		if (shape.opts.colCompact && onlyCalcsCompact(root, cache)) {
+			const named = layoutPivot({ ...shape.opts, colCompact: false });
+			if (typeof named !== "string" && named.cells.filter((c) => c.r <= named.heads && !c.item && !c.word).every((c) => same(c.value, cellAt(c.r, c.c)?.value ?? null, false))) shape.opts.colCompact = false;
+		}
 		const layout = layoutPivot(shape.opts);
 		if (typeof layout === "string") return layout;
 		const lines = (ls: PivotLine[]) => ls.map(lineText).join(";");
@@ -248,6 +257,8 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 				learnt.words = { ...learnt.words, [w]: [value.slice(0, at), value.slice(at + cell.of!.length)] };
 			} else if (w) learnt.words = { ...learnt.words, [w]: value };
 			else if (cell.item && cell.value === learnt.blank) learnt.blank = value;
+			// An error's name (#N/A) is in the file's language too.
+			else if (cell.item && typeof cell.value === "string" && ERROR.test(cell.value) && value.startsWith("#") && !learnt.errors.has(cell.value)) learnt.errors.set(cell.value, value);
 			else return odd;
 			learning = true;
 		}
@@ -265,13 +276,14 @@ export function readLayout(def: Document, cache: Document, sheet: Sheet, styles:
 
 /** A pivot field's list with items added: each where the field's sort puts it (`byPlace`: where the cache lists it, as
  *  groups of dates go), or at the end when it has none; whatever names an item by its place in the list (lines, filters' picks, formats) follows. */
-export function addItems(def: Document, f: number, added: number[], values: CellValue[], byPlace = false): void {
+export function addItems(def: Document, f: number, added: number[], values: CellValue[], byPlace: boolean | ((x: number) => number) = false): void {
+	const place = typeof byPlace === "function" ? byPlace : (x: number) => x;
 	const root = def.documentElement, pf = kids(kid(root, "pivotFields"), "pivotField")[f], list = kid(pf, "items");
 	if (!pf || !list) return;
 	const real = itemsOf(pf).filter((it) => it.getAttribute("x") !== null && !it.getAttribute("t"));
 	const old = itemsOf(pf);
 	const have = new Set(real.map((it) => num(it.getAttribute("x"))));
-	const valueOf = (it: El) => (byPlace ? num(it.getAttribute("x")) : null) ?? nameOf(it, "n") ?? values[num(it.getAttribute("x"))] ?? null;
+	const valueOf = (it: El) => (byPlace ? place(num(it.getAttribute("x"))) : null) ?? nameOf(it, "n") ?? values[num(it.getAttribute("x"))] ?? null;
 	const type = pf.getAttribute("sortType");
 	// A field sorted by a value lists its items A to Z.
 	const cmp = type === "descending" && !kid(pf, "autoSortScope") ? orderDown : order;
@@ -286,7 +298,7 @@ export function addItems(def: Document, f: number, added: number[], values: Cell
 		const it = def.createElementNS(root.namespaceURI, "item");
 		if (hide) it.setAttribute("h", "1");
 		it.setAttribute("x", String(x));
-		const v = byPlace ? x : values[x] ?? null;
+		const v = byPlace ? place(x) : values[x] ?? null;
 		const at = byHand ? -1 : now.findIndex((o) => cmp(o.v, v) > 0);
 		list.insertBefore(it, at < 0 ? end : now[at]!.it);
 		now.splice(at < 0 ? now.length : at, 0, { it, v });
@@ -333,10 +345,14 @@ export interface Relaid {
  * definition and cache in place. `sharing`: the definitions of other pivot tables on the same cache, whose lists get the
  * new items too. Returns why when it can't be, with `over` when it's what's in the cells it would take.
  */
-export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan; recs: PivotRecord[]; sheet: Sheet; wb: Workbook; others: Rect[]; sharing: Document[]; total: (d: number, recs: PivotRecord[]) => CellValue; parseXml: ParseXml; dxfs?: Element[]; sheetDoc?: Document }): Relaid | { why: string; over?: boolean } {
+export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan; recs: PivotRecord[]; sheet: Sheet; wb: Workbook; others: Rect[]; sharing: Document[]; total: (d: number, recs: PivotRecord[]) => CellValue; parseXml: ParseXml; dxfs?: Element[]; sheetDoc?: Document; renamed?: Map<El, string> }): Relaid | { why: string; over?: boolean } {
 	const { def, cache, plan, recs, sheet, wb } = o, date1904 = wb.date1904;
 	const root = def.documentElement;
+	// Groups named otherwise now are still in the cells by the names they had.
+	const names = [...(o.renamed ?? [])].map(([el, was]) => ({ el, was, now: el.getAttribute("v") ?? "" }));
+	for (const n of names) n.el.setAttribute("v", n.was);
 	const read = readLayout(def, cache, sheet, wb.styles, date1904);
+	for (const n of names) n.el.setAttribute("v", n.now);
 	if (typeof read === "string") return { why: read };
 	const { shape, layout, where, learnt } = read;
 	if (breaksPages(root, o.sheetDoc)) return { why: "it has page breaks after items" };
@@ -441,7 +457,7 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 			groups.set(key, g);
 		});
 		for (const leaf of withEmpty(leaves, fields)) { const path = leaf.slice(0, L + 1); if (!groups.has(path.join(","))) groups.set(path.join(","), { path, recs: [] }); }
-		const all = [...groups.values()].map((g) => ({ ...g, v: g.recs.length ? o.total(by.d, g.recs) : 0, at: was(g.path) }));
+		const all = [...groups.values()].map((g) => ({ ...g, v: g.recs.length ? o.total(by.d, g.recs) ?? 0 : 0, at: was(g.path) }));
 		if (all.some((g) => typeof g.v !== "number")) return { why: "it's sorted by a value some items don't have" };
 		all.sort((a, b) => {
 			const d = (a.v as number) - (b.v as number);
@@ -454,7 +470,7 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 	const next = layoutPivot({ ...now.opts, rowLeaves, colLeaves });
 	if (typeof next === "string") return { why: next };
 	const words = (ls: PivotLine[]) => ls.map(lineText).join(";");
-	if (!added.size && words(next.rows) === words(layout.rows) && words(next.cols) === words(layout.cols)) return { cells: new Map(), areas: [], added, same: true };
+	if (!names.length && !added.size && words(next.rows) === words(layout.rows) && words(next.cols) === words(layout.cols)) return { cells: new Map(), areas: [], added, same: true };
 
 	// Room for it.
 	const table: Rect = { r1: where.r1, c1: where.c1, r2: where.r1 + next.height - 1, c2: where.c1 + next.width - 1 };

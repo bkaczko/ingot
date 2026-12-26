@@ -1,5 +1,6 @@
 // A pivot table laid out again with a cache of its own, put back on the cache it had: slicers and timelines name their
 // pivot tables' cache and its items by number, and other pivot tables can share it, so all of them go on as they were.
+// Its groups and calculated fields can be others now: the cache takes those, unless something else on it uses the old.
 import type { CellValue, ParseXml } from "./xlsx";
 import { relsPath, resolveTarget } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
@@ -21,9 +22,10 @@ export interface Tied { slicers: Set<number>; timelines: Set<number> }
 
 /**
  * Puts the pivot table at `defPath` on the cache at `oldPath` in place of its own, which goes. `was`: its definition
- * before, for items no longer in the data. Returns the file, or why it can't be.
+ * before, for items no longer in the data. `kept`: the names, in lower case, of fields whose groups are Excel's own and
+ * so must be as they were. Returns the file, or why it can't be.
  */
-export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: string, was: El, tied: Tied, records: number, date1904: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array | string> {
+export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: string, was: El, tied: Tied, kept: Set<string>, records: number, date1904: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array | string> {
 	const pkg = await openPackage(bytes, parseXml);
 	const put = (path: string, doc: Document) => pkg.zip.file(pkg.find(path) ?? path, serialize(doc));
 	const read = async (path: string) => { const xml = await pkg.read(path); return xml ? parseXml(xml) : null; };
@@ -36,27 +38,100 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 	if (!made) return "its cache can't be found";
 	const fieldsOf = (d: Document) => kids(kid(d.documentElement, "cacheFields"), "cacheField");
 	const grouped = (f: El | undefined) => !!kid(kid(f, "fieldGroup"), "groupItems");
-	const mine = fieldsOf(made), theirs = fieldsOf(old), pivotFields = kids(kid(def.documentElement, "pivotFields"), "pivotField"), before = kids(kid(was, "pivotFields"), "pivotField");
+	const theirList = kid(old.documentElement, "cacheFields"), pivotList = kid(def.documentElement, "pivotFields");
+	if (!theirList || !pivotList) return "its cache can't be read";
 	const same = (a: El, b: El | undefined, name: string) => (a.getAttribute(name) ?? "").trim().toLowerCase() === (b?.getAttribute(name) ?? "").trim().toLowerCase();
-	if (mine.length !== theirs.length || mine.some((f, i) => !same(f, theirs[i], "name") || !same(f, theirs[i], "formula") || grouped(f) !== grouped(theirs[i]))) return "it would need other groups, calculated fields or columns than its groups, slicers or timelines go with";
+	const nameIn = (f: El) => (f.getAttribute("name") ?? "").trim().toLowerCase();
+	const others = await sharersOf(pkg, defPath, oldPath, parseXml);
+	const wasFields = kids(kid(was, "pivotFields"), "pivotField"), wasTheirs = fieldsOf(old), news = fieldsOf(made);
+	const columns = (list: El[]) => { const n = list.findIndex(isExtra); return n < 0 ? list.length : n; };
+	const width = columns(news);
+	if (columns(wasTheirs) !== width || news.slice(0, width).some((f, i) => !same(f, wasTheirs[i], "name")) || [news, wasTheirs].some((l) => l.slice(width).some((f) => !isExtra(f)))) return "its data has other columns than its slicers, timelines or groups go with";
 
+	// The fields after the columns, its groups and calculated fields, by name: those it has no longer go, and new ones
+	// come last.
+	const slicedBy = await slicedFields(pkg, old, parseXml);
+	for (const f of tied.slicers) if (wasTheirs[f]) slicedBy.add(nameIn(wasTheirs[f]));
+	const used = (f: El): string | null => {
+		const label = f.getAttribute("name") ?? "a field", at = wasTheirs.indexOf(f);
+		if (slicedBy.has(nameIn(f))) return `a slicer filters it by ${label}, whose groups or formula would change`;
+		return others.some((o) => usesField(o.doc, at)) ? `another pivot table on the same data uses ${label}, whose groups or formula would change` : null;
+	};
+	const extras = new Map(news.slice(width).map((f) => [nameIn(f), f]));
+	const replaced = new Set<El>(), theirs = wasTheirs.slice(0, width), mine = news.slice(0, width);
+	let changed = false;
+	for (const f of wasTheirs.slice(width)) {
+		const now = extras.get(nameIn(f));
+		if (now && (now.getAttribute("formula") === null) === (f.getAttribute("formula") === null)) {
+			extras.delete(nameIn(f));
+			theirs.push(f);
+			mine.push(now);
+			continue;
+		}
+		if (now) return `${f.getAttribute("name") ?? "a field"} is a group and a calculated field`;
+		const why = used(f);
+		if (why) return why;
+		theirList.removeChild(f);
+		changed = true;
+	}
+	for (const f of news.slice(width)) {
+		if (!extras.has(nameIn(f))) continue;
+		const el = old.importNode<El>(f, true);
+		theirList.appendChild(el);
+		theirs.push(el);
+		mine.push(f);
+		replaced.add(el);
+		changed = true;
+	}
+	const numberOf = (list: El[], to: El[], pair: (f: El) => El | undefined) => (n: number) => { const f = list[n], p = f && pair(f); return p ? to.indexOf(p) : -1; };
+	const fromNew = numberOf(news, theirs, (f) => theirs[mine.indexOf(f)]), fromOld = numberOf(wasTheirs, theirs, (f) => f);
+	for (const [t, f] of theirs.entries()) {
+		if (replaced.has(f)) continue;
+		const now = mine[t]!;
+		if (!same(now, f, "formula")) {
+			const why = used(f);
+			if (why) return why;
+			f.setAttribute("formula", now.getAttribute("formula") ?? "");
+			changed = true;
+		} else if (!sameGroups(now, f, kept.has(nameIn(f)))) {
+			if (kept.has(nameIn(f))) return "its groups have changed; refresh the pivot tables first";
+			const why = used(f);
+			if (why) return why;
+			const el = old.importNode<El>(now, true);
+			theirList.replaceChild(el, f);
+			theirs[t] = el;
+			replaced.add(el);
+			changed = true;
+		} else {
+			const g = kid(f, "fieldGroup");
+			for (const a of ["base", "par"]) { const v = g?.getAttribute(a); if (g && v) { const n = fromOld(Number(v)); if (n < 0) g.removeAttribute(a); else g.setAttribute(a, String(n)); } }
+		}
+	}
+	// A field replaced isn't the one it was, but has its place.
+	const places = new Map<number, number>();
+	wasTheirs.forEach((f, i) => { const t = theirs.indexOf(f); if (t >= 0) places.set(i, t); else { const k = theirs.findIndex((x) => replaced.has(x) && nameIn(x) === nameIn(f)); if (k >= 0) places.set(i, k); } });
+	const newPlaces = new Map(news.map((f, i) => [i, mine.indexOf(f)]));
+	theirList.setAttribute("count", String(theirs.length));
+	const moved = theirs.length !== wasTheirs.length || [...places].some(([a, b]) => a !== b);
+	renumberFields(def, newPlaces, theirs);
+	if (moved) for (const o of others) renumberFields(o.doc, places, theirs);
+	const pivotFields = kids(pivotList, "pivotField"), before: (El | undefined)[] = [];
+	for (const [i, t] of places) if (!replaced.has(theirs[t]!)) before[t] = wasFields[i];
+
+	const fromNewBase = (f: El) => { const b = kid(f, "fieldGroup")?.getAttribute("base"); return b ? fromNew(Number(b)) : -1; };
 	// Each field's items by the old cache's numbers, with those it hasn't listed yet.
 	const keyIn = (el: El, dates: boolean) => {
 		const v = itemValue(el, date1904);
 		return typeof v === "number" && dates ? `d${secondsOf(v, date1904)}` : keyOf(v, el.localName === "e");
 	};
-	const added = new Map<number, { xs: number[]; values: CellValue[] }>();
-	let changed = false;
-	for (const [f, pf] of pivotFields.entries()) {
-		const items = kids(kid(pf, "items"), "item").filter((it) => it.getAttribute("x") !== null);
-		if (!items.length) continue;
-		const group = grouped(theirs[f]) ? kid(theirs[f], "fieldGroup") : undefined, to = new Map<number, number>();
-		if (group) {
-			const a = elements(kid(kid(mine[f], "fieldGroup"), "groupItems")), b = elements(kid(group, "groupItems"));
-			// The first and last are the days before and after, whichever they are.
-			if (a.length !== b.length || a.some((el, i) => i > 0 && i < a.length - 1 && !same(el, b[i], "v"))) return "its groups have changed; refresh the pivot tables first";
-			a.forEach((_, i) => to.set(i, i));
-		} else {
+	const added = new Map<number, { xs: number[]; values: CellValue[] }>(), merged = new Map<number, Map<number, number>>();
+	/** The old cache's number for each of a field's items, which joins its list if it's new; or why it can't. */
+	const merge = (f: number): Map<number, number> | string => {
+		const done = merged.get(f), to = new Map<number, number>();
+		if (done) return done;
+		const group = grouped(theirs[f]) ? kid(theirs[f], "fieldGroup") : undefined;
+		if (group) elements(kid(group, "groupItems")).forEach((_, i) => to.set(i, i));
+		else {
 			const list = kid(theirs[f], "sharedItems"), own = elements(kid(mine[f], "sharedItems"));
 			if (!list) return "its cache can't be read";
 			const had = elements(list), dates = had.some((e) => e.localName === "d") || (!had.length && on(list.getAttribute("containsDate")));
@@ -95,6 +170,49 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 				changed = true;
 			}
 		}
+		merged.set(f, to);
+		return to;
+	};
+	// Items picked by hand go to their groups by the old cache's numbers, and one no longer in the data to its own.
+	for (const [t, f] of theirs.entries()) {
+		const g = kid(f, "fieldGroup"), rule = kid(g, "discretePr"), list = kid(g, "groupItems"), base = fromNewBase(mine[t]!);
+		if (base < 0 || !g || (!replaced.has(f) && !rule)) continue;
+		if (replaced.has(f)) {
+			g.setAttribute("base", String(base));
+			const par = kid(mine[t], "fieldGroup")?.getAttribute("par");
+			if (par) g.setAttribute("par", String(newPlaces.get(Number(par)) ?? par));
+		}
+		if (!replaced.has(f) || !rule || !list) continue;
+		const to = merge(base);
+		if (typeof to === "string") return to;
+		const of = new Map(elements(rule).map((x, i) => [to.get(i), x.getAttribute("v") ?? "0"])), items = elements(kid(theirs[base], "sharedItems"));
+		while (rule.firstChild) rule.removeChild(rule.firstChild);
+		items.forEach((el, i) => {
+			let v = of.get(i);
+			if (v === undefined) { v = String(elements(list).length); list.appendChild(el.cloneNode(true)); }
+			const x = old.createElementNS(old.documentElement.namespaceURI, "x");
+			x.setAttribute("v", v);
+			rule.appendChild(x);
+		});
+		rule.setAttribute("count", String(items.length));
+		list.setAttribute("count", String(elements(list).length));
+	}
+	// The items' own field names the first field of its groups.
+	for (const [t, f] of theirs.entries()) {
+		if (replaced.has(f)) continue;
+		const par = newPlaces.get(Number(kid(mine[t], "fieldGroup")?.getAttribute("par") ?? -1)), had = kid(f, "fieldGroup");
+		if (par !== undefined && had) had.setAttribute("par", String(par));
+		else if (par !== undefined) {
+			const g = old.createElementNS(old.documentElement.namespaceURI, "fieldGroup");
+			g.setAttribute("par", String(par));
+			f.insertBefore(g, kid(f, "sharedItems")?.nextSibling ?? null);
+		} else if (had && !grouped(f) && !had.getAttribute("par")) f.removeChild(had);
+	}
+	for (const [f, pf] of pivotFields.entries()) {
+		const items = kids(kid(pf, "items"), "item").filter((it) => it.getAttribute("x") !== null);
+		if (!items.length) continue;
+		const group = grouped(theirs[f]) ? kid(theirs[f], "fieldGroup") : undefined, to = merge(f);
+		if (typeof to === "string") return to;
 		for (const it of items) it.setAttribute("x", String(to.get(Number(it.getAttribute("x")))!));
 		// Items its data no longer has stay listed, marked as gone, as Excel keeps them.
 		const listed = new Set(items.map((it) => Number(it.getAttribute("x")))), box = kid(pf, "items")!, end = kids(box, "item").find((it) => it.getAttribute("x") === null) ?? null;
@@ -153,13 +271,9 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 		}
 		return null;
 	};
+	for (const o of moved ? others : []) put(o.path, o.doc);
 	const onIt = added.size ? [{ doc: def, tab: await tabOf(defPath) }] : [];
-	if (added.size) for (const name of Object.keys(pkg.zip.files)) {
-		if (!/pivotTables\/_rels\/[^/]+\.rels$/i.test(name)) continue;
-		const path = name.replace(/_rels\/([^/]+)\.rels$/i, "$1"), rels = parseXml(await pkg.zip.file(name)!.async("string"));
-		if (path.toLowerCase() === defPath.toLowerCase() || !relsIn(rels).some((r) => goesTo(path, r, oldPath))) continue;
-		const other = await read(path);
-		if (!other) continue;
+	if (added.size) for (const { path, doc: other } of others) {
 		for (const [f, { xs, values }] of added) if (kid(kids(kid(other.documentElement, "pivotFields"), "pivotField")[f], "items")) addItems(other, f, xs, values);
 		put(path, other);
 		onIt.push({ doc: other, tab: await tabOf(path) });
@@ -189,4 +303,79 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 	put(relsPath(pkg.wbPath), wbRels);
 	if (types) put("[Content_Types].xml", types);
 	return save(pkg.zip);
+}
+
+type Pkg = Awaited<ReturnType<typeof openPackage>>;
+
+/** The other pivot tables on a cache. */
+async function sharersOf(pkg: Pkg, defPath: string, cachePath: string, parseXml: ParseXml): Promise<{ path: string; doc: Document }[]> {
+	const out: { path: string; doc: Document }[] = [];
+	for (const name of Object.keys(pkg.zip.files)) {
+		if (!/pivotTables\/_rels\/[^/]+\.rels$/i.test(name)) continue;
+		const path = name.replace(/_rels\/([^/]+)\.rels$/i, "$1"), rels = all(parseXml(await pkg.zip.file(name)!.async("string")), "Relationship");
+		if (path.toLowerCase() === defPath.toLowerCase() || !rels.some((r) => resolveTarget(path, (r.getAttribute("Target") ?? "").replace(/\\/g, "/")).toLowerCase() === cachePath.toLowerCase())) continue;
+		const xml = await pkg.read(path);
+		if (xml) out.push({ path, doc: parseXml(xml) });
+	}
+	return out;
+}
+
+/** The fields, by name in lower case, that slicers on a cache go by. */
+async function slicedFields(pkg: Pkg, cache: Document, parseXml: ParseXml): Promise<Set<string>> {
+	const out = new Set<string>(), id = all(cache, "pivotCacheDefinition").map((e) => e.getAttribute("pivotCacheId")).find((x) => x);
+	for (const name of Object.keys(pkg.zip.files)) {
+		if (!/slicerCaches\/[^/]+\.xml$/i.test(name)) continue;
+		const doc = parseXml(await pkg.zip.file(name)!.async("string"));
+		if (id && all(doc, "tabular").some((t) => t.getAttribute("pivotCacheId") === id)) out.add((doc.documentElement.getAttribute("sourceName") ?? "").trim().toLowerCase());
+	}
+	return out;
+}
+
+/** Whether a field is a group or a calculated one, not a column. */
+const isExtra = (f: El) => f.getAttribute("formula") !== null || /^(0|false)$/.test(f.getAttribute("databaseField") ?? "");
+
+/** Whether a pivot table shows or filters by a field: its values alone are the same however it's grouped. */
+function usesField(def: Document, f: number): boolean {
+	const pf = kids(kid(def.documentElement, "pivotFields"), "pivotField")[f];
+	return !!pf && (!!pf.getAttribute("axis") || !!kid(pf, "items") || (on(pf.getAttribute("dataField")) && /^(0|false)$/.test(pf.getAttribute("dragToRow") ?? "")) || all(def, "filter").some((x) => x.getAttribute("fld") === String(f)));
+}
+
+/** Whether a field's groups are the ones it had. `kept`: they're Excel's, which only their names tell. */
+function sameGroups(now: El, was: El, kept: boolean): boolean {
+	const [a, b] = [now, was].map((f) => kid(f, "fieldGroup")), [x, y] = [a, b].map((g) => (kid(g, "groupItems") ? elements(kid(g, "groupItems")) : null));
+	if (!x || !y) return x === y || (!x && !y);
+	if (!kept && kid(a, "discretePr")) return false;
+	const [p, q] = [a, b].map((g) => kid(g, "rangePr")), byNumber = [p, q].map((r) => !!r && (r.getAttribute("groupBy") ?? "range") === "range");
+	const num = (r: El | undefined, n: string, d: string) => { const v = r?.getAttribute(n) ?? d; return v === "true" ? "1" : v === "false" ? "0" : v; };
+	if (!kept && (byNumber[0] !== byNumber[1] || (byNumber[0] && [["startNum", ""], ["endNum", ""], ["groupInterval", "1"], ["autoStart", "1"], ["autoEnd", "1"]].some(([n, d]) => num(p, n!, d!) !== num(q, n!, d!))))) return false;
+	if (!byNumber[0] && p && q && p.getAttribute("groupBy") !== q.getAttribute("groupBy")) return false;
+	const text = (e: El) => (e.localName === "b" ? (on(e.getAttribute("v")) ? "true" : "false") : (e.getAttribute("v") ?? "").trim().toLowerCase());
+	// The first and last are the days before and after, whichever they are.
+	return x.length === y.length && !x.some((e, i) => i > 0 && i < x.length - 1 && text(e) !== text(y[i]!));
+}
+
+/** Gives a pivot table's fields the numbers `to` says (a field not in it goes), for a cache with `fields`. */
+function renumberFields(def: Document, to: Map<number, number>, fields: El[]): void {
+	const list = kid(def.documentElement, "pivotFields");
+	if (!list) return;
+	const was = kids(list, "pivotField"), at = new Map<number, El>();
+	was.forEach((pf, i) => { const n = to.get(i); if (n !== undefined && n >= 0) at.set(n, pf); });
+	if (at.size === was.length && was.length === fields.length && was.every((pf, i) => at.get(i) === pf)) return;
+	const look = was[0];
+	for (const pf of was) list.removeChild(pf);
+	fields.forEach((f, i) => {
+		let pf = at.get(i);
+		if (!pf) {
+			pf = def.createElementNS(def.documentElement.namespaceURI, "pivotField");
+			for (const a of ["compact", "outline", "subtotalTop"]) { const v = look?.getAttribute(a); if (v) pf.setAttribute(a, v); }
+			if (f.getAttribute("formula") !== null) for (const a of ["dragToRow", "dragToCol", "dragToPage"]) pf.setAttribute(a, "0");
+			pf.setAttribute("showAll", "0");
+			pf.setAttribute("defaultSubtotal", "0");
+		}
+		list.appendChild(pf);
+	});
+	list.setAttribute("count", String(fields.length));
+	const move = (el: El, a: string) => { const v = el.getAttribute(a), n = v === null || v === "" ? undefined : to.get(Number(v)); if (n !== undefined && n >= 0) el.setAttribute(a, String(n)); };
+	for (const axis of ["rowFields", "colFields"]) for (const f of kids(kid(def.documentElement, axis), "field")) move(f, "x");
+	for (const [name, attrs] of [["pageField", ["fld"]], ["dataField", ["fld", "baseField"]], ["filter", ["fld", "mpFld"]], ["pivotArea", ["field"]], ["reference", ["field"]]] as const) for (const el of all(def, name)) for (const a of attrs) move(el, a);
 }

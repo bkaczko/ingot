@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Group pivot items…** in the cell menu groups items of a pivot table you pick (East and West as "Coast"), and renames, changes or ungroups groups, those made in Excel too. Refresh gives a new item a group by itself, as Excel does.
+- Items, numbers and dates can be grouped, and calculated fields added, in pivot tables with slicers, timelines or groups made in Excel. Checked against Excel.
+- Column fields of a pivot table can each have a layout of their own, and keep it when it's changed.
+- A tabular pivot table with a calculated field keeps its fields' names as headings when Excel opens it.
+- Pivot tables sorted by a value can be changed when some items have nothing to total, and so can those with an error's name in the file's language.
+- Pivot tables whose data is in another workbook can have their fields changed, their items grouped or collapsed, and their slicers used, from the copy of the data Excel keeps in the file.
+- Pivot tables can group numbers by range (10-19, 20-29…): **Grouped by** in the pivot window takes the size of a group and, if wanted, where the groups start and end. Refresh groups them again when the numbers go past the ends, as Excel does. Checked against Excel.
+
 ## 0.3.6
 
 - Pivot tables with their values in rows, before other fields, or with no row field can be refreshed with new items and have their fields changed, and **Values go in** in the pivot window puts several values in columns or rows. Checked against Excel.

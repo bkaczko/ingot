@@ -8,10 +8,11 @@ import type { ParseXml } from "../src/xlsx";
 import { createPivot } from "../src/pivot-create";
 import type { PivotSpec } from "../src/pivot-create";
 
+export const SALES_ROWS: (string | number)[][] = [["Region", "Kind", "Year", "Amt", "Qty"], ["North", "A", 2024, 5, 1], ["South", "B", 2024, 12, 2], ["North", "B", 2025, 8, 3], ["East", "A", 2025, 3, 4], ["South", "A", 2024, 1, 5], ["North", "A", 2025, 2, 6]];
+
 /** Region, Kind, Year, Amt, Qty on Net Worth (J1:N7) of the budget fixture. */
 export async function salesBook(parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	const rows: (string | number)[][] = [["Region", "Kind", "Year", "Amt", "Qty"], ["North", "A", 2024, 5, 1], ["South", "B", 2024, 12, 2], ["North", "B", 2025, 8, 3], ["East", "A", 2025, 3, 4], ["South", "A", 2024, 1, 5], ["North", "A", 2025, 2, 6]];
-	return applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), rows.flatMap((row, i) => row.map((value, j) => ({ sheet: "Net Worth", ref: `${"JKLMN"[j]}${i + 1}`, value }))), parseXml, serialize);
+	return applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), SALES_ROWS.flatMap((row, i) => row.map((value, j) => ({ sheet: "Net Worth", ref: `${"JKLMN"[j]}${i + 1}`, value }))), parseXml, serialize);
 }
 export const SALES = { r1: 1, c1: 10, r2: 7, c2: 14 };
 
@@ -89,4 +90,17 @@ export async function ruledPivot(parseXml: ParseXml, serialize: SerializeXml, on
 	const at = ["B5:B13", "C5 C7 C10", "B6"], blocks = at.map((sqref, i) => `<conditionalFormatting pivot="1" sqref="${only ?? sqref}"><cfRule type="cellIs" dxfId="${had + i}" priority="${i + 1}" operator="greaterThan"><formula>0</formula></cfRule></conditionalFormatting>`).join("");
 	zip.file(part, (await zip.file(part)!.async("string")).replace("</sheetData>", `</sheetData>${blocks}`));
 	return { bytes: await zip.generateAsync({ type: "uint8array" }), sheet };
+}
+
+/** The book with its pivot table's data in another workbook, as Excel saves one, with a copy of the data in the file. */
+export async function movedAway(data: Uint8Array, rows: (string | number)[][], from: string, parseXml: (s: string) => Document): Promise<Uint8Array> {
+	const zip = await JSZip.loadAsync(data), path = Object.keys(zip.files).find((n) => /pivotCacheDefinition\d+\.xml$/.test(n))!, xml = await zip.file(path)!.async("string"), records = path.replace("Definition", "Records");
+	const lists = Array.from(parseXml(xml).getElementsByTagNameNS("*", "sharedItems")).map((l) => Array.from(l.childNodes).map((e) => (e as Element).getAttribute("v")));
+	const of = (v: string | number, f: number) => (lists[f]!.length ? `<x v="${lists[f]!.indexOf(String(v))}"/>` : typeof v === "number" ? `<n v="${v}"/>` : `<s v="${v}"/>`);
+	zip.file(path, xml.replace(/ saveData="0"| refreshOnLoad="1"/g, "").replace("<pivotCacheDefinition ", '<pivotCacheDefinition r:id="rId1" ').replace(/<worksheetSource[^>]*>/, `<worksheetSource ref="A1:E${rows.length + 1}" sheet="Sales" r:id="rId2"/>`));
+	const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+	zip.file(path.replace(/([^/]+)$/, "_rels/$1.rels"), `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="${REL}/externalLinkPath" Target="${from}" TargetMode="External"/><Relationship Id="rId1" Type="${REL}/pivotCacheRecords" Target="${records.split("/").pop()}"/></Relationships>`);
+	zip.file(records, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${rows.length}">${rows.map((r) => `<r>${r.map(of).join("")}</r>`).join("")}</pivotCacheRecords>`);
+	zip.file("[Content_Types].xml", (await zip.file("[Content_Types].xml")!.async("string")).replace("</Types>", `<Override PartName="/${records}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/></Types>`));
+	return zip.generateAsync({ type: "uint8array" });
 }

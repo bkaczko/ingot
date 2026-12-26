@@ -6,9 +6,11 @@ import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { colToIndex, readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
-import { changePivot, pivotFieldsAt } from "../src/pivot-change";
+import { changePivot, pivotFieldsAt, pivotItemsAt } from "../src/pivot-change";
 import type { PivotSpec } from "../src/pivot-create";
 import { createPivot } from "../src/pivot-create";
+import { groupField } from "../src/pivot-dates";
+import { withGroup } from "../src/pivot-picked";
 import { pickPivotSlicer, pickTimeline, refreshPivots } from "../src/pivot-refresh";
 import { insertPivotSlicers } from "../src/slicer-insert";
 import { insertTimeline } from "../src/timeline-insert";
@@ -45,7 +47,7 @@ async function sound(b: Uint8Array) {
 		const cache = parseXml(await text(`xl/pivotCache/${target}`)).documentElement, fields = Array.from(cache.getElementsByTagNameNS("*", "cacheField"));
 		Array.from(def.getElementsByTagNameNS("*", "pivotField")).filter((x) => (x.parentNode as Element).localName === "pivotFields").forEach((pf, f) => {
 			const xs = Array.from(pf.getElementsByTagNameNS("*", "item")).filter((it) => it.hasAttribute("x")).map((it) => Number(it.getAttribute("x")));
-			const all = Array.from((fields[f]!.getElementsByTagNameNS("*", "groupItems")[0] ?? fields[f]!.getElementsByTagNameNS("*", "sharedItems")[0])!.childNodes).length;
+			const all = Array.from((fields[f]!.getElementsByTagNameNS("*", "groupItems")[0] ?? fields[f]!.getElementsByTagNameNS("*", "sharedItems")[0])?.childNodes ?? []).length;
 			if (xs.length) assert.deepEqual([...xs].sort((a, b) => a - b), Array.from({ length: all }, (_, i) => i), `field ${f} of ${n}`);
 		});
 		// A slicer's picks are the items its pivot table shows.
@@ -146,12 +148,21 @@ void test("a timeline goes on filtering a pivot table whose fields change", asyn
 	b = (await pickTimeline(b, cache, null, null, parseXml, serialize)).bytes;
 	assert.equal((await shown(b, sheet)).length, 6);
 	await sound(b);
+	// Dates grouped by month and year beside the timeline on them.
+	b = await change(b, sheet, { rows: [groupField(3, 0, "years"), groupField(3, 0, "months")], values: [{ field: 2, fn: "sum" }] });
+	await sound(b);
+	assert.deepEqual(await shown(b, sheet), ["Row Labels|Sum of Qty", "2024|10", "Jan|1", "Mar|5", "Jun|4", "Grand Total|10"]);
+	b = (await pickTimeline(b, cache, "2024-03-01", "2024-03-31", parseXml, serialize)).bytes;
+	assert.deepEqual(await shown(b, sheet), ["Row Labels|Sum of Qty", "2024|5", "Mar|5", "Grand Total|5"]);
+	await sound(b);
+	b = await change(b, sheet, { rows: [1] });
+	await sound(b);
+	assert.deepEqual(await shown(b, sheet), ["Row Labels|Sum of Qty", "Apple|3", "Pear|2", "Grand Total|5"]);
 });
 
 void test("what its slicers can't follow is said", async () => {
 	const { bytes, sheet } = await salesPivot({ rows: [0], cols: [], values: SUM }, parseXml, serialize);
 	const b = await insertPivotSlicers(bytes, sheet, 4, 1, [1], parseXml, serialize);
-	await assert.rejects(change(b, sheet, { calculated: [{ name: "Double", formula: "=Amt*2" }] }), /other groups, calculated fields or columns/);
 	const more = await applyEdits(b, [{ sheet: "Net Worth", ref: `K${SALES.r2}`, value: "C" }], parseXml, serialize);
 	// A new item joins the slicer, picked as the others are: with a filter on, it's left out.
 	const all = await change(more, sheet, { rows: [2] });
@@ -185,4 +196,104 @@ void test("a filter that hides only the blank goes once there are no blanks", as
 	const zip = await JSZip.loadAsync(data), path = "xl/pivotTables/pivotTable1.xml", xml = await zip.file(path)!.async("string");
 	zip.file(path, xml.replace('<item x="8"/>', '<item h="1" x="8"/>'));
 	assert.deepEqual(await at((await refreshPivots(await zip.generateAsync({ type: "uint8array" }), parseXml, serialize)).bytes), ["6|32", "11|18", "13|18", "18|4", "19|14", "20|14", "Grand Total|100", "|NaN", "|NaN", "|NaN"]);
+});
+
+/** Groups items of the field at a pivot table's cell, by their labels; none ungroups the group there. */
+async function pick(b: Uint8Array, sheet: string, label: string, name: string, labels: string[], k = 0) {
+	const p = (await pivots(b)).filter((x) => x.sheet === sheet)[k]!, [r, c] = at(p.ref), row = r + (await shown(b, sheet, k)).findIndex((l) => l.startsWith(`${label}|`));
+	const f = await pivotItemsAt(b, sheet, row, c, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const groups = withGroup(f, name, f.items.filter((i) => labels.includes(i.label)).map((i) => i.key), f.group);
+	assert.ok(typeof groups !== "string", String(groups));
+	return (await changePivot(b, sheet, row, c, { groups }, parseXml, serialize)).bytes;
+}
+/** A second pivot table on the first's cache and slicers, 17 rows down, as Excel makes by copying it. */
+async function twin(b: Uint8Array, sheet: string) {
+	const zip = await JSZip.loadAsync(b), path = Object.keys(zip.files).find((n) => /pivotTables\/pivotTable\d+\.xml$/.test(n))!, def = await zip.file(path)!.async("string"), file = path.split("/").pop()!, cells = await shown(b, sheet);
+	const down = /<location ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/.exec(def)!, ref = `${down[1]}${Number(down[2]) + 17}:${down[3]}${Number(down[4]) + 17}`;
+	zip.file("xl/pivotTables/pivotTable99.xml", def.replace(/(<pivotTableDefinition[^>]*?) name="[^"]*"/, '$1 name="Twin"').replace(/(<location ref=")[^"]*/, `$1${ref}`));
+	zip.file("xl/pivotTables/_rels/pivotTable99.xml.rels", await zip.file(`xl/pivotTables/_rels/${file}.rels`)!.async("string"));
+	for (const n of Object.keys(zip.files)) if (/worksheets\/_rels\/.*\.rels$/.test(n)) { const x = await zip.file(n)!.async("string"); if (x.includes(file)) zip.file(n, x.replace("</Relationships>", '<Relationship Id="rIdTwin" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable99.xml"/></Relationships>')); }
+	zip.file("[Content_Types].xml", (await zip.file("[Content_Types].xml")!.async("string")).replace("</Types>", '<Override PartName="/xl/pivotTables/pivotTable99.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/></Types>'));
+	for (const n of Object.keys(zip.files)) if (/slicerCaches\/.*\.xml$/.test(n)) zip.file(n, (await zip.file(n)!.async("string")).replace(/<pivotTable tabId="(\d+)" name="[^"]*"\/>/, '$&<pivotTable tabId="$1" name="Twin"/>'));
+	return applyEdits(await zip.generateAsync({ type: "uint8array" }), cells.flatMap((l, r) => l.split("|").map((v, c) => ({ sheet, ref: `${"ABCDEF"[c]}${20 + r}`, value: v !== "" && Number.isFinite(Number(v)) ? Number(v) : v }))), parseXml, serialize);
+}
+
+void test("items are grouped by hand beside slicers", async () => {
+	const { bytes, sheet } = await salesPivot({ rows: [0], cols: [], values: SUM }, parseXml, serialize);
+	let b = await insertPivotSlicers(bytes, sheet, 4, 1, [0, 1], parseXml, serialize);
+	const before = await shown(b, sheet);
+	b = await pick(b, sheet, "East", "Coast", ["East", "North"]);
+	await sound(b);
+	assert.deepEqual(await shown(b, sheet), ["Row Labels|Sum of Amt", "Coast|18", "East|3", "North|15", "South|13", "South|13", "Grand Total|31"]);
+	// Both slicers filter it still, the one on the items grouped too.
+	const a = (await pickPivotSlicer(b, "Slicer_Kind", [0], parseXml, serialize)).bytes;
+	assert.deepEqual(await shown(a, sheet), ["Row Labels|Sum of Amt", "Coast|10", "East|3", "North|7", "South|1", "South|1", "Grand Total|11"]);
+	await sound(a);
+	const r = (await pickPivotSlicer(b, "Slicer_Region", [0], parseXml, serialize)).bytes;
+	assert.deepEqual(await shown(r, sheet), ["Row Labels|Sum of Amt", "Coast|15", "North|15", "Grand Total|15"]);
+	await sound(r);
+	// An item that's new is a group by itself, and in the slicer; with one picked there, it's left out.
+	const isle = async (x: Uint8Array) => { const n = (await refreshPivots(await applyEdits(x, [{ sheet: "Net Worth", ref: `J${SALES.r2}`, value: "Isle" }], parseXml, serialize), parseXml, serialize)).bytes; await sound(n); return shown(n, sheet); };
+	const all = await isle(b);
+	assert.equal(all.filter((l) => l.startsWith("Isle|")).length, 2, all.join());
+	assert.equal(all.at(-1), "Grand Total|31");
+	assert.ok(!(await isle(r)).some((l) => l.startsWith("Isle")));
+	// Another group, one taken apart, and none left.
+	b = await pick(b, sheet, "South", "Rest", ["South", "East"]);
+	await sound(b);
+	assert.ok((await shown(b, sheet)).includes("Rest|16"), (await shown(b, sheet)).join());
+	for (const g of ["Rest", "Coast"]) { b = await pick(b, sheet, g, g, []); await sound(b); }
+	assert.deepEqual(await shown(b, sheet), before);
+	const cache = await (await JSZip.loadAsync(b)).file("xl/pivotCache/pivotCacheDefinition1.xml")!.async("string");
+	assert.doesNotMatch(cache, /fieldGroup|databaseField/);
+});
+
+void test("numbers, dates and calculated fields are grouped and added beside slicers", async () => {
+	const { bytes, sheet } = await salesPivot({ rows: [0], cols: [], values: SUM }, parseXml, serialize);
+	let b = await insertPivotSlicers(bytes, sheet, 4, 1, [1], parseXml, serialize);
+	b = await change(b, sheet, { rows: [3], numberGroups: [{ field: 3, step: 5 }] });
+	await sound(b);
+	const ranges = await shown(b, sheet);
+	assert.equal(ranges.at(-1), "Grand Total|31");
+	b = await change(b, sheet, { numberGroups: [{ field: 3, step: 10, start: 0 }] });
+	await sound(b);
+	assert.notDeepEqual(await shown(b, sheet), ranges);
+	b = await change(b, sheet, { rows: [0], numberGroups: [], calculated: [{ name: "Double", formula: "=Amt*2" }], values: [{ field: 3, fn: "sum" }] });
+	await sound(b);
+	const p = (await pivots(b))[0]!, got = await pivotFieldsAt(b, sheet, ...at(p.ref), parseXml);
+	assert.ok(typeof got !== "string", String(got));
+	assert.deepEqual(got.spec.calculated?.map((c) => c.name), ["Double"]);
+	b = await pick(b, sheet, "East", "Coast", ["East", "North"]);
+	await sound(b);
+	// The calculated field goes, and the groups after it move up.
+	b = await change(b, sheet, { calculated: [] });
+	await sound(b);
+	assert.ok((await shown(b, sheet)).includes("Coast|18"));
+	b = (await pickPivotSlicer(b, "Slicer_Kind", [0], parseXml, serialize)).bytes;
+	assert.equal((await shown(b, sheet)).at(-1), "Grand Total|11");
+	await sound(b);
+});
+
+void test("groups change beside another pivot table on the same slicer, unless it uses them", async () => {
+	const { bytes, sheet } = await salesPivot({ rows: [0], cols: [], values: SUM }, parseXml, serialize);
+	let b = await twin(await insertPivotSlicers(bytes, sheet, 4, 1, [1], parseXml, serialize), sheet);
+	await sound(b);
+	const which = async (x: Uint8Array, twin: boolean) => (await pivots(x)).filter((p) => p.sheet === sheet).findIndex((p) => p.ref.startsWith("A20") === twin), other = await shown(b, sheet, await which(b, true));
+	b = await pick(b, sheet, "East", "Coast", ["East", "North"], await which(b, false));
+	await sound(b);
+	assert.deepEqual([(await shown(b, sheet, await which(b, false)))[1], await shown(b, sheet, await which(b, true))], ["Coast|18", other]);
+	// Both use the groups: neither changes them alone.
+	const both = await pick(b, sheet, "East", "Coast", ["East", "North"], await which(b, true)).catch((e: Error) => e.message);
+	assert.match(String(both), /another pivot table on the same data uses Region2/);
+	b = (await pickPivotSlicer(b, "Slicer_Kind", [0], parseXml, serialize)).bytes;
+	assert.deepEqual([(await shown(b, sheet, await which(b, false))).at(-1), (await shown(b, sheet, await which(b, true))).at(-1)], ["Grand Total|11", "Grand Total|11"]);
+	await sound(b);
+	b = await pick(b, sheet, "Coast", "Coast", [], await which(b, false));
+	await sound(b);
+});
+
+void test("groups a slicer shows aren't changed under it", async () => {
+	const { bytes, sheet } = await salesPivot({ rows: [3], cols: [], values: SUM }, parseXml, serialize), b = await insertPivotSlicers(bytes, sheet, 4, 1, [3], parseXml, serialize);
+	await assert.rejects(change(b, sheet, { numberGroups: [{ field: 3, step: 5 }] }), /a slicer filters it by Amt/);
 });
