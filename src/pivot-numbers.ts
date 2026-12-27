@@ -1,7 +1,7 @@
 // Numbers grouped in a pivot table (Excel's Group: starting at, ending at, by): "10-19", "20-29"…, with a group before
 // the first and one after the last. The groups take the column's own place in the cache.
 import { dateGroups, dateRule, groupsNow } from "./pivot-dates";
-import { addItems, dropItems, usesItem } from "./pivot-relay";
+import { SPARE, addItems, dropItems, pickedItem, usesItem } from "./pivot-relay";
 import type { PivotRecord } from "./pivot-refresh";
 import type { Rect } from "./styles";
 import { indexToCol } from "./xlsx";
@@ -72,8 +72,24 @@ export function numberColumns(sheet: Sheet, rect: Rect, dates: number[]): number
 	});
 }
 
-/** Groups that are gone, still listed for the cells that show them until the pivot table is laid out again. */
-export const SPARE = new WeakSet<El>();
+/** The names a cache's groups had before they moved, by field and place, and how many groups each field has now. */
+export type MovedGroups = Map<number, { was: Map<number, string>; now: number }>;
+const groupLists = (cache: Document) => kids(kid(cache.documentElement, "cacheFields"), "cacheField").map((cf) => elements(kid(kid(cf, "fieldGroup"), "groupItems")));
+
+/** What moved in a cache whose groups in `renamed` had those names. */
+export const movedGroups = (cache: Document, renamed: ReadonlyMap<El, string>): MovedGroups => new Map(groupLists(cache).map((items, f) =>
+	[f, { was: new Map(items.flatMap((it, i) => (renamed.has(it) ? [[i, renamed.get(it)!] as const] : []))), now: items.filter((it) => !SPARE.has(it)).length }]));
+
+/** Marks what moved in the cache, read again for another pivot table on it. Returns the groups' names from before. */
+export function markMoved(cache: Document, moved: MovedGroups): Map<El, string> {
+	const names = new Map<El, string>();
+	for (const [f, items] of groupLists(cache).entries()) for (const [i, it] of items.entries()) {
+		const { was, now } = moved.get(f)!;
+		if (i >= now) SPARE.add(it);
+		else if (was.has(i)) names.set(it, was.get(i)!);
+	}
+	return names;
+}
 
 /** Takes the groups that are gone out of the cache and the pivot tables on it (`defs`), laid out without them. */
 export function dropSpare(cache: Document, defs: Document[]): void {
@@ -88,8 +104,9 @@ export function dropSpare(cache: Document, defs: Document[]): void {
 
 /** Groups the numbers, and dates grouped by several days, again from the records' first to their last, where Excel sets
  *  those ends itself, as its Refresh does: in the cache, and the pivot tables on it (`defs`). Returns the groups now
- *  named otherwise, with the names they had, which the cells still show; null when nothing changed. */
-export function growNumbers(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean, skip: (field: string) => boolean): Map<El, string> | null {
+ *  named otherwise, with the names they had, which the cells still show; null when nothing changed. Groups that other
+ *  pivot tables show are left, unless those can be laid out again too: `joint` is told which of `defs` they are. */
+export function growNumbers(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean, skip: (field: string) => boolean, joint?: (shown: number[]) => void): Map<El, string> | null {
 	const fields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
 	const renamed = new Map<El, string>();
 	let grew = false;
@@ -98,7 +115,7 @@ export function growNumbers(cache: Document, defs: Document[], records: PivotRec
 		if (!g || !range || !list || Number(g.getAttribute("base") ?? f) !== f || skip(cf.getAttribute("name") ?? "")) continue;
 		const by = range.getAttribute("groupBy") ?? "range", dated = by === "days" && Number(range.getAttribute("groupInterval") ?? 1) > 1;
 		if (by !== "range" && !dated) continue;
-		const had = elements(list).map((it) => it.getAttribute("v") ?? ""), rule: { start?: number; end?: number } = dated ? dateRule(f, range, date1904)! : groupsOf(f, range);
+		const had = elements(list).filter((it) => !SPARE.has(it)).map((it) => it.getAttribute("v") ?? ""), rule: { start?: number; end?: number } = dated ? dateRule(f, range, date1904)! : groupsOf(f, range);
 		const before = dated ? groupsNow(range, date1904) : null;
 		if (typeof before === "string") continue;
 		const from = Number(range.getAttribute("startNum") ?? 0), to = Number(range.getAttribute("endNum") ?? 0);
@@ -119,10 +136,15 @@ export function growNumbers(cache: Document, defs: Document[], records: PivotRec
 		// Items hidden or named by hand would be other groups once they all start elsewhere.
 		const moves = before ? now.start !== before.start : now.start !== from;
 		if (pfs.some((pf) => kids(kid(pf, "items"), "item").some((it) => (moves || gone(Number(it.getAttribute("x") ?? -1))) && (it.getAttribute("h") === "1" || it.getAttribute("n") !== null)))) continue;
-		// Nor where something goes by a group that's gone.
+		// Nor where the one picked in a filter would be another, or something goes by a group that's gone.
+		if (defs.some((d) => pickedItem(d, f, (x) => x > 0 && x < had.length - 1 && had[x] !== now.items[x]))) continue;
 		if (gone(had.length - 1) && defs.some((d) => usesItem(d, f, gone))) continue;
 		// Nor can another pivot table on this cache follow, laid out by the names it shows.
-		if ((gone(had.length - 1) || had.some((v, i) => v !== now.items[i] && i < had.length - 1)) && pfs.slice(1).some((pf) => /^axis(Row|Col)$/.test(pf?.getAttribute("axis") ?? ""))) continue;
+		const shown = gone(had.length - 1) || had.some((v, i) => v !== now.items[i] && i < had.length - 1) ? pfs.flatMap((pf, i) => (i && /^axis(Row|Col)$/.test(pf?.getAttribute("axis") ?? "") ? [i] : [])) : [];
+		if (shown.length) {
+			if (!joint) continue;
+			joint(shown);
+		}
 		for (const el of elements(list)) list.removeChild(el);
 		for (const [i, v] of now.items.entries()) { const s = cache.createElementNS(cache.documentElement.namespaceURI, "s"); s.setAttribute("v", v); list.appendChild(s); if (had[i] !== undefined && had[i] !== v) renamed.set(s, had[i]); }
 		for (const v of had.slice(now.items.length)) { const s = cache.createElementNS(cache.documentElement.namespaceURI, "s"); s.setAttribute("v", v); SPARE.add(s); list.appendChild(s); }

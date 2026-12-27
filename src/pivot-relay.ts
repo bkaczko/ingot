@@ -142,6 +142,12 @@ export function sortedBy(scope: El): { d: number; at: { f: number; k: number }[]
 export const breaksPages = (root: El, sheet?: Document): boolean => itemBreaks(root) && Array.from(sheet?.getElementsByTagNameNS("*", "brk") ?? []).some((b) => on(b.getAttribute("pt")));
 export const itemBreaks = (root: El): boolean => kids(kid(root, "pivotFields"), "pivotField").some((pf) => on(pf.getAttribute("insertPageBreak")));
 
+/** Groups that are gone, still listed for the cells that show them until the pivot table is laid out again. */
+export const SPARE = new WeakSet<El>();
+/** Items a pivot table has been given that its cells don't show yet. */
+export const AHEAD = new WeakSet<El>();
+export const itemsOfField = (def: Document, f: number): El[] => { const pf = kids(kid(def.documentElement, "pivotFields"), "pivotField")[f]; return pf ? itemsOf(pf) : []; };
+
 /** `bare`: whether the rows, and the columns, are without their grand total though it's on, as the file has them when not given. */
 function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boolean, bare?: [boolean, boolean]): Shape | string {
 	const root = def.documentElement, loc = kid(root, "location");
@@ -176,7 +182,7 @@ function shapeOf(def: Document, cache: Document, learnt: Learnt, date1904: boole
 			text: (k) => { const v = label(k), fmt = learnt.fmt.get(f); return typeof v === "number" && fmt ? formatNumber(v, fmt, date1904) : typeof v === "boolean" ? String(v).toUpperCase() : String(v); },
 			subtotal: !!fns.length || !off(pf.getAttribute("defaultSubtotal")), top: !off(pf.getAttribute("subtotalTop")) && fns.length < 2, ...(fns.length ? { fns } : {}),
 			// With filters, those with no data have lines of their own already, where they pass.
-			all: !off(pf.getAttribute("showAll")) && !kid(root, "filters"), list: items[f]!.flatMap((it, k) => (it.getAttribute("x") !== null && !on(it.getAttribute("h")) ? [k] : [])), blank: on(pf.getAttribute("insertBlankRow")),
+			all: !off(pf.getAttribute("showAll")) && !kid(root, "filters"), list: items[f]!.flatMap((it, k) => (it.getAttribute("x") !== null && !on(it.getAttribute("h")) && !(bare ? els[k]!.el && SPARE.has(els[k]!.el) : AHEAD.has(it)) ? [k] : [])), blank: on(pf.getAttribute("insertBlankRow")),
 			fill: Array.from(pf.getElementsByTagNameNS("*", "pivotField")).some((x) => on(x.getAttribute("fillDownLabels"))),
 		};
 	};
@@ -305,6 +311,7 @@ export function addItems(def: Document, f: number, added: number[], values: Cell
 	for (const x of added) {
 		if (have.has(x)) continue;
 		const it = def.createElementNS(root.namespaceURI, "item");
+		AHEAD.add(it);
 		if (hide) it.setAttribute("h", "1");
 		it.setAttribute("x", String(x));
 		const v = byPlace ? place(x) : values[x] ?? null;
@@ -325,11 +332,17 @@ export function dropItems(def: Document, f: number, n: number): void {
 	follow(def, f, old);
 }
 
+/** Whether the item picked in a pivot table's filter by field `f` is one of those `of` the cache's list. */
+export function pickedItem(def: Document, f: number, of: (x: number) => boolean): boolean {
+	const root = def.documentElement, pf = kids(kid(root, "pivotFields"), "pivotField")[f], items = pf ? itemsOf(pf) : [];
+	return kids(kid(root, "pageFields"), "pageField").some((p) => num(p.getAttribute("fld")) === f && p.getAttribute("item") !== null && of(num(items[num(p.getAttribute("item"))]?.getAttribute("x"), -1)));
+}
+
 /** Whether a filter, a "show values as", a sort or a format goes by one of a field's items `gone` from the cache's list. */
 export function usesItem(def: Document, f: number, gone: (x: number) => boolean): boolean {
 	const root = def.documentElement, pf = kids(kid(root, "pivotFields"), "pivotField")[f], old = pf ? itemsOf(pf) : [];
 	const is = (place: string | null) => place !== null && gone(num(old[num(place)]?.getAttribute("x"), -1));
-	return kids(kid(root, "pageFields"), "pageField").some((p) => num(p.getAttribute("fld")) === f && is(p.getAttribute("item"))) ||
+	return pickedItem(def, f, gone) ||
 		kids(kid(root, "dataFields"), "dataField").some((d) => !!d.getAttribute("showDataAs") && num(d.getAttribute("baseField")) === f && is(d.getAttribute("baseItem"))) ||
 		Array.from(def.getElementsByTagNameNS("*", "reference")).some((r) => r.getAttribute("field") === String(f) && kids(r, "x").some((x) => is(x.getAttribute("v") ?? "0")));
 }

@@ -171,8 +171,8 @@ export function readGroups(cacheFields: El[], date1904: boolean): Map<number, { 
 
 /** Says in the cache that a grouped column has empty cells once the records have some, without which Excel ungroups it
  *  at its next refresh, and names its dates' first group for them as Excel does. Returns the groups now named otherwise,
- *  with the names they had. */
-export function admitBlanks(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean, skip: (field: string) => boolean): Map<El, string> {
+ *  with the names they had. `joint` as for growNumbers. */
+export function admitBlanks(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean, skip: (field: string) => boolean, joint?: (shown: number[]) => void): Map<El, string> {
 	const fields = kids(kid(cache.documentElement, "cacheFields"), "cacheField"), renamed = new Map<El, string>(), fresh = new Set<number>();
 	for (const [f, cf] of fields.entries()) {
 		const g = kid(cf, "fieldGroup"), range = kid(g, "rangePr"), first = elements(kid(g, "groupItems"))[0], base = Number(g?.getAttribute("base") ?? f);
@@ -192,11 +192,13 @@ export function admitBlanks(cache: Document, defs: Document[], records: PivotRec
 		const several = Number(range.getAttribute("groupInterval") ?? 1) > 1 && (typed || f !== base || !fresh.has(base));
 		if (!DATE_UNITS.some((u) => u === range.getAttribute("groupBy")) || several || !/^<\d+\/\d+\/\d+$/.test(was) || skip(cf.getAttribute("name") ?? "")) continue;
 		// Another pivot table on this cache may show the group by the name it had.
-		if ((typed || !fresh.has(base)) && defs.slice(1).some((d) => /^axis(Row|Col)$/.test(kids(kid(d.documentElement, "pivotFields"), "pivotField")[f]?.getAttribute("axis") ?? ""))) continue;
+		const shown = typed || !fresh.has(base) ? defs.flatMap((d, i) => (i && /^axis(Row|Col)$/.test(kids(kid(d.documentElement, "pivotFields"), "pivotField")[f]?.getAttribute("axis") ?? "") ? [i] : [])) : [];
+		if (shown.length && !joint) continue;
 		// The groups around it (years of months) go by the first date alone.
 		const least = records.reduce((a, r) => { const v = r[base]; return typeof v === "number" && v < a ? v : a; }, Infinity);
 		const now = f === base ? (typed ? `${was} or (blank)` : "(blank)") : typed || !(least >= 0 && least < Infinity) ? was : `<${said(Math.floor(secondsOf(least, date1904) / DAY))}`;
 		if (now === was) continue;
+		if (shown.length) joint!(shown);
 		first.setAttribute("v", now);
 		renamed.set(first, was);
 	}

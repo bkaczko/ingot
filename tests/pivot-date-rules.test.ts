@@ -172,3 +172,54 @@ test("totals named after a date, for several values in rows, are read back", asy
 		assert.ok(typeof f !== "string", String(f));
 	}
 });
+
+/** Two pivot tables made on the same source, on one cache as when Excel copies one. */
+async function onOneCache(b: Uint8Array, first: string, second: string): Promise<Uint8Array> {
+	const zip = await JSZip.loadAsync(b), text = (n: string) => zip.file(n)!.async("string"), rels = (n: string) => n.replace("pivotTables/", "pivotTables/_rels/") + ".rels", cacheOf = async (n: string) => /pivotCacheDefinition\d+\.xml/.exec(await text(rels(n)))![0];
+	const keep = await cacheOf(first), drop = await cacheOf(second), books = "xl/_rels/workbook.xml.rels", rel = new RegExp(`<Relationship [^>]*${drop}[^>]*/>`).exec(await text(books))![0];
+	zip.file(rels(second), (await text(rels(second))).replace(drop, keep));
+	zip.file(second, (await text(second)).replace(/cacheId="\d+"/, /cacheId="\d+"/.exec(await text(first))![0]));
+	zip.file(books, (await text(books)).replace(rel, ""));
+	zip.file("xl/workbook.xml", (await text("xl/workbook.xml")).replace(new RegExp(`<pivotCache [^>]*r:id="${/ Id="([^"]*)"/.exec(rel)![1]!}"[^>]*/>`), ""));
+	zip.file("[Content_Types].xml", (await text("[Content_Types].xml")).replace(new RegExp(`<Override[^>]*${drop}[^>]*/>`), ""));
+	zip.remove(`xl/pivotCache/${drop}`);
+	return zip.generateAsync({ type: "uint8array" });
+}
+const grid = async (bytes: Uint8Array, sheet: string) => {
+	const cells = (await readWorkbook(bytes, parseXml)).sheets.find((x) => x.name === sheet)!.cells;
+	return Array.from({ length: 16 }, (_, i) => ["A", "B", "C", "D", "E"].map((c) => String(cells.get(`${c}${i + 4}`)?.value ?? "")).join("|").replace(/\|+$/, "")).filter(Boolean);
+};
+const sized = async (was: number[]) => applyEdits(readFileSync("tests/fixtures/openpyxl-budget.xlsx"), [["Size", "Kind", "Amt"], ...was.map((v, i) => [v, "ab"[i % 2]!, 2 ** i])].flatMap((r, i) => r.map((value, c) => ({ sheet: S, ref: `${"JKL"[c]}${i + 1}`, value }))), parseXml, serialize);
+const BY_TEN = { sheet: S, rect: { r1: 1, c1: 10, r2: 5, c2: 12 }, values: [{ field: 2, fn: "sum" as const }], numberGroups: [{ field: 0, step: 10 }] };
+const resize = (b: Uint8Array, now: number[]) => applyEdits(b, now.map((value, i) => ({ sheet: S, ref: `J${i + 2}`, value })), parseXml, serialize);
+
+test("groups two pivot tables share move for both, or for neither", async () => {
+	const a = await createPivot(await sized([0, 80, 90, 100]), { ...BY_TEN, rows: [0], cols: [] }, parseXml, serialize), b = await createPivot(a.bytes, { ...BY_TEN, rows: [1], cols: [0] }, parseXml, serialize);
+	const both = await resize(await onOneCache(b.bytes, a.path, b.path), [50, 80, 90, 60]), r = await refreshPivots(both, parseXml, serialize);
+	assert.deepEqual([r.report.skipped, r.report.newItems], [[], []]);
+	assert.deepEqual(await grid(r.bytes, a.sheet), ["50-59|1", "60-69|8", "80-90|6", "Grand Total|15"]);
+	assert.deepEqual(await grid(r.bytes, b.sheet), ["Row Labels|50-59|60-69|80-90|Grand Total", "a|1||4|5", "b||8|2|10", "Grand Total|1|8|6|15"]);
+	assert.equal((await refreshPivots(r.bytes, parseXml, serialize)).report.changed, 0);
+	// One whose sheet has something in the way can't, so the groups stay for both.
+	const inWay = await applyEdits(await resize(await onOneCache(b.bytes, a.path, b.path), [50, 150, 160, 175]), [{ sheet: b.sheet, ref: "F4", value: "note" }], parseXml, serialize);
+	const left = await refreshPivots(inWay, parseXml, serialize), labels = async (x: Uint8Array) => (await grid(x, a.sheet)).map((l) => l.split("|")[0]);
+	assert.deepEqual(await labels(left.bytes), await labels(inWay));
+	assert.equal((await grid(left.bytes, b.sheet))[0], (await grid(inWay, b.sheet))[0]);
+});
+
+test("a pivot table that shows items with no data lists the groups it has now, and none that are gone", async () => {
+	const made = await createPivot(await sized([0, 80, 90, 100]), { ...BY_TEN, rows: [0], cols: [], filters: [makeFilter(0, 2, "-1")] }, parseXml, serialize), zip = await JSZip.loadAsync(made.bytes);
+	zip.file(made.path, (await zip.file(made.path)!.async("string")).replace(' showAll="0"', ""));
+	const full = await refreshPivots(await zip.generateAsync({ type: "uint8array" }), parseXml, serialize), f = await pivotFieldsAt(full.bytes, made.sheet, 3, 1, parseXml, serialize);
+	assert.ok(typeof f !== "string", String(f));
+	const all = await changePivot(full.bytes, made.sheet, 3, 1, { ...f.spec, filters: [] }, parseXml, serialize);
+	assert.equal((await grid(all.bytes, made.sheet)).length, 13);
+	for (const [now, want] of [
+		[[50, 80, 90, 60], ["<50", "50-59|1", "60-69|8", "70-79", "80-90|6", ">90", "Grand Total|15"]],
+		[[90, 100, 110, 120], ["<90", "90-99|1", "100-109|2", "110-120|12", ">120", "Grand Total|15"]],
+	] as [number[], string[]][]) {
+		const r = await refreshPivots(await resize(all.bytes, now), parseXml, serialize);
+		assert.deepEqual([r.report.skipped, await grid(r.bytes, made.sheet)], [[], want]);
+		assert.equal((await refreshPivots(r.bytes, parseXml, serialize)).report.changed, 0);
+	}
+});

@@ -13,7 +13,7 @@ import { applyEdits } from "./xlsx-write";
 import { formatNumber, isDateFormat } from "./format";
 import { followPivots } from "./pivot-chart";
 import { keyOf, NO_ITEM, carried, sameNumber, secondsOf, subtotalsOf, withEmpty } from "./pivot-layout";
-import { itemBreaks, itemValue, pivotAreas, relayPivot } from "./pivot-relay";
+import { AHEAD, itemsOfField, SPARE, itemBreaks, itemValue, pivotAreas, relayPivot } from "./pivot-relay";
 import type { Relaid } from "./pivot-relay";
 import { moveMerges } from "./merge";
 
@@ -21,7 +21,8 @@ import { admitBlanks, growYears } from "./pivot-dates";
 import { awayFor, bringHome } from "./pivot-away";
 import type { AwayCell } from "./pivot-away";
 import { growPicked } from "./pivot-picked";
-import { dropSpare, growNumbers, numberGroup, SPARE } from "./pivot-numbers";
+import type { MovedGroups } from "./pivot-numbers";
+import { dropSpare, growNumbers, markMoved, movedGroups, numberGroup } from "./pivot-numbers";
 import { CALC_ITEM_FNS, cacheHasCalcItems, calcItems, calcRows, isCalcItem, withWorked } from "./pivot-items";
 import type { CalcItem } from "./pivot-items";
 
@@ -1037,7 +1038,7 @@ function clearBlankFilters(def: Document, cache: Document, rows: PivotRecord[], 
 /** The workbook with every pivot table's values worked out again from its cells (Excel's Refresh All), or only those of
  *  the pivot table whose part is `only` (`sorted`: it has to end up in the order of its values). Those whose parts are in `must` are laid out again if they need it, or it throws.
  *  `cache`: only those on that cache. `away`: caches in other workbooks that are done, or why they can't be read. */
-export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { fromCache?: boolean; only?: string; must?: Set<string>; sorted?: boolean; cache?: string; away?: Map<string, string | null> } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
+export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, serialize: SerializeXml, opts: { apart?: ReadonlySet<string>; fromCache?: boolean; only?: string; must?: Set<string>; sorted?: boolean; cache?: string; away?: Map<string, string | null> } = {}): Promise<{ bytes: Uint8Array; report: RefreshReport }> {
 	const zip = await JSZip.loadAsync(bytes);
 	const wb = await readWorkbook(bytes, parseXml);
 	const report: RefreshReport = { tables: 0, changed: 0, newItems: [], skipped: [], refiltered: [], relaid: [], charts: [] };
@@ -1055,6 +1056,9 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 	const edits: CellEdit[] = [];
 	const caches = new Set<string>();
 	const write = (path: string, x: string) => zip.file(Object.keys(zip.files).find((n) => n.toLowerCase() === path.toLowerCase()) ?? path, x);
+	/** The items given to pivot tables still to be laid out with them: their fields, and places in those. */
+	const ahead = new Map<string, [number, number][]>();
+	const markAhead = (path: string, def: Document) => { for (const [f, k] of ahead.get(path.toLowerCase()) ?? []) AHEAD.add(itemsOfField(def, f)[k]!); return def; };
 	/** The other pivot tables that use a cache, each with its definition. */
 	const sharersOf = async (cachePath: string, not: string) => {
 		const out: { path: string; def: Document }[] = [];
@@ -1064,7 +1068,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const path = own[1]! + own[2]!;
 			if (path.toLowerCase() === not.toLowerCase() || !(await relsOf(path)).some((r) => r.type.endsWith("/pivotCacheDefinition") && r.target.toLowerCase() === cachePath.toLowerCase())) continue;
 			const x = await text(path);
-			if (x) out.push({ path, def: parseXml(x) });
+			if (x) out.push({ path, def: markAhead(path, parseXml(x)) });
 		}
 		return out;
 	};
@@ -1145,6 +1149,8 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 		}
 		return out;
 	};
+	/** Groups moved in a cache that other pivot tables show too, and those still to be laid out again. */
+	const moving = new Map<string, { groups: MovedGroups; left: Set<string> }>();
 	for (const s of sheets) {
 		const part = partOf(s);
 		const sheetName = s.getAttribute("name") ?? "";
@@ -1158,7 +1164,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const elsewhere = opts.away?.get(cacheRel!.target.toLowerCase());
 			if (elsewhere === null) continue;
 			report.tables++;
-			let def = parseXml(defXml), cache = parseXml(cacheXml);
+			let def = markAhead(r.target, parseXml(defXml)), cache = parseXml(cacheXml);
 			if (elsewhere !== undefined) { report.skipped.push(`${unescapeText(def.documentElement.getAttribute("name") ?? "PivotTable")}: ${elsewhere}`); continue; }
 			const own = await slicersOf(unescapeText(def.documentElement.getAttribute("name") ?? ""), s.getAttribute("sheetId") ?? "");
 			const first = pivotPlan(sheetName, def, cache, wb.date1904, own);
@@ -1172,12 +1178,19 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const sharing = await sharersOf(cacheRel!.target, r.target);
 			const sliced = new Set<string>();
 			for (const n of Object.keys(zip.files)) if (/^xl\/slicerCaches\/[^/]+\.xml$/i.test(n)) sliced.add(parseXml((await text(n))!).documentElement.getAttribute("sourceName") ?? "");
-			const defs = [def, ...sharing.map((x) => x.def)], regrouped = growNumbers(cache, defs, rows, wb.date1904 ?? false, (name) => sliced.has(name)), blanks = admitBlanks(cache, defs, rows, wb.date1904 ?? false, (name) => sliced.has(name));
-			const renamed = regrouped || blanks.size ? new Map([...(regrouped ?? []), ...blanks]) : undefined;
+			const defs = [def, ...sharing.map((x) => x.def)], key = cacheRel!.target.toLowerCase(), skip = (name: string) => sliced.has(name);
+			// Groups moved for another pivot table: this one's cells still show them as they were.
+			let move = moving.get(key);
+			const was = move ? markMoved(cache, move.groups) : null;
+			const joined = new Set<string>();
+			const joint = opts.apart?.has(key) ? undefined : (shown: number[]) => { for (const i of shown) joined.add(sharing[i - 1]!.path); };
+			const regrouped = growNumbers(cache, defs, rows, wb.date1904 ?? false, skip, joint), blanks = admitBlanks(cache, defs, rows, wb.date1904 ?? false, skip, joint);
+			const renamed = was || regrouped || blanks.size ? new Map([...(was ?? []), ...(regrouped ?? []), ...blanks]) : undefined;
 			if (renamed) plan = replan();
 			const grown = growPicked(cache, [def, ...sharing.map((x) => x.def)], rows, wb.date1904 ?? false);
 			if (grown.size) plan = replan();
 			if (growYears(cache, [def, ...sharing.map((x) => x.def)], rows, wb.date1904, (name) => sliced.has(name))) plan = replan();
+			if (joined.size) moving.set(key, move = { groups: movedGroups(cache, renamed!), left: new Set([...(move?.left ?? []), ...joined, r.target]) });
 			if (clearBlankFilters(def, cache, rows, sliced)) { defXml = serialize(def); plan = replan(); }
 			let got = evaluate(plan, rows);
 			if (got.why) { cant(got.why); report.skipped.push(`${plan.name}: ${got.why}`); continue; }
@@ -1192,7 +1205,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 				if ("why" in re && opts.sorted) { report.skipped.push(re.why); continue; }
 				if (("same" in re && re.same) || ("why" in re && same)) {
 					// Sorted by a value, and in that order still (or in one Ingot can't tell).
-					def = parseXml(defXml);
+					def = markAhead(r.target, parseXml(defXml));
 					cache = parseXml(cacheXml);
 					plan = replan();
 					got = evaluate(plan, rows);
@@ -1202,12 +1215,14 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 					// As when its fields change, it isn't put over cells that have something in them.
 					if (re.over) { report.skipped.push(`${plan.name}: ${re.why}`); continue; }
 					// Laying it out may have begun to change these.
-					def = parseXml(defXml);
+					def = markAhead(r.target, parseXml(defXml));
 					cache = parseXml(cacheXml);
 					plan = replan();
 					got = evaluate(plan, rows);
 				} else {
-					dropSpare(cache, defs);
+					// Until the last pivot table that shows them is laid out again, those gone stay listed.
+					move?.left.delete(r.target);
+					if (!move?.left.size) dropSpare(cache, defs);
 					const next = pivotPlan(sheetName, def, cache, wb.date1904, own), fits = typeof next === "string" ? null : evaluate(next, rows);
 					if (typeof next === "string" || !fits || !sameLines(next, fits.lines, true)) {
 						// Never half done: it stays as it is, and the others are refreshed.
@@ -1221,7 +1236,11 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 					await dropRecords(cacheRel!.target, cache, rows.length);
 					write(r.target, serialize(def));
 					write(cacheRel!.target, serialize(cache));
-					for (const x of sharing) write(x.path, serialize(x.def));
+					ahead.delete(r.target.toLowerCase());
+					for (const x of sharing) {
+						write(x.path, serialize(x.def));
+						ahead.set(x.path.toLowerCase(), plan.fields.flatMap((_, f) => itemsOfField(x.def, f).flatMap((it, k): [number, number][] => (AHEAD.has(it) ? [[f, k]] : []))));
+					}
 					for (const [f, xs] of grown) re.added.set(f, [...xs, ...(re.added.get(f) ?? [])]);
 					if (re.added.size) {
 						const tables = [{ def: def.documentElement, tab: s.getAttribute("sheetId") ?? "" }];
@@ -1279,6 +1298,9 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			if (cacheRel) caches.add(cacheRel.target);
 		}
 	}
+	// Groups that several pivot tables show move for all of them, or for none.
+	const stuck = [...moving].filter(([, m]) => m.left.size).map(([k]) => k);
+	if (stuck.length) return refreshPivots(bytes, parseXml, serialize, { ...opts, apart: new Set([...(opts.apart ?? []), ...stuck]) });
 	if (!edits.length && !report.relaid.length) return { bytes, report };
 	const base = report.relaid.length ? await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }) : bytes;
 	let out = edits.length ? await applyEdits(base, edits, parseXml, serialize) : base;
