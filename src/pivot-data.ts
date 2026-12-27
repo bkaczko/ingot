@@ -113,7 +113,8 @@ export function pivotData(sheet: string, def: Document, cache: Document): PivotD
 			}
 			lines.push({ pairs, data });
 		}
-		return lines.length ? lines : [{ pairs: [] as [string, string][], data: 0 }];
+		// Fields without any lines: its filters left nothing to read.
+		return lines.length || fields.length ? lines : [{ pairs: [] as [string, string][], data: 0 }];
 	};
 	const rows = axis("rowFields", "rowItems"), cols = axis("colFields", "colItems");
 	if (!rows || !cols) return { sheet, ref: ref!, values: [], fields: [], cells: [] };

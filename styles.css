@@ -1469,7 +1469,7 @@
 
 /* A chart's or a rule's choices wrap when the window is narrow. */
 .ingot-chart-form .setting-item-control { flex-wrap: wrap; }
-/* How a pivot table's numbers are grouped: three short boxes side by side. */
+/* How a pivot table's numbers are grouped, or a calculated item made: short boxes side by side. */
 .ingot-pivot-group .setting-item-control { min-width: 0; flex-wrap: wrap; }
 .ingot-pivot-group .setting-item-control input { flex: 1 1 6em; width: 6em; min-width: 5em; max-width: 9em; }
 .ingot-icon-pick { max-width: 11em; }

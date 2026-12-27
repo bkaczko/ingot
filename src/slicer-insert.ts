@@ -1,6 +1,7 @@
 // Insert › Slicer: a box of buttons for a table's column, or for a pivot table's field, beside it on its sheet. Excel
 // keeps one in several places: its look (xl/slicers), what it filters (xl/slicerCaches), its frame in the sheet's drawing,
 // and lists of both in the sheet and the workbook. slicers.ts reads and draws them; a click filters.
+import { cacheHasCalcItems } from "./pivot-items";
 import { addContentType, addRel, freePath, relativeTarget } from "./comments";
 import { EMPTY_RELS, freeShapeId, openDrawing, saveDrawing } from "./drawing-add";
 import { EMU_PER_PX, cornerToPx, pxToCorner } from "./drawings";
@@ -235,6 +236,7 @@ export async function pivotParts(data: Uint8Array, pkg: Pkg, sheet: string, row:
 		if (kid(croot, "cacheSource")?.getAttribute("type") !== "worksheet") return `This pivot table summarises data from outside the workbook. Add its ${what} in Excel.`;
 		// Excel offers slicers only for pivot tables it has saved in Excel 2010's form or later.
 		if (Number(croot.getAttribute("refreshedVersion") ?? 0) < 4 || Number(root.getAttribute("updatedVersion") ?? 0) < 4) return `This pivot table was last refreshed in Excel 2007, which has no ${what}s. Refresh it in Excel first.`;
+		if (cacheHasCalcItems(cache)) return `This pivot table has calculated items, which Ingot can't filter with a ${what}. Add it in Excel.`;
 		const wb = await readWorkbook(data, parseXml), own = wb.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase());
 		const lay = own ? readLayout(def, cache, own, wb.styles, wb.date1904) : "its sheet can't be read";
 		return { stuck: typeof lay === "string" ? lay : null, sheet, sheetId, name: unescapeText(root.getAttribute("name") ?? ""), place: { row: top, col: at.end.col }, defPath: r.target, def, cachePath: cacheRel.target, cache };

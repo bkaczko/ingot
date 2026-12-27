@@ -95,6 +95,8 @@ export interface LayoutOptions {
 	valuesOnRows?: boolean;
 	/** Their place among that axis's fields, when they aren't inside them all. */
 	valuesAt?: number;
+	/** Their form there, when the row fields have forms of their own. */
+	valuesForm?: PivotForm;
 	/** Excel's classic layout: the tabular one, but one value without a column field has its name over the row labels and "Total" over its cells. */
 	classic?: boolean;
 	/** Its labels are merged over what they're for, and centred. */
@@ -151,7 +153,7 @@ export interface Layout {
 
 /** The paths with those for items that have no data: a field that shows them lists all its items in each group, and an
  *  item with no data has every item inside it. */
-export function withEmpty(leaves: number[][], fields: LayoutField[]): number[][] {
+export function withEmpty(leaves: number[][], fields: Pick<LayoutField, "all" | "list">[]): number[][] {
 	if (!fields.some((f) => f.all)) return leaves;
 	const out: number[][] = [];
 	const go = (part: number[][], path: number[]) => {
@@ -176,15 +178,15 @@ function sortLeaves(leaves: number[][], fields: LayoutField[]): number[][] {
 	});
 }
 
-/** The lines of one axis without its grand total. `own`: an item of a level has a line of its own over its group. `count`
+/** The lines of one axis without its grand total. `owns`: an item of a level has a line of its own over its group. `count`
  *  values are listed at level `spot`, when they're on this axis. */
 function nest(fields: LayoutField[], leaves: number[][], owns: (L: number) => boolean, rows: boolean, spot: number, count: number): PivotLine[] {
 	const out: PivotLine[] = [];
 	const depth = fields.length + (spot < 0 ? 0 : 1);
-	const each = (line: Omit<PivotLine, "d">) => { for (let d = 0; d < count; d++) out.push({ ...line, d, at: line.t === "data" ? [...line.at, ...Array<number>(depth - 1 - line.at.length).fill(NO_ITEM), d] : line.at, v: true }); };
+	const each = (line: Omit<PivotLine, "d">) => { for (let d = 0; d < count; d++) out.push({ ...line, d, at: line.t === "data" ? [...line.at, ...Array<number>(spot - line.at.length).fill(NO_ITEM), d] : line.at, v: true }); };
 	const go = (part: number[][], path: number[], at: number[], d: number) => {
 		const level = at.length, last = level === depth - 1, v = spot >= 0 && level > spot;
-		const own = owns(path.length);
+		const own = owns(level);
 		if (level === spot) {
 			for (let k = 0; k < count; k++) {
 				const line: PivotLine = { path, t: "data", d: k, at: [...at, k], v: true };
@@ -209,13 +211,23 @@ function nest(fields: LayoutField[], leaves: number[][], owns: (L: number) => bo
 				if (inside && f.subtotal && !(own && f.top && !under)) for (const fn of f.fns ?? [undefined]) { const total = { ...here, t: "default" as const, ...(fn ? { fn } : {}) }; if (under) each(total); else out.push(total); }
 			}
 			// One blank row where an inner item's is right above it.
-			if (rows && !last && f.blank && out.at(-1)?.t !== "blank") out.push({ ...here, t: "blank" });
+			if (rows && !last && f.blank && out.at(-1)?.t !== "blank") out.push({ ...here, t: "blank", d: 0 });
 			i = j;
 		}
 	};
-	if (depth) go(sortLeaves(withEmpty(leaves, fields), fields), [], [], 0);
-	else out.push({ path: [], t: "data", d: 0, at: [] });
-	return out;
+	if (!depth) return [{ path: [], t: "data", d: 0, at: [] }];
+	go(sortLeaves(withEmpty(leaves, fields), fields), [], [], 0);
+	// Excel leaves out a blank row when the next line has the same item again, in another group or for another value.
+	const kept = out.filter((l, i) => l.t !== "blank" || out[i + 1]?.t !== "data" || out[i + 1]!.at[l.at.length - 1] !== l.at.at(-1));
+	// The innermost field's own subtotals are at the end, each of its items over all the others, unless an item is
+	// collapsed or the values are inside them all.
+	const inmost = fields.at(-1);
+	const closed = leaves.some((p) => fields.some((f, L) => L < fields.length - 1 && f.closed?.(p[L]!)));
+	if (inmost?.fns && fields.length > 1 && !closed && spot !== fields.length) {
+		const before = Array<number>(fields.length - 1 + (spot >= 0 && spot < fields.length ? 1 : 0)).fill(NO_ITEM);
+		for (const k of [...new Set(leaves.map((p) => p.at(-1)!))].sort((a, b) => a - b)) for (const fn of inmost.fns) for (let d = 0; d < (spot < 0 ? 1 : count); d++) kept.push({ path: [], t: "default", d, at: [...before, k], fn, ...(spot < 0 ? {} : { v: true }) });
+	}
+	return kept;
 }
 
 const xs = (ks: number[]) => ks.map((k) => (k ? `<x v="${k}"/>` : "<x/>")).join("");
@@ -233,67 +245,66 @@ function linesXml(lines: PivotLine[]): string {
 	}).join("");
 }
 
-/** Labels merged over their lines: each item over its own (`level`, `from`, `to`), and the totals' (`level` on). */
+/** Labels merged over their lines: each item over its own, and over the next group's when they're for the same item (`level`, `from`, `to`), and the totals' (`level` on). */
 function spans(lines: PivotLine[], depth: number): { level: number; from: number; to: number; total?: boolean }[] {
 	const out: ReturnType<typeof spans> = [];
 	for (let x = 0; x < depth - 1; x++) for (let i = 0; i < lines.length;) {
-		const has = (l: PivotLine | undefined) => !!l && l.t !== "grand" && l.at.length > (l.t === "default" ? x + 1 : x);
+		const has = (l: PivotLine | undefined) => !!l && l.t !== "grand" && l.at.length > (l.t === "data" ? x : x + 1);
 		let j = i + 1;
-		if (has(lines[i])) while (has(lines[j]) && lines[j]!.at.slice(0, x + 1).join() === lines[i]!.at.slice(0, x + 1).join()) j++;
+		if (has(lines[i])) while (has(lines[j]) && lines[j]!.at[x] === lines[i]!.at[x]) j++;
 		if (j - i > 1) out.push({ level: x, from: i, to: j - 1 });
 		i = j;
 	}
-	lines.forEach((l, i) => { if (l.t === "grand" || l.t === "default") out.push({ level: l.t === "grand" ? 0 : l.at.length - 1, from: i, to: i, total: true }); });
+	// Totals, blank rows and collapsed items have nothing further in, so they take up its cells too.
+	lines.forEach((l, i) => { if (l.t !== "data" || (l.at.length && l.at.length < depth)) out.push({ level: l.t === "grand" ? 0 : l.at.length - 1, from: i, to: i, total: true }); });
 	return out;
 }
 
 /** The pivot table laid out, or why it can't be as Excel would. */
 export function layoutPivot(o: LayoutOptions): Layout | string {
-	const compact = o.form === "compact", many = o.values.length > 1, onRows = many && !!o.valuesOnRows, onCols = many && !onRows;
+	const many = o.values.length > 1, onRows = many && !!o.valuesOnRows, onCols = many && !onRows;
 	const along = onRows ? o.rows : o.cols, spot = Math.min(o.valuesAt ?? along.length, along.length);
-	const forms = o.rows.map((f) => f.form ?? o.form), mixed = new Set(forms).size > 1;
-	// What Ingot has seen Excel lay out, and nothing beyond it.
-	if (mixed && (onRows || o.classic || o.rows.some((f) => f.blank || f.fill))) return "its fields have layouts of their own";
-	if (many && spot < along.length) {
-		if (along.some((f) => f.blank)) return "its values are before a field with blank rows";
-		if (along.some((f, L) => L >= spot && L < along.length - 1 && f.subtotal)) return "its values are before a field with subtotals";
-		if (along.some((f, L) => L < along.length - 1 && (onRows ? o.rowLeaves : o.colLeaves).some((p) => f.closed?.(p[L]!)))) return "its values are before a field and items are collapsed";
-	}
-	if (o.form === "outline" && onRows && o.rows.some((f) => f.fill)) return "it repeats labels over values in rows";
-	if (o.rows.some((f, L) => f.fns && o.rowLeaves.some((p) => f.closed?.(p[L]!))) || o.cols.some((f, L) => f.fns && o.colLeaves.some((p) => f.closed?.(p[L]!)))) return "it has subtotals of its own and collapsed items";
+	// Each level of the rows has its field's form, and the values' has its own.
+	const forms = o.rows.map((f) => f.form ?? o.form);
+	if (onRows) forms.splice(spot, 0, o.valuesForm ?? o.form);
+	const flat = forms.every((f) => f === "tabular");
+	// What follows is what Ingot has seen Excel lay out, and nothing beyond it.
 	// An item's own subtotal by the value it's of: "East Average of Amt".
 	const sources = o.values.map((v) => /^(?:Sum|Count|Average|Max|Min|Product|StdDevp?|Varp?) of (.+)$/.exec(v)?.[1]);
-	if (many && (onRows ? o.rows : o.cols).some((f, L, all) => f.fns && L < all.length - 1) && sources.includes(undefined)) return "it has subtotals of its own and a value with its own name";
+	if (many && along.some((f, L) => f.fns && L >= spot) && (onRows ? o.cols : o.rows).length) return "it has subtotals of its own inside its values";
+	if (many && along.some((f) => f.fns) && sources.includes(undefined)) return "it has subtotals of its own and a value with its own name";
 	const ofTotal = (line: PivotLine, text: string, by: boolean) => (line.fn ? `${text} ${SUBTOTALS[line.fn]!}${by ? ` of ${sources[line.d]!}` : ""}` : by ? `${text} ${o.values[line.d]!}` : null);
+	// A subtotal listed under one of the values has only "Total" after its item.
+	const under = (line: PivotLine) => many && line.at.length - 1 > spot && line.at[spot] !== NO_ITEM;
 	if ([[o.rows, o.rowLeaves] as const, [o.cols, o.colLeaves] as const].some(([fields, leaves]) => fields.some((f) => f.all) && withEmpty(leaves, fields).length > 1e5)) return "it shows too many items with no data";
-	const rows = nest(o.rows, o.rowLeaves, (L) => (forms[L] ?? o.form) !== "tabular", true, onRows ? spot : -1, o.values.length);
+	const rows = nest(o.rows, o.rowLeaves, (x) => forms[x] !== "tabular", true, onRows ? spot : -1, o.values.length);
 	const cols = nest(o.cols, o.colLeaves, () => false, false, onCols ? spot : -1, o.values.length);
 	const grand = (v: boolean): PivotLine[] => (v ? o.values : [""]).map((_, d) => ({ path: [], t: "grand", d, at: [], ...(v ? { v } : {}) }));
 	if (o.rows.length && o.grandRow) rows.push(...grand(onRows));
 	if (o.cols.length && o.grandCol) cols.push(...grand(onCols));
 	const valuesRow = onCols && !o.cols.length && o.valuesRow;
+	// Without its headers, the row they'd be in goes, unless the only value's name is in it too.
+	const gone = !o.headers && (o.cols.length ? many || !(o.rows.length || onRows) : valuesRow || onRows) ? 1 : 0;
 	if (o.classic && o.form !== "tabular") return "it has Excel's classic layout with fields in compact or outline form";
-	if (!o.rows.length && !onRows && o.classic) return "it has Excel's classic layout without a row field";
-	if (o.merge && (mixed || o.classic || [...o.rows, ...o.cols].some((f) => f.blank || f.fill) || o.rows.some((f, L) => o.rowLeaves.some((p) => f.closed?.(p[L]!))) || o.cols.some((f, L) => o.colLeaves.some((p) => f.closed?.(p[L]!))))) return "it merges its labels, with blank rows, repeated labels or collapsed items";
+	if (gone && o.classic) return "it has Excel's classic layout without its headers";
+	if (gone && o.merge) return "it merges its labels and hides its headers";
 	const single = !!o.classic && !many && !o.cols.length;
-	const heads = 1 + o.cols.length + (onCols && o.cols.length ? 1 : 0) + (valuesRow || single ? 1 : 0);
+	const heads = 1 + o.cols.length + (onCols && o.cols.length ? 1 : 0) + (valuesRow || (single && (o.rows.length || onRows)) ? 1 : 0);
 	// Each axis's levels: its fields' places among them, and null for the values'.
 	const levels = (fields: LayoutField[], on: boolean): (number | null)[] => { const all: (number | null)[] = fields.map((_, L) => L); if (on) all.splice(spot, 0, null); return all; };
 	const rowLevels = levels(o.rows, onRows), colLevels = levels(o.cols, onCols);
 	// Without a row field, the only value's name is beside its cells, or the values' names are over them.
 	// A field after a compact one shares its column, a step further in.
 	const labelAt: number[] = [], steps: number[] = [];
-	rowLevels.forEach((_, x) => { const joins = x > 0 && (mixed ? forms[x - 1] === "compact" : compact); labelAt.push(x ? labelAt[x - 1]! + (joins ? 0 : 1) : 1); steps.push(joins ? steps[x - 1]! + 1 : 0); });
-	const place = (x: number) => ({ c: labelAt[x]!, ...((mixed ? forms[x] === "compact" || steps[x]! > 0 : compact) ? { indent: steps[x]! } : {}) });
-	const labelCols = !rowLevels.length ? (o.cols.length && !many ? 1 : 0) : labelAt.at(-1)!;
+	rowLevels.forEach((_, x) => { const joins = x > 0 && forms[x - 1] === "compact"; labelAt.push(x ? labelAt[x - 1]! + (joins ? 0 : 1) : 1); steps.push(joins ? steps[x - 1]! + 1 : 0); });
+	const place = (x: number) => ({ c: labelAt[x]!, ...(forms[x] === "compact" || steps[x]! > 0 ? { indent: steps[x]! } : {}) });
+	const labelCols = !rowLevels.length ? (o.classic || (o.cols.length && !many) ? 1 : 0) : labelAt.at(-1)!;
 	const cells: LayoutCell[] = [];
 
-	if (!o.headers && (o.cols.length || valuesRow || onRows || !rowLevels.length)) return "it hides its headers over columns";
 	const valuesWord = { value: o.words.values, word: "values" as const };
 	if (o.headers && rowLevels.length) {
-		if (compact && !mixed) cells.push({ r: heads, c: 1, ...(o.rows.length ? { value: o.words.row, word: "row" as const } : valuesWord) });
-		else if (mixed) labelAt.forEach((c, x) => { if (c !== labelAt[x - 1]) cells.push({ r: heads, c, ...(x ? { value: o.rows[x]!.name } : { value: o.words.row, word: "row" as const }) }); });
-		else rowLevels.forEach((L, i) => cells.push({ r: heads, c: 1 + i, ...(!i && o.colCompact ? { value: o.words.row, word: "row" as const } : L === null ? valuesWord : { value: o.rows[L]!.name }) }));
+		// One heading for each column of labels: its first field's name, but the first of them all is Excel's own words.
+		labelAt.forEach((c, x) => { if (c !== labelAt[x - 1]) cells.push({ r: heads, c, ...(!x && o.colCompact && o.rows.length ? { value: o.words.row, word: "row" as const } : rowLevels[x] === null ? valuesWord : { value: o.rows[rowLevels[x]!]!.name }) }); });
 	}
 	const c0 = labelCols + 1;
 	if (!o.cols.length) {
@@ -302,10 +313,11 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 		if (single || (o.classic && onRows)) cells.push({ r: heads, c: c0, value: o.words.single, word: "single" });
 		else if (!onRows) o.values.forEach((name, d) => cells.push({ r: heads, c: c0 + d, value: name }));
 	} else {
-		if (!many) cells.push({ r: rowLevels.length ? 1 : heads + 1, c: 1, value: o.values[0]! });
-		if (o.colCompact) cells.push({ r: 1, c: c0, value: o.words.col, word: "col" });
+		if (!many) cells.push({ r: rowLevels.length || o.classic ? 1 : heads + 1, c: 1, value: o.values[0]! });
+		if (!o.headers) { /* Only the only value's name is left of them. */ }
+		else if (o.colCompact) cells.push({ r: 1, c: c0, value: o.words.col, word: "col" });
 		else {
-			if (colLevels.length > cols.length) return "its column fields' headings need more columns than it has";
+			if (colLevels.length > cols.length && o.colLeaves.length) return "its column fields' headings need more columns than it has";
 			colLevels.forEach((L, i) => cells.push({ r: 1, c: c0 + i, ...(L === null ? valuesWord : { value: o.cols[L]!.name }) }));
 		}
 		let prev: number[] = [];
@@ -314,13 +326,17 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 			if (line.t === "grand") {
 				cells.push(onCols ? { r: 2, c, value: `${o.words.grandOf[0]}${name}${o.words.grandOf[1]}`, word: "grandOf", of: name } : { r: 2, c, value: o.words.grand, word: "grand" });
 			} else if (line.t === "default") {
-				const L = line.path.length - 1, r = 1 + line.at.length, text = o.cols[L]!.text(line.path[L]!);
-				cells.push(onCols || line.fn ? { r, c, value: ofTotal(line, text, onCols)! } : { r, c, value: `${o.words.total[0]}${text}${o.words.total[1]}`, word: "total", of: text });
+				const L = line.path.length ? line.path.length - 1 : o.cols.length - 1, r = 1 + line.at.length, text = o.cols[L]!.text(line.path[L] ?? line.at.at(-1)!);
+				// Labels that are repeated are over an inner item's subtotals too.
+				if (line.path.length) for (let x = 0; x < line.at.length - 1; x++) { const M = colLevels[x]; if (typeof M === "number" && o.cols[M]!.fill) cells.push({ r: 2 + x, c, value: o.cols[M]!.label(line.at[x]!), item: { axis: "col", level: M, k: line.at[x]! } }); }
+				cells.push((onCols && !under(line)) || line.fn ? { r, c, value: ofTotal(line, text, onCols && !under(line))! } : { r, c, value: `${o.words.total[0]}${text}${o.words.total[1]}`, word: "total", of: text });
 			} else {
 				// An item's (or a value's) label over the first of its columns.
 				const from = line.at.findIndex((k, x) => k !== prev[x]);
-				for (let x = from < 0 ? line.at.length : from; x < line.at.length; x++) {
+				for (let x = 0; x < line.at.length; x++) {
 					const L = colLevels[x], k = line.at[x]!;
+					// …and over each of the rest when its field repeats its labels.
+					if ((from < 0 || x < from) && !(typeof L === "number" && o.cols[L]!.fill)) continue;
 					if (L === null) cells.push({ r: 2 + x, c, value: name });
 					else if (L !== undefined && k !== NO_ITEM) cells.push({ r: 2 + x, c, value: o.cols[L]!.label(k), item: { axis: "col", level: L, k } });
 				}
@@ -328,6 +344,8 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 			}
 		});
 	}
+	// The classic layout has "Total" beside the values when there's no row field.
+	if (o.classic && !rowLevels.length) cells.push({ r: heads + 1, c: 1, value: o.words.single, word: "single" });
 	let prev: number[] = [];
 	if (rowLevels.length) rows.forEach((line, i) => {
 		const r = heads + 1 + i, last = line.at.length - 1;
@@ -336,13 +354,14 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 			if (L === null) cells.push({ ...where, value: o.values[k]! });
 			else if (L !== undefined && k !== NO_ITEM) cells.push({ ...where, value: o.rows[L]!.label(k), item: { axis: "row", level: L, k } });
 		};
-		if (line.t === "grand") cells.push({ r, c: 1, ...(onRows ? { value: `${o.words.grandOf[0]}${o.values[line.d]!}${o.words.grandOf[1]}`, word: "grandOf" as const, of: o.values[line.d]! } : { value: o.words.grand, word: "grand" as const }), ...(compact ? { indent: 0 } : {}) });
+		if (line.t === "grand") cells.push({ r, c: 1, ...(onRows ? { value: `${o.words.grandOf[0]}${o.values[line.d]!}${o.words.grandOf[1]}`, word: "grandOf" as const, of: o.values[line.d]! } : { value: o.words.grand, word: "grand" as const }), ...(forms[0] === "compact" ? { indent: 0 } : {}) });
 		if (line.t === "grand" || line.t === "blank") return;
-		const fills = (L: number | null | undefined) => typeof L === "number" && !!o.rows[L]!.fill;
-		if (!compact || mixed) for (let x = 0; x < last; x++) if (fills(rowLevels[x]) || ((mixed ? forms[x] : o.form) === "tabular" && line.t === "data" && line.at.slice(0, x + 1).some((k, y) => k !== prev[y]))) put(x);
+		// Of the labels that share a column, only the innermost is repeated.
+		const fills = (x: number) => { const L = rowLevels[x]; return typeof L === "number" && !!o.rows[L]!.fill && !line.at.some((k, y) => y > x && k !== NO_ITEM && labelAt[y] === labelAt[x]); };
+		for (let x = 0; x < last; x++) if (fills(x) || (forms[x] === "tabular" && line.t === "data" && line.at.slice(0, x + 1).some((k, y) => k !== prev[y]))) put(x);
 		if (line.t === "default") {
-			const L = line.path.length - 1, text = o.rows[L]!.text(line.path[L]!), where = { r, ...place(last) };
-			cells.push(onRows || line.fn ? { ...where, value: ofTotal(line, text, !!line.v)! } : { ...where, value: `${o.words.total[0]}${text}${o.words.total[1]}`, word: "total", of: text });
+			const L = line.path.length ? line.path.length - 1 : o.rows.length - 1, text = o.rows[L]!.text(line.path[L] ?? line.at.at(-1)!), where = { r, ...place(last) };
+			cells.push((onRows && !under(line)) || line.fn ? { ...where, value: ofTotal(line, text, !!line.v && !under(line))! } : { ...where, value: `${o.words.total[0]}${text}${o.words.total[1]}`, word: "total", of: text });
 			return;
 		}
 		put(last);
@@ -352,12 +371,11 @@ export function layoutPivot(o: LayoutOptions): Layout | string {
 	if (o.merge) {
 		if (o.cols.length) for (const s of spans(cols, colLevels.length)) merges.push({ r1: 2 + s.level, r2: s.total ? heads : 2 + s.level, c1: c0 + s.from, c2: c0 + s.to });
 		// In the other layouts an item's label has a line of its own, and Excel merges none.
-		if (o.form === "tabular" && rowLevels.length) for (const s of spans(rows, rowLevels.length)) merges.push({ r1: heads + 1 + s.from, r2: heads + 1 + s.to, c1: 1 + s.level, c2: s.total ? labelCols : 1 + s.level });
+		if (flat && rowLevels.length) for (const s of spans(rows, rowLevels.length)) merges.push({ r1: heads + 1 + s.from, r2: heads + 1 + s.to, c1: labelAt[s.level]!, c2: s.total ? labelCols : labelAt[s.level]! });
 	}
-	return { merges: merges.filter((m) => m.r1 !== m.r2 || m.c1 !== m.c2), rows, cols, heads, labelCols, labelAt, height: heads + rows.length, width: labelCols + cols.length, firstHeaderRow: single ? 2 : onCols && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows), colXml: linesXml(cols) };
-}
-
-/** Whether a pivot table's repeated labels would share a line with an inner item's subtotal, which Ingot hasn't seen Excel do. */
-export function repeatsOverTotals(o: Pick<LayoutOptions, "form" | "rows">): boolean {
-	return (o.form === "outline" || (o.form === "tabular" && o.rows.some((f) => f.blank))) && o.rows.some((f, L) => L > 0 && L < o.rows.length - 1 && f.subtotal && !(o.form === "outline" && f.top) && o.rows.slice(0, L).some((x) => x.fill));
+	if (gone) {
+		for (let i = cells.length; i--;) if (--cells[i]!.r < 1) cells.splice(i, 1);
+		for (const m of merges) { m.r1--; m.r2--; }
+	}
+	return { merges: merges.filter((m) => m.r1 !== m.r2 || m.c1 !== m.c2), rows, cols, heads: heads - gone, labelCols, labelAt, height: heads - gone + rows.length, width: labelCols + (o.cols.length && !o.colLeaves.length ? Math.max(cols.length, o.colCompact ? 1 : colLevels.length) : cols.length), firstHeaderRow: gone ? 0 : single ? heads : onCols && !o.cols.length && !valuesRow ? 0 : 1, cells, rowXml: linesXml(rows), colXml: linesXml(cols) };
 }

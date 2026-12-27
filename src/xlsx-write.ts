@@ -368,6 +368,9 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		insertInOrder(ws, sheetData, WORKSHEET_ORDER);
 	}
 	let formulas = false;
+	let r1 = Infinity, c1 = Infinity, r2 = 0, c2 = 0;
+	/** The row of the last cell found, where looking for the next one starts. */
+	let near: Element | null = null;
 	nameCells(sheetData);
 	const locked = lockedRanges(sheetData);
 	/** The cell metadata of formulas changed along with all their results. */
@@ -403,8 +406,9 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 				formulas = true;
 			}
 		}
-		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula && !e.style && !(e.style === 0 && inLine(pos.row, pos.col)), colStyles);
+		const c = findOrCreateCell(doc, sheetData, pos.row, pos.col, ref, e.value === null && !e.formula && !e.style && !(e.style === 0 && inLine(pos.row, pos.col)), colStyles, near);
 		if (!c) continue; // clearing a cell that doesn't exist
+		near = c.parentNode as Element;
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
 			// A data table's results are in its cells, with the TABLE formula only on the first; so are an array formula's.
@@ -449,8 +453,9 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 			c.setAttribute("t", "e");
 			appendV(doc, c, e.value);
 		} else writeValue(doc, c, e.value, !!e.formula, e.formula ? undefined : e.rich);
-		growDimension(ws, pos.row, pos.col);
+		r1 = Math.min(r1, pos.row); c1 = Math.min(c1, pos.col); r2 = Math.max(r2, pos.row); c2 = Math.max(c2, pos.col);
 	}
+	if (r2) { growDimension(ws, r1, c1); growDimension(ws, r2, c2); }
 	return formulas;
 }
 
@@ -659,11 +664,16 @@ function runElement(doc: Document, run: RichRun): Element {
 	return r;
 }
 
-export function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[]): Element | null {
+const isRow = (n: Node): n is Element => n.nodeType === 1 && (n as Element).localName === "row";
+
+/** The cell at a place, made when it isn't there. `near`: a row with its number, to look from when it's above. */
+export function findOrCreateCell(doc: Document, sheetData: Element, row: number, col: number, ref: string, onlyFind: boolean, colStyles: ColumnStyle[], near?: Element | null): Element | null {
 	let rowEl: Element | null = null;
 	let rowAfter: Element | null = null;
 	let lastRow = 0;
-	for (const r of children(sheetData, "row")) {
+	const ahead = near?.parentNode === sheetData && Number(near.getAttribute("r")) <= row ? near : null;
+	for (let r: ChildNode | null = ahead ?? sheetData.firstChild; r; r = r.nextSibling) {
+		if (!isRow(r)) continue;
 		const n = Number(r.getAttribute("r") ?? lastRow + 1);
 		lastRow = n;
 		if (n === row) { rowEl = r; break; }

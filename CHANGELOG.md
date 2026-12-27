@@ -9,6 +9,22 @@
 - Pivot tables sorted by a value can be changed when some items have nothing to total, and so can those with an error's name in the file's language.
 - Pivot tables whose data is in another workbook can have their fields changed, their items grouped or collapsed, and their slicers used, from the copy of the data Excel keeps in the file.
 - Pivot tables can group numbers by range (10-19, 20-29…): **Grouped by** in the pivot window takes the size of a group and, if wanted, where the groups start and end. Refresh groups them again when the numbers go past the ends, as Excel does. Checked against Excel.
+- Pivot tables in nearly every layout Excel has can now be changed, and refreshed with new items: values before fields with subtotals, blank rows or collapsed items; row fields with layouts of their own beside values in rows, blank rows or repeated labels; repeated labels beside blank rows or subtotals, and over columns; merged labels beside blank rows, repeated labels or collapsed items; hidden field headers; and the classic layout without a row field. Checked against Excel in more than 600 layouts.
+- **Refresh pivot tables** also refreshes those whose data is in another workbook, when it's in the vault, and the copy of the data Excel keeps in the file. Checked against Excel.
+- Pivot tables that another program wrote for Excel to lay out when it opens the file are laid out by **Refresh pivot tables**, and their fields can be changed. Checked against Excel.
+- Dates in pivot tables can be grouped by several days at a time, like weeks, and start and end at days you type. **Refresh pivot tables** groups them again when the first or last date moves, as with numbers. Checked against Excel.
+- When a date in a grouped column is emptied, **Refresh pivot tables** puts it under "(blank)", and Excel keeps the groups when it next refreshes the file.
+- Pivot tables with calculated items ("Coasts" = East + West) can be refreshed and have their fields changed, and **Add calculated item** in the pivot window makes one. They can be filtered by label or value too. Checked against Excel.
+- Fixed: a value or top-10 filter on a pivot table's rows also took out the columns it left empty, and one on its columns the rows. Excel keeps those, and applies several such filters in the order they're listed.
+- Pivot tables that show items with no data can have label and value filters too, in Refresh and when their fields change. Checked against Excel.
+- Fixed: a pivot table whose filters leave nothing kept its old rows and columns at Refresh, and one with an item new to its data and a value or top-10 filter could be left as it was. Ingot empties the first as Excel does, and it fills again when its data is back. A filter that leaves nothing can be picked too, rather than being refused.
+- Fixed: a calculated field in a pivot table was left empty where a row and a column have no data together. Excel works it out there too, and an error in its row totals goes into the totals under them.
+- Fixed: "Difference from", "% of" and "% difference from" the previous or next item showed #N/A when that item had no row beside it. As in Excel, they go by the nearest one that has.
+- Fixed: ranks in a pivot table skipped a number after a tie, and "% running total" was worked out from the wrong total for largest and smallest values and in pivot tables without subtotals.
+- **Zoom…** is saved in the file, except on phones, where it's for the open tab only.
+- Moving through a long sheet is faster and takes far less memory on computers with an older Obsidian installer, where it could crash Obsidian.
+- Fixed: a collapsed item in a pivot table whose field has one subtotal of its own (its largest, say) showed that instead of its value's total, and subtotals of the innermost field's own were left out when Ingot laid the pivot table out.
+- Large pivot tables change faster, and so do other edits of thousands of cells at once.
 
 ## 0.3.6
 

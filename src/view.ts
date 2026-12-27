@@ -62,8 +62,11 @@ import { ShapeEditModal, ShapeModal } from "./shape-modal";
 import { SparklineChange, SparklineError, beside, changeSparklines, clearSparklines, insertSparklines, newLook, sparklineBlock, sparklinesIn } from "./sparkline-edit";
 import { SparklineModal } from "./sparkline-modal";
 import { deleteTimeline } from "./timeline-delete";
-import { ZOOMS, openingZoom, setHeadings, zoomed } from "./sheet-view";
-import { headingOf, lockedPivots, pickPivotSlicer, pickTimeline, refreshPivots } from "./pivot-refresh";
+import { ZOOMS, openingZoom, setHeadings, setZoom, zoomed } from "./sheet-view";
+import { headingOf, lockedPivots, pickPivotSlicer, pickTimeline } from "./pivot-refresh";
+import { refreshAll } from "./pivot-refresh-all";
+import type { AwayBook } from "./pivot-refresh-all";
+import { awayLinks } from "./pivot-away";
 import type { RefreshReport } from "./pivot-refresh";
 import { ChartModal } from "./chart-modal";
 import { DrawingError, deleteDrawing, insertPicture, orderDrawing, placeDrawing } from "./drawings";
@@ -102,6 +105,8 @@ const WINDOW_AT = 1000;
 const WINDOW_AT_MOBILE = 200;
 /** Rows drawn above and below the ones in view, so a fast scroll doesn't show blank space. */
 const OVERSCAN = 30;
+/** How few of those can be left on a side before more are drawn, on a computer. */
+const FEW_LEFT = 12;
 
 /** Number formats offered in the format menu, with what 1234.5 looks like in each. */
 const NUMBER_FORMATS: [string, string][] = [
@@ -1492,13 +1497,21 @@ export class XlsxView extends FileView {
 	}
 
 	/** Excel's Refresh All for pivot tables: each one's values worked out again from the cells it summarises. */
-	private refreshPivotTables(): void {
+	private async refreshPivotTables(): Promise<void> {
 		const file = this.file;
 		if (!file || this.cantChange()) return;
 		if (this.pivotsLocked("refresh its pivot tables")) return;
+		let books: Map<string, AwayBook>;
+		try {
+			books = await this.pivotBooks(file);
+		} catch (e) {
+			new Notice(`Couldn't refresh the pivot tables: ${(e as Error).message}`);
+			return;
+		}
+		if (this.file !== file) return;
 		let report: RefreshReport | null = null;
 		this.plugin.editor.replace(file, async (before) => {
-			const r = await refreshPivots(before, parseXml, serialize);
+			const r = await refreshAll(before, books, parseXml, serialize);
 			report = r.report;
 			// Formulas reading the pivot tables (GETPIVOTDATA) follow.
 			return r.bytes === before ? before : this.plugin.editor.recalculated(before, r.bytes);
@@ -1513,6 +1526,27 @@ export class XlsxView extends FileView {
 			if (r.charts.length) parts.push(chartsLeft(r.charts));
 			new Notice(parts.join("\n"), r.newItems.length || r.skipped.length || r.refiltered.length || r.charts.length ? 10000 : undefined);
 		}, (e: Error) => new Notice(`Couldn't refresh the pivot tables: ${e.message}`));
+	}
+
+	/** The other workbooks its pivot tables summarise, by the link to each, read from the vault as they were last saved. */
+	private async pivotBooks(file: TFile): Promise<Map<string, AwayBook>> {
+		const out = new Map<string, AwayBook>(), { vault } = this.app;
+		const links = await awayLinks(await readSheetFile(vault, file), parseXml);
+		if (!links.length) return out;
+		const paths = vault.getFiles().filter((f) => isSheetFile(f) && f.path !== file.path).map((f) => f.path);
+		for (const target of new Set(links.map((l) => l.target))) {
+			const name = linkFileName(target) || "another workbook", path = target ? await this.linkedFile(target, file.path, paths, true) : null, linked = path ? vault.getFileByPath(path) : null;
+			if (!linked) {
+				out.set(target, { why: path === undefined ? `no file was picked for ${name}` : `its data is in ${name}, which isn't in the vault` });
+				continue;
+			}
+			try {
+				out.set(target, { name: linked.name, book: await readWorkbook(await readSheetFile(vault, linked), parseXml) });
+			} catch (e) {
+				out.set(target, { why: e instanceof Locked ? `${linked.name} has a password. Open it in Ingot to unlock it, then refresh again` : `${linked.name} couldn't be read: ${(e as Error).message}` });
+			}
+		}
+		return out;
 	}
 
 	/** Whether the workbook links to other workbooks ([1]Sheet1!A1) whose values Update links can read again. */
@@ -2732,8 +2766,8 @@ export class XlsxView extends FileView {
 		const firstNum = fields.findIndex((_, i) => numeric(i));
 		const firstText = fields.findIndex((_, i) => !numeric(i));
 		const dates = dateColumns(sheet, rect, this.workbook?.styles);
-		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], numberGroups: [], calculated: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
-		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
+		const draft: PivotDraft = { rows: [Math.max(0, firstText)], cols: [], values: [{ field: Math.max(0, firstNum), fn: firstNum >= 0 ? "sum" : "count" }], filters: [], shows: [], sorts: [], numberGroups: [], dateRules: [], calculated: [], items: [], layout: "compact", subtotals: "top", grandRow: true, grandCol: true };
+		const spec = (d: PivotDraft) => ({ sheet: sheet.name, rect, ...(table ? { source: table.source } : {}), rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, dateRules: d.dateRules, calculated: d.calculated, items: d.items, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const where = `${sheetPrefix(sheet.name)}${indexToCol(rect.c1)}${rect.r1}:${indexToCol(rect.c2)}${rect.r2}`;
 		new PivotModal(this.app, where, fields.map((f, i) => f || `(column ${indexToCol(rect.c1 + i)})`), draft, (d) => badPivot(spec(d), fields), (d) => {
 			if (!this.file || this.cantChange("pivot tables")) return;
@@ -2743,7 +2777,7 @@ export class XlsxView extends FileView {
 				this.pendingSheet = null;
 				new Notice(e instanceof PivotError ? e.message : `Couldn't make the pivot table: ${e.message}`);
 			});
-		}, dates, undefined, [], numberColumns(sheet, rect, dates)).open();
+		}, dates, undefined, [], numberColumns(sheet, rect, dates), this.workbook?.date1904).open();
 	}
 
 	/** Whether (row, col) is in one of the sheet's pivot tables. */
@@ -2811,8 +2845,8 @@ export class XlsxView extends FileView {
 			return;
 		}
 		const { spec, headings } = got;
-		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], numberGroups: (spec.numberGroups ?? []).map((g) => ({ ...g })), calculated: (spec.calculated ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
-		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, calculated: d.calculated, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
+		const draft: PivotDraft = { rows: [...spec.rows], cols: [...spec.cols], values: spec.values.map((v) => ({ ...v })), filters: [...(spec.pages ?? [])], shows: [...(spec.filters ?? [])], sorts: [...(spec.sorts ?? [])], numberGroups: (spec.numberGroups ?? []).map((g) => ({ ...g })), dateRules: (spec.dateRules ?? []).map((g) => ({ ...g })), calculated: (spec.calculated ?? []).map((c) => ({ ...c })), items: (spec.items ?? []).map((c) => ({ ...c })), layout: spec.layout ?? "compact", subtotals: spec.subtotals, grandRow: spec.grandRow ?? true, grandCol: spec.grandCol ?? true, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
+		const next = (d: PivotDraft) => ({ ...spec, rows: d.rows, cols: d.cols, values: d.values, pages: d.filters, filters: d.shows, sorts: d.sorts, numberGroups: d.numberGroups, dateRules: d.dateRules, calculated: d.calculated, items: d.items, layout: d.layout, subtotals: d.subtotals, grandRow: d.grandRow, grandCol: d.grandCol, valuesOnRows: d.valuesOnRows, valuesAt: d.valuesAt });
 		const r = spec.rect;
 		const where = got.away ?? `${sheetPrefix(spec.sheet)}${indexToCol(r.c1)}${r.r1}:${indexToCol(r.c2)}${r.r2}`;
 		new PivotModal(this.app, where, headings.map((f, i) => f || `(column ${indexToCol(r.c1 + i)})`), draft, (d) => badPivot(next(d), headings), (d) => {
@@ -2825,7 +2859,7 @@ export class XlsxView extends FileView {
 			}).then(() => { if (charts.length) new Notice(chartsLeft(charts), 10000); }).catch((e: Error) => {
 				new Notice(e instanceof PivotError ? e.message : `Couldn't change the pivot table: ${e.message}`);
 			});
-		}, got.dates, got.name, got.grouped, got.numbers).open();
+		}, got.dates, got.name, got.grouped, got.numbers, this.workbook?.date1904).open();
 	}
 
 	/** Excel's New Name, or Edit Name for the name at `at` in the workbook's list. */
@@ -3185,7 +3219,10 @@ export class XlsxView extends FileView {
 		const firstInView = w.at.rowAt(y, w.rows), lastInView = w.at.rowAt(y + (grid.clientHeight || 800), w.rows);
 		const first = Math.max(base + 1, firstInView - OVERSCAN), last = Math.min(w.rows, lastInView + OVERSCAN);
 		const columns = this.fillColumns();
-		if (first === w.first && last === w.last) {
+		// On a computer rows are drawn and dropped a batch at a time, once few are left out of view on a side: with an older
+		// Obsidian installer (Chromium 120), Obsidian's styles make each such change restyle every cell, at over 80 MB a time.
+		const least = Platform.isMobile ? OVERSCAN : FEW_LEFT;
+		if (w.first <= Math.max(base + 1, firstInView - least) && w.last >= Math.min(w.rows, lastInView + least)) {
 			if (columns) {
 				this.paintMarks();
 				this.paintRange();
@@ -4540,7 +4577,7 @@ export class XlsxView extends FileView {
 				if (this.tableAt(sheet, sel) || this.pivotAt(sheet, sel.r1, sel.c1)) item("Insert slicer…", "list-filter", () => this.whenFresh(sheet, (s) => void this.newSlicers(s, sel)));
 				if (this.pivotAt(sheet, sel.r1, sel.c1)) item("Insert timeline…", "calendar-range", () => this.whenFresh(sheet, (s) => void this.newTimeline(s, sel)));
 			}
-			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => this.refreshPivotTables());
+			if (this.file && !isOdsFile(this.file) && this.workbook?.pivots?.length) item("Refresh pivot tables", "refresh-cw", () => void this.refreshPivotTables());
 			if (this.file && !isOdsFile(this.file) && this.pivotAt(sheet, sel.r1, sel.c1)) {
 				item("Change pivot table fields…", "table-properties", () => this.whenFresh(sheet, (s) => void this.changePivotFields(s, sel)));
 				item("Group pivot items…", "group", () => this.whenFresh(sheet, (s) => void this.groupPivotItems(s, sel)));
@@ -4895,16 +4932,30 @@ export class XlsxView extends FileView {
 		return this.headingsHere.get(sheet.name) ?? !sheet.headingsOff;
 	}
 
-	/** Zoom, in the cell menu: how large the sheet is shown in this tab. The file keeps the zoom it was saved at. */
+	/** Zoom, in the cell menu: how large the sheet is shown, saved in the file. A phone, and a file that can't keep it, zoom this tab only. */
 	private pickZoom(sheet: Sheet, evt: MouseEvent): void {
+		const file = this.file;
+		if (!file) return;
+		const here = Platform.isPhone || isCsv(file) || isOdsFile(file) || isReadOnly(file);
 		const now = Math.round(this.zoomOf(sheet) * 100), saved = Math.round(openingZoom(sheet.zoom, Platform.isPhone) * 100);
 		this.openPicker(evt, [...new Set([...ZOOMS, now, saved])].sort((a, b) => a - b).map((z) => ({
-			title: z === saved ? `${z}% (as opened)` : `${z}%`, checked: z === now, run: () => {
-				this.zooms.set(sheet.name, z);
+			title: here && z === saved ? `${z}% (as opened)` : `${z}%`, checked: z === now, run: () => {
 				this.refocus = true;
-				this.render();
+				if (here) {
+					this.zooms.set(sheet.name, z);
+					this.render();
+				} else if (z !== now) void this.saveZoom(file, sheet, z);
 			},
 		})));
+	}
+
+	private async saveZoom(file: TFile, sheet: Sheet, percent: number): Promise<void> {
+		if (this.file !== file || this.movingRows()) return;
+		try {
+			await this.plugin.editor.replace(file, (before) => setZoom(before, sheet.name, percent, parseXml, serialize));
+		} catch (e) {
+			new Notice(`Couldn't save the zoom: ${(e as Error).message}`);
+		}
 	}
 
 	/** Excel's View › Headings, saved in the file, or for as long as it's open where the file can't keep it. */

@@ -94,7 +94,7 @@ describe("a sheet's zoom and headings", function () {
 		expect([r.shown, r.frozen, r.hit, r.same]).toEqual([true, true, "B55", true]);
 	});
 
-	it("drags a drawing by the sheet's own pixels at a zoom, and Zoom in the cell menu changes only what's shown", async function () {
+	it("drags a drawing by the sheet's own pixels at a zoom, and Zoom in the cell menu is saved in the file, but not from a phone", async function () {
 		const r = await browser.executeObsidian(async ({ app }, data) => {
 			const w = window as any;
 			const { file, view, root }: { file: any; view: any; root: HTMLElement } = await w.__open(data, "Big");
@@ -113,12 +113,18 @@ describe("a sheet's zoom and headings", function () {
 			const pick = await w.__until(() => Array.from(document.querySelectorAll<HTMLElement>(".menu .menu-item")).find((i) => i.textContent?.trim() === "75%"));
 			pick.click();
 			await w.__until(() => view.zoom === 0.75);
-			return { before, moved, zoom: view.zoom, same: file.stat.mtime === mtime, saved: Array.from(new Uint8Array(await app.vault.readBinary(file))) };
+			await w.__ingotSettle(500);
+			const out = { before, moved, zoom: view.zoom, same: file.stat.mtime === mtime, saved: Array.from(new Uint8Array(await app.vault.readBinary(file))) };
+			if (out.same) return { ...out, phone: true, undone: 1.5 };
+			view.undoRedo(false);
+			await w.__until(() => view.zoom === 1.5);
+			return { ...out, phone: false, undone: view.zoom };
 		}, data);
 		expect(r.before).toEqual({ col: 3, row: 5, x: 0, y: 0 });
 		expect(r.moved).toEqual({ col: 3, row: 5, x: 20, y: 10 });
-		expect([r.zoom, r.same]).toEqual([0.75, true]);
-		expect(await (await JSZip.loadAsync(new Uint8Array(r.saved as number[]))).file("xl/worksheets/sheet1.xml")!.async("string")).toContain(`zoomScale="150"`);
+		const phone = await browser.executeObsidian(({ obsidian }) => obsidian.Platform.isPhone);
+		expect([r.zoom, r.phone, r.undone]).toEqual([0.75, phone, 1.5]);
+		expect(await (await JSZip.loadAsync(new Uint8Array(r.saved as number[]))).file("xl/worksheets/sheet1.xml")!.async("string")).toContain(`zoomScale="${phone ? 150 : 75}"`);
 	});
 
 	it("hides the headings of a sheet that has them off, and shows and hides them from the cell menu, saved in the file", async function () {

@@ -1,14 +1,16 @@
 // Insert › PivotTable: a new pivot table on a sheet of its own, laid out as Excel lays one out (compact unless picked
 // otherwise, its items sorted), its values worked out by Refresh. Excel refreshes it again when it opens the file.
+import JSZip from "jszip";
 import { addContentType, addRel, freePath, relativeTarget } from "./comments";
-import { WORDS, keyOf, layoutPivot, order, orderDown, repeatsOverTotals, subtotalsOf } from "./pivot-layout";
+import { WORDS, keyOf, layoutPivot, order, orderDown, subtotalsOf } from "./pivot-layout";
 import type { LayoutField, PivotForm, PivotWords } from "./pivot-layout";
 import { badGroups, numberGroup, numberGroups } from "./pivot-numbers";
 import type { NumberGroups } from "./pivot-numbers";
-import { DATE_UNITS, isDateUnit, calcAt, calcNumber, dateGroups, fieldKey, fieldLabel, fieldUnit, groupField, groupItemKey, isoSecond } from "./pivot-dates";
-import type { FieldUnit, DateGroups, DateUnit } from "./pivot-dates";
+import { DATE_UNITS, badDates, isDateUnit, calcAt, calcNumber, dateGroups, fieldKey, fieldLabel, fieldUnit, groupField, groupItemKey, isoSecond } from "./pivot-dates";
+import type { DateGroups, DateRule, DateUnit, FieldUnit } from "./pivot-dates";
 import { calcField, filteredRecords, headingOf, refreshPivots } from "./pivot-refresh";
 import type { PivotRecord } from "./pivot-refresh";
+import { CALC_ITEM_FNS, MAX_ROWS, readItem } from "./pivot-items";
 import { mergesAt, sharedAttrs } from "./pivot-relay";
 import { pasteMerges } from "./merge";
 import { changeSheets, newSheetName } from "./sheets";
@@ -65,12 +67,16 @@ export interface PivotSpec {
 	valuesAt?: number;
 	/** Calculated fields, summed as values by their numbers (`calcNumber`): a name and a formula of other fields' sums. */
 	calculated?: PivotCalc[];
+	/** Calculated items: rows or columns of their own, in the order Excel solves them. */
+	items?: PivotCalcItem[];
 	/** Label, value and top-10 filters on row and column fields. */
 	filters?: PivotFilter[];
 	/** Fields sorted by a value's totals, or by label; the others keep the order they have. */
 	sorts?: PivotSort[];
 	/** Columns of numbers grouped by range ("10-19"). */
 	numberGroups?: NumberGroups[];
+	/** Columns of dates grouped by several days, or from and up to days of their own. */
+	dateRules?: DateRule[];
 }
 
 /** How a field's items are sorted: largest (or last) first or not, by a value (its place in `values`) or their labels. */
@@ -94,6 +100,10 @@ export const valueKey = (spec: PivotSpec, k: number, width: number) => {
 };
 
 export interface PivotCalc { name: string; formula: string }
+/** A calculated item: an item of a column made from others of its items ("Coasts" = East + West). */
+export interface PivotCalcItem { field: number; name: string; formula: string }
+/** What tells a calculated item from its field's others. */
+export const calcItemKey = (name: string) => `c${name.trim().toLowerCase()}`;
 
 /** A filter as Excel saves it: its kind (captionBeginsWith, valueGreaterThan, count…), the value it goes by (its place in
  *  `values`), what was typed, and its conditions. */
@@ -191,6 +201,12 @@ export function badPivot(spec: PivotSpec, headings: string[]): string | null {
 	if (both) return `${headings[both.field]!} is there both as it is and grouped. Use one or the other; "${fieldLabel(headings, both.field)} (days)" goes with its other groups.`;
 	const calc = badCalc(spec.calculated ?? [], headings);
 	if (calc) return calc;
+	const item = badItems(spec, headings);
+	if (item) return item;
+	for (const g of spec.dateRules ?? []) {
+		const by = units.flatMap((u) => (u.field === g.field && isDateUnit(u.unit) ? [u.unit] : [])), why = by.length ? badDates(g, headings[g.field]!, by) : null;
+		if (why) return why;
+	}
 	for (const g of spec.numberGroups ?? []) {
 		const why = placed.includes(g.field) ? badGroups(g, headings[g.field]!) : null;
 		if (why) return why;
@@ -214,6 +230,25 @@ export function badPivot(spec: PivotSpec, headings: string[]): string | null {
 	}
 	const lost = spec.values.find((v) => v.show && ALONG.has(v.show.as) && ![...spec.rows, ...spec.cols].includes(v.show.base ?? -1));
 	if (lost) return `${valueName(lost.fn, headings[lost.field] ?? "")} is worked out along a field. Pick one of the rows or columns for it.`;
+	return null;
+}
+
+/** Why a pivot table can't have these calculated items, or null; their formulas are read once its items are known. */
+function badItems(spec: PivotSpec, headings: string[]): string | null {
+	const list = spec.items ?? [], width = headings.length;
+	if (!list.length) return null;
+	for (const [i, it] of list.entries()) {
+		const name = it.name.trim(), field = headings[it.field] ?? "";
+		if (!name) return `Give ${field}'s calculated item a name.`;
+		if (list.some((x, k) => k !== i && x.field === it.field && x.name.trim().toLowerCase() === name.toLowerCase())) return `${field} has two calculated items named ${name}.`;
+		if (!it.formula.trim().replace(/^=/, "").trim()) return `Fill in ${name}'s formula, like =East+West with ${field}'s own items.`;
+		if (spec.values.some((v) => v.field === it.field)) return `${field} has calculated items, so it can't be a value too.`;
+		if (spec.pages?.includes(it.field)) return `${field} has calculated items, so it can't be a filter over the pivot table. Put it in the rows or columns.`;
+	}
+	const placed = [...spec.rows, ...spec.cols, ...(spec.pages ?? [])];
+	if (spec.values.some((v) => !CALC_ITEM_FNS.has(v.fn))) return "Calculated items only go with Sum, Count, Max, Min, Product and Count Numbers.";
+	if (spec.values.some((v, i) => spec.values.findIndex((x) => x.field === v.field) < i)) return "With calculated items, a field can be a value only once.";
+	if (placed.some((f) => fieldUnit(width, f).unit || spec.numberGroups?.some((g) => g.field === f))) return "A pivot table with calculated items can't have grouped fields.";
 	return null;
 }
 
@@ -262,6 +297,8 @@ export interface PivotPlace {
 	filtered?: Map<string, { hidden: Set<string>; shown: Set<string>; one: boolean }>;
 	/** Each field's own layout, by heading in lower case, when they aren't all the same. */
 	forms?: Map<string, PivotForm>;
+	/** The values' form among the row fields, when it isn't the fields'. */
+	valuesForm?: PivotForm;
 	/** Fields that show their items with no data, by heading in lower case. */
 	empties?: Set<string>;
 	/** Fields whose items' labels are repeated on each line, by heading in lower case. */
@@ -296,7 +333,7 @@ export interface PivotPlace {
  * Adds a sheet after the source's with a new pivot table at A3 (or lays one out at `place`). Returns the file and the
  * sheet's name. The pivot cache keeps no copy of the records; Excel reads the cells again when it opens the file.
  */
-export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: ParseXml, serialize: SerializeXml, place?: PivotPlace, passing?: Set<number>): Promise<{ bytes: Uint8Array; sheet: string; ref: string; path: string }> {
+export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: ParseXml, serialize: SerializeXml, place?: PivotPlace, passing?: [Set<number>, Set<number>]): Promise<{ bytes: Uint8Array; sheet: string; ref: string; path: string }> {
 	const asked = spec;
 	if ((await openPackage(data, parseXml)).strict) {
 		let made = { sheet: "", ref: "", path: "" };
@@ -333,8 +370,10 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const heading = headings[base]!, key = lower[base]!, had = place?.groups?.get(key) ?? [];
 		const vals = records.map((rec) => rec[base] ?? null);
 		if (vals.some((v) => (typeof v !== "number" && !blank(v)) || (typeof v === "number" && v < 0)) || vals.every(blank)) throw new PivotError(`${heading} has cells that aren't dates, so it can't be grouped. Change them first.`);
-		const of = dateGroups(vals.filter((v): v is number => typeof v === "number"), wb.date1904), empty = vals.some(blank) ? place?.words?.blank ?? "(blank)" : undefined;
-		const used = DATE_UNITS.filter((u) => had.includes(u) || placedUnits.some((p) => p.field === base && p.unit === u));
+		const rule = spec.dateRules?.find((g) => g.field === base), several = (rule?.days ?? 1) > 1;
+		const of = dateGroups(vals.filter((v): v is number => typeof v === "number"), wb.date1904, rule), empty = vals.some(blank) ? place?.words?.blank ?? "(blank)" : undefined;
+		if (typeof of === "string") throw new PivotError(`${heading} can't be grouped: ${of}.`);
+		const used = DATE_UNITS.filter((u) => (had.includes(u) && !several) || placedUnits.some((p) => p.field === base && p.unit === u));
 		for (const [i, unit] of used.entries()) {
 			const own = fieldKey(heading, unit), f = i === 0 ? base : headings.length;
 			if (i > 0) {
@@ -383,7 +422,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	if (spec.sorts) spec.sorts = spec.sorts.filter((s) => { const show = spec.values[s.measure ?? 0]?.show; return s.measure === undefined || used.has(s.field) || (!!spec.values[s.measure] && !(show && (ALONG.has(show.as) || /rank/i.test(show.as)))); });
 
 	/** An item, and what tells it from the others: an error isn't the text that reads the same. */
-	interface Item { v: V; key: string }
+	interface Item { v: V; key: string; calc?: boolean }
 	const keyAt = (rec: PivotRecord, f: number) => {
 		const made = owns.get(f);
 		if (made) {
@@ -394,6 +433,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const g = groups.get(f);
 		return g ? shared[f]![g.of.index(g.unit, rec[g.base] ?? null)]!.key : keyOf(rec[f] ?? null, rec.errors?.has(f));
 	};
+	const itemsOf = (f: number) => (f < width ? (spec.items ?? []).filter((it) => it.field === f) : []);
 	// Each field's items in the order they first appear (the cache's), and their sorted order (the pivot table's).
 	const shared = headings.map((_, f) => {
 		const g = groups.get(f), made = owns.get(f);
@@ -405,7 +445,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 			const key = keyAt(rec, f);
 			if (!seen.has(key)) seen.set(key, { v: blank(rec[f] ?? null) ? null : rec[f]!, key });
 		}
-		return [...seen.values()];
+		return [...seen.values(), ...itemsOf(f).map((it): Item => ({ v: it.name.trim(), key: calcItemKey(it.name), calc: true }))];
 	});
 	const pages = spec.pages ?? [];
 	const axisOf = (f: number) => (spec.rows.includes(f) ? "axisRow" : spec.cols.includes(f) ? "axisCol" : pages.includes(f) ? "axisPage" : null);
@@ -423,20 +463,21 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 			return `<cacheField name="${escName(headings[f]!)}" numFmtId="0"${made.unit ? ` databaseField="0"` : ""}>${numbers}<fieldGroup base="${base}">${rule}<groupItems count="${made.items.length}">${made.items.map((v) => (typeof v === "number" ? `<n v="${v}"/>` : v === null && made.made ? "<m/>" : `<s v="${escName(typeof v === "boolean" ? String(v).toUpperCase() : String(v ?? ""))}"/>`)).join("")}</groupItems></fieldGroup></cacheField>`;
 		}
 		if (g) {
-			const range = `<rangePr groupBy="${g.unit}" startDate="${g.of.start}" endDate="${g.of.end}"/><groupItems count="${g.items.length}">${g.items.map((v) => `<s v="${escName(v)}"/>`).join("")}</groupItems></fieldGroup></cacheField>`;
+			const range = `<rangePr${g.of.rule} groupBy="${g.unit}" startDate="${g.of.start}" endDate="${g.of.end}"${g.of.every > 1 ? ` groupInterval="${g.of.every}"` : ""}/><groupItems count="${g.items.length}">${g.items.map((v) => `<s v="${escName(v)}"/>`).join("")}</groupItems></fieldGroup></cacheField>`;
 			if (f !== g.base) return `<cacheField name="${escName(headings[f]!)}" numFmtId="0" databaseField="0"><fieldGroup base="${g.base}">${range}`;
 			const dates = [...new Set(records.flatMap((rec) => (typeof rec[f] === "number" ? [isoSecond(rec[f], wb.date1904)] : [])))], none = records.some((rec) => blank(rec[f] ?? null)), par = last.get(f);
 			const min = dates.reduce((a, b) => (a < b ? a : b)), max = dates.reduce((a, b) => (a > b ? a : b));
 			// Excel ends whole days at the day after the last.
-			return `<cacheField name="${escName(headings[f]!)}" numFmtId="14"><sharedItems${none ? "" : ` containsSemiMixedTypes="0"`} containsNonDate="0" containsDate="1" containsString="0"${none ? ` containsBlank="1"` : ""} minDate="${min}" maxDate="${max.endsWith("T00:00:00") ? g.of.end : max}" count="${dates.length + (none ? 1 : 0)}">${dates.map((v) => `<d v="${v}"/>`).join("")}${none ? "<m/>" : ""}</sharedItems><fieldGroup${par === undefined ? "" : ` par="${par}"`} base="${f}">${range}`;
+			return `<cacheField name="${escName(headings[f]!)}" numFmtId="14"><sharedItems${none ? "" : ` containsSemiMixedTypes="0"`} containsNonDate="0" containsDate="1" containsString="0"${none ? ` containsBlank="1"` : ""} minDate="${min}" maxDate="${max.endsWith("T00:00:00") ? g.of.past : max}" count="${dates.length + (none ? 1 : 0)}">${dates.map((v) => `<d v="${v}"/>`).join("")}${none ? "<m/>" : ""}</sharedItems><fieldGroup${par === undefined ? "" : ` par="${par}"`} base="${f}">${range}`;
 		}
 		const vals = records.map((rec) => rec[f] ?? null);
 		// A field of numbers only that isn't rows or columns needs no list of its items, as Excel saves it.
-		const list = !!axisOf(f) || [...owns.values()].some((g) => g.base === f) || !!place?.sliced?.has(lower[f]!) || vals.some((v) => typeof v === "boolean" || (typeof v === "string" && v !== ""));
-		const items = list ? shared[f]!.map(({ v, key }) => (v === null ? "<m/>" : typeof v === "number" ? `<n v="${v}"/>` : typeof v === "boolean" ? `<b v="${v ? 1 : 0}"/>` : `<${key.startsWith("e") ? "e" : "s"} v="${escName(v)}"/>`)) : [];
+		const list = !!axisOf(f) || [...owns.values()].some((g) => g.base === f) || !!place?.sliced?.has(lower[f]!) || itemsOf(f).length > 0 || vals.some((v) => typeof v === "boolean" || (typeof v === "string" && v !== ""));
+		const items = list ? shared[f]!.map(({ v, key, calc }) => (calc ? `<s v="${escName(String(v))}" f="1"/>` : v === null ? "<m/>" : typeof v === "number" ? `<n v="${v}"/>` : typeof v === "boolean" ? `<b v="${v ? 1 : 0}"/>` : `<${key.startsWith("e") ? "e" : "s"} v="${escName(v)}"/>`)) : [];
 		// The field its groups picked by hand are.
 		const picked = [...owns].find(([, g]) => g.made && g.unit && g.base === f)?.[0] ?? -1;
-		const attrs = sharedAttrs(vals, list, items.length).map(([k, v]) => `${k}="${v}"`);
+		// A calculated item is text among its field's items, whatever they are.
+		const attrs = sharedAttrs([...vals, ...itemsOf(f).map((it) => it.name.trim())], list, items.length).map(([k, v]) => `${k}="${v}"`);
 		return `<cacheField name="${escName(headings[f]!)}" numFmtId="0"><sharedItems${attrs.length ? ` ${attrs.join(" ")}` : ""}${items.length ? `>${items.join("")}</sharedItems>` : "/>"}${picked < 0 ? "" : `<fieldGroup par="${picked}"/>`}</cacheField>`;
 	};
 	// What an item shows: its own name, when it was given one.
@@ -448,7 +489,16 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const own = new Map((sort && sort.measure === undefined ? [] : place?.itemOrder?.get(lower[f]!) ?? []).map((k, i) => [k, i]));
 		const at = (it: Item) => own.get(it.key) ?? own.size;
 		const by = !own.size && (sort ? sort.measure === undefined && sort.down : place?.fieldOptions?.get(lower[f]!)?.["sortType"] === "descending") ? orderDown : order;
-		return shared[f]!.map((it, x) => ({ ...it, x })).sort((a, b) => at(a) - at(b) || (!own.size && owns.get(f)?.blankLast ? Number(a.x === 0) - Number(b.x === 0) : 0) || (groups.has(f) || owns.get(f)?.range ? (by === orderDown ? b.x - a.x : a.x - b.x) : by(nameOf(f, a), nameOf(f, b))));
+		return shared[f]!.map((it, x) => ({ ...it, x })).sort((a, b) => at(a) - at(b) || (own.size || !(sort || place?.fieldOptions?.get(lower[f]!)?.["sortType"]) ? Number(!!a.calc) - Number(!!b.calc) : 0) || (!own.size && owns.get(f)?.blankLast ? Number(a.x === 0) - Number(b.x === 0) : 0) || (groups.has(f) || owns.get(f)?.range ? (by === orderDown ? b.x - a.x : a.x - b.x) : by(nameOf(f, a), nameOf(f, b))));
+	});
+
+	// Each calculated item's formula, by the items its field has now.
+	const listed = (spec.items ?? []).map((it) => {
+		const f = it.field, name = it.name.trim(), list = shared[f]!.map((x) => String(x.v === null ? "(blank)" : typeof x.v === "boolean" ? String(x.v).toUpperCase() : x.v)), at = shared[f]!.findIndex((x) => x.key === calcItemKey(name));
+		if (list.findIndex((x) => x.trim().toLowerCase() === name.toLowerCase()) < at) throw new PivotError(`${headings[f]!} already has an item named ${name}.`);
+		const formula = it.formula.trim().replace(/^=/, "").trim(), read = readItem(formula, headings[f]!, list, sorted[f]!.map((x) => x.x), at);
+		if (typeof read === "string") throw new PivotError(`Calculated item ${name} ${read}.`);
+		return `<calculatedItem formula="${escName(formula)}"><pivotArea cacheIndex="1" outline="0" fieldPosition="0"><references count="1"><reference field="${f}" count="1"><x v="${at}"/></reference></references></pivotArea></calculatedItem>`;
 	});
 
 	// The new sheet, after the source.
@@ -467,7 +517,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	// The cache: where the records are, and each field's items.
 	const cachePath = freePath(pkg, "xl/pivotCache/pivotCacheDefinition", ".xml");
 	const srcRef = `${indexToCol(c1)}${r1}:${indexToCol(c2)}${r2}`;
-	pkg.zip.file(cachePath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<pivotCacheDefinition xmlns="${NS_MAIN}" xmlns:r="${NS_REL}" saveData="0" refreshOnLoad="1"${place?.missingItemsLimit !== undefined ? ` missingItemsLimit="${esc(place.missingItemsLimit)}"` : ""} createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="${records.length}"><cacheSource type="worksheet"><worksheetSource ${place?.source !== undefined || spec.source !== undefined ? `name="${escName((place?.source ?? spec.source)!)}"` : `ref="${srcRef}" sheet="${esc(src.name)}"`}/></cacheSource><cacheFields count="${headings.length}">${headings.map((_, f) => cacheField(f)).join("")}</cacheFields></pivotCacheDefinition>`);
+	pkg.zip.file(cachePath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<pivotCacheDefinition xmlns="${NS_MAIN}" xmlns:r="${NS_REL}" saveData="0" refreshOnLoad="1"${place?.missingItemsLimit !== undefined ? ` missingItemsLimit="${esc(place.missingItemsLimit)}"` : ""} createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="${records.length}"><cacheSource type="worksheet"><worksheetSource ${place?.source !== undefined || spec.source !== undefined ? `name="${escName((place?.source ?? spec.source)!)}"` : `ref="${srcRef}" sheet="${esc(src.name)}"`}/></cacheSource><cacheFields count="${headings.length}">${headings.map((_, f) => cacheField(f)).join("")}</cacheFields>${listed.length ? `<calculatedItems count="${listed.length}">${listed.join("")}</calculatedItems>` : ""}</pivotCacheDefinition>`);
 	await addContentType(pkg, parseXml, serialize, cachePath, "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml");
 	const wbRelsName = relsPath(pkg.wbPath);
 	const wbRels = parseXml((await pkg.read(wbRelsName)) ?? "");
@@ -524,6 +574,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const cols = spec.cols;
 	// Each field's own options, with this layout's and its subtotals'.
 	const form = spec.layout ?? "compact";
+	const valuesForm = place?.valuesForm ?? form;
 	const formOf = (f: number): PivotForm => place?.forms?.get(lower[f]!) ?? form;
 	const fieldAttrs = headings.map((_, f) => {
 		const form = formOf(f);
@@ -552,7 +603,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		// One that hides only the blank goes with the blanks, as when the table is refreshed.
 		if (!has.one && axisOf(f) && !place?.sliced?.has(lower[f]!) && has.hidden.size === 1 && has.hidden.has(keyOf(null)) && !all.includes(keyOf(null))) continue;
 		const takesNew = !has.one && fieldAttrs[f]!["includeNewItemsInFilter"] === "1";
-		const out = new Set(all.flatMap((k, i) => ((takesNew ? has.hidden.has(k) : !has.shown.has(k)) ? [i] : [])));
+		const out = new Set(all.flatMap((k, i) => ((takesNew || sorted[f]![i]!.calc ? has.hidden.has(k) : !has.shown.has(k)) ? [i] : [])));
 		if (!out.size) continue;
 		if (has.one && pages.includes(f)) one.set(f, all.findIndex((k) => has.shown.has(k)));
 		else {
@@ -560,7 +611,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 			fieldAttrs[f]!["multipleItemSelectionAllowed"] = "1";
 		}
 	}
-	const kept = records.filter((rec, i) => (!passing || passing.has(i)) && [...left].every(([f, out]) => !out.has(posOf[f]!.get(keyAt(rec, f))!)) && [...one].every(([f, k]) => posOf[f]!.get(keyAt(rec, f)) === k));
+	const kept = records.filter((rec) => [...left].every(([f, out]) => !out.has(posOf[f]!.get(keyAt(rec, f))!)) && [...one].every(([f, k]) => posOf[f]!.get(keyAt(rec, f)) === k));
 	if (!kept.length) throw new PivotError("The pivot table's filters leave nothing to show. Show more items in Excel first.");
 	pages.forEach((f, i) => {
 		put(i + 1, 1, place?.fieldNames?.get(lower[f]!) ?? headings[f]!);
@@ -582,6 +633,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		valueNames.push(nm);
 	});
 	const many = spec.values.length > 1;
+	const filtered = !!(spec.filters?.length || place?.timed?.length);
 	// Excel's classic layout goes with the tabular form.
 	const classic = form === "tabular" && isOn(place?.options?.["gridDropZones"]);
 	const layoutField = (f: number, L: number, axis: number[]): LayoutField => {
@@ -592,7 +644,8 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 			name: place?.fieldNames?.get(lower[f]!) ?? headings[f]!, label: at,
 			text: (k) => { const v = at(k); return typeof v === "number" && fmt ? formatNumber(v, fmt, wb.date1904) : typeof v === "boolean" ? String(v).toUpperCase() : String(v); },
 			subtotal: !!fns.length || !isOff(o["defaultSubtotal"]), top: !isOff(o["subtotalTop"]) && fns.length < 2, ...(fns.length ? { fns } : {}),
-			all: !!place?.empties?.has(lower[f]!), list: sorted[f]!.flatMap((_, k) => (left.get(f)?.has(k) ? [] : [k])), blank: isOn(o["insertBlankRow"]), fill: !!place?.fill?.has(lower[f]!),
+			// With filters, filling it in lays those with no data out, where they pass.
+			all: !!place?.empties?.has(lower[f]!) && !filtered, list: sorted[f]!.flatMap((_, k) => (left.get(f)?.has(k) ? [] : [k])), blank: isOn(o["insertBlankRow"]), fill: !!place?.fill?.has(lower[f]!),
 			closed: (k) => !!shut?.has(sorted[f]![k]!.key),
 			...(lines?.size && byValue ? { rank: (path: number[]) => lines.get(lineKey(path.map((k, i) => ({ field: lower[axis[i]!]!, key: sorted[axis[i]!]![k]!.key })))) ?? lines.size + path[L]! } : {}),
 		};
@@ -601,9 +654,17 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	const said = { ...WORDS, ...place?.words };
 	const words = { ...said, grand: captions?.grand ?? said.grand, row: captions?.row ?? said.row, col: captions?.col ?? said.col, values: place?.options?.["dataCaption"] ?? said.values };
 	const grandRow = spec.grandRow ?? !isOff(place?.options?.["rowGrandTotals"]), grandCol = spec.grandCol ?? !isOff(place?.options?.["colGrandTotals"]);
-	const pathOf = (fields: number[]) => kept.map((rec) => fields.map((f) => posOf[f]!.get(keyAt(rec, f))!));
-	const lay = { form, colCompact: headings.some((_, f) => formOf(f) === "compact"), rows: spec.rows.map((f, i, all) => ({ ...layoutField(f, i, all), form: formOf(f) })), cols: cols.map(layoutField), rowLeaves: pathOf(spec.rows), colLeaves: cols.length ? pathOf(cols) : [], values: valueNames, grandRow, grandCol, headers: !isOff(place?.options?.["showHeaders"]), valuesRow: !place?.noValuesRow, classic, merge: isOn(place?.options?.["mergeItem"]), words, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt };
-	const layout = place?.empties?.size && [...spec.rows, ...cols].some((f) => place.empties!.has(lower[f]!)) && spec.filters?.length ? "it shows items with no data, and is filtered by labels or values" : repeatsOverTotals(lay) ? "it repeats labels beside subtotals" : cols.slice(0, -1).some((f) => place?.fill?.has(lower[f]!)) ? "it repeats a column field's labels" : layoutPivot(lay);
+	// A calculated item is on a line with every item that shows of the other fields.
+	const axes = [...spec.rows, ...cols], sets = axes.map((f) => sorted[f]!.flatMap((_, k) => (left.get(f)?.has(k) ? [] : [k])));
+	let made: number[][] = [];
+	if (axes.some((f) => itemsOf(f).length)) {
+		if (sets.reduce((n, s) => n * s.length, 1) > MAX_ROWS) throw new PivotError("Its calculated items would make too many rows. Use fewer fields with them.");
+		made = sets.reduce<number[][]>((paths, s) => paths.flatMap((p) => s.map((k) => [...p, k])), [[]]).filter((p) => p.some((k, i) => sorted[axes[i]!]![k]!.calc));
+	}
+	const placeIn = passing && new Map(records.map((rec, i) => [rec, i]));
+	const pathOf = (fields: number[], axis: 0 | 1) => [...kept.filter((rec) => !passing || passing[axis].has(placeIn!.get(rec)!)).map((rec) => fields.map((f) => posOf[f]!.get(keyAt(rec, f))!)), ...made.map((p) => fields.map((f) => p[axes.indexOf(f)]!))];
+	const lay = { form, colCompact: headings.some((_, f) => formOf(f) === "compact"), rows: spec.rows.map((f, i, all) => ({ ...layoutField(f, i, all), form: formOf(f) })), cols: cols.map(layoutField), rowLeaves: pathOf(spec.rows, 0), colLeaves: cols.length ? pathOf(cols, 1) : [], values: valueNames, grandRow, grandCol, headers: !isOff(place?.options?.["showHeaders"]), valuesRow: !place?.noValuesRow, classic, merge: isOn(place?.options?.["mergeItem"]), words, valuesOnRows: spec.valuesOnRows, valuesAt: spec.valuesAt, valuesForm };
+	const layout = layoutPivot(lay);
 	if (typeof layout === "string") throw new PivotError(`Ingot can't lay the pivot table out with these fields: ${layout}. Change them in Excel.`);
 	for (const cell of layout.cells) {
 		const r = top - 1 + cell.r, at = cell.item;
@@ -631,11 +692,12 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		// By one item's values, while its field is still across from this one and has it.
 		const beside = spec.rows.includes(f) ? cols : spec.rows, found = (sort?.at ?? []).map((x) => ({ field: x.field, k: beside.includes(x.field) ? posOf[x.field]!.get(x.key) : undefined })), across = found.some((x) => x.k === undefined) ? [] : found;
 		const scope = sort?.measure === undefined ? "" : `<autoSortScope><pivotArea dataOnly="0" outline="0" fieldPosition="0"><references count="${1 + across.length}"><reference field="4294967294" count="1" selected="0"><x v="${sort.measure}"/></reference>${across.map((x) => `<reference field="${x.field}" count="1" selected="0"><x v="${x.k!}"/></reference>`).join("")}</references></pivotArea></autoSortScope>`;
-		if (!axis && !off.includes(f)) return ext || scope ? `<pivotField${data} showAll="0">${scope}${ext}</pivotField>` : `<pivotField${data} showAll="0"/>`;
+		// A field with calculated items lists them wherever it is, or Excel repairs the file.
+		if (!axis && !off.includes(f) && !itemsOf(f).length) return ext || scope ? `<pivotField${data} showAll="0">${scope}${ext}</pivotField>` : `<pivotField${data} showAll="0"/>`;
 		const fns = subtotalsOf((a) => fieldAttrs[f]![a] ?? null), totals = fns.length ? fns : isOff(fieldAttrs[f]!["defaultSubtotal"]) ? [] : ["default"];
 		const items = sorted[f]!.map((it, k) => {
 			const named = place?.itemNames?.get(lower[f]!)?.get(it.key);
-			return `<item${named !== undefined ? ` n="${escName(named)}"` : ""}${left.get(f)?.has(k) ? ` h="1"` : ""}${place?.closed?.get(lower[f]!)?.has(it.key) ? ` sd="0"` : ""} x="${it.x}"/>`;
+			return `<item${it.calc ? ` f="1"` : ""}${named !== undefined ? ` n="${escName(named)}"` : ""}${left.get(f)?.has(k) ? ` h="1"` : ""}${place?.closed?.get(lower[f]!)?.has(it.key) ? ` sd="0"` : ""} x="${it.x}"/>`;
 		});
 		return `<pivotField${axis ? ` axis="${axis}"` : ""}${data}${place?.empties?.has(lower[f]!) ? "" : ` showAll="0"`}${measured.has(f) ? ` measureFilter="1"` : ""}><items count="${items.length + totals.length}">${items.join("")}${totals.map((t) => `<item t="${t}"/>`).join("")}</items>${scope}${ext}</pivotField>`;
 	};
@@ -676,7 +738,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		dataCaption: "Values", ...own, updatedVersion: "6", minRefreshableVersion: "3", createdVersion: "6",
 		...(onRows ? { dataOnRows: "1" } : {}), ...(many && valuesAt < axis.length ? { dataPosition: String(valuesAt) } : {}),
 		...(grandRow ? {} : { rowGrandTotals: "0" }), ...(grandCol ? {} : { colGrandTotals: "0" }),
-		...(form === "compact" ? {} : { compact: "0", compactData: "0" }), ...(form === "tabular" ? {} : { outline: "1", outlineData: "1" }),
+		...(valuesForm === "compact" ? {} : { compact: "0", compactData: "0" }), ...(valuesForm === "tabular" ? {} : { outline: "1", outlineData: "1" }),
 	};
 	const pageCounts = pages.length ? ` rowPageCount="${pages.length}" colPageCount="1"` : "";
 	const ref = `${spot(top, 1)}:${spot(lastRow, layout.width)}`;
@@ -688,8 +750,11 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		// Laid out with everything first, to work out what its filters keep, then with just those.
 		const keeps = filteredRecords(parseXml(defXml), parseXml((await pkg.read(cachePath))!), records, wb.date1904);
 		if (typeof keeps === "string") throw new PivotError(`Ingot can't work out the pivot table's filters: ${keeps}. Change them in Excel.`);
-		if (!keeps.size) throw new PivotError("The pivot table's filters leave nothing to show. Change them first.");
-		return createPivot(data, asked, parseXml, serialize, place, new Set(records.flatMap((rec, i) => (keeps.has(rec) ? [i] : []))));
+		const at = new Map(records.map((rec, i) => [rec, i]));
+		// Filters that leave nothing: laid out with one record, for filling it in to empty as a refresh does.
+		if (!keeps[0].length) { const one = new Set([at.get(kept[0]!)!]); return createPivot(data, asked, parseXml, serialize, place, [one, one]); }
+		const nth = (recs: PivotRecord[]) => new Set(recs.flatMap((rec) => at.get(rec) ?? []));
+		return createPivot(data, asked, parseXml, serialize, place, [nth(keeps[0]), nth(keeps[1])]);
 	}
 	pkg.zip.file(defPath, defXml);
 	await addContentType(pkg, parseXml, serialize, defPath, "application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml");
@@ -704,11 +769,18 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 	bytes = await save(pkg.zip);
 
 	bytes = await applyEdits(bytes, edits, parseXml, serialize);
+	// The values' too: filling it in may move its rows, and their formats go with them.
+	const under = wb.sheets.find((x) => x.name === sheetName);
+	for (const [at, numFmt] of valueFormats) {
+		const has = wb.styles?.[under?.cells.get(at)?.style ?? under?.blank?.get(at) ?? 0]?.fmt ?? "General";
+		if (has === "General") looks.set(at, { change: { ...looks.get(at)?.change, numFmt } });
+	}
 	if (formats.size) bytes = await applyNumberFormats(bytes, sheetName, formats, parseXml, serialize);
 	bytes = await applyCellFormats(bytes, sheetName, looks, parseXml, serialize);
 	if (layout.merges.length) bytes = await pasteMerges(bytes, sheetName, mergesAt(layout, { r1: top + row0 - 1, c1: col0 }), true, parseXml, serialize);
 	// Only this one: the workbook's others keep what they show until they're refreshed.
 	const { bytes: filled, report } = await refreshPivots(bytes, parseXml, serialize, { only: defPath, sorted: !!spec.sorts?.some((s) => s.measure !== undefined && [...spec.rows, ...spec.cols].includes(s.field)) });
 	if (report.skipped.length) throw new PivotError(`The new pivot table couldn't be worked out: ${report.skipped.join("; ")}.`);
-	return { bytes: valueFormats.size ? await applyNumberFormats(filled, sheetName, valueFormats, parseXml, serialize) : filled, sheet: sheetName, ref, path: defPath };
+	const now = report.relaid.length ? /<(?:\w+:)?location\b[^>]*?\sref="([^"]+)"/.exec((await (await JSZip.loadAsync(filled)).file(defPath)?.async("string")) ?? "")?.[1] : undefined;
+	return { bytes: filled, sheet: sheetName, ref: now ?? ref, path: defPath };
 }

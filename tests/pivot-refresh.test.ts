@@ -198,16 +198,6 @@ test("value and top-10 filters: each item's total decides what shows, within eac
 	assert.deepEqual(await Promise.all(["A4", "A5", "A6", "B6", "A7", "B7", "A8", "A9", "A10", "B10"].map((ref) => value(r.bytes, nested.sheet, ref))), ["East", "A", "North", 8, "B", 8, "South", "B", "Grand Total", 23]);
 });
 
-test("calculated items are still left for Excel", async () => {
-	const { salesPivot } = await import("./pivot-book");
-	const one = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);
-	const zip = await JSZip.loadAsync(one.bytes);
-	const def = await zip.file("xl/pivotTables/pivotTable1.xml")!.async("string");
-	zip.file("xl/pivotTables/pivotTable1.xml", def.replace('<item t="default"/>', '<item f="1" x="3"/><item t="default"/>'));
-	const { report } = await refreshPivots(await zip.generateAsync({ type: "uint8array" }), parseXml, serialize);
-	assert.match(report.skipped[0] ?? "", /calculated items/);
-});
-
 test("a column only a calculated field reads, renamed: left for Excel rather than read as 0", async () => {
 	const { salesPivot, withCalcField } = await import("./pivot-book");
 	const made = await salesPivot({ rows: [0], cols: [], values: [{ field: 3, fn: "sum" }] }, parseXml, serialize);

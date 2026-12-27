@@ -268,7 +268,11 @@ describe("Ingot", function () {
 			const bar = () => (document.querySelector(".workspace-leaf.mod-active .ingot-cellinfo") as HTMLElement).innerText;
 			const jumped = { selected: grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref, bar: bar(), drawn: drawn() };
 			// Arrow keys walk past the rows drawn so far.
-			for (let i = 0; i < 80; i++) grid.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+			const drawnFrom = new Set<string | undefined>();
+			for (let i = 0; i < 80; i++) {
+				grid.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+				drawnFrom.add(grid.querySelector<HTMLElement>("tbody tr:not(.ingot-spacer)")?.dataset.row);
+			}
 			await (window as any).__ingotSettle(100);
 			const walked = grid.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref;
 			// To the bottom: the last row is there, just past the data.
@@ -289,12 +293,14 @@ describe("Ingot", function () {
 				shown: g2.querySelector<HTMLElement>("td[data-ref=B29990]")?.innerText,
 				selected: g2.querySelector<HTMLElement>(".is-highlighted")?.dataset.ref,
 			};
-			return { jumped, walked, bottom, saved };
+			return { jumped, walked, batches: (app as any).isMobile ? 0 : drawnFrom.size, bottom, saved };
 		}, book);
 		expect(r.jumped.selected).toBe("B25000");
 		expect(r.jumped.bar).toContain("Ledger!B25000");
 		expect(r.jumped.drawn).toBeLessThan(300);
 		expect(r.walked).toBe("B25080");
+		// Rows come a batch at a time: with an older installer each change costs Obsidian over 80 MB.
+		expect(r.batches).toBeLessThan(10);
 		expect(r.bottom.last).toBe(30_020);
 		expect(r.bottom.drawn).toBeLessThan(300);
 		expect(r.saved).toEqual({ value: "42", shown: "42", selected: "B29991" });

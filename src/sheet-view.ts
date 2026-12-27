@@ -31,7 +31,24 @@ export const openingZoom = (percent: number | undefined, phone: boolean): number
 export const zoomed = (px: number, zoom: number): number => (zoom === 1 || px <= 0 ? px : Math.max(1, Math.round(px * zoom)));
 
 /** View › Headings: whether the sheet shows its row and column headings. */
-export async function setHeadings(data: ArrayBuffer | Uint8Array, sheetName: string, show: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+export function setHeadings(data: ArrayBuffer | Uint8Array, sheetName: string, show: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	return changeView(data, sheetName, (view) => {
+		if (show) view.removeAttribute("showRowColHeaders");
+		else view.setAttribute("showRowColHeaders", "0");
+	}, parseXml, serialize);
+}
+
+/** View › Zoom: the zoom the sheet is saved at, in percent. */
+export function setZoom(data: ArrayBuffer | Uint8Array, sheetName: string, percent: number, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	return changeView(data, sheetName, (view) => {
+		// Page Layout and Page Break Preview keep a zoom of their own there.
+		if ((view.getAttribute("view") || "normal") === "normal") view.setAttribute("zoomScale", String(percent));
+		view.setAttribute("zoomScaleNormal", String(percent));
+	}, parseXml, serialize);
+}
+
+/** Changes a sheet's first <sheetView>, made when it has none. */
+async function changeView(data: ArrayBuffer | Uint8Array, sheetName: string, change: (view: Element) => void, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	const pkg = await openPackage(data, parseXml);
 	const part = await pkg.sheetPath(sheetName);
 	const doc = parseXml((await pkg.read(part))!), ws = doc.documentElement;
@@ -43,8 +60,7 @@ export async function setHeadings(data: ArrayBuffer | Uint8Array, sheetName: str
 		views.insertBefore(view = newElement(doc, "sheetView"), views.firstChild);
 		view.setAttribute("workbookViewId", "0");
 	}
-	if (show) view.removeAttribute("showRowColHeaders");
-	else view.setAttribute("showRowColHeaders", "0");
+	change(view);
 	pkg.zip.file(part, serialize(doc));
 	return save(pkg.zip);
 }

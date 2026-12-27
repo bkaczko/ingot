@@ -1,6 +1,7 @@
 // Numbers grouped in a pivot table (Excel's Group: starting at, ending at, by): "10-19", "20-29"…, with a group before
 // the first and one after the last. The groups take the column's own place in the cache.
-import { addItems } from "./pivot-relay";
+import { dateGroups, dateRule, groupsNow } from "./pivot-dates";
+import { addItems, dropItems, usesItem } from "./pivot-relay";
 import type { PivotRecord } from "./pivot-refresh";
 import type { Rect } from "./styles";
 import { indexToCol } from "./xlsx";
@@ -71,40 +72,66 @@ export function numberColumns(sheet: Sheet, rect: Rect, dates: number[]): number
 	});
 }
 
-/** Groups the numbers again when the records have some past the ends Excel sets itself, or empty cells for the first
- *  time, as its Refresh does: in the cache, and the pivot tables on it (`defs`). Returns the groups now named
- *  otherwise, with the names they had, which the cells still show; null when nothing changed. */
-export function growNumbers(cache: Document, defs: Document[], records: PivotRecord[], skip: (field: string) => boolean): Map<El, string> | null {
+/** Groups that are gone, still listed for the cells that show them until the pivot table is laid out again. */
+export const SPARE = new WeakSet<El>();
+
+/** Takes the groups that are gone out of the cache and the pivot tables on it (`defs`), laid out without them. */
+export function dropSpare(cache: Document, defs: Document[]): void {
+	for (const [f, cf] of kids(kid(cache.documentElement, "cacheFields"), "cacheField").entries()) {
+		const list = kid(kid(cf, "fieldGroup"), "groupItems"), items = elements(list), n = items.filter((it) => !SPARE.has(it)).length;
+		if (!list || n === items.length) continue;
+		for (const it of items.slice(n)) list.removeChild(it);
+		list.setAttribute("count", String(n));
+		for (const def of defs) dropItems(def, f, n);
+	}
+}
+
+/** Groups the numbers, and dates grouped by several days, again from the records' first to their last, where Excel sets
+ *  those ends itself, as its Refresh does: in the cache, and the pivot tables on it (`defs`). Returns the groups now
+ *  named otherwise, with the names they had, which the cells still show; null when nothing changed. */
+export function growNumbers(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean, skip: (field: string) => boolean): Map<El, string> | null {
 	const fields = kids(kid(cache.documentElement, "cacheFields"), "cacheField");
 	const renamed = new Map<El, string>();
 	let grew = false;
 	for (const [f, cf] of fields.entries()) {
 		const g = kid(cf, "fieldGroup"), range = kid(g, "rangePr"), list = kid(g, "groupItems");
-		if (!g || !range || !list || (range.getAttribute("groupBy") ?? "range") !== "range" || Number(g.getAttribute("base") ?? f) !== f || skip(cf.getAttribute("name") ?? "")) continue;
-		const had = elements(list).map((it) => it.getAttribute("v") ?? ""), rule = groupsOf(f, range), from = Number(range.getAttribute("startNum") ?? 0), to = Number(range.getAttribute("endNum") ?? 0);
+		if (!g || !range || !list || Number(g.getAttribute("base") ?? f) !== f || skip(cf.getAttribute("name") ?? "")) continue;
+		const by = range.getAttribute("groupBy") ?? "range", dated = by === "days" && Number(range.getAttribute("groupInterval") ?? 1) > 1;
+		if (by !== "range" && !dated) continue;
+		const had = elements(list).map((it) => it.getAttribute("v") ?? ""), rule: { start?: number; end?: number } = dated ? dateRule(f, range, date1904)! : groupsOf(f, range);
+		const before = dated ? groupsNow(range, date1904) : null;
+		if (typeof before === "string") continue;
+		const from = Number(range.getAttribute("startNum") ?? 0), to = Number(range.getAttribute("endNum") ?? 0);
 		const vals = records.map((r) => r[f] ?? null), empty = vals.some((v) => v === null || v === ""), nums = vals.filter((v): v is number => typeof v === "number");
 		if (!nums.length || nums.length + vals.filter((v) => v === null || v === "").length !== vals.length) continue;
-		const past = nums.some((v) => (rule.start === undefined && v < from) || (rule.end === undefined && v > to));
-		if (!past && !(empty && had[0] === `<${from}`)) continue;
 		// Named as Excel names them: anything else is left.
 		const integers = kid(cf, "sharedItems")?.getAttribute("containsInteger");
-		const was = numberGroups({ ...rule, start: from, end: to }, integers === "1" || integers === "true" ? [] : [0.5]);
+		const was = before ? { items: before.items("days") } : numberGroups({ ...groupsOf(f, range), start: from, end: to }, integers === "1" || integers === "true" ? [] : [0.5]);
 		if (typeof was === "string" || was.items.length !== had.length || was.items.some((v, i) => i > 0 && v !== had[i])) continue;
-		const now = numberGroups(rule, nums, empty ? "(blank)" : undefined);
-		if (typeof now === "string" || now.items.length < had.length) continue;
+		const days = dated ? nums.some((v) => v < 0) ? "some aren't dates" : dateGroups(nums, date1904, rule) : null;
+		if (typeof days === "string") continue;
+		const now = days ? { start: days.start, end: days.end, items: days.items("days", undefined, empty ? "(blank)" : undefined) } : numberGroups(groupsOf(f, range), nums, empty ? "(blank)" : undefined);
+		if (typeof now === "string") continue;
+		// The first group, for empty cells, keeps its name once there are none.
+		if (now.items.length === had.length && now.items.every((v, i) => v === had[i] || (i === 0 && !empty))) continue;
+		const gone = (x: number) => x >= now.items.length;
 		const pfs = defs.map((d) => kids(kid(d.documentElement, "pivotFields"), "pivotField")[f]);
 		// Items hidden or named by hand would be other groups once they all start elsewhere.
-		if (now.start !== from && pfs.some((pf) => kids(kid(pf, "items"), "item").some((it) => it.getAttribute("h") === "1" || it.getAttribute("n") !== null))) continue;
+		const moves = before ? now.start !== before.start : now.start !== from;
+		if (pfs.some((pf) => kids(kid(pf, "items"), "item").some((it) => (moves || gone(Number(it.getAttribute("x") ?? -1))) && (it.getAttribute("h") === "1" || it.getAttribute("n") !== null)))) continue;
+		// Nor where something goes by a group that's gone.
+		if (gone(had.length - 1) && defs.some((d) => usesItem(d, f, gone))) continue;
 		// Nor can another pivot table on this cache follow, laid out by the names it shows.
-		if (had.some((v, i) => v !== now.items[i] && i < had.length - 1) && pfs.slice(1).some((pf) => /^axis(Row|Col)$/.test(pf?.getAttribute("axis") ?? ""))) continue;
+		if ((gone(had.length - 1) || had.some((v, i) => v !== now.items[i] && i < had.length - 1)) && pfs.slice(1).some((pf) => /^axis(Row|Col)$/.test(pf?.getAttribute("axis") ?? ""))) continue;
 		for (const el of elements(list)) list.removeChild(el);
 		for (const [i, v] of now.items.entries()) { const s = cache.createElementNS(cache.documentElement.namespaceURI, "s"); s.setAttribute("v", v); list.appendChild(s); if (had[i] !== undefined && had[i] !== v) renamed.set(s, had[i]); }
-		list.setAttribute("count", String(now.items.length));
-		range.setAttribute("startNum", String(now.start));
-		range.setAttribute("endNum", String(now.end));
-		const added = Array.from({ length: now.items.length - had.length }, (_, i) => had.length + i);
+		for (const v of had.slice(now.items.length)) { const s = cache.createElementNS(cache.documentElement.namespaceURI, "s"); s.setAttribute("v", v); SPARE.add(s); list.appendChild(s); }
+		list.setAttribute("count", String(elements(list).length));
+		range.setAttribute(dated ? "startDate" : "startNum", String(now.start));
+		range.setAttribute(dated ? "endDate" : "endNum", String(now.end));
+		const added = Array.from({ length: Math.max(0, now.items.length - had.length) }, (_, i) => had.length + i);
 		// The empty cells' group stays last.
-		if (added.length) for (const def of defs) addItems(def, f, added, [], (x) => (x === 0 && empty && rule.start === undefined ? Infinity : x));
+		if (added.length) for (const def of defs) addItems(def, f, added, [], (x) => (x === 0 && empty && !dated && rule.start === undefined ? Infinity : x));
 		grew = true;
 	}
 	return grew ? renamed : null;

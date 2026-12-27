@@ -1,11 +1,12 @@
 // Windows for names, data validation, conditional formatting and table names.
 import type { NumberGroups } from "./pivot-numbers";
 import { nextGroupName, withGroup, type PickedField, type PickedGroup } from "./pivot-picked";
-import { DATE_UNITS, calcAt, calcNumber, fieldLabel, fieldUnit, groupField } from "./pivot-dates";
+import { DATE_UNITS, calcAt, calcNumber, fieldLabel, fieldUnit, groupField, isDateUnit, isoSecond, serialOf } from "./pivot-dates";
+import type { DateRule } from "./pivot-dates";
 import { App, Modal, Setting } from "obsidian";
 import { savedStops, type ConditionLook, type ConditionSpec, type Stop, type ValidationSpec } from "./rules";
 import { ICON_SETS, PERIODS, STOP_KINDS, iconStops, type ConditionDraft, type RuleKind } from "./rules-draft";
-import { PIVOT_FILTERS, PIVOT_FNS, PIVOT_SHOWS, filterKind, filterText, makeFilter, valueName, type PivotCalc, type PivotFilter, type PivotFn, type PivotForm, type PivotSort, type PivotSubtotals, type PivotValue } from "./pivot-create";
+import { PIVOT_FILTERS, PIVOT_FNS, PIVOT_SHOWS, filterKind, filterText, makeFilter, valueName, type PivotCalc, type PivotCalcItem, type PivotFilter, type PivotFn, type PivotForm, type PivotSort, type PivotSubtotals, type PivotValue } from "./pivot-create";
 export { conditionDraft, type ConditionDraft } from "./rules-draft";
 import { iconsOf, type CondRule } from "./cond";
 
@@ -498,7 +499,11 @@ export interface PivotDraft {
 	sorts: PivotSort[];
 	/** Its columns of numbers grouped by range. */
 	numberGroups: NumberGroups[];
+	/** Its columns of dates grouped by several days, or from and up to days of their own. */
+	dateRules: DateRule[];
 	calculated: PivotCalc[];
+	/** Calculated items: rows or columns made from a field's other items. */
+	items: PivotCalcItem[];
 	/** Its layout; no `subtotals` when its fields each have them their own way. */
 	layout: PivotForm;
 	subtotals?: PivotSubtotals;
@@ -514,8 +519,8 @@ export interface PivotDraft {
 export class PivotModal extends Modal {
 	private saved = false;
 
-	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place; `grouped`: its groups made in Excel, fields too; `numbers`: the fields that hold numbers, which can be grouped by range. */
-	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string, private grouped: number[] = [], private numbers: number[] = []) {
+	/** `dates`: the fields that hold dates, whose years, quarters, months and days are fields too. `changing`: the name of the pivot table whose fields these are, laid out again in its place; `grouped`: its groups made in Excel, fields too; `numbers`: the fields that hold numbers, which can be grouped by range; `date1904`: how the workbook counts its dates. */
+	constructor(app: App, private source: string, private fields: string[], private draft: PivotDraft, private check: (d: PivotDraft) => string | null, private done: (d: PivotDraft) => void, private dates: number[] = [], private changing?: string, private grouped: number[] = [], private numbers: number[] = [], private date1904 = false) {
 		super(app);
 	}
 
@@ -584,6 +589,29 @@ export class PivotModal extends Modal {
 			box("Ending at", "To: auto", end, (g, v) => { end = v; if (g) put({ field: f, step: g.step, ...ends() }); });
 			s.settingEl.addClasses(["ingot-pivot-shown", "ingot-pivot-group"]);
 		};
+		/** The same for dates: how many days go in a group, and the first and last day (empty: the data's own). */
+		const dated = (n: number, first: boolean) => {
+			const { field, unit } = fieldUnit(width, n);
+			if (!isDateUnit(unit) || !this.dates.includes(field) || !first) return;
+			const s = new Setting(el).setName(`${this.fields[field] ?? "Dates"} grouped`), had = d.dateRules.find((g) => g.field === field);
+			let { days, start, end } = had ?? {} as Partial<DateRule>;
+			const put = () => { const some = (days !== undefined && days !== 1) || start !== undefined || end !== undefined; d.dateRules = [...d.dateRules.filter((g) => g.field !== field), ...(some ? [{ field, ...(days === undefined || days === 1 ? {} : { days }), ...(start === undefined ? {} : { start }), ...(end === undefined ? {} : { end }) }] : [])]; };
+			if (unit === "days") s.addText((t) => {
+				t.setPlaceholder("Days in each: 1").setValue(days === undefined || Number.isNaN(days) ? "" : String(days)).onChange((v) => { days = v.trim() ? Number(v.trim()) : undefined; put(); });
+				t.inputEl.setAttribute("aria-label", "Days in each group");
+				t.inputEl.inputMode = "numeric";
+			});
+			const day = (label: string, value: number | undefined, set: (v: number | undefined) => void) => s.addText((t) => {
+				t.inputEl.type = "date";
+				t.inputEl.setAttribute("aria-label", label);
+				t.inputEl.setAttribute("title", `${label} (empty: the data's own)`);
+				t.setValue(value === undefined || !Number.isFinite(value) ? "" : isoSecond(value, this.date1904).slice(0, 10)).onChange((v) => { set(v ? serialOf(v, this.date1904) : undefined); put(); });
+			});
+			day("Starting at", start, (v) => { start = v; });
+			day("Ending at", end, (v) => { end = v; });
+			s.settingEl.addClasses(["ingot-pivot-shown", "ingot-pivot-group"]);
+		};
+		const firstOf = (n: number) => [...d.rows, ...d.cols].filter((x) => fieldUnit(width, x).field === fieldUnit(width, n).field).sort((a, b) => a - b)[0] === n;
 		const typed = (s: Setting, f: number, has: PivotFilter, kind: number) => {
 			const put = (next: PivotFilter) => { d.shows = [...d.shows.filter((x) => x.field !== f), next]; };
 			const by = PIVOT_FILTERS[kind]!.by;
@@ -600,6 +628,12 @@ export class PivotModal extends Modal {
 			const has = (x: { field: number }) => d.rows.includes(x.field) || d.cols.includes(x.field);
 			d.shows = d.shows.filter(has);
 			d.sorts = d.sorts.filter(has);
+			// Several days in a group are the days field's; without it only the start and end stay.
+			d.dateRules = d.dateRules.flatMap((g) => {
+				if (g.days === undefined || [...d.rows, ...d.cols, ...d.filters].includes(groupField(width, g.field, "days"))) return [g];
+				const { days: _, ...rest } = g;
+				return rest.start === undefined && rest.end === undefined ? [] : [rest];
+			});
 		};
 		const add = (text: string, run: () => void) => new Setting(el).addButton((b) => {
 			b.setButtonText(text).onClick(() => { run(); this.draw(); });
@@ -612,6 +646,7 @@ export class PivotModal extends Modal {
 			pick(s, r, true, (v) => { d.rows[i] = v; });
 			remove(s, "row field", d.rows, i, placed);
 			grouping(r);
+			dated(r, firstOf(r));
 			shown(r);
 		});
 		add("Add row field", () => d.rows.push(free()));
@@ -620,6 +655,7 @@ export class PivotModal extends Modal {
 			pick(s, c, true, (v) => { d.cols[i] = v; });
 			remove(s, "column field", d.cols, i, placed);
 			grouping(c);
+			dated(c, firstOf(c));
 			shown(c);
 		});
 		add("Add column field", () => d.cols.push(free()));
@@ -663,6 +699,20 @@ export class PivotModal extends Modal {
 			if (!d.values.some((v) => v.field === at)) remove(s, "calculated field", d.calculated, i, () => { for (const v of d.values) if (v.field > at) v.field--; });
 		});
 		add("Add calculated field", () => { d.calculated.push({ name: "", formula: "" }); d.values.push({ field: calcNumber(width, d.calculated.length - 1), fn: "sum" }); });
+		d.items.forEach((c, i) => {
+			const s = new Setting(el).setName(i === 0 ? "Calculated items" : "And");
+			s.settingEl.addClass("ingot-pivot-group");
+			const of = [...new Set([...d.rows, ...d.cols, c.field])].filter((f) => f < width);
+			s.addDropdown((dd) => {
+				for (const f of of) dd.addOption(String(f), `in ${this.fields[f]!}`);
+				dd.setValue(String(c.field)).onChange((v) => { c.field = Number(v); });
+				dd.selectEl.setAttribute("aria-label", "Field of the calculated item");
+			});
+			s.addText((t) => { t.setPlaceholder("Name").setValue(c.name).onChange((v) => { c.name = v; }); t.inputEl.setAttribute("aria-label", "Calculated item name"); });
+			s.addText((t) => { t.setPlaceholder("=East+West").setValue(c.formula).onChange((v) => { c.formula = v; }); t.inputEl.setAttribute("aria-label", "Calculated item formula"); });
+			remove(s, "calculated item", d.items, i);
+		});
+		if ([...d.rows, ...d.cols].some((f) => f < width)) add("Add calculated item", () => { d.items.push({ field: [...d.rows, ...d.cols].find((f) => f < width)!, name: "", formula: "" }); });
 		add("Add value", () => d.values.push({ field: Math.max(0, ...d.values.map((v) => v.field).filter((f) => f < width).slice(-1)), fn: "count" }));
 		d.filters.forEach((f, i) => {
 			const s = new Setting(el).setName(i === 0 ? "Filters" : "And");

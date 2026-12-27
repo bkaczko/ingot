@@ -318,6 +318,80 @@ describe("inserting shapes and timelines", function () {
 		expect(r).toEqual({ text: 0, fit: [true, true, true], why: "Group Qty by a number above 0.", cells: ["1-2", 3, "3-4", 7, "Grand Total", 10], now: ["2", "", ""], from: ["0-1", 1, "2-4", 9, "Grand Total", 10] });
 	});
 
+	it("groups a pivot table's dates by several days from its fields window", async function () {
+		const made = await datedPivot();
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Weeks.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const setting = (name: string) => Array.from(document.querySelectorAll<HTMLElement>(".modal .setting-item")).find((s) => s.querySelector(".setting-item-name")?.textContent === name);
+			const boxes = () => Array.from(setting("When grouped")?.querySelectorAll<HTMLInputElement>("input") ?? []);
+			const type = (i: number, v: string) => { const el = boxes()[i]!; el.value = v; el.dispatchEvent(new Event("input")); };
+			const choose = async (text: string) => { const pick = await w.__until(() => setting("Rows")?.querySelector("select")); pick.value = Array.from<HTMLOptionElement>(pick.options).find((o) => o.text === text)!.value; pick.dispatchEvent(new Event("change")); };
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await choose("When (months)");
+			out.months = boxes().length;
+			await choose("When (days)");
+			const modal = document.querySelector(".modal")!.getBoundingClientRect();
+			out.fit = boxes().map((b) => { const x = b.getBoundingClientRect(); return x.left >= modal.left && x.right <= modal.right + 1 && x.width >= 40; });
+			type(0, "30");
+			type(1, "2024-01-01");
+			w.__press("Save");
+			await w.__until(() => at("A4") === "1/1/2024 - 1/30/2024");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.cells = ["A4", "B4", "A5", "B5", "A6", "B6"].map(at);
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => boxes().length);
+			out.now = boxes().map((b) => b.value);
+			await choose("When (months)");
+			w.__press("Save");
+			await w.__until(() => at("A4") === "Jan");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.back = ["A4", "B4", "A5", "B5", "A6", "B6"].map(at);
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r).toEqual({ months: 2, fit: [true, true, true], cells: ["1/1/2024 - 1/30/2024", 1, "3/1/2024 - 3/30/2024", 5, "5/30/2024 - 6/6/2024", 4], now: ["30", "2024-01-01", ""], back: ["Jan", 1, "Mar", 5, "Jun", 4] });
+	});
+
+	it("makes a calculated item from a pivot table's fields window, and takes it out again", async function () {
+		const made = await datedPivot();
+		const r = await browser.executeObsidian(async (_, data, sheet) => {
+			const w = window as any, out: Record<string, unknown> = {};
+			const { view, root }: { view: any; root: HTMLElement } = await w.__open("Mixed fruit.xlsx", data, sheet);
+			const at = (ref: string) => view.workbook.sheets.find((s: any) => s.name === sheet).cells.get(ref)?.value ?? null;
+			const cells = () => ["A4", "B4", "A5", "B5", "A6", "B6", "A7", "B7"].map(at);
+			const item = () => Array.from(document.querySelectorAll<HTMLElement>(".modal .setting-item")).find((s) => s.querySelector(".setting-item-name")?.textContent === "Calculated items");
+			const boxes = () => Array.from(item()?.querySelectorAll<HTMLInputElement>("input") ?? []);
+			const type = (i: number, v: string) => { const el = boxes()[i]!; el.value = v; el.dispatchEvent(new Event("input")); };
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => document.querySelector(".modal"));
+			w.__press("Add calculated item");
+			await w.__until(() => boxes().length === 2);
+			const modal = document.querySelector(".modal")!.getBoundingClientRect();
+			out.fit = boxes().map((b) => { const x = b.getBoundingClientRect(); return x.left >= modal.left && x.right <= modal.right + 1 && x.width >= 40; });
+			type(0, "Both");
+			w.__press("Save");
+			out.why = document.querySelector(".modal .ingot-sheet-error")?.textContent;
+			type(1, "=Apple+Pear*10");
+			// Obsidian passes over a second press in the same instant.
+			await w.__ingotSettle(200);
+			w.__press("Save");
+			await w.__until(() => at("A6") === "Both");
+			await w.__until(() => !document.querySelector(".modal"));
+			out.made = cells();
+			await w.__menu(root, "A4", "Change pivot table fields…");
+			await w.__until(() => boxes().length === 2);
+			out.now = boxes().map((b) => b.value);
+			item()!.querySelector<HTMLElement>("button, .clickable-icon")!.click();
+			await w.__until(() => !item());
+			w.__press("Save");
+			await w.__until(() => at("A6") === "Grand Total");
+			out.back = cells();
+			return out;
+		}, b64(made.bytes), made.sheet);
+		expect(r).toEqual({ fit: [true, true], why: "Fill in Both's formula, like =East+West with Fruit's own items.", made: ["Apple", 4, "Pear", 6, "Both", 64, "Grand Total", 74], now: ["Both", "Apple+Pear*10"], back: ["Apple", 4, "Pear", 6, "Grand Total", 10, null, null] });
+	});
+
 	it("groups a pivot table's items beside a slicer on them, which goes on filtering it", async function () {
 		const made = await datedPivot(), book = await insertPivotSlicers(made.bytes, made.sheet, 4, 1, [1], parseXml, serialize);
 		const r = await browser.executeObsidian(async (_, data, sheet) => {

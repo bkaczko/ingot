@@ -75,7 +75,7 @@ test("filters by a value, the top items or a label, kept when the fields change 
 	assert.deepEqual((await made("Label contains", "st")).items, ["East", "West", "Grand Total"]);
 	assert.deepEqual((await made("Label doesn't contain", "st")).items, ["North", "South", "Grand Total"]);
 	assert.deepEqual((await made("Label ends with", "th")).items, ["North", "South", "Grand Total"]);
-	await assert.rejects(made("Label begins with", "Q"), /leave nothing to show/);
+	assert.deepEqual((await made("Label begins with", "Q")).items, ["Grand Total"]);
 	const top = await made("Top items", "2", { rows: [0, 1] }), f = await at(top.bytes, top.sheet);
 	assert.equal(filterText(f.spec.filters![0]!), "2");
 	const next = await changePivot(top.bytes, top.sheet, 4, 1, { ...f.spec, rows: [0] }, parseXml, serialize);
@@ -158,7 +158,9 @@ test("label filters take ~ as it is, and go by the names items were given", asyn
 	const zed = await changePivot(data, made.sheet, 4, 1, { ...f.spec, filters: [makeFilter(0, kind("Label contains"), "Zed")] }, parseXml, serialize);
 	assert.deepEqual((await grid(zed.bytes, made.sheet)).slice(1), [["Zed", 30], ["Grand Total", 30]]);
 	await quiet(zed.bytes);
-	await assert.rejects(changePivot(data, made.sheet, 4, 1, { ...f.spec, filters: [makeFilter(0, kind("Label contains"), "East")] }, parseXml, serialize), /leave nothing to show/);
+	const none = await changePivot(data, made.sheet, 4, 1, { ...f.spec, filters: [makeFilter(0, kind("Label contains"), "East")] }, parseXml, serialize);
+	assert.deepEqual((await grid(none.bytes, made.sheet)).slice(1).map((x) => x[0]), ["Grand Total"]);
+	await quiet(none.bytes);
 });
 
 test("a filter inside a collapsed item gives no notice, and its number is written as Excel does", async () => {

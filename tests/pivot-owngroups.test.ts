@@ -56,9 +56,10 @@ void test("numbers grouped by range stay so as the fields change", async () => {
 	const at = /^([A-Z])(\d+)/.exec(p.ref)!, row = Number(at[2]), col = at[1]!.charCodeAt(0) - 64;
 	const f = await pivotFieldsAt(file, p.sheet, row, col, parseXml);
 	assert.ok(typeof f !== "string", String(f));
-	assert.deepEqual([f.spec.rows, f.dates.includes(0), f.place.own!.map((g) => g.key)], [f.spec.rows, false, ["a", "f"]]);
+	const years = groupField(f.headings.length, 0, "years");
+	assert.deepEqual([f.spec.dateRules?.map((g) => [g.field, g.start, g.end]), f.dates.includes(0), f.place.own!.map((g) => g.key)], [[[0, 21321, 39975]], true, ["f"]]);
 	// Years (from their own start) down and the numbers' ranges across: each amount is where its row's year and range say.
-	const c = await changePivot(file, p.sheet, row, col, { ...f.spec, rows: [0], cols: [5], values: [f.spec.values[0]!] }, parseXml, serialize), got = await lines(c.bytes, p.sheet, "F");
+	const c = await changePivot(file, p.sheet, row, col, { ...f.spec, rows: [years], cols: [5], values: [f.spec.values[0]!] }, parseXml, serialize), got = await lines(c.bytes, p.sheet, "F");
 	assert.deepEqual(got[1]!.split("|").slice(1, -1), ["32674-47673", "47674-62673", "62674-77673", "77674-92673", "92674-107673"]);
 	assert.deepEqual(got.slice(2, -1).map((l) => l.split("|")[0]), ["1965", "1989", "2000", "2004", "2007"]);
 	const src = (await readWorkbook(file, parseXml)).sheets.find((s) => s.name === f.spec.sheet)!, { r1, r2 } = f.spec.rect, want = new Map<string, number>();

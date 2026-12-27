@@ -57,6 +57,8 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 		if (slicedBy.has(nameIn(f))) return `a slicer filters it by ${label}, whose groups or formula would change`;
 		return others.some((o) => usesField(o.doc, at)) ? `another pivot table on the same data uses ${label}, whose groups or formula would change` : null;
 	};
+	// Another table's groups of a column this one doesn't show stay as they are.
+	const theirsAlone = (now: El, f: El) => !grouped(now) && grouped(f) && !usesField(def, news.indexOf(now)) && used(f) !== null;
 	const extras = new Map(news.slice(width).map((f) => [nameIn(f), f]));
 	const replaced = new Set<El>(), theirs = wasTheirs.slice(0, width), mine = news.slice(0, width);
 	let changed = false;
@@ -93,7 +95,7 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 			if (why) return why;
 			f.setAttribute("formula", now.getAttribute("formula") ?? "");
 			changed = true;
-		} else if (!sameGroups(now, f, kept.has(nameIn(f)))) {
+		} else if (!theirsAlone(now, f) && !sameGroups(now, f, kept.has(nameIn(f)))) {
 			if (kept.has(nameIn(f))) return "its groups have changed; refresh the pivot tables first";
 			const why = used(f);
 			if (why) return why;
@@ -349,6 +351,8 @@ function sameGroups(now: El, was: El, kept: boolean): boolean {
 	const num = (r: El | undefined, n: string, d: string) => { const v = r?.getAttribute(n) ?? d; return v === "true" ? "1" : v === "false" ? "0" : v; };
 	if (!kept && (byNumber[0] !== byNumber[1] || (byNumber[0] && [["startNum", ""], ["endNum", ""], ["groupInterval", "1"], ["autoStart", "1"], ["autoEnd", "1"]].some(([n, d]) => num(p, n!, d!) !== num(q, n!, d!))))) return false;
 	if (!byNumber[0] && p && q && p.getAttribute("groupBy") !== q.getAttribute("groupBy")) return false;
+	// Dates grouped by another rule, or from or up to another day typed.
+	if (!kept && !byNumber[0] && p && q && ([["groupInterval", "1"], ["autoStart", "1"], ["autoEnd", "1"]].some(([n, d]) => num(p, n!, d!) !== num(q, n!, d!)) || (num(p, "autoStart", "1") === "0" && num(p, "startDate", "") !== num(q, "startDate", "")) || (num(p, "autoEnd", "1") === "0" && num(p, "endDate", "") !== num(q, "endDate", "")))) return false;
 	const text = (e: El) => (e.localName === "b" ? (on(e.getAttribute("v")) ? "true" : "false") : (e.getAttribute("v") ?? "").trim().toLowerCase());
 	// The first and last are the days before and after, whichever they are.
 	return x.length === y.length && !x.some((e, i) => i > 0 && i < x.length - 1 && text(e) !== text(y[i]!));
