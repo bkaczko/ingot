@@ -27,6 +27,8 @@ export interface Cell {
 	style?: number;
 	/** Text whose words have fonts of their own (bold here, red there), run by run; `value` is the whole of it. */
 	rich?: RichRun[];
+	/** The file's number for what it holds besides its value: a picture in the cell, or a linked data type. */
+	vm?: string;
 }
 
 export interface Sheet {
@@ -98,7 +100,7 @@ export interface Sheet {
  * above and its formulas from the column to the left; one with a column input, the other way round. A two-way table
  * puts the row above's values into `input1` and the left column's into `input2`, and its formula is at the corner.
  */
-export interface DataTable { r1: number; c1: number; r2: number; c2: number; input1: string; input2?: string; twoD: boolean; row: boolean }
+export interface DataTable { r1: number; c1: number; r2: number; c2: number; input1: string; input2?: string; twoD: boolean; row: boolean; /** An input cell was deleted: its results are #REF!. */ lost?: boolean }
 
 export interface Hyperlink { url?: string; location?: string; tooltip?: string }
 
@@ -693,7 +695,7 @@ function quickA1(ref: string): { row: number; col: number } | null {
 
 /** What a <c> element holds, taken apart: the same whether it came from a parsed document or the fast scanner. */
 /** A data table's <f> attributes. */
-interface DataTableAttrs { dt2D: string | null; dtr: string | null; r1: string | null; r2: string | null }
+interface DataTableAttrs { dt2D: string | null; dtr: string | null; r1: string | null; r2: string | null; del1: string | null; del2: string | null }
 
 interface RawCell {
 	/** The cell's r, t and s attributes, null when missing. */
@@ -702,6 +704,8 @@ interface RawCell {
 	s: string | null;
 	/** Its cm attribute, which marks a dynamic array. */
 	cm?: string | null;
+	/** Its vm attribute: a picture in the cell, or a linked data type. */
+	vm?: string | null;
 	/** Text of the first <v>, null when there's no <v>. */
 	v: string | null;
 	/** The first <f>: its text and attributes. */
@@ -783,6 +787,7 @@ class SheetBuilder {
 					r1: Math.min(p.row, q.row), c1: Math.min(p.col, q.col), r2: Math.max(p.row, q.row), c2: Math.max(p.col, q.col),
 					input1: `${indexToCol(input1.col)}${input1.row}`, ...input2 && twoD ? { input2: `${indexToCol(input2.col)}${input2.row}` } : {},
 					twoD, row: f.table.dtr === "1" || f.table.dtr === "true",
+					...[f.table.del1, twoD ? f.table.del2 : null].some((x) => x === "1" || x === "true") ? { lost: true } : {},
 				});
 			}
 		}
@@ -880,9 +885,9 @@ function readSheet(name: string, doc: Document | null, shared: string[], formats
 		for (const c of children(row, "c")) {
 			const v = child(c, "v"), f = child(c, "f"), is = child(c, "is");
 			b.cell({
-				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"), cm: c.getAttribute("cm"),
+				r: c.getAttribute("r"), t: c.getAttribute("t"), s: c.getAttribute("s"), cm: c.getAttribute("cm"), vm: c.getAttribute("vm"),
 				v: v ? text(v) : null,
-				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref"), ...f.getAttribute("t") === "dataTable" ? { table: { dt2D: f.getAttribute("dt2D"), dtr: f.getAttribute("dtr"), r1: f.getAttribute("r1"), r2: f.getAttribute("r2") } } : {} } : null,
+				f: f ? { text: text(f), t: f.getAttribute("t"), si: f.getAttribute("si"), ref: f.getAttribute("ref"), ...f.getAttribute("t") === "dataTable" ? { table: { dt2D: f.getAttribute("dt2D"), dtr: f.getAttribute("dtr"), r1: f.getAttribute("r1"), r2: f.getAttribute("r2"), del1: f.getAttribute("del1"), del2: f.getAttribute("del2") } } : {} } : null,
 				is: is ? richText(is) : null,
 				...(is && inline ? { rich: richRuns(is, inline.theme, unescapeText) } : {}),
 			});
@@ -989,7 +994,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 			if (dataDepth >= 0) {
 				if (depth === dataDepth + 2 && tag === "c" && cell) {
 					cell.v = hasV ? vText : null;
-					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null, ...fAttrs!.get("t") === "dataTable" ? { table: { dt2D: fAttrs!.get("dt2D") ?? null, dtr: fAttrs!.get("dtr") ?? null, r1: fAttrs!.get("r1") ?? null, r2: fAttrs!.get("r2") ?? null } } : {} } : null;
+					cell.f = hasF ? { text: fText, t: fAttrs!.get("t") ?? null, si: fAttrs!.get("si") ?? null, ref: fAttrs!.get("ref") ?? null, ...fAttrs!.get("t") === "dataTable" ? { table: { dt2D: fAttrs!.get("dt2D") ?? null, dtr: fAttrs!.get("dtr") ?? null, r1: fAttrs!.get("r1") ?? null, r2: fAttrs!.get("r2") ?? null, del1: fAttrs!.get("del1") ?? null, del2: fAttrs!.get("del2") ?? null } } : {} } : null;
 					cell.is = hasIs ? unescapeText(isText) : null;
 					if (isXml && inline) {
 						const rich = inlineRuns(isXml, isTag, inline);
@@ -1015,7 +1020,7 @@ export function scanSheet(name: string, xml: string, shared: string[], formats: 
 					b.skip(attr(src, "r"), attr(src, "s"));
 					continue;
 				}
-				cell = { r: attr(src, "r"), t, s: attr(src, "s"), cm: attr(src, "cm"), v: null, f: null, is: null };
+				cell = { r: attr(src, "r"), t, s: attr(src, "s"), cm: attr(src, "cm"), vm: attr(src, "vm"), v: null, f: null, is: null };
 				vText = fText = isText = isXml = "";
 				hasV = hasF = hasIs = isRuns = false;
 				fAttrs = null;
@@ -1107,7 +1112,7 @@ function makeCell(raw: RawCell, formula: string | undefined, shared: string[], f
 	const spill = arrayRef || undefined;
 	const style = raw.s && raw.s !== "0" ? Number(raw.s) : undefined;
 	const rich = formula ? undefined : t === "s" && v !== null ? RICH.get(shared)?.[Number(v)] : t === "inlineStr" ? raw.rich : undefined;
-	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(spill && raw.cm && !held.has(raw.cm) ? { dynamic: true as const } : {}), ...(style ? { style } : {}), ...(rich ? { rich } : {}) };
+	return { value, text: display, formula, error: error || undefined, ...(spill ? { spill } : {}), ...(spill && raw.cm && !held.has(raw.cm) ? { dynamic: true as const } : {}), ...(style ? { style } : {}), ...(rich ? { rich } : {}), ...(raw.vm && !formula ? { vm: raw.vm } : {}) };
 }
 
 /** "Budget!B4", quoting sheet names that need it: "'Net Worth'!B7". */

@@ -9,9 +9,9 @@ import { odsChartObjects, odsCopy, sheetNames } from "./ods";
 import type { OdsGrid, OdsLinks } from "./ods";
 import { OdsDrawingError, changeOdsDrawings, copyDrawings, declareDrawing, listFiles, sheetFrames } from "./ods-drawings";
 import { CheckArea, OdsRuleError, changeOdsChecks, changeOdsConditions, dropUnusedChecks, sheetParts } from "./ods-rules";
-import { MAX_COL, MAX_ROW, mapRefs, shiftSpan } from "./refs";
+import { MAX_COL, MAX_ROW, mapRefs, rebase, settle, shiftSpan } from "./refs";
 import type { Shift } from "./refs";
-import { anchorLine, anchorSheet, moveOdfFormula, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
+import { anchorLine, anchorSheet, mapBrackets, moveOdfFormula, shiftAnchor, shiftList, shiftOdfFormula, shiftRange } from "./ods-shift";
 import { isDateFormat } from "./format";
 import { copyName } from "./sheet-copy";
 import { OdsSheetChange, OdsSheetError, changeOdsSheets, chartToCopy, copyOdsSheet, homeValidations } from "./ods-sheets";
@@ -51,6 +51,10 @@ const count = (value: string | null): number => Math.max(1, Math.floor(Number(va
 
 /** The .ods file `original` with the changes made to its .xlsx copy (`edited`, which began as odsToXlsx(original)). */
 export async function saveOds(original: Uint8Array, edited: Uint8Array, parseXml: ParseXml, serialize: (doc: Document) => string, shift?: Shift): Promise<Uint8Array> {
+	// Characters XML can't hold (Word's line break in a table cell, say) would leave a file nothing opens.
+	const written = serialize;
+	// eslint-disable-next-line no-control-regex -- these are the characters taken out
+	serialize = (d) => written(d).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, "");
 	const zip = await JSZip.loadAsync(original);
 	const content = await zip.file("content.xml")?.async("string");
 	if (!content) throw new OdsSaveError("The file is damaged: it has no content.xml.");
@@ -464,6 +468,9 @@ const styleAt = (wb: Workbook, sheet: Sheet, ref: string): CellStyle | undefined
 
 const content = (c: Cell | undefined) => JSON.stringify([c?.value === "" ? null : c?.value ?? null, c?.formula ?? "", !!c?.error, c?.spill ?? ""]);
 
+/** Where a text's lines end: Word and PowerPoint write a line break within a paragraph as \v. */
+const LINES = /\r?\n|\v/;
+
 /** A name's key: its sheet (none for the workbook's) and its name, which Excel matches whatever its case. */
 const nameKey = (n: { scope?: number; name: string }) => `${n.scope ?? ""}|${n.name.toLowerCase()}`;
 /** A reference to deleted cells reads as #REF! on its own, or after its sheet's name: the same. */
@@ -506,14 +513,20 @@ function writeOdsNames(doc: Document, body: Element, tables: Element[], was: Def
 		const own = sheetName.get(excel.toLowerCase()) ?? excel;
 		return /^[A-Za-z_][A-Za-z0-9_]*$/.test(own) ? own : `'${own.replace(/'/g, "''")}'`;
 	};
-	const element = (n: DefinedName): Element => {
+	const element = (n: DefinedName, old?: Element): Element => {
 		if (n.comment) refuse("a name's comment");
 		const el0 = odsNames[n.scope ?? 0] ?? odsNames[0] ?? "";
 		const base = `$${/^[A-Za-z_][A-Za-z0-9_]*$/.test(el0) ? el0 : `'${el0.replace(/'/g, "''")}'`}.$A$1`;
-		const m = /^('(?:[^']|'')+'|[^!'()]+)!(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?$/.exec(n.formula.trim());
+		// What's relative is kept for A1 here, where "the cell to the left" is the sheet's last column. LibreOffice doesn't
+		// go round the edge, so the name is written for the cell it was, or for one in the middle.
+		const had = old && attr(old, TABLE, "base-cell-address"), was = had && /\.\$?([A-Z]{1,3})\$?(\d+)$/i.exec(had), kept = was && parseA1(was[1]! + was[2]!);
+		const tries = [...kept ? [{ row: kept.row, col: kept.col, base: had }] : [], { row: 1, col: 1, base }, { row: MAX_ROW / 2, col: MAX_COL / 2, base: base.replace(/\$A\$1$/, `$${indexToCol(MAX_COL / 2)}$${MAX_ROW / 2}`) }];
+		const place = settle([n.formula], { row: 1, col: 1 }, tries);
+		n = { ...n, formula: rebase(n.formula, place.row - 1, place.col - 1) };
+		const m = /^('(?:[^']|'')+'|[\p{L}\p{N}_.]+)!(\$?[A-Za-z]{1,3}\$?\d+)(?::(\$?[A-Za-z]{1,3}\$?\d+))?$/u.exec(n.formula.trim());
 		const el = make(m ? "named-range" : "named-expression");
 		set(el, "name", n.name);
-		set(el, "base-cell-address", base);
+		set(el, "base-cell-address", place.base);
 		if (m) {
 			const q = `$${quote(m[1]!.startsWith("'") ? m[1]!.slice(1, -1).replace(/''/g, "'") : m[1]!)}`;
 			set(el, "cell-range-address", `${q}.${m[2]!.toUpperCase()}${m[3] ? `:${q}.${m[3].toUpperCase()}` : ""}`);
@@ -525,7 +538,7 @@ function writeOdsNames(doc: Document, body: Element, tables: Element[], was: Def
 		if (next && refless(JSON.stringify(next)) === refless(JSON.stringify(n))) continue;
 		const el = find(n);
 		if (next) {
-			const made = element(next);
+			const made = element(next, el);
 			if (el) el.parentNode!.replaceChild(made, el);
 			else listOf(next.scope, true)!.appendChild(made);
 		} else if (el) {
@@ -1280,7 +1293,7 @@ class OdsDoc {
 			creator.appendChild(this.doc.createTextNode(comment.author));
 			note.insertBefore(creator, note.firstChild);
 		}
-		for (const line of comment.text.split(/\r?\n/)) note.appendChild(this.paragraph(line));
+		for (const line of comment.text.split(LINES)) note.appendChild(this.paragraph(line));
 	}
 
 	/** A column or row style of the given size in pixels, with the page breaks of the one it had (`was`); a row without a size fits its contents. */
@@ -1365,7 +1378,7 @@ class OdsDoc {
 			this.parts(cell, c.rich);
 			return;
 		}
-		for (const line of shown.split(/\r?\n/)) cell.appendChild(this.paragraph(line));
+		for (const line of shown.split(LINES)) cell.appendChild(this.paragraph(line));
 	}
 
 	/** A text formatted part by part (moved or copied, or partly replaced), as paragraphs with a span for each part. */
@@ -1373,7 +1386,7 @@ class OdsDoc {
 		let p = this.el(TEXT, "p"), before = "";
 		cell.appendChild(p);
 		for (const run of runs) {
-			run.text.split(/\r?\n/).forEach((line, i) => {
+			run.text.split(LINES).forEach((line, i) => {
 				if (i) {
 					cell.appendChild(p = this.el(TEXT, "p"));
 					before = "";
@@ -1940,7 +1953,8 @@ const MICROSOFT = new Set(["AGGREGATE", "BAHTTEXT", "BETA.DIST", "BETA.INV", "BI
 	"TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL", "TOROW", "UNIQUE", "VAR.P", "VAR.S", "VSTACK", "WEBSERVICE", "WEIBULL.DIST",
 	"WORKDAY.INTL", "WRAPCOLS", "WRAPROWS", "XLOOKUP", "XMATCH", "Z.TEST"]);
 const LEGACY = new Set(["CHIDIST", "CHIINV", "CHITEST", "FDIST", "FINV", "NORMSDIST", "NORMSINV", "TDIST"]);
-const RENAMED: Record<string, string> = { "ERROR.TYPE": "ERRORTYPE", FORMULATEXT: "FORMULA" };
+/** The rest it renames. Its own FDIST and FINV are Excel's F.DIST and F.INV; Excel's older two are among those above. */
+const RENAMED: Record<string, string> = { FORMULATEXT: "FORMULA", "F.DIST": "FDIST", "F.INV": "FINV", "SKEW.P": "SKEWP" };
 
 /** A function's name as OpenDocument formulas write it. */
 function odfName(name: string): string {
@@ -1950,6 +1964,11 @@ function odfName(name: string): string {
 	if (LEGACY.has(upper)) return `LEGACY.${upper}`;
 	return RENAMED[upper] ?? name;
 }
+
+const NAMED = /^named-(?:range|expression)$/;
+
+/** Whether a reference ("$Sheet1.$A$1:.$B$2") names its rows (or columns) with a $, all of them. */
+const fixedAlong = (ref: string, axis: Shift["axis"]): boolean => Array.from(ref.replace(/'(?:[^']|'')*'/g, "").matchAll(/\.(?:(\$?)([A-Z]{1,3})(?:(\$?)(\d+))?|(\$?)(\d+))(?![\w.])/gi)).every((m) => (axis === "col" ? !m[2] || !!m[1] : !(m[4] ?? m[6]) || !!(m[3] || m[5])));
 
 /** A formula as Excel stores it in a file ("SUM(Data!A1:B2,3)") in OpenDocument's form ("SUM([$Data.A1:.B2];3)"), without "of:=". */
 export function odfFormula(formula: string, sheetName: ReadonlyMap<string, string> = new Map()): string {
@@ -1974,6 +1993,9 @@ export function odfFormula(formula: string, sheetName: ReadonlyMap<string, strin
 	});
 	let out = "";
 	let braces = 0;
+	// For each open parenthesis, whether it lists a function's arguments; in one of its own, a comma joins ranges.
+	const calls: boolean[] = [];
+	let last = "";
 	for (let i = 0; i < marked.length;) {
 		const ch = marked[i]!;
 		if (ch === '"') {
@@ -1986,17 +2008,30 @@ export function odfFormula(formula: string, sheetName: ReadonlyMap<string, strin
 		if (ch === "[" || ch === "'") refuse("a formula that refers to a table or another file");
 		if (ch === "{") braces++;
 		else if (ch === "}") braces--;
-		if (ch === ",") out += ";";
+		if (ch === "(") calls.push(/[\p{L}\p{N}_.)]$/u.test(last));
+		else if (ch === ")") calls.pop();
+		if (!ch.trim() && !braces) {
+			// Excel's intersection of two ranges is a space between them; OpenDocument's is "!".
+			let j = i;
+			while (j < marked.length && !marked[j]!.trim()) j++;
+			const next = marked[j] ?? "", range = last === "\uE001" || last === ")";
+			if ((range && /[\p{L}_\uE000(]/u.test(next)) || (/[\p{L}\p{N}_.]/u.test(last) && /[\p{L}_\uE000]/u.test(next))) {
+				out += "!";
+				last = "!";
+			} else out += marked.slice(i, j);
+			i = j;
+			continue;
+		}
+		if (ch === ",") out += !braces && !calls.at(-1) ? "~" : ";";
 		else if (ch === ";" && braces > 0) out += "|";
 		else out += ch;
+		if (ch.trim()) last = ch;
 		i++;
 	}
 	// Function names, outside text in quotes.
 	out = out.split(/("(?:[^"]|"")*")/).map((part, k) => k % 2 ? part : part
 		.replace(/(^|[^\p{L}\p{N}_.])(?:_xlfn\.|_xlws\.)*([A-Za-z][A-Za-z0-9.]*)(?=\s*\()/gu, (_m, before: string, name: string) => before + odfName(name))
 		.replace(/_xlpm\./g, "")).join("");
-	// Excel's intersection of two ranges is a space between them; OpenDocument's is "!".
-	out = out.replace(/(\uE000\d+\uE001)\s+(?=\uE000)/g, "$1!");
 	return out.replace(/\uE000(\d+)\uE001/g, (_m, n: string) => refs[Number(n)]!);
 }
 
@@ -2134,6 +2169,7 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 	if (!scenario) homeValidations(doc);
 	// A rule or check written for a cell that goes is written for the next one that stays, as its other cells have it.
 	for (const el of s.count < 0 ? docs.flatMap((d) => Array.from(d.getElementsByTagNameNS("*", "*"))) : []) {
+		if (el.namespaceURI === TABLE && NAMED.test(el.localName)) continue;
 		for (const ns of [TABLE, CALCEXT, STYLE]) {
 			const base = attr(el, ns, "base-cell-address");
 			if (!base || !onSheet(base)) continue;
@@ -2175,12 +2211,16 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 	const merges: { r1: number; c1: number; r2: number; c2: number }[] = [];
 	let r = 1;
 	for (const el of walk(table, "table-row", ROW_GROUPS)) {
+		const first = r;
 		const rep = count(attr(el, TABLE, "number-rows-repeated"));
 		let c = 1;
 		for (const cell of cellEls(el)) {
 			const n = count(attr(cell, TABLE, "number-columns-repeated"));
 			const cs = count(attr(cell, TABLE, "number-columns-spanned")), rs = count(attr(cell, TABLE, "number-rows-spanned"));
-			if (cell.localName === "table-cell" && rep === 1 && n === 1 && (cs > 1 || rs > 1)) {
+			// A row that stands for several has its merges in each of them.
+			if (cell.localName === "table-cell" && n === 1 && (cs > 1 || rs > 1)) for (let i = 0; i < (rs === 1 ? rep : 1); i++) {
+				if (merges.length > 100_000) refuse("inserted or deleted rows or columns through that many merged cells");
+				const r = first + i;
 				const [lo, hi] = row ? [r, r + rs - 1] : [c, c + cs - 1];
 				const moved = shiftSpan(lo, hi, s.at, s.count);
 				if (moved && moved[0] <= max) {
@@ -2281,6 +2321,39 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 		if (el.localName === "table-column") take(el, "default-cell-style-name", attr(before, TABLE, "default-cell-style-name"));
 		else if (attr(before, TABLE, "content-validation-name") === attr(after, TABLE, "content-validation-name")) take(el, "content-validation-name", attr(before, TABLE, "content-validation-name"));
 	};
+	/** The checks (Data Validation) on all of a column, which stay on all of it. */
+	const throughout = ((): { c1: number; c2: number; name: string }[] => {
+		if (!row) return [];
+		const rows = walk(table, "table-row", ROW_GROUPS), length = rows.reduce((n, el) => n + count(attr(el, TABLE, "number-rows-repeated")), 0);
+		let whole: { c1: number; c2: number; name: string }[] | null = null;
+		for (const el of length === max ? rows.reverse() : []) {
+			const here: { c1: number; c2: number; name: string }[] = [];
+			let c1 = 1;
+			for (const cell of cellEls(el)) {
+				const n = count(attr(cell, TABLE, "number-columns-repeated")), name = attr(cell, TABLE, "content-validation-name");
+				if (name) here.push({ c1, c2: c1 + n - 1, name });
+				c1 += n;
+			}
+			whole = whole ? whole.flatMap((w) => here.filter((h) => h.name === w.name && h.c1 <= w.c2 && h.c2 >= w.c1).map((h) => ({ name: w.name, c1: Math.max(h.c1, w.c1), c2: Math.min(h.c2, w.c2) }))) : here;
+			if (!whole.length) break;
+		}
+		return whole ?? [];
+	})();
+	/** Gives a row that's put in first, or last, only those checks; `like` is one beside it. */
+	const onlyChecks = (el: Element, like: Element): void => {
+		if (!throughout.length) return;
+		while (el.firstChild) el.removeChild(el.firstChild);
+		let c = 1;
+		const width = cellEls(like).reduce((n, x) => n + count(attr(x, TABLE, "number-columns-repeated")), 0);
+		for (const w of [...throughout].sort((a, b) => a.c1 - b.c1)) {
+			if (w.c1 > c) el.appendChild(make("table-cell", "number-columns-repeated")(w.c1 - c));
+			const cell = make("table-cell", "number-columns-repeated")(w.c2 - w.c1 + 1);
+			cell.setAttributeNS(TABLE, attrName(cell, TABLE, "content-validation-name"), w.name);
+			el.appendChild(cell);
+			c = w.c2 + 1;
+		}
+		if (c <= width) el.appendChild(make("table-cell", "number-columns-repeated")(width - c + 1));
+	};
 	/** Inserts or deletes in a line of elements each covering `rep` places. */
 	const line = (els: () => Element[], local: string, rep: string, limit: number) => {
 		const total = els().reduce((n, el) => n + count(attr(el, TABLE, rep)), 0);
@@ -2290,6 +2363,7 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 			const at = runs.at(s.at), list = els(), before = list[list.indexOf(at) - 1];
 			const added = make(local, rep)(s.count);
 			if (before) likeBefore(added, before, at);
+			else if (local === "table-row") onlyChecks(added, at);
 			at.parentNode!.insertBefore(added, at);
 			// What's pushed past the end of the sheet drops off (Ingot has already refused it if anything there had data).
 			let over = total + s.count - limit;
@@ -2313,6 +2387,12 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 				const n = count(attr(el, TABLE, rep));
 				if (at >= s.at && at <= last) el.parentNode!.removeChild(el);
 				at += n;
+			}
+			const tail = els().at(-1);
+			if (local === "table-row" && throughout.length && tail) {
+				const added = make(local, rep)(last - s.at + 1);
+				onlyChecks(added, tail);
+				tail.parentNode!.insertBefore(added, tail.nextSibling);
 			}
 		}
 	};
@@ -2411,6 +2491,10 @@ function shiftOds(doc: Document, stylesDoc: Document | null, charts: Document[],
 				const ns = a.namespaceURI, local = a.localName ?? a.name;
 				const set = (v: string) => el.setAttributeNS(ns, a.name, v);
 				if (ns === TABLE && local === "formula") set(shiftOdfFormula(a.value, own, s));
+				// What's relative in a name is so far from the cell that uses it, whatever moves.
+				else if (ns === TABLE && NAMED.test(el.localName) && local === "base-cell-address") continue;
+				else if (ns === TABLE && el.localName === "named-expression" && local === "expression") set(mapBrackets(a.value, (r) => (fixedAlong(r, s.axis) ? shiftRange(r, near, s) : r)));
+				else if (ns === TABLE && el.localName === "named-range" && local === "cell-range-address" && !fixedAlong(a.value, s.axis)) continue;
 				else if ((ns === TABLE && (local === "expression" || local === "condition")) || (ns === CALCEXT && local === "value") || (ns === STYLE && local === "condition")) set(shiftOdfFormula(a.value, near, s));
 				else if (local === "base-cell-address" && (ns === TABLE || ns === CALCEXT || ns === STYLE)) set(shiftAnchor(a.value, own, s));
 				else if (ns === TABLE && local === "end-cell-address") set(shiftAnchor(a.value, own, s));

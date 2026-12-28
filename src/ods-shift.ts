@@ -24,6 +24,8 @@ function parsePoint(text: string): Point | null {
 	if (!m || (!m[4] && !m[6])) return null;
 	const p: Point = { abs: m[1]!, sheet: m[2] ? m[2] : null, colAbs: m[3]!, rowAbs: m[5]! };
 	if (m[4]) p.col = colToIndex(m[4].toUpperCase());
+	// ".$2": with no column, the "$" is the row's.
+	else if (m[3]) [p.colAbs, p.rowAbs] = ["", "$"];
 	if (m[6]) p.row = Number(m[6]);
 	return p;
 }
@@ -70,8 +72,10 @@ export function shiftRange(text: string, own: string | null, s: Shift): Moved {
 	const lo = a[key], hi = b ? b[key] : a[key];
 	// Whole columns don't move when rows do, and the other way round.
 	if (lo === undefined || hi === undefined) return text;
-	const moved = shiftSpan(Math.min(lo, hi), Math.max(lo, hi), s.at, s.count);
 	const max = row ? MAX_ROW : MAX_COL;
+	// Whole columns or rows written out in full (A1:A1048576) stay whole.
+	if (b && Math.min(lo, hi) === 1 && Math.max(lo, hi) === max) return text;
+	const moved = shiftSpan(Math.min(lo, hi), Math.max(lo, hi), s.at, s.count);
 	if (!moved || moved[1] < moved[0] || moved[0] > max) return null;
 	const [first, last] = [moved[0], Math.min(moved[1], max)];
 	if (lo <= hi) {
@@ -113,7 +117,7 @@ export function anchorSheet(text: string | null): string | null {
 }
 
 /** A formula with each reference in brackets (this file's own) put through `fn`; null makes it #REF!. Text in quotes is left alone. */
-function mapBrackets(f: string, fn: (ref: string) => string | null): string {
+export function mapBrackets(f: string, fn: (ref: string) => string | null): string {
 	let out = "";
 	for (let i = 0; i < f.length;) {
 		const ch = f[i]!;

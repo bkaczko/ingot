@@ -2,9 +2,9 @@
 // sheet's XML and worked out for its cells. Rules that are formulas are worked out by the calculation engine; the rest
 // (comparisons, text, top/bottom, averages, duplicates, dates, colour scales, data bars, icon sets) here.
 import type { CellStyle } from "./styles";
-import { MAX_COL, MAX_ROW, mapRefs, moveFormula, parseRefBody } from "./refs";
+import { MAX_COL, MAX_ROW, mapRefs, moveFormula, parseRefBody, rebase, relative } from "./refs";
 import { indexToCol, parseA1 } from "./xlsx";
-import { tableRefs } from "./file-formula";
+import { inlineNames, tableRefs } from "./file-formula";
 import { editText, typedValue } from "./typed";
 import type { TypedContext } from "./typed";
 import type { Cell, CellValue, ParseXml, Sheet, TableDef } from "./xlsx";
@@ -248,9 +248,60 @@ export interface CheckBook { sheets: Sheet[]; names: { name: string; formula: st
 /** One choice of a dropdown: what the list shows, and the cell it comes from when it isn't written in the check. */
 export interface ListChoice { text: string; cell?: Cell }
 
+type Book = Pick<CheckBook, "sheets" | "names">;
+type Name = CheckBook["names"][number];
+
+const WORDS = /[\p{L}\p{N}_.\\?]+/gu;
+
+/** Whether a formula has one of these names in it (or text that looks like one). */
+const mentions = (formula: string, names: ReadonlyMap<string, unknown>): boolean => (formula.toLowerCase().match(WORDS) ?? []).some((w) => names.has(w));
+
+const moving = new WeakMap<Name[], { own: Set<Name>; by: Map<string, Name[]> }>();
+
+/** The names that mean another cell from each cell, by themselves or through another name, and all names called the same. */
+function movingNames(names: Name[]): { own: Set<Name>; by: Map<string, Name[]> } {
+	const known = moving.get(names);
+	if (known) return known;
+	const own = new Set(names.filter((n) => relative(n.formula))), by = new Map<string, Name[]>();
+	if (own.size) {
+		const all = new Map<string, Name[]>(), users = new Map<string, Name[]>();
+		const put = (to: Map<string, Name[]>, key: string, n: Name) => { const list = to.get(key); if (list) list.push(n); else to.set(key, [n]); };
+		for (const n of names) {
+			put(all, n.name.toLowerCase(), n);
+			for (const w of new Set(n.formula.toLowerCase().match(WORDS) ?? [])) put(users, w, n);
+		}
+		for (const n of own) {
+			const key = n.name.toLowerCase();
+			by.set(key, all.get(key)!);
+			for (const u of users.get(key) ?? []) own.add(u);
+		}
+	}
+	const out = { own, by };
+	moving.set(names, out);
+	return out;
+}
+
+/**
+ * A rule's or check's formula with each name that means another cell from each cell ("the one to the left") written out
+ * for the cell at `at`.
+ */
+function placeNames(formula: string, sheet: Sheet, book: Book, at: { row: number; col: number }, depth = 0): string {
+	const { own, by } = movingNames(book.names);
+	if (!own.size || depth > 20 || !mentions(formula, by)) return formula;
+	const find = (on: string | undefined, name: string, qualified: boolean): string | null => {
+		const scope = on === undefined ? -1 : book.sheets.findIndex((s) => s.name.toLowerCase() === on.toLowerCase());
+		const hits = by.get(name.toLowerCase()) ?? [];
+		const n = hits.find((h) => typeof h.scope === "number" && h.scope === scope) ?? (qualified && !hits.some((h) => typeof h.scope !== "number") ? undefined : hits.find((h) => typeof h.scope !== "number"));
+		return n && own.has(n) ? placeNames(rebase(n.formula, at.row - 1, at.col - 1), (typeof n.scope === "number" ? book.sheets[n.scope] : undefined) ?? sheet, book, at, depth + 1) : null;
+	};
+	const out = inlineNames(formula, sheet.name, find);
+	// A name on its own is the cells themselves, not cells in brackets.
+	return out !== formula && /^\s*(?:(?:'(?:[^']|'')+'|[^'!:()\s]+)!)?[^'!:()\s]+\s*$/.test(formula) && /^\(.*\)$/s.test(out) ? out.slice(1, -1) : out;
+}
+
 /** A check's formula as it reads for one cell it covers. */
-const checkFormula = (v: Validation, f: string, at?: { row: number; col: number }): string => {
-	return at ? formulaFor(f.trim(), originOf(v.ranges), at.row, at.col) : f.trim().replace(/^=/, "");
+const checkFormula = (v: Validation, f: string, sheet: Sheet, book: Book, at?: { row: number; col: number }): string => {
+	return at ? placeNames(formulaFor(f.trim(), originOf(v.ranges), at.row, at.col), sheet, book, at) : f.trim().replace(/^=/, "");
 };
 
 /** The cells a check's formula stands for: a range, whole columns, a name, a table's column or an INDIRECT of one; null for anything else. */
@@ -306,7 +357,7 @@ function sourceCells(formula: string, sheet: Sheet, book: CheckBook, row?: numbe
 export function listChoices(v: Validation, sheet: Sheet, book: CheckBook, at?: { row: number; col: number }): ListChoice[] {
 	const f = (v.formula1 ?? "").trim();
 	if (/^".*"$/s.test(f)) return f.slice(1, -1).replace(/""/g, '"').split(",").map((s) => s.trim()).filter((s) => s !== "").map((text) => ({ text }));
-	const src = sourceCells(checkFormula(v, f, at), sheet, book, at?.row);
+	const src = sourceCells(checkFormula(v, f, sheet, book, at), sheet, book, at?.row);
 	return src ? choicesIn(src) : [];
 }
 
@@ -424,19 +475,19 @@ export async function workOutCheck(v: Validation, sheet: Sheet, book: CheckBook,
 	if (v.type === "list") {
 		const f = (v.formula1 ?? "").trim();
 		if (/^".*"$/s.test(f) || listChoices(v, sheet, book, at).length) return null;
-		const src = await workedCells(checkFormula(v, f, at), sheet, book, evaluate, at.row);
+		const src = await workedCells(checkFormula(v, f, sheet, book, at), sheet, book, evaluate, at.row);
 		return src ? { choices: choicesIn(src) } : null;
 	}
 	if (v.type === "custom") return null;
 	const list = [v.formula1, v.formula2];
 	// With Ignore blank on, an empty cell as a limit sets none, as in Excel.
 	const unset = (f: string) => {
-		const src = v.allowBlank ? sourceCells(checkFormula(v, f, at), sheet, book, at.row) : null;
+		const src = v.allowBlank ? sourceCells(checkFormula(v, f, sheet, book, at), sheet, book, at.row) : null;
 		return !!src && src.r1 === src.r2 && src.c1 === src.c2 && (src.sheet.cells.get(`${indexToCol(src.c1)}${src.r1}`)?.value ?? null) === null;
 	};
 	const ask = list.filter((f): f is string => f !== undefined && limitValue(v, f, sheet, book, at, new Date()) === undefined && !unset(f));
 	if (!ask.length) return null;
-	const got = await evaluate(ask.map((f) => onSheet(checkFormula(v, f, at), sheet.name)));
+	const got = await evaluate(ask.map((f) => onSheet(checkFormula(v, f, sheet, book, at), sheet.name)));
 	if (!got) return null;
 	return { limits: list.map((f) => { const x = f === undefined || !ask.includes(f) ? undefined : got[ask.indexOf(f)]; return typeof x === "number" ? x : undefined; }) };
 }
@@ -444,7 +495,7 @@ export async function workOutCheck(v: Validation, sheet: Sheet, book: CheckBook,
 /** A limit's value for one cell: a number, one cell's value, or TODAY() with days added; undefined when it takes the engine to know. */
 function limitValue(v: Validation, f: string | undefined, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, today: Date): number | undefined {
 	if (f === undefined) return undefined;
-	const moved = checkFormula(v, f, at);
+	const moved = checkFormula(v, f, sheet, book, at);
 	const day = /^TODAY\(\s*\)\s*(?:([+-])\s*(\d+))?$/i.exec(moved.trim());
 	if (day) {
 		const now = typedValue(`${today.getFullYear()}-${today.getMonth() + 1}-${today.getDate()}`, { date1904: book.date1904 }).value;
@@ -502,7 +553,7 @@ export function checkAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { 
  */
 export async function customAllows(v: Validation, sheet: Sheet, book: CheckBook, at: { row: number; col: number }, evaluate: Evaluate): Promise<boolean | undefined> {
 	if (v.type !== "custom" || !v.formula1?.trim()) return undefined;
-	const f = checkFormula(v, v.formula1, at);
+	const f = checkFormula(v, v.formula1, sheet, book, at);
 	if (v.allowBlank) {
 		let blank = false;
 		mapRefs(f, (t) => {
@@ -563,7 +614,7 @@ function simpleOperand(formula: string, sheet: Sheet, dRow: number, dCol: number
 	if (/^(TRUE|FALSE)$/i.test(f)) return { v: f.toUpperCase() === "TRUE" };
 	const ref = /^\$?[A-Z]{1,3}\$?\d+$/i.exec(f);
 	if (ref) {
-		const moved = moveFormula(f, dRow, dCol).replace(/\$/g, "");
+		const moved = moveFormula(f, dRow, dCol, true).replace(/\$/g, "");
 		const cell = sheet.cells.get(moved.toUpperCase());
 		return { v: cell?.value ?? null };
 	}
@@ -574,7 +625,7 @@ function simpleOperand(formula: string, sheet: Sheet, dRow: number, dCol: number
 function formulaFor(f: string, from: { row: number; col: number }, row: number, col: number): string {
 	const at = `${indexToCol(col)}${row}`;
 	// ROW() and COLUMN() with nothing in them mean the cell itself, wherever the formula is worked out.
-	return moveFormula(f.replace(/^=/, ""), row - from.row, col - from.col).replace(/\b(ROW|COLUMN)\(\s*\)/gi, `$1(${at})`);
+	return moveFormula(f.replace(/^=/, ""), row - from.row, col - from.col, true).replace(/\b(ROW|COLUMN)\(\s*\)/gi, `$1(${at})`);
 }
 
 /** Every reference in a formula made to point at `sheet`, so it can be worked out on another one. */
@@ -584,15 +635,17 @@ export function onSheet(formula: string, sheet: string): string {
 }
 
 /** The formulas a sheet's rules need the engine for, one per cell. */
-export function formulaJobs(sheet: Sheet): FormulaJob[] {
+export function formulaJobs(sheet: Sheet, book: Book = { sheets: [sheet], names: [] }): FormulaJob[] {
 	const jobs: FormulaJob[] = [];
+	const moves = book.names.some((n) => relative(n.formula));
+	const put = (f: string, at: { row: number; col: number }) => (moves ? placeNames(f, sheet, book, at) : f);
 	(sheet.conditions ?? []).forEach((block, b) => {
 		const from = originOf(block.ranges);
 		block.rules.forEach((rule, i) => {
 			// The ends and stops of a scale: one answer for all its cells.
 			(rule.scale ?? rule.bar ?? rule.icons)?.cfvo.forEach((c, k) => {
 				if (c.val === undefined || Number.isFinite(Number(c.val)) || simpleOperand(c.val, sheet, 0, 0)) return;
-				jobs.push({ key: `${b}.${i}.stop${k}`, sheet: sheet.name, at: `${indexToCol(from.col)}${from.row}`, formula: c.val.replace(/^=/, "") });
+				jobs.push({ key: `${b}.${i}.stop${k}`, sheet: sheet.name, at: `${indexToCol(from.col)}${from.row}`, formula: put(c.val.replace(/^=/, ""), from) });
 			});
 			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : [];
 			for (const k of needs) {
@@ -601,7 +654,7 @@ export function formulaJobs(sheet: Sheet): FormulaJob[] {
 				for (const [row, col] of cellsOf(block, sheet)) {
 					if (rule.type === "cellIs" && simpleOperand(f, sheet, row - from.row, col - from.col)) break;
 					if (jobs.length >= MAX_JOBS) return;
-					jobs.push({ key: `${b}.${i}.${k}@${indexToCol(col)}${row}`, sheet: sheet.name, at: `${indexToCol(col)}${row}`, formula: formulaFor(f, from, row, col) });
+					jobs.push({ key: `${b}.${i}.${k}@${indexToCol(col)}${row}`, sheet: sheet.name, at: `${indexToCol(col)}${row}`, formula: put(formulaFor(f, from, row, col), { row, col }) });
 				}
 			}
 		});

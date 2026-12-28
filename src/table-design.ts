@@ -9,7 +9,8 @@ import type { Rect } from "./styles";
 import { applyEdits } from "./xlsx-write";
 import type { CellEdit, SerializeXml } from "./xlsx-write";
 import { indexToCol, newElement, parseA1, readWorkbook, styleIndex } from "./xlsx";
-import type { ParseXml, Workbook } from "./xlsx";
+import { columnAttr, columnName } from "./tables";
+import type { Cell, ParseXml, Workbook } from "./xlsx";
 
 /** What a table's style can show (Table Design › Table Style Options). */
 export type TableOption = "header" | "totals" | "filter" | "rowStripes" | "columnStripes" | "firstColumn" | "lastColumn";
@@ -75,8 +76,8 @@ function total(fn: string, values: unknown[]): number {
 	}
 }
 
-/** Changes the table called `name`, as Excel's Table Design tab does. */
-export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, change: TableChange, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+/** Changes the table called `name`, as Excel's Table Design tab does. `growing`: `growTable` fills the new rows itself. */
+export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, change: TableChange, parseXml: ParseXml, serialize: SerializeXml, growing = false): Promise<Uint8Array> {
 	const pkg = await openPackage(data, parseXml);
 	const wbXml = await pkg.read(pkg.wbPath);
 	if (!wbXml) throw new RuleError("Not a valid .xlsx file: the workbook part is missing.");
@@ -126,7 +127,7 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 	const writeTotals = (r: Rect) => {
 		const row = r.r2;
 		cols.forEach((col, i) => {
-			const c = r.c1 + i, at = ref(row, c), cname = col.getAttribute("name") ?? "";
+			const c = r.c1 + i, at = ref(row, c), cname = columnName(col);
 			const fn = col.getAttribute("totalsRowFunction"), label = col.getAttribute("totalsRowLabel");
 			if (fn === "custom") {
 				const f = kids(col, "totalsRowFormula")[0]?.textContent;
@@ -190,7 +191,7 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 				if (t.rect.r1 === 1) throw new RuleError(`${t.name} starts in row 1, so there's no room for a header row above it.`);
 				const row: Rect = { r1: t.rect.r1 - 1, c1: t.rect.c1, r2: t.rect.r1 - 1, c2: t.rect.c2 };
 				free(row, "The row above the table");
-				cols.forEach((col, i) => edits.push({ sheet: t.sheet, ref: ref(row.r1, t.rect.c1 + i), value: col.getAttribute("name") ?? "" }));
+				cols.forEach((col, i) => edits.push({ sheet: t.sheet, ref: ref(row.r1, t.rect.c1 + i), value: columnName(col) }));
 				const r = { ...t.rect, r1: t.rect.r1 - 1 };
 				setRef(r);
 				root.removeAttribute("headerRowCount");
@@ -209,17 +210,18 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 	} else {
 		await readElsewhere(t, change.resize);
 		resize(t, change.resize);
+		if (!growing) fillDown(t, change.resize);
 	}
 
 	/** Refuses to take out a column that a slicer filters, or that a name, a rule, a chart or a table reads by name. */
 	async function readElsewhere(tb: NonNullable<typeof t>, to: Rect): Promise<void> {
 		const gone = cols.filter((_, i) => tb.rect.c1 + i < to.c1 || tb.rect.c1 + i > to.c2);
 		if (!gone.length) return;
-		const refuse = (what: string, g: Element) => new RuleError(`${what} the column ${g.getAttribute("name") ?? ""}. Change that before taking the column out of the table.`);
+		const refuse = (what: string, g: Element) => new RuleError(`${what} the column ${columnName(g)}. Change that before taking the column out of the table.`);
 		const tableNames = [root.getAttribute("name"), root.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
 		const read = (formula: string) => gone.find((g) => {
 			try {
-				return dropColumnRefs(formula, [{ name: tb.name, tables: tableNames, cols: [(g.getAttribute("name") ?? "").toLowerCase()] }]) !== formula;
+				return dropColumnRefs(formula, [{ name: tb.name, tables: tableNames, cols: [columnName(g).toLowerCase()] }]) !== formula;
 			} catch {
 				return true; // a span of columns that ends on it
 			}
@@ -251,6 +253,23 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 		}
 	}
 
+	/** The rows a longer table takes in get its column formulas, where there's nothing yet, as in Excel. */
+	function fillDown(tb: NonNullable<typeof t>, to: Rect): void {
+		const from = tb.rect;
+		// Not into hundreds of thousands of cells, which would freeze Obsidian.
+		const filled = cols.slice(Math.max(0, to.c1 - from.c1), to.c2 - from.c1 + 1).filter((c) => kids(c, "calculatedColumnFormula").length).length;
+		if (Math.max(1, filled) * (to.r2 - from.r2) > 200_000) return;
+		for (let col = Math.max(from.c1, to.c1); col <= Math.min(from.c2, to.c2); col++) {
+			const like = to.r2 > from.r2 ? columnFormula(cols[col - from.c1]!, sheet!.cells, col, from.r1 + header, from.r2) : null;
+			for (let row = from.r2 + 1; like && row <= to.r2; row++) {
+				const at = ref(row, col), c = sheet!.cells.get(at);
+				if (c && (c.formula || (c.value !== null && c.value !== ""))) continue;
+				const style = sheet!.cells.get(ref(from.r2, col))?.style;
+				edits.push({ sheet: tb.sheet, ref: at, value: null, formula: moveFormula(like.formula, row - like.row, 0), ...(style && !styleIndex(sheet!, at) ? { style } : {}) });
+			}
+		}
+	}
+
 	function resize(tb: NonNullable<typeof t>, to: Rect): void {
 		const from = tb.rect;
 		if (to.r1 !== from.r1) throw new RuleError(`The headers must stay in row ${from.r1}, and the new range must overlap the table's.`);
@@ -265,7 +284,7 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 		// Column1, Column2…), unique as Excel makes them.
 		const gone = cols.filter((_, i) => from.c1 + i < to.c1 || from.c1 + i > to.c2);
 		for (const g of gone) {
-			const cname = g.getAttribute("name") ?? "";
+			const cname = columnName(g);
 			const pattern = new RegExp(`\\[(?:@|\\[?#this row\\],)?\\[?${colRef(cname).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]`, "i");
 			for (const s of book.sheets) for (const [at, c] of s.cells) {
 				if (c.formula && c.formula.toLowerCase().includes(tb.name.toLowerCase()) && pattern.test(c.formula)) throw new RuleError(`${s.name}!${at} reads the column ${cname}. Change that formula before taking the column out of the table.`);
@@ -274,12 +293,12 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 		const list = kids(root, "tableColumns")[0]!;
 		for (const g of gone) list.removeChild(g);
 		const kept = kids(list, "tableColumn");
-		const taken = new Set(kept.map((c) => (c.getAttribute("name") ?? "").toLowerCase()));
+		const taken = new Set(kept.map((c) => columnName(c).toLowerCase()));
 		let id = Math.max(0, ...cols.map((c) => Number(c.getAttribute("id")) || 0));
 		const heading = (c: number) => {
 			const cell = header ? sheet!.cells.get(ref(to.r1, c)) : undefined;
 			const raw = cell?.text || (cell?.value === null || cell?.value === undefined ? "" : String(cell.value));
-			let base = raw.replace(/[\r\n]+/g, " ").trim().slice(0, 255);
+			let base = raw.replace(/\r\n?/g, "\n").trim().slice(0, 255);
 			for (let n = 1; !base; n++) if (!taken.has(`column${n}`)) base = `Column${n}`;
 			let out = base;
 			for (let n = 2; taken.has(out.toLowerCase()); n++) out = `${base}${n}`;
@@ -295,7 +314,7 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 		function column(n: string): Element {
 			const el = newElement(doc, "tableColumn");
 			el.setAttribute("id", String(++id));
-			el.setAttribute("name", n);
+			el.setAttribute("name", columnAttr(n));
 			return el;
 		}
 		for (const el of before) list.insertBefore(el, kept[0] ?? null);
@@ -319,6 +338,21 @@ export async function changeTable(data: ArrayBuffer | Uint8Array, name: string, 
 	pkg.zip.file(t.path, serialize(doc));
 	const bytes = await save(pkg.zip);
 	return edits.length ? applyEdits(bytes, edits, parseXml, serialize) : bytes;
+}
+
+/**
+ * A calculated column's formula, as it reads in one of its rows. The table doesn't say which row its relative references
+ * are written for: a cell that has it does. `grown`: how formulas read once the table is longer.
+ */
+function columnFormula(column: Element, cells: ReadonlyMap<string, Cell>, col: number, top: number, last: number, grown = (f: string) => f): { row: number; formula: string } | null {
+	const calc = kids(column, "calculatedColumnFormula")[0], text = calc?.textContent ?? "";
+	if (!text || calc!.getAttribute("array") === "1") return null;
+	const fixed = moveFormula(text, 1, 0) === text;
+	for (let row = last; row >= top; row--) {
+		const f = grown(cells.get(`${indexToCol(col)}${row}`)?.formula ?? "");
+		if (f && (fixed ? f === text : moveFormula(text, firstRow(f) - firstRow(text), 0) === f)) return { row, formula: f };
+	}
+	return fixed ? { row: last, formula: text } : null;
 }
 
 /** The table that cells just filled in, right under it or right beside it, join, and its range with them; null when none does. */
@@ -361,7 +395,7 @@ export async function growTable(data: Uint8Array, sheetName: string, block: Rect
 	for (let r = block.r1; r <= block.r2 && !any; r++) for (let c = block.c1; c <= block.c2 && !any; c++) any = has(r, c);
 	if (!any) return data;
 	const { from, to } = grow;
-	const out = await changeTable(data, grow.name, { resize: to }, parseXml, serialize);
+	const out = await changeTable(data, grow.name, { resize: to }, parseXml, serialize, true);
 	if (to.r2 === from.r2) return out;
 
 	const pkg = await openPackage(out, parseXml);
@@ -452,22 +486,12 @@ export async function growTable(data: Uint8Array, sheetName: string, block: Rect
 		const above = styleOf(`${indexToCol(col)}${from.r2}`);
 		const calc = kids(columns[col - from.c1]!, "calculatedColumnFormula")[0];
 		if (calc) set(calc, grown(calc.textContent ?? "", sheetName, "rows"));
-		const text = calc?.textContent ?? "";
-		// The column's formula doesn't say which row its relative references are written for: a cell that has it does.
-		const fixed = moveFormula(text, 1, 0) === text;
-		let like: { row: number; formula: string } | null = null;
-		if (text && calc!.getAttribute("array") !== "1") {
-			for (let row = from.r2; row >= top && !like; row--) {
-				const f = grown(cells.get(`${indexToCol(col)}${row}`)?.formula ?? "", sheetName, "rows");
-				if (f && (fixed ? f === text : moveFormula(text, firstRow(f) - firstRow(text), 0) === f)) like = { row, formula: f };
-			}
-			if (!like && fixed) like = { row: from.r2, formula: text };
-		}
+		const like = columnFormula(columns[col - from.c1]!, cells, col, top, from.r2, (f) => grown(f, sheetName, "rows"));
 		for (let row = from.r2 + 1; row <= to.r2; row++) {
 			const ref = `${indexToCol(col)}${row}`, now = cells.get(ref);
 			const style = above && (!styleOf(ref) || (onlyTyped(styleOf(ref)) && wb.styles?.[above]?.fmt !== "General")) ? { style: above } : {};
 			if (has(row, col)) {
-				if (style.style && !now!.formula) edits.push({ sheet: sheetName, ref, value: now!.value, ...style, ...(now!.rich ? { rich: now!.rich } : {}), ...(now!.error ? { error: true } : {}) });
+				if (style.style && !now!.formula) edits.push({ sheet: sheetName, ref, value: now!.value, ...style, ...(now!.rich ? { rich: now!.rich } : {}), ...(now!.error ? { error: true } : {}), ...(now!.vm ? { vm: now!.vm } : {}) });
 			} else if (like) edits.push({ sheet: sheetName, ref, value: null, formula: moveFormula(like.formula, row - like.row, 0), ...style });
 			else if (style.style) edits.push({ sheet: sheetName, ref, value: null, ...style });
 		}

@@ -6,7 +6,7 @@ import type JSZip from "jszip";
 import { fragment, originOf, sections, sqrefRects } from "./cond";
 import type { Cfvo, CondRule, Rect } from "./cond";
 import type { CellStyle } from "./styles";
-import { mapRefs, parseRefBody } from "./refs";
+import { MAX_COL, MAX_ROW, mapRefs, parseRefBody, rebase, settle } from "./refs";
 import { rectMinus, rectText } from "./rules";
 import { indexToCol, relsPath, resolveTarget } from "./xlsx";
 import type { ParseXml, Sheet, Workbook } from "./xlsx";
@@ -199,6 +199,9 @@ function checkCondition(c: Check, formula: (f: string) => string, whole: string[
 
 const OPERATORS: Record<string, string> = { lessThan: "<", greaterThan: ">", lessThanOrEqual: "<=", greaterThanOrEqual: ">=", equal: "=", notEqual: "!=" };
 
+/** The cell to write formulas for that are for `at` in the copy: that one, or one where they don't go round the sheet's edge. */
+const homeOf = (formulas: string[], at: { row: number; col: number }) => settle(formulas, at, [at, { row: MAX_ROW / 2, col: at.col }, { row: at.row, col: MAX_COL / 2 }, { row: MAX_ROW / 2, col: MAX_COL / 2 }]);
+
 /** Adds a check to the file as LibreOffice writes it, and returns its name. `had`: the file's checks its cells had. */
 function addCheck(file: OdsRuleFile, c: Check, sheet: number, had: string[]): string {
 	const { doc, body } = file, root = doc.documentElement;
@@ -213,7 +216,8 @@ function addCheck(file: OdsRuleFile, c: Check, sheet: number, had: string[]): st
 	const taken = new Set(children(list).map((e) => attr(e, TABLE, "name")));
 	let n = 1;
 	while (taken.has(`val${n}`)) n++;
-	const v = el("content-validation"), o = originOf(c.ranges);
+	const v = el("content-validation"), at = originOf(c.ranges), o = homeOf([c.f1, c.f2], at), there = (f: string) => rebase(f, o.row - at.row, o.col - at.col);
+	c = { ...c, f1: there(c.f1), f2: there(c.f2) };
 	set(v, "name", `val${n}`);
 	if (c.type !== "none") set(v, "condition", `of:${checkCondition(c, file.formula, had.map((n) => ownItems(list, n)))}`);
 	set(v, "allow-empty-cell", String(c.blank));
@@ -423,10 +427,10 @@ export function changeOdsConditions(was: Workbook, now: Workbook, file: OdsRuleF
 				set(e, "date", PERIODS[rule.timePeriod]!);
 				return e;
 			}
-			const e = start("condition");
+			const e = start("condition"), home = homeOf(rule.formulas, o), cell = `${indexToCol(home.col)}${home.row}`;
 			set(e, "apply-style-name", style);
-			set(e, "value", condition(rule, `${indexToCol(o.col)}${o.row}`));
-			set(e, "base-cell-address", `${odfSheet(sheet)}.${indexToCol(o.col)}${o.row}`);
+			set(e, "value", condition({ ...rule, formulas: rule.formulas.map((f) => rebase(f, home.row - o.row, home.col - o.col)) }, cell));
+			set(e, "base-cell-address", `${odfSheet(sheet)}.${cell}`);
 			return e;
 		}
 

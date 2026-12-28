@@ -2,7 +2,7 @@
 // pivot table is changed, as if the data were here, and then the pivot table is on the other workbook again with its copy.
 import { cacheHasCalcItems } from "./pivot-items";
 import type { CellValue, ParseXml } from "./xlsx";
-import { indexToCol, relsPath, resolveTarget } from "./xlsx";
+import { escapeText, indexToCol, relsPath, resolveTarget } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { applyNumberFormats, openPackage, save } from "./styles";
 import { addItems, itemValue, sharedAttrs } from "./pivot-relay";
@@ -56,8 +56,10 @@ export async function awayLinks(data: Uint8Array, parseXml: ParseXml): Promise<{
 	return out;
 }
 
-/** What a list of a field's items says of its values, as Excel saves it. */
-function describe(list: El, cells: AwayCell[]): void {
+/** What a list of a field's items says of its values, as Excel saves it: those in the data, and those gone from it that
+ *  it still has. */
+function describe(list: El, data: AwayCell[]): void {
+	const cells = [...data, ...elements(list).map((el): AwayCell => ({ v: itemValue(el, false), date: el.localName === "d", error: el.localName === "e" }))];
 	for (const a of Array.from(list.attributes)) if (/^(contains|min|max|count|longText)/.test(a.name)) list.removeAttribute(a.name);
 	const items = elements(list), dates = cells.filter((c) => c.date && typeof c.v === "number").map((c) => c.v as number), rest = cells.filter((c) => !(c.date && typeof c.v === "number")).map((c) => c.v);
 	const set = (k: string, v: string | number) => list.setAttribute(k, String(v));
@@ -99,7 +101,7 @@ export async function bringHome(data: Uint8Array, cachePath: string, parseXml: P
 	if (!fresh && dated.some((d, f) => d && rows.some((r) => r[f]!.localName === "n"))) return null;
 	const cells = fresh ?? rows.map((r) => r.map((el): AwayCell => ({ v: itemValue(el, date1904), error: el!.localName === "e", date: el!.localName === "d" })));
 	const keyAt = (c: AwayCell) => (c.date && typeof c.v === "number" ? `d${secondsOf(c.v, date1904)}` : keyOf(c.v === "" ? null : c.v, c.error));
-	const cell = (ref: string, v: CellValue, error: boolean, style: string) => (v === null || v === "" ? "" : typeof v === "number" ? `<c r="${ref}"${style}><v>${v}</v></c>` : typeof v === "boolean" ? `<c r="${ref}" t="b"><v>${v ? 1 : 0}</v></c>` : `<c r="${ref}" t="${error ? "e" : "str"}"><v>${esc(v)}</v></c>`);
+	const cell = (ref: string, v: CellValue, error: boolean, style: string) => (v === null || v === "" ? "" : typeof v === "number" ? `<c r="${ref}"${style}><v>${v}</v></c>` : typeof v === "boolean" ? `<c r="${ref}" t="b"><v>${v ? 1 : 0}</v></c>` : `<c r="${ref}" t="${error ? "e" : "str"}"><v>${esc(error ? v : escapeText(v))}</v></c>`);
 	const names = kids(list, "sheet").map((s) => (s.getAttribute("name") ?? "").toLowerCase());
 	let n = 1;
 	while (names.includes(`pivot data ${n}`) || pkg.find(`xl/worksheets/pivotdata${n}.xml`)) n++;
@@ -164,7 +166,7 @@ export async function bringHome(data: Uint8Array, cachePath: string, parseXml: P
 			root.removeAttribute("invalid");
 			const item = (doc: Document, ns: string | null, c: AwayCell) => {
 				const el = doc.createElementNS(ns, c.v === null || c.v === "" ? "m" : c.date && typeof c.v === "number" ? "d" : typeof c.v === "number" ? "n" : typeof c.v === "boolean" ? "b" : c.error ? "e" : "s");
-				if (el.localName !== "m") el.setAttribute("v", el.localName === "d" ? isoSecond(c.v, date1904) : typeof c.v === "boolean" ? String(Number(c.v)) : String(c.v));
+				if (el.localName !== "m") el.setAttribute("v", el.localName === "d" ? isoSecond(c.v, date1904) : typeof c.v === "boolean" ? String(Number(c.v)) : typeof c.v === "string" && !c.error ? escapeText(c.v) : String(c.v));
 				return el;
 			};
 			// Values its filters left out are new to its lists too: Excel has every one in the pivot tables, their groups and slicers.

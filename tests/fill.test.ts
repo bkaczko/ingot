@@ -8,7 +8,7 @@ const vals = (sources: Parameters<typeof fillValues>[0], n: number) => fillValue
 test("numbers: one repeats, two or more continue their trend", () => {
 	assert.deepEqual(vals([{ value: 5 }], 3), [5, 5, 5]);
 	assert.deepEqual(vals([{ value: 1 }, { value: 3 }], 3), [5, 7, 9]);
-	assert.deepEqual(vals([{ value: 1 }, { value: 2 }, { value: 4 }], 2), [5.333333333333, 6.833333333333]);
+	assert.deepEqual(vals([{ value: 1 }, { value: 2 }, { value: 4 }], 2), [5.33333333333333, 6.83333333333333]);
 	assert.deepEqual(vals([{ value: 0.1 }, { value: 0.2 }], 2), [0.3, 0.4]);
 });
 
@@ -49,9 +49,9 @@ test("dates a month or a year apart go on by month, and a time by an hour", () =
 	assert.deepEqual(vals(dates("2024-12-30", "2025-01-30"), 2), ["2025-02-28", "2025-03-30"].map(day));
 	assert.deepEqual(vals(dates("2024-03-01", "2024-02-01"), 3), ["2024-01-01", "2023-12-01", "2023-11-01"].map(day));
 	assert.deepEqual(vals(dates("2024-01-01", "2024-01-08"), 2), ["2024-01-15", "2024-01-22"].map(day));
-	assert.deepEqual(vals([{ value: 0.375, fmt: "h:mm" }], 1), [0.416666666667]);
+	assert.deepEqual(vals([{ value: 0.375, fmt: "h:mm" }], 1), [0.416666666666667]);
 	assert.deepEqual(vals([{ value: 46000.5, fmt: "yyyy-mm-dd h:mm" }], 1), [46001.5]);
-	assert.deepEqual(fillValues([{ value: 0, fmt: "[h]:mm" }], 1, move, { back: true }).map((o) => o.value), [0.958333333333]);
+	assert.deepEqual(fillValues([{ value: 0, fmt: "[h]:mm" }], 1, move, { back: true }).map((o) => o.value), [0.958333333333333]);
 });
 
 test("quarters go round, and long numbers keep every digit", () => {

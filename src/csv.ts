@@ -107,7 +107,8 @@ export function parseCsv(text: string, delimiter: string): string[][] {
 		field += ch;
 		i++;
 	}
-	if (field !== "" || row.length) {
+	// A last line without a line break, be it only "" (an empty field in quotes).
+	if (field !== "" || row.length || (n && !/[\r\n]$/.test(text))) {
 		row.push(field);
 		rows.push(row);
 	}

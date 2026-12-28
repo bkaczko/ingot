@@ -28,7 +28,7 @@ import { dates1904, engineFormula, expandSheetRuns, filteredSubtotals, fromFileF
 import type { TablePlace } from "./file-formula";
 import type { PivotData } from "./pivot-data";
 import { groupBy, groupCall, groupFunction, pivotBy } from "./groupby";
-import { MAX_COL, MAX_ROW, mapRefs, parseRefBody } from "./refs";
+import { MAX_COL, MAX_ROW, mapRefs, parseRefBody, rebase, relative } from "./refs";
 import { OWN, isOwn, ownCall, systemLanguage } from "./own-functions";
 import type { OwnCell } from "./own-functions";
 export { completeFormula, fromFileFormula, toFileFormula, withTable } from "./file-formula";
@@ -69,17 +69,6 @@ export function freezeTime(formula: string, now: number): string {
 	return formula.split('"').map((part, i) => (i % 2 ? part : part.replace(/\bTODAY\s*\(\s*\)/gi, String(Math.floor(now))).replace(/\bNOW\s*\(\s*\)/gi, String(now)))).join('"');
 }
 
-/** Whether a name's formula has a reference that moves with the cell using it (A1 rather than $A$1). */
-function relative(formula: string): boolean {
-	let moves = false;
-	mapRefs(formula, (t) => {
-		const p = parseRefBody(t.body);
-		if (p && ((p.r1 !== undefined && !(p.abs.r1 && p.abs.r2)) || (p.c1 !== undefined && !(p.abs.c1 && p.abs.c2)))) moves = true;
-		return t.prefix + t.body;
-	});
-	return moves;
-}
-
 export class Calculator {
 	private model: Model;
 	/** While set, the moment TODAY() and NOW() in cells stand for: when the file was last calculated. */
@@ -98,7 +87,7 @@ export class Calculator {
 	 * Names Ingot writes out in the formulas that use them, by "sheet!name" in lower case ("!name" for the workbook's):
 	 * IronCalc mixes up names kept on a sheet, and takes only names that are references.
 	 */
-	private ownNames = new Map<string, { formula: string; sheet?: string }>();
+	private ownNames = new Map<string, { formula: string; sheet?: string; relative?: boolean }>();
 	/** Sheets IronCalc has past the workbook's own (linked workbooks', pivot tables' answers). */
 	private extra = 0;
 	/** Sheets (lowercase) whose hidden rows were all hidden by a filter, so SUBTOTAL(1-11) skips them as SUBTOTAL(101-111) does. */
@@ -183,16 +172,18 @@ export class Calculator {
 		}
 		for (const n of wb.names) {
 			const at = n.scope === undefined || n.scope === null ? undefined : wb.sheets[n.scope]?.name;
-			if (at !== undefined && !relative(n.formula)) this.ownNames.set(`${at.toLowerCase()}!${n.name.toLowerCase()}`, { formula: n.formula, sheet: at });
+			// One with a relative reference ("the cell to the left") means another cell from each that uses it.
+			if (at !== undefined || relative(n.formula)) this.ownNames.set(`${at?.toLowerCase() ?? ""}!${n.name.toLowerCase()}`, { formula: n.formula, sheet: at, relative: relative(n.formula) });
 		}
 		for (const n of wb.names) {
 			const at = n.scope === undefined || n.scope === null ? undefined : wb.sheets[n.scope]?.name;
+			if (relative(n.formula)) continue;
 			// Kept on a sheet, it's written out where it's used, but a range between two (Start:End) still needs IronCalc's.
 			try {
 				this.model.newDefinedName(n.name, n.scope ?? null, this.engine(n.formula, undefined, undefined, at));
 			} catch {
 				// A number, text or sum (Rate = 0.07) rather than a reference; one kept on a sheet is already written out.
-				if (at === undefined && !relative(n.formula)) this.ownNames.set(`!${n.name.toLowerCase()}`, { formula: n.formula });
+				if (at === undefined) this.ownNames.set(`!${n.name.toLowerCase()}`, { formula: n.formula });
 			}
 		}
 		// Hidden rows, which SUBTOTAL(101-111) and AGGREGATE's options that skip them leave out.
@@ -253,7 +244,7 @@ export class Calculator {
 				// While held at the file's moment, a random number is the one Excel saved; thawing draws a new one.
 				const held = this.frozen !== null && !!c.formula && !c.spill && RANDOM.test(c.formula) && c.value !== null;
 				if (held) this.randoms.add(`${s.name}!${ref}`);
-				const input = f !== null && !held ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}` : inputFor(c.value);
+				const input = f !== null && !held ? `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row, undefined, p.col)}` : inputFor(c.value);
 				if (input !== null) this.model.setUserInput(i, p.row, p.col, input);
 				if (c.formula && c.value === "#SPILL!") blocked.push([i, p.row, p.col]);
 			}
@@ -399,8 +390,8 @@ export class Calculator {
 	}
 
 	/** A formula from the file, as IronCalc takes it. */
-	private engine(formula: string, sheet?: string, row?: number, scope?: string): string {
-		if (this.ownNames.size) formula = this.writeNames(formula, sheet ?? scope, 0);
+	private engine(formula: string, sheet?: string, row?: number, scope?: string, col?: number): string {
+		if (this.ownNames.size) formula = this.writeNames(formula, sheet ?? scope, 0, row !== undefined && col !== undefined ? { row, col } : undefined);
 		if (this.wb.date1904) formula = dates1904(formula);
 		// The results of a formula that's gone.
 		if (formula.includes("#REF!")) formula = formula.replace(/(?:_xlfn\.)?ANCHORARRAY\(\s*(?:(?:'(?:[^']|'')*'|[\p{L}\p{N}_.]+)!)?#REF!\s*\)/giu, "#REF!");
@@ -672,13 +663,14 @@ export class Calculator {
 	}
 
 	/** A formula with the names IronCalc can't work out written out in it. */
-	private writeNames(formula: string, sheet: string | undefined, depth: number): string {
+	private writeNames(formula: string, sheet: string | undefined, depth: number, at?: { row: number; col: number }): string {
 		return inlineNames(formula, sheet, (s, n, qualified) => {
 			const key = n.toLowerCase();
 			const named = (s !== undefined ? this.ownNames.get(`${s.toLowerCase()}!${key}`) : undefined) ?? (qualified ? undefined : this.ownNames.get(`!${key}`));
 			if (!named) return null;
 			// Past 20 deep, the names go round in a circle.
-			return depth > 20 ? "#NAME?" : this.writeNames(named.formula, named.sheet, depth + 1);
+			if (depth > 20 || (named.relative && !at)) return "#NAME?";
+			return this.writeNames(named.relative && at ? rebase(named.formula, at.row - 1, at.col - 1) : named.formula, named.sheet, depth + 1, at);
 		});
 	}
 
@@ -688,7 +680,19 @@ export class Calculator {
 	 * the cells it keeps, one by one. Null for a reference it can't read.
 	 */
 	private keepCells(ref: string, sheet: string, nested: boolean, hidden: boolean): { mask: string | null; cells: string[] } | null {
-		const m = /^(?:'((?:[^']|'')+)'!|([^'!:(),\s]+)!)?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/i.exec(ref.trim());
+		// A name's cells, by themselves or as they were written out for it, in brackets.
+		ref = ref.trim();
+		for (let depth = 0; depth < 5; depth++) {
+			while (/^\([^()]*\)$/.test(ref)) ref = ref.slice(1, -1).trim();
+			const named = /^(?:(?:'((?:[^']|'')+)'|([^'!:(),\s]+))!)?([^'!:(),\s]+)$/.exec(ref);
+			if (!named) break;
+			const on = named[1]?.split("''").join("'") ?? named[2], scope = this.wb.sheets.findIndex((x) => x.name.toLowerCase() === (on ?? sheet).toLowerCase());
+			const hits = this.wb.names.filter((n) => n.name.toLowerCase() === named[3]!.toLowerCase());
+			const n = hits.find((h) => typeof h.scope === "number" && h.scope === scope) ?? hits.find((h) => typeof h.scope !== "number");
+			if (!n || relative(n.formula)) break;
+			ref = n.formula.trim();
+		}
+		const m = /^(?:'((?:[^']|'')+)'!|([^'!:(),\s]+)!)?\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/i.exec(ref);
 		if (!m) return null;
 		const name = m[1]?.split("''").join("'") ?? m[2] ?? sheet;
 		const s = this.wb.sheets.find((x) => x.name.toLowerCase() === name.toLowerCase());
@@ -697,7 +701,7 @@ export class Calculator {
 		const [r1, r2] = [Math.min(a.row, b.row), Math.max(a.row, b.row)], [c1, c2] = [Math.min(a.col, b.col), Math.max(a.col, b.col)];
 		if ((r2 - r1 + 1) * (c2 - c1 + 1) > 10000) return null;
 		const rows: string[] = [], cells: string[] = [];
-		const prefix = m[1] !== undefined || m[2] !== undefined ? `${ref.trim().slice(0, ref.trim().lastIndexOf("!"))}!` : "";
+		const prefix = m[1] !== undefined || m[2] !== undefined ? `${ref.slice(0, ref.lastIndexOf("!"))}!` : "";
 		let any = false;
 		for (let r = r1; r <= r2; r++) {
 			const row: string[] = [];
@@ -905,7 +909,7 @@ export class Calculator {
 				} else if (input === "" && !f.blocked) continue inputs;
 			}
 			if (input === "") this.model.setUserInput(i, p.row, p.col, "");
-			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${this.engine(input.slice(1), this.wb.sheets[i]!.name, p.row)}` : input);
+			else this.model.setUserInput(i, p.row, p.col, input.startsWith("=") ? `=${this.engine(input.slice(1), this.wb.sheets[i]!.name, p.row, undefined, p.col)}` : input);
 		}
 		for (const [key, f] of this.fixed) {
 			if (!f.blocked || f.sheet !== i) continue;
@@ -1086,7 +1090,7 @@ export class Calculator {
 					return p.r1 === undefined ? `${indexToCol(p.c1!)}1:${indexToCol(p.c2!)}${used(t.sheet, true)}` : `A${p.r1}:${indexToCol(used(t.sheet, false))}${p.r2!}`;
 				};
 				const named = (a: string) => mapRefs(a, (t) => (t.sheet === undefined && parseRefBody(t.body) ? own + whole(t) : parseRefBody(t.body) ? t.prefix + whole(t) : t.prefix + t.body));
-				const args = g.args.map((a, n) => (a === "" || n === (g.kind === "GROUPBY" ? 2 : 3) ? null : this.engine(named(a), g.name, g.row)));
+				const args = g.args.map((a, n) => (a === "" || n === (g.kind === "GROUPBY" ? 2 : 3) ? null : this.engine(named(a), g.name, g.row, undefined, g.col)));
 				args.forEach((a, n) => {
 					if (a === null) return;
 					this.model.setUserInput(at, 1, n * WIDE + 1, `=ROWS(${a})`);
@@ -1173,7 +1177,7 @@ export class Calculator {
 	private fillTables(): void {
 		const tables = this.wb.sheets.flatMap((s, i) => (s.dataTables ?? []).map((t) => ({ s, i, t })));
 		if (!tables.length) return;
-		const runs = tables.reduce((n, { t }) => n + (t.twoD ? (t.r2 - t.r1 + 1) * (t.c2 - t.c1 + 1) : t.row ? t.c2 - t.c1 + 1 : t.r2 - t.r1 + 1), 0);
+		const runs = tables.reduce((n, { t }) => n + (t.lost ? 0 : t.twoD ? (t.r2 - t.r1 + 1) * (t.c2 - t.c1 + 1) : t.row ? t.c2 - t.c1 + 1 : t.r2 - t.r1 + 1), 0);
 		// Each run is a recalculation, so a workbook that takes long to recalculate can't run many.
 		if (runs > MAX_TABLE_RUNS || runs * this.evaluateMs > TABLE_MS) return this.tablesStale(tables.map((x) => x.s));
 		const started = Date.now();
@@ -1185,6 +1189,10 @@ export class Calculator {
 		const at = (ref: string) => parseA1(ref)!;
 		try {
 			for (const { s, i, t } of tables) {
+				if (t.lost) {
+					for (let r = t.r1; r <= t.r2; r++) for (let c = t.c1; c <= t.c2; c++) results.push({ i, row: r, col: c, value: "#REF!" });
+					continue;
+				}
 				const name = s.name;
 				const in1 = at(t.input1), in2 = t.input2 ? at(t.input2) : null;
 				const saved1 = this.model.getCellContent(i, in1.row, in1.col), saved2 = in2 ? this.model.getCellContent(i, in2.row, in2.col) : "";
@@ -1258,7 +1266,7 @@ export class Calculator {
 				const p = parseA1(ref);
 				if (!p || !c.formula || !(VOLATILE.test(c.formula) || randoms.has(`${s.name}!${ref}`)) || filled?.has(ref)) continue;
 				const f = tableRefs(c.formula, this.tables, p.row);
-				const input = `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row)}`, key = `${s.name}!${ref}`, block = this.fixed.get(key);
+				const input = `=${this.engine(c.spill ? f : legacyIntersect(f), s.name, p.row, undefined, p.col)}`, key = `${s.name}!${ref}`, block = this.fixed.get(key);
 				if (block) {
 					block.input = input;
 					if (!block.blocked) this.setFixed(key);

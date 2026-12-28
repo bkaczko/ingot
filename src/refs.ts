@@ -191,15 +191,20 @@ export function upperRefs(formula: string): string {
 }
 
 /** A formula copied `dRow` rows down and `dCol` columns right: its relative references move with it, as in Excel. */
-export function moveFormula(formula: string, dRow: number, dCol: number): string {
+export function moveFormula(formula: string, dRow: number, dCol: number, round = false): string {
 	if (!dRow && !dCol) return formula;
+	// `round`: past one edge of the sheet is the other, as Excel has it in a rule's formula ("the cell above" in row 1).
+	const on = (n: number, max: number) => (round ? ((((n - 1) % max) + max) % max) + 1 : n);
+	const over = (n: number | undefined, abs: boolean, d: number, max: number) => n !== undefined && !abs && (n + d < 1 || n + d > max);
 	return mapRefs(formula, (t) => {
 		const p = parseRefBody(t.body);
 		if (!p) return t.prefix + t.body;
-		const r = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dRow);
-		const c = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : n + dCol);
+		const r = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : on(n + dRow, MAX_ROW));
+		const c = (n: number | undefined, abs: boolean) => (n === undefined || abs ? n : on(n + dCol, MAX_COL));
 		const q: RefParts = { ...p, r1: r(p.r1, p.abs.r1), r2: r(p.r2, p.abs.r2), c1: c(p.c1, p.abs.c1), c2: c(p.c2, p.abs.c2) };
-		const bad = [q.r1, q.r2].some((n) => n !== undefined && (n < 1 || n > MAX_ROW)) || [q.c1, q.c2].some((n) => n !== undefined && (n < 1 || n > MAX_COL));
+		const bad = [q.r1, q.r2].some((n) => n !== undefined && (n < 1 || n > MAX_ROW)) || [q.c1, q.c2].some((n) => n !== undefined && (n < 1 || n > MAX_COL))
+			// A range that would go round the edge at one end only isn't one.
+			|| (round && (over(p.r1, p.abs.r1, dRow, MAX_ROW) !== over(p.r2, p.abs.r2, dRow, MAX_ROW) || over(p.c1, p.abs.c1, dCol, MAX_COL) !== over(p.c2, p.abs.c2, dCol, MAX_COL)));
 		return bad ? `${t.prefix}#REF!` : t.prefix + refBodyText(q);
 	});
 }
@@ -308,6 +313,9 @@ export function shiftSpan(lo: number, hi: number, at: number, count: number): [n
 	return [nlo, nhi];
 }
 
+/** Whether a span is every row, or every column, of a sheet. */
+const allOf = (a: number | undefined, b: number | undefined, axis: "row" | "col") => a !== undefined && b !== undefined && Math.min(a, b) === 1 && Math.max(a, b) === (axis === "row" ? MAX_ROW : MAX_COL);
+
 /** A reference body ("A1:B4", "C:C") after a shift on its own sheet, or "#REF!" when what it pointed at is gone. With
  *  a band, as Excel, a reference reaching both inside and outside it stays as it is. */
 export function shiftRefBody(body: string, axis: "row" | "col", at: number, count: number, band?: [number, number]): string {
@@ -315,6 +323,7 @@ export function shiftRefBody(body: string, axis: "row" | "col", at: number, coun
 	if (!p) return body;
 	if (band && bandSide(p, { axis, band }) !== "in") return body;
 	const [lo, hi] = axis === "row" ? [p.r1, p.r2] : [p.c1, p.c2];
+	if (allOf(lo, hi, axis)) return body; // written out in full (A1:A1048576), as Excel saves a rule on whole columns
 	if (lo === undefined || hi === undefined) return body; // whole columns don't move when rows do, and the other way round
 	const moved = shiftSpan(Math.min(lo, hi), Math.max(lo, hi), at, count);
 	if (!moved) return "#REF!";
@@ -336,6 +345,88 @@ export function shiftFormula(formula: string, own: string, s: Shift): string {
 		if (sheet.toLowerCase() !== target) return t.prefix + t.body;
 		const body = shiftRefBody(t.body, s.axis, s.at, s.count, s.band);
 		return t.prefix + body;
+	});
+}
+
+/** Whether a name's formula has a reference that moves with the cell using it (A1 rather than $A$1). */
+export function relative(formula: string): boolean {
+	let moves = false;
+	mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		if (p && ((p.r1 !== undefined && !(p.abs.r1 && p.abs.r2)) || (p.c1 !== undefined && !(p.abs.c1 && p.abs.c2)))) moves = true;
+		return t.prefix + t.body;
+	});
+	return moves;
+}
+
+/** A formula with what's relative in it so many rows and columns on, going round the sheet's edges: a name's, from the
+ *  cell it's written for to another. */
+export function rebase(formula: string, dRow: number, dCol: number): string {
+	const on = (n: number | undefined, abs: boolean, d: number, max: number) => (n === undefined || abs ? n : ((((n - 1 + d) % max) + max) % max) + 1);
+	return mapRefs(formula, (t) => {
+		const p = parseRefBody(t.body);
+		return t.prefix + (p ? refBodyText({ ...p, r1: on(p.r1, p.abs.r1, dRow, MAX_ROW), r2: on(p.r2, p.abs.r2, dRow, MAX_ROW), c1: on(p.c1, p.abs.c1, dCol, MAX_COL), c2: on(p.c2, p.abs.c2, dCol, MAX_COL) }) : t.body);
+	});
+}
+
+/**
+ * Where formulas written for `at` can be written without going round the sheet's edge, which LibreOffice doesn't do:
+ * there, if they don't, or else for a cell in the middle.
+ */
+export function settle<T extends { row: number; col: number }>(formulas: string[], at: { row: number; col: number }, tries: T[]): T {
+	const near = (n: number | undefined, abs: boolean, max: number) => n === undefined || abs || n <= max * 0.75;
+	const fits = (t: T) => formulas.every((f) => {
+		let ok = true;
+		mapRefs(rebase(f, t.row - at.row, t.col - at.col), (r) => {
+			const p = parseRefBody(r.body);
+			if (p && !(near(p.r1, p.abs.r1, MAX_ROW) && near(p.r2, p.abs.r2, MAX_ROW) && near(p.c1, p.abs.c1, MAX_COL) && near(p.c2, p.abs.c2, MAX_COL))) ok = false;
+			return r.prefix + r.body;
+		});
+		return ok;
+	});
+	// Not one it can't be written for (a range down to the sheet's last row, for a cell further down).
+	const reversed = (f: string) => {
+		let n = 0;
+		mapRefs(f, (r) => {
+			const p = parseRefBody(r.body);
+			if (p && ((p.r1 ?? 0) > (p.r2 ?? 0) || (p.c1 ?? 0) > (p.c2 ?? 0))) n++;
+			return r.prefix + r.body;
+		});
+		return n;
+	};
+	const whole = tries.filter((t) => formulas.every((f) => reversed(rebase(f, t.row - at.row, t.col - at.col)) <= reversed(f)));
+	return whole.find(fits) ?? whole.at(-1) ?? tries[0]!;
+}
+
+/**
+ * A name's formula after rows or columns are inserted or deleted. A reference that's relative along them means so many
+ * rows or columns from the cell that uses it, wherever that is, so it stays as it is, as in Excel.
+ */
+export function shiftName(formula: string, own: string, s: Shift): string {
+	return mapRefs(formula, (t) => {
+		const p = t.prefix.startsWith("[") ? null : parseRefBody(t.body), row = s.axis === "row";
+		const fixed = !p || (row ? p.r1 === undefined || (p.abs.r1 && p.abs.r2) : p.c1 === undefined || (p.abs.c1 && p.abs.c2));
+		return fixed ? shiftFormula(t.prefix + t.body, own, s) : t.prefix + t.body;
+	});
+}
+
+/**
+ * The formula of a rule or check, written for the cell `at`, after a shift that puts that cell at `to`. A relative
+ * reference that goes round the sheet's edge ("the cell above", in row 1) means so many rows or columns from each cell,
+ * so it goes on meaning that. `step`: what's left of the rule starts so far on from `at`, when that cell was deleted.
+ */
+export function shiftRule(formula: string, own: string, s: Shift, at: { row: number; col: number }, to: { row: number; col: number }, step = { row: 0, col: 0 }): string {
+	const row = s.axis === "row", max = row ? MAX_ROW : MAX_COL;
+	const shift = (f: string) => shiftFormula(moveFormula(f, step.row, step.col, true), own, s);
+	if ((row ? at.row : at.col) > max / 2) return shift(formula);
+	return mapRefs(formula, (t) => {
+		const p = t.prefix.startsWith("[") ? null : parseRefBody(t.body);
+		const [a, b, fixA, fixB] = p ? (row ? [p.r1, p.r2, p.abs.r1, p.abs.r2] : [p.c1, p.c2, p.abs.c1, p.abs.c2]) : [];
+		const round = a !== undefined && b !== undefined && !fixA && !fixB && a > max * 0.75 && b > max * 0.75;
+		const plain = shift(t.prefix + t.body);
+		// With the rule's first cell deleted, the next one's reference is a cell like any other, unless that went too.
+		if (!round || ((step.row || step.col) && !plain.includes("#REF!"))) return plain;
+		return moveFormula(t.prefix + t.body, to.row - at.row, to.col - at.col, true);
 	});
 }
 
@@ -373,7 +464,7 @@ function splitRange(p: RefParts, s: Pick<Shift, "axis" | "at" | "count"> & { ban
 	const r1 = p.r1 ?? 1, r2 = p.r2 ?? MAX_ROW, c1 = p.c1 ?? 1, c2 = p.c2 ?? MAX_COL;
 	// Along the shift (lo..hi) and across it (alo..ahi).
 	const [lo, hi, alo, ahi] = row ? [Math.min(r1, r2), Math.max(r1, r2), Math.min(c1, c2), Math.max(c1, c2)] : [Math.min(c1, c2), Math.max(c1, c2), Math.min(r1, r2), Math.max(r1, r2)];
-	if (hi < s.at) return [refBodyText(p)];
+	if (hi < s.at || allOf(lo, hi, s.axis)) return [refBodyText(p)];
 	const text = (a1: number, a2: number, b1: number, b2: number) => {
 		const [rr1, rr2, cc1, cc2] = row ? [a1, a2, b1, b2] : [b1, b2, a1, a2];
 		return refBodyText({ r1: rr1, r2: rr2, c1: cc1, c2: cc2, abs: p.abs, single: rr1 === rr2 && cc1 === cc2 });

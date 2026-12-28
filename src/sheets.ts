@@ -15,6 +15,7 @@ type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
 
 export class SheetError extends Error {}
+import { columnName } from "./tables";
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -129,7 +130,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			// Hyperlinks to a place in the workbook name it as a reference.
 			for (const h of Array.from(doc.getElementsByTagNameNS("*", "hyperlink"))) {
 				const loc = h.getAttribute("location");
-				if (loc) {
+				// One with a relationship is to a place in another file.
+				if (loc && !h.getAttributeNS(NS_REL, "id") && !h.getAttribute("r:id")) {
 					const out = fn(loc, s.name, { kind: "link" });
 					if (out !== loc) h.setAttribute("location", out);
 				}
@@ -243,6 +245,8 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		relsDoc.documentElement.appendChild(rel);
 		const ct = await load("[Content_Types].xml");
 		if (ct) {
+			// A file can say what a part it doesn't have is; twice over, Excel won't open it.
+			for (const o of Array.from(ct.getElementsByTagNameNS("*", "Override"))) if ((o.getAttribute("PartName") ?? "").toLowerCase() === `/${part}`.toLowerCase()) o.parentNode?.removeChild(o);
 			const o = ct.createElementNS(ct.documentElement.namespaceURI, "Override");
 			o.setAttribute("PartName", `/${part}`);
 			o.setAttribute("ContentType", WORKSHEET_TYPE);
@@ -271,7 +275,7 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 			const m = /^\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/i.exec(root?.getAttribute("ref") ?? "");
 			if (!root || !m) continue;
 			tableIds.add(root.getAttribute("id") ?? "");
-			const columns = Array.from(root.getElementsByTagNameNS("*", "tableColumn")).map((c) => c.getAttribute("name") ?? "");
+			const columns = Array.from(root.getElementsByTagNameNS("*", "tableColumn")).map(columnName);
 			tables.push({ name: root.getAttribute("displayName") ?? root.getAttribute("name") ?? "", sheet: gone.name, r1: Number(m[2]), c1: colToIndex(m[1]!), r2: Number(m[4]), c2: colToIndex(m[3]!), columns, headerRows: Number(root.getAttribute("headerRowCount") ?? 1), totalsRows: Number(root.getAttribute("totalsRowCount") ?? 0) });
 		}
 		if (tables.length) await eachFormula((f) => tableRefs(f, tables, undefined));
@@ -377,6 +381,18 @@ export async function changeSheets(data: ArrayBuffer | Uint8Array, change: Sheet
 		const order = [...list];
 		const [moved] = order.splice(i, 1);
 		order.splice(to, 0, moved!);
+		// A 3-D run keeps an end that moves while it's still that end; once past the other end, the run ends on the sheet
+		// that was next to it, as in Excel.
+		const was = list.map((s) => s.name.toLowerCase());
+		await eachFormula((f, _, where) => where.kind === "link" ? f : mapRefs(f, (t) => {
+			const ends = t.sheet === undefined || t.prefix.startsWith("[") ? [] : t.sheet.split(":").map((e) => was.indexOf(e.toLowerCase()));
+			if (ends.length !== 2 || ends.includes(-1) || !ends.includes(i) || ends[0] === ends[1]) return t.prefix + t.body;
+			let lo = Math.min(...ends), hi = Math.max(...ends);
+			if (order.indexOf(list[lo]!) < order.indexOf(list[hi]!)) return t.prefix + t.body;
+			if (lo === i) lo++;
+			else hi--;
+			return (lo === hi ? sheetPrefix(list[lo]!.name) : runPrefix(list[lo]!.name, list[hi]!.name)) + t.body;
+		}));
 		for (const s of order) sheetsEl.appendChild(s.el);
 		const newIndex = (x: number) => order.indexOf(list[x]!);
 		reindex(newIndex, newIndex(activeIndex));
@@ -463,7 +479,7 @@ async function removePart(part: string, zip: JSZip, names: Map<string, string>, 
 		}
 		const ct = await load("[Content_Types].xml");
 		for (const o of ct ? Array.from(ct.getElementsByTagNameNS("*", "Override")) : []) {
-			if ((o.getAttribute("PartName") ?? "").replace(/^\//, "").toLowerCase() === p) o.parentNode?.removeChild(o);
+			if ((o.getAttribute("PartName") ?? "").replace(/^\//, "").toLowerCase() === p || (o.getAttribute("PartName") ?? "").toLowerCase() === `/${relsPath(p)}`.toLowerCase()) o.parentNode?.removeChild(o);
 		}
 		const left = await all();
 		for (const c of children) if (!left.some((l) => l.to === c)) queue.push(c);

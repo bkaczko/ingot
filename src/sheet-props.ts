@@ -108,12 +108,15 @@ export async function setHyperlink(data: ArrayBuffer | Uint8Array, sheetName: st
 	const rels = parseXml((await pkg.read(relsName)) ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${NS_PKG_REL}"/>`);
 	let relsChanged = false;
 	let list = kids(ws, "hyperlinks")[0];
+	/** The tip it shows, which stays when only where it goes changes. */
+	let tip: string | null = null;
 	const rid = (h: Element) => h.getAttributeNS(relNs, "id") ?? h.getAttributeNS(NS_REL, "id") ?? h.getAttribute("r:id");
 	for (const h of list ? kids(list, "hyperlink") : []) {
 		const [a, b] = (h.getAttribute("ref") ?? "").replace(/\$/g, "").toUpperCase().split(":");
 		const p = parseA1(a ?? ""), q = parseA1(b ?? a ?? "");
 		if (!p || !q || at.row < Math.min(p.row, q.row) || at.row > Math.max(p.row, q.row) || at.col < Math.min(p.col, q.col) || at.col > Math.max(p.col, q.col)) continue;
 		if (b && b !== a) throw new LinkError(`${ref} is part of a link over ${a}:${b}. Change it in Excel.`);
+		tip = h.getAttribute("tooltip");
 		list!.removeChild(h);
 		// Its web address goes too, unless another link uses it.
 		const id = rid(h);
@@ -140,6 +143,7 @@ export async function setHyperlink(data: ArrayBuffer | Uint8Array, sheetName: st
 			relsChanged = true;
 			h.setAttributeNS(relNs, `${ws.lookupPrefix(relNs) ?? "r"}:id`, id);
 		} else h.setAttribute("location", link.location);
+		if (tip) h.setAttribute("tooltip", tip);
 		list.appendChild(h);
 	} else if (list && !kids(list).length) ws.removeChild(list);
 	pkg.zip.file(part, serialize(doc));

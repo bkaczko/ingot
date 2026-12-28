@@ -189,3 +189,17 @@ void test("Excel's own pivot pie follows its slicer, each slice in the next colo
 	const slices = [...(await part(more.bytes, PIE)).matchAll(/<c:dPt><c:idx val="(\d+)"\/>.*?<a:schemeClr val="(accent\d)"/gs)].map((m) => `${m[1]}${m[2]}`);
 	assert.deepEqual(slices, [1, 2, 3, 4, 5, 6, 1, 2, 3].map((a, i) => `${i}accent${a}`));
 });
+
+void test("a pivot chart follows its table again after slicers left it nothing", async () => {
+	const { bytes, sheet } = await crossed();
+	let b = await insertPivotSlicers(bytes, sheet, 5, 1, [0, 1], parseXml, serialize);
+	const zip = await JSZip.loadAsync(b), names = new Map<string, string>();
+	for (const n of Object.keys(zip.files).filter((x) => /slicerCaches\/[^/]+\.xml$/.test(x))) { const d = parseXml(await zip.file(n)!.async("string")).documentElement; names.set(d.getAttribute("sourceName")!, d.getAttribute("name")!); }
+	const pick = async (field: string, k: number[]) => { const r = await pickPivotSlicer(b, names.get(field)!, k, parseXml, serialize); b = r.bytes; return r.report.charts.length; };
+	const before = (await series(b)).map((s) => [s.f, s.name, s.cats, s.vals]), regions = (await part(b, "xl/pivotCache/pivotCacheDefinition1.xml")).match(/<cacheField name="Region".*?<\/cacheField>/s)![0], all = [...regions.matchAll(/<s v="([^"]*)"/g)].map((m) => m[1]);
+	await pick("Region", [all.indexOf("East")]);
+	assert.equal(await pick("Kind", [1]), 1);
+	assert.equal(await pick("Kind", [0, 1]), 0);
+	await pick("Region", all.map((_, i) => i));
+	assert.deepEqual((await series(b)).map((s) => [s.f, s.name, s.cats, s.vals]), before);
+});

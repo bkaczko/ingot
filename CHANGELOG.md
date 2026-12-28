@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: changing one group of a pivot table's items cleared the filter on the groups, opened collapsed ones and undid their order. The others now stay as they were.
+- Fixed: grouping items moved the values when they were listed between two column fields, and the groups' field could get the name of a column the data has already. Checked against Excel.
+- Fixed: a pivot table's fields changed while its data had an item new to groups made by hand left the groups without it. Checked against Excel.
+- Fixed: a new largest number that still fitted the last group (25 to 26 in "23-32") emptied that group at Refresh, and groups of numbers stopped following the data once whole numbers became decimals. Checked against Excel.
+- Fixed: Refresh saved an item new to groups made by hand in a way Excel could call damaged when it had an unusual character, or was a number among text or text among numbers. Checked against Excel.
+- Fixed: changing the groups of a pivot table could sort another field by the wrong group, and reset a filter whose picked group was replaced to (All).
+- Fixed: a new item that a filter on groups left out stopped later changes to the pivot table, even after Refresh.
+- Fixed: unusual characters in another workbook's data were shown and saved wrong when a pivot table on it was refreshed.
+- Fixed: a filter picked by hand or slicers that leave nothing in a pivot table kept its old rows. It's emptied now, as in Excel, and fills again; when the item picked in its filter is gone from the data, Ingot says so.
+- A pivot table whose filters leave nothing can have its fields changed, and a slicer on its own rows or columns can leave it nothing.
+- Fixed: refreshing a pivot table on another workbook could list a blank twice in the file, or say a list with text has only numbers.
+- Cutting the first or last cells of a range a formula reads, or pasting over them, moves the end of the range as Excel does: with A4 cut to A6, SUM(A1:A4) reads A1:A6. Checked against Excel.
+- Fixed: cutting cells and pasting them over others left formulas and names that read the cells underneath reading the new ones. They show #REF! now, as in Excel.
+- Fixed: moving a sheet past the other end of a run like Jan:Apr left formulas over the run wrong. The run now ends on the sheet beside it, as in Excel.
+- Fixed: deleting the first row of a table lost its calculated columns' formula for new rows, and so could cutting a table to another sheet.
+- Fixed: a rule or formula on a whole column written as A1:A1048576 lost its last rows when rows were inserted or deleted.
+- Fixed: deleting the heading row of filtered cells left the filter behind and its rows hidden, deleting all the frozen rows left a freeze Excel could call damaged, and a data table whose input cell was deleted, cut to another sheet or pasted over kept its results instead of #REF!. Checked against Excel.
+- Fixed: a data table cut and pasted whole became plain numbers. It's still a data table now, as in Excel.
+- Fixed: links to a place in another workbook changed when a sheet here with the same name was renamed or cells were cut.
+- Fixed: adding a sheet to a file that names parts it doesn't have could make one Excel won't open.
+- Fixed: a filter on a pivot table that picked all its data had for a while was dropped when fields were changed, and a smaller number in the data could move a pick of the last group of numbers to another group, both with wrong totals.
+- Fixed: a pivot table that shows items with no data could leave out one that a slicer or the data brought back.
+- Pasted and filled cells bring their conditional formatting, data checks and links along, pasted ones their notes too, as in Excel. Cells pasted or filled over merged ones take them apart, and merged cells are filled as merged cells. Checked against Excel.
+- **Resize Table…** fills calculated columns down into the new rows, an inserted row is as tall as the one above it, and merging cells whose first is empty keeps the first that isn't. Checked against Excel.
+- Fixed: copying part of an old array formula ({=…}) pasted a formula with a different result.
+- Fixed: a picture in a cell was lost when the cell was copied, filled or sorted, and so was the link of a sorted row that covers several cells.
+- Fixed: changing a note reset its box and fonts.
+- Fixed: a table heading with a line break lost it, or its formulas, when the table was made, resized or converted.
+- Fixed: undoing a paste over a table's headings could leave one with a number after it.
+- Fixed: filling very small numbers down gave zeros or rounded ones, and a blank cell typed over a formatted column could take the wrong format.
+- Fixed: a new conditional format could damage a file whose rules have no priority.
+- Fixed: a name that means "the cell to the left" and the like pointed elsewhere after rows or columns were inserted or deleted.
+- Fixed: a rule or check comparing with the cell above read the wrong cell when it was copied to the first row, and rules pasted on another sheet could swap places.
+- Fixed: merging cells replaced the note, link or conditional format of an empty first cell with those of the one kept.
+- Fixed: a formula with a name that means "the cell to the left" and the like was worked out wrong. Each cell that uses it now gets its own.
+- Conditional formats, drop-downs and checks that use such a name follow it too, and it can be one end of a range.
+- Filling merged cells of several rows goes on with the series (1, 2, then 3), and **Ctrl+D** and **Ctrl+R** merge the cells they fill as the first ones are. Checked against Excel.
+- Fixed: a rule or check comparing with the cell above, from the first row, only worked on its first cell, was damaged when part of it was cut or changed, and compared with another cell after rows were inserted or deleted.
+- Fixed: **Ctrl+D** on a cell right under a merged one emptied it.
+- Fixed: AGGREGATE over a name counted the hidden rows, errors or other totals it was told to leave out.
+- Fixed: pasting or filling tens of thousands of cells could freeze Obsidian for a minute or more, most of all with formulas.
+- Fixed: cutting a table's first row of data to another sheet left its calculated columns with a formula that new rows couldn't use.
+- Pasting where there isn't room before the sheet's last row or column says so.
+- Fixed: filling thousands of cells among filtered rows was slow when they had a conditional format or check.
+- .ods: fixed a name like 0.2*Sheet1!$A$1 that was saved as a range on a sheet that isn't there, formulas that cross or join ranges given by names or functions, the $ of a whole row's address (.$2), and a check on a whole column that missed rows after some were inserted or deleted.
+- .ods: a rule, check or name comparing with the cell above, from the first row, works in LibreOffice too, and names without a sheet mean the one they were made on.
+- .ods: fixed a save nothing could open when a cell had a character from Word (its line break), formulas with F.DIST, F.INV, SKEW.P, ERROR.TYPE or two ranges at once that LibreOffice read as other ones, relative names that pointed to the wrong cell, words like FORMULA( changed inside quoted text, and merged cells lost in repeated rows. Checked against LibreOffice.
+- **Group pivot items…** sends you to the pivot window for dates, which showed as plain numbers there.
+
 ## 0.3.7
 
 - **Group pivot items…** in the cell menu groups items of a pivot table you pick (East and West as "Coast"), and renames, changes or ungroups groups, those made in Excel too. Refresh gives a new item a group by itself, as Excel does.

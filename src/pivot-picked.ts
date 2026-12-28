@@ -1,11 +1,12 @@
 // Items of a pivot table's field grouped by hand (Excel's Group on a selection): the groups are a field of their own,
 // named after the first ("Region2"), in which an item left out is a group by itself.
-import { addItems, itemValue } from "./pivot-relay";
+import { addItems, itemValue, sharedAttrs } from "./pivot-relay";
 import { fieldKey } from "./pivot-dates";
 import { keyOf } from "./pivot-layout";
 import { ownKey } from "./pivot-create";
 import type { OwnGroup } from "./pivot-create";
 import type { PivotRecord } from "./pivot-refresh";
+import { escapeText } from "./xlsx";
 import type { CellValue } from "./xlsx";
 
 type El = Element;
@@ -62,6 +63,26 @@ export function pickedField(p: PickedField, groups: PickedGroup[], after: number
 	};
 }
 
+/** What the pivot table keeps by group (its filter, collapsed groups, order) goes to the same groups as they are now:
+ *  each new one's key by the old one it is (the same name or the same items), and the old ones its items were in. */
+export function sameGroups(p: PickedField, groups: PickedGroup[], was: OwnGroup, now: OwnGroup): { is: Map<string, string>; from: Map<string, string[]> } {
+	const find = (own: OwnGroup, i: PickedItem) => { const k = own.index(i.value, i.key !== keyOf(i.value)); return k === null ? null : ownKey(k); };
+	const byKey = new Map(p.items.map((i) => [i.key, i])), is = new Map<string, string>(), from = new Map<string, string[]>();
+	const old = (keys: string[]) => [...new Set(keys.flatMap((k) => find(was, byKey.get(k)!) ?? []))];
+	const members = new Map<string, string[]>();
+	for (const i of p.items) { const k = find(now, i); if (k !== null) members.set(k, [...(members.get(k) ?? []), i.key]); }
+	const named = (n: string) => n.trim().toLowerCase(), set = (keys: string[]) => [...keys].sort().join("\n");
+	for (const [k, keys] of members) {
+		from.set(k, old(keys));
+		const g = groups.find((x) => x.keys.includes(keys[0]!));
+		const same = g ? p.groups.find((x) => named(x.name) === named(g.name)) ?? p.groups.find((x) => set(x.keys) === set(g.keys) && !groups.some((y) => named(y.name) === named(x.name))) : undefined;
+		// One by itself was that only if no other item was with it, and it had no name of its own.
+		const one = !g && !p.groups.some((x) => x.keys.includes(keys[0]!)) ? from.get(k)![0] : undefined, to = same ? old(same.keys)[0] : one;
+		if (to !== undefined) is.set(k, to);
+	}
+	return { is, from };
+}
+
 /** Gives items that are new to a field with hand-picked groups a group each, as Excel's Refresh does: in the cache, and
  *  the pivot tables on it (`defs`). Returns the new items' numbers by field, for the slicers that list them. */
 export function growPicked(cache: Document, defs: Document[], records: PivotRecord[], date1904: boolean): Map<number, number[]> {
@@ -85,7 +106,7 @@ export function growPicked(cache: Document, defs: Document[], records: PivotReco
 		}
 		if (!fresh.length) continue;
 		const wasOwn = elements(own).length, wasGroups = elements(list).length;
-		const item = (v: CellValue) => { const el = cache.createElementNS(ns, v === null ? "m" : typeof v === "number" ? "n" : typeof v === "boolean" ? "b" : "s"); if (v !== null) el.setAttribute("v", typeof v === "boolean" ? (v ? "1" : "0") : String(v)); return el; };
+		const item = (v: CellValue) => { const el = cache.createElementNS(ns, v === null ? "m" : typeof v === "number" ? "n" : typeof v === "boolean" ? "b" : "s"); if (v !== null) el.setAttribute("v", typeof v === "boolean" ? (v ? "1" : "0") : typeof v === "string" ? escapeText(v) : String(v)); return el; };
 		fresh.forEach((v, i) => {
 			own.appendChild(item(v));
 			list.appendChild(item(v));
@@ -94,14 +115,9 @@ export function growPicked(cache: Document, defs: Document[], records: PivotReco
 			rule.appendChild(x);
 		});
 		for (const el of [own, list, rule]) el.setAttribute("count", String(elements(el).length));
-		if (fresh.includes(null)) own.setAttribute("containsBlank", "1");
-		const nums = fresh.filter((v): v is number => typeof v === "number");
-		if (nums.length && own.getAttribute("minValue") !== null) {
-			own.setAttribute("minValue", String(Math.min(Number(own.getAttribute("minValue")), ...nums)));
-			own.setAttribute("maxValue", String(Math.max(Number(own.getAttribute("maxValue")), ...nums)));
-			if (!nums.every(Number.isInteger)) own.removeAttribute("containsInteger");
-		}
 		const values = (el: El) => elements(el).map((x) => itemValue(x, date1904));
+		for (const a of Array.from(own.attributes)) if (/^(contains|m(in|ax)Value|count|longText)/.test(a.name)) own.removeAttribute(a.name);
+		for (const [k, v] of sharedAttrs(values(own), true, elements(own).length)) own.setAttribute(k, v);
 		grew.set(base, fresh.map((_, i) => wasOwn + i));
 		grew.set(f, fresh.map((_, i) => wasGroups + i));
 		for (const def of defs) for (const [n, el] of [[base, own], [f, list]] as const) addItems(def, n, grew.get(n)!, values(el));

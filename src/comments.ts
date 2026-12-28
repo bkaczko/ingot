@@ -2,7 +2,7 @@
 // comments part, and the box Excel draws for it in the sheet's legacy VML drawing. Threaded comments (Excel 365) take
 // new threads, replies, edits, deletes and resolving (newThread, replyToThread, changeThread). Every other part of the
 // file is copied as it was.
-import { escapeText, parseA1, relsPath, resolveTarget, unescapeText } from "./xlsx";
+import { escapeText, indexToCol, parseA1, relsPath, resolveTarget, unescapeText } from "./xlsx";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 import { insertInOrder, openPackage, save } from "./styles";
@@ -31,9 +31,20 @@ export const SHEET_ORDER = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr
 
 /** Sets a cell's note to `text`, or deletes it when `text` is null. */
 export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: string, ref: string, text: string | null, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
-	const at = parseA1(ref);
-	if (!at) throw new Error(`Not a cell: ${ref}`);
-	ref = ref.toUpperCase();
+	return setComments(data, sheetName, [{ ref, text }], parseXml, serialize);
+}
+
+/** A note copied: its <text>, fonts and all, and whose it is. */
+export interface NoteLike { text: Element; author: string }
+
+/** Adds, changes or (null) deletes several cells' notes at once. */
+export async function setComments(data: ArrayBuffer | Uint8Array, sheetName: string, notes: { ref: string; text: string | null; like?: NoteLike }[], parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const changes = new Map(notes.map((n) => {
+		const at = parseA1(n.ref);
+		if (!at) throw new Error(`Not a cell: ${n.ref}`);
+		return [n.ref.toUpperCase(), { ...n, at }] as const;
+	}));
+	const adds = [...changes.values()].some((n) => n.text !== null);
 	const pkg = await openPackage(data, parseXml);
 	const [main, relNs] = pkg.strict ? [STRICT_MAIN, STRICT_REL] : [NS_MAIN, NS_REL];
 	const sheetZip = await pkg.sheetPath(sheetName);
@@ -48,7 +59,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	// A threaded comment's note is only a copy for older Excel; changing it would part it from the thread.
 	for (const r of relList.filter((x) => (x.getAttribute("Type") ?? "").endsWith("/threadedComment"))) {
 		const xml = await pkg.read(target(r));
-		if (xml && Array.from(parseXml(xml).getElementsByTagNameNS("*", "threadedComment")).some((c) => c.getAttribute("ref")?.toUpperCase() === ref)) {
+		if (xml && Array.from(parseXml(xml).getElementsByTagNameNS("*", "threadedComment")).some((c) => changes.has(c.getAttribute("ref")?.toUpperCase() ?? ""))) {
 			throw new Error("This cell has a threaded comment. Change it from its thread.");
 		}
 	}
@@ -58,7 +69,7 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	const commentsPath = commentsRel ? target(commentsRel) : freePath(pkg, "xl/comments", ".xml");
 	let commentsXml = commentsRel ? await pkg.read(commentsPath) : null;
 	if (!commentsXml) {
-		if (text === null) return data instanceof Uint8Array ? data : new Uint8Array(data);
+		if (!adds) return data instanceof Uint8Array ? data : new Uint8Array(data);
 		commentsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="${main}"><authors/><commentList/></comments>`;
 		if (!commentsRel) {
 			addRel(rels, `${relNs}/comments`, relativeTarget(sheetPart, commentsPath));
@@ -70,21 +81,48 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	const root = doc.documentElement;
 	const ns = root.namespaceURI ?? main;
 	const list = child(root, "commentList") ?? root.appendChild(doc.createElementNS(ns, "commentList"));
-	const existing = children(list, "comment").find((c) => c.getAttribute("ref")?.toUpperCase() === ref);
-	if (text === null) {
-		if (existing) list.removeChild(existing);
-	} else {
+	const there = new Map(children(list, "comment").map((c) => [c.getAttribute("ref")?.toUpperCase() ?? "", c] as const));
+	for (const [ref, { text, like }] of changes) {
+		const existing = there.get(ref);
+		if (text === null) {
+			if (existing) list.removeChild(existing);
+			continue;
+		}
 		const comment = existing ?? list.appendChild(doc.createElementNS(ns, "comment"));
 		if (!existing) {
 			comment.setAttribute("ref", ref);
-			comment.setAttribute("authorId", String(authorId(doc, root)));
+			comment.setAttribute("authorId", String(authorId(doc, root, like?.author)));
 		}
+		if (like) {
+			comment.setAttribute("authorId", String(authorId(doc, root, like.author)));
+			for (const c of children(comment, "text")) comment.removeChild(c);
+			comment.insertBefore(doc.importNode(like.text, true), comment.firstChild);
+			continue;
+		}
+		// What's still there of its text keeps its fonts (the author's name in bold), and the rest takes those it had there.
+		const runs = children(comment, "text").flatMap((c) => children(c, "r")).map((r) => ({ props: child(r, "rPr"), text: unescapeText(lines(children(r, "t").map((t) => t.textContent ?? "").join(""))) }));
 		for (const c of children(comment, "text")) comment.removeChild(c);
 		const body = doc.createElementNS(ns, "text");
-		const t = doc.createElementNS(ns, "t");
-		t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
-		t.textContent = escapeText(lines(text));
-		body.appendChild(t);
+		const add = (to: Element, s: string) => {
+			const t = doc.createElementNS(ns, "t");
+			t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+			t.textContent = escapeText(s);
+			to.appendChild(t);
+		};
+		let rest = lines(text), kept = 0;
+		const run = (props: Element | undefined, s: string) => {
+			const r = doc.createElementNS(ns, "r");
+			if (props) r.appendChild(props.cloneNode(true));
+			add(r, s);
+			body.appendChild(r);
+		};
+		// The last run is written with what was typed after it.
+		for (; kept < runs.length - 1 && rest.startsWith(runs[kept]!.text); kept++) {
+			run(runs[kept]!.props, runs[kept]!.text);
+			rest = rest.slice(runs[kept]!.text.length);
+		}
+		if (!runs.length) add(body, rest);
+		else if (rest || !kept) run((kept ? runs[kept]! : runs.at(-1)!).props, rest);
 		comment.insertBefore(body, comment.firstChild);
 	}
 	pkg.zip.file(pkg.find(commentsPath) ?? commentsPath, serialize(doc));
@@ -97,13 +135,23 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	const vmlRel = relList.find((r) => r.getAttribute("Id") === legacyId && relIs(r, "vmlDrawing"));
 	const vmlPath = vmlRel ? target(vmlRel) : freePath(pkg, "xl/drawings/vmlDrawing", ".vml");
 	let vml = standardVmlPrefixes((vmlRel ? await pkg.read(vmlPath) : null) ?? VML_EMPTY);
-	vml = vml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => isNoteAt(shape, at.row - 1, at.col - 1) ? "" : shape);
-	if (text !== null) {
-		if (!/o:spt="202"/.test(vml)) vml = vml.replace(/<\/xml>\s*$/, `${VML_SHAPETYPE}</xml>`);
-		vml = vml.replace(/<\/xml>\s*$/, `${noteShape(vml, at.row - 1, at.col - 1)}</xml>`);
+	// A box that's there keeps its place, size and colours.
+	const boxed = new Set<string>();
+	vml = vml.replace(/<v:shape\b[\s\S]*?<\/v:shape>/g, (shape) => {
+		const at = noteAt(shape), change = at ? changes.get(at) : undefined;
+		if (!at || !change) return shape;
+		if (change.text === null || boxed.has(at)) return "";
+		boxed.add(at);
+		return shape;
+	});
+	const fresh = [...changes].filter(([ref, n]) => n.text !== null && !boxed.has(ref));
+	if (fresh.length) {
+		const type = /o:spt="202"/.test(vml) ? "" : VML_SHAPETYPE, first = nextShape(vml);
+		const shapes = fresh.map(([, { at }], i) => noteShape(first + i, at.row - 1, at.col - 1)).join("");
+		vml = vml.replace(/<\/xml>\s*$/, () => `${type}${shapes}</xml>`);
 	}
-	if (vmlRel || text !== null) pkg.zip.file(pkg.find(vmlPath) ?? vmlPath, vml);
-	if (!vmlRel && text !== null) {
+	if (vmlRel || adds) pkg.zip.file(pkg.find(vmlPath) ?? vmlPath, vml);
+	if (!vmlRel && adds) {
 		// VML isn't part of Strict Open XML: its relationship keeps the usual name even there, as Excel writes it.
 		const id = addRel(rels, REL_VML, relativeTarget(sheetPart, vmlPath));
 		relsChanged = true;
@@ -118,30 +166,52 @@ export async function setComment(data: ArrayBuffer | Uint8Array, sheetName: stri
 	return save(pkg.zip);
 }
 
-/** The id of the empty author Ingot's notes use (Obsidian has no user name to give), added if it isn't listed. */
-function authorId(doc: Document, root: Element): number {
+/** An author's id, added if it isn't listed; without a name, the empty one Ingot's notes use (Obsidian has none to give). */
+function authorId(doc: Document, root: Element, name = ""): number {
 	let authors = child(root, "authors");
 	if (!authors) {
 		authors = doc.createElementNS(root.namespaceURI ?? NS_MAIN, "authors");
 		root.insertBefore(authors, root.firstChild);
 	}
 	const list = children(authors, "author");
-	const i = list.findIndex((a) => !a.textContent);
+	const i = list.findIndex((a) => (a.textContent ?? "") === name);
 	if (i >= 0) return i;
-	authors.appendChild(doc.createElementNS(root.namespaceURI ?? NS_MAIN, "author"));
+	authors.appendChild(doc.createElementNS(root.namespaceURI ?? NS_MAIN, "author")).textContent = name;
 	return list.length;
 }
 
-/** Whether a VML shape is the note box of a cell (0-based row and column). */
-function isNoteAt(shape: string, row: number, col: number): boolean {
-	return /ObjectType="Note"/.test(shape) && new RegExp(`<x:Row>\\s*${row}\\s*</x:Row>`).test(shape) && new RegExp(`<x:Column>\\s*${col}\\s*</x:Column>`).test(shape);
+/** The cell a VML shape is the note box of, if it is one. */
+function noteAt(shape: string): string | null {
+	const row = /<x:Row>\s*(\d+)\s*<\/x:Row>/.exec(shape), col = /<x:Column>\s*(\d+)\s*<\/x:Column>/.exec(shape);
+	return row && col && /ObjectType="Note"/.test(shape) ? `${indexToCol(Number(col[1]) + 1)}${Number(row[1]) + 1}` : null;
 }
 
-/** A hidden note box beside the cell, as Excel draws a new note. Its id follows the drawing's others. */
-function noteShape(vml: string, row: number, col: number): string {
+/** The number for the next shape in a drawing, after its others. */
+function nextShape(vml: string): number {
 	let max = 1024;
 	for (const m of vml.matchAll(/_x0000_s(\d+)/g)) max = Math.max(max, Number(m[1]));
-	return `<v:shape id="_x0000_s${max + 1}" type="#_x0000_t202" style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:1;visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">`
+	return max + 1;
+}
+
+/** The notes of a sheet by cell, as they're written: for copying them, fonts and author too. */
+export async function notesOn(data: Uint8Array, sheetName: string, parseXml: ParseXml): Promise<Map<string, NoteLike>> {
+	const pkg = await openPackage(data, parseXml), out = new Map<string, NoteLike>();
+	const sheetPart = (await pkg.sheetPath(sheetName)).replace(/\\/g, "/").replace(/^\//, ""), rels = await pkg.read(relsPath(sheetPart));
+	const rel = rels ? Array.from(parseXml(rels).getElementsByTagNameNS("*", "Relationship")).find((r) => relIs(r, "comments")) : undefined;
+	const xml = rel ? await pkg.read(resolveTarget(sheetPart, (rel.getAttribute("Target") ?? "").replace(/\\/g, "/"))) : null;
+	const root = xml ? parseXml(xml).documentElement : null;
+	if (!root) return out;
+	const authors = children(child(root, "authors") ?? root, "author").map((a) => a.textContent ?? "");
+	for (const c of children(child(root, "commentList") ?? root, "comment")) {
+		const text = child(c, "text");
+		if (text) out.set(c.getAttribute("ref")?.toUpperCase() ?? "", { text, author: authors[Number(c.getAttribute("authorId"))] ?? "" });
+	}
+	return out;
+}
+
+/** A hidden note box beside the cell, as Excel draws a new note. `id` is its number in the drawing. */
+function noteShape(id: number, row: number, col: number): string {
+	return `<v:shape id="_x0000_s${id}" type="#_x0000_t202" style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:1;visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">`
 		+ '<v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/>'
 		+ '<v:textbox style="mso-direction-alt:auto"><div style="text-align:left"></div></v:textbox>'
 		+ `<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>${col + 1}, 15, ${Math.max(0, row - 1)}, 10, ${col + 3}, 15, ${row + 3}, 4</x:Anchor>`
@@ -157,7 +227,7 @@ const VML_EMPTY = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:sch
 /** A new sheet's VML drawing with a hidden note box at each cell (1-based row and column). */
 export function notesVml(cells: { row: number; col: number }[]): string {
 	const vml = VML_EMPTY.replace(/<\/xml>$/, `${VML_SHAPETYPE}</xml>`);
-	const shapes = cells.map((c, k) => noteShape(`_x0000_s${1024 + k}`, c.row - 1, c.col - 1));
+	const shapes = cells.map((c, k) => noteShape(1025 + k, c.row - 1, c.col - 1));
 	return vml.replace(/<\/xml>$/, `${shapes.join("")}</xml>`);
 }
 

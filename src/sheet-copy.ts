@@ -143,6 +143,8 @@ export async function duplicateSheet(data: ArrayBuffer | Uint8Array, sheet: stri
 	const typeOf = (path: string) => overrides.find((o) => (o.getAttribute("PartName") ?? "").replace(/^\//, "").toLowerCase() === path.toLowerCase())?.getAttribute("ContentType") ?? null;
 	const addType = (path: string, type: string | null) => {
 		if (!ct || !type) return;
+		// A file can say what a part it doesn't have is; twice over, Excel won't open it.
+		for (const o of Array.from(ct.getElementsByTagNameNS("*", "Override"))) if ((o.getAttribute("PartName") ?? "").toLowerCase() === `/${path}`.toLowerCase()) o.parentNode?.removeChild(o);
 		const o = ct.createElementNS(ct.documentElement.namespaceURI ?? NS_CT, "Override");
 		o.setAttribute("PartName", `/${path}`);
 		o.setAttribute("ContentType", type);

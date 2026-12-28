@@ -29,6 +29,8 @@ export interface CellEdit {
 	array?: boolean;
 	/** `value` is an error, like #N/A, kept as an error rather than as text (Paste special › Values of an error). */
 	error?: boolean;
+	/** The file's number for a picture in the cell or a linked data type, moved or copied with `value`. */
+	vm?: string;
 }
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -70,7 +72,11 @@ export async function applyEdits(data: ArrayBuffer | Uint8Array, edits: CellEdit
 
 	const bySheet = new Map<string, CellEdit[]>();
 	for (const a of options.arrays ?? []) bySheet.set(a.sheet.toLowerCase(), []);
-	for (const e of edits) bySheet.set(e.sheet.toLowerCase(), [...(bySheet.get(e.sheet.toLowerCase()) ?? []), e]);
+	for (const e of edits) {
+		const key = e.sheet.toLowerCase(), list = bySheet.get(key);
+		if (list) list.push(e);
+		else bySheet.set(key, [e]);
+	}
 
 	// A formula typed with a function that spills (FILTER, UNIQUE, GROUPBY…) is saved as Excel saves one: an array
 	// formula marked with the dynamic array cell metadata. Without it Excel reads it as an old formula, showing one value.
@@ -432,6 +438,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		// What else it held (a picture or a linked data type, or how its array formula fills).
 		c.removeAttribute("vm");
 		c.removeAttribute("cm");
+		if (e.vm && !e.formula) c.setAttribute("vm", e.vm);
 		if (e.style !== undefined) {
 			if (e.style > 0) c.setAttribute("s", String(e.style));
 			else c.removeAttribute("s");

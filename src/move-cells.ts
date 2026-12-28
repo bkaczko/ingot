@@ -5,6 +5,7 @@ import { MAX_COL, MAX_ROW, type RefParts, mapAttrRefs, mapRefs, mapVmlRefs, move
 import { originOf } from "./cond";
 import { SHEET_ORDER, addRel, addThread, setComment } from "./comments";
 import { rectMinus, rectText } from "./rules";
+import { firstRow, setError } from "./structure";
 import { sheetPrefix } from "./sheets";
 import { type Pkg, type Rect, openPackage, save } from "./styles";
 import { type ParseXml, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
@@ -51,6 +52,8 @@ class Mover {
 	readonly dCol: number;
 	readonly to: Rect;
 	readonly across: boolean;
+	/** The parts of the tables that were cut, whose formulas were written on the sheet they left. */
+	readonly tables = new Set<string>();
 
 	constructor(readonly m: CellMove) {
 		this.dRow = m.row - m.from.r1;
@@ -66,15 +69,25 @@ class Mover {
 	/**
 	 * A formula after the move. `own` is the sheet its references without one meant, `home` the sheet it's on now.
 	 * `over`: a rule's or check's cells, whose relative references stand for a cell further on for each of them; they
-	 * follow only if every one of those was cut.
+	 * follow only if every one of those was cut. `lost`: a reference to just cells that were pasted over becomes #REF!, as
+	 * in Excel; one that reaches further ends where Excel has it end (see left).
 	 */
-	formula(text: string, own: string, home = own, over?: Rect[]): string {
+	formula(text: string, own: string, home = own, over?: Rect[], lost = false): string {
 		const at = over?.length ? originOf(over) : null;
 		const reach = at ? { row: Math.max(...over!.map((r) => r.r2)) - at.row, col: Math.max(...over!.map((r) => r.c2)) - at.col } : { row: 0, col: 0 };
 		return mapRefs(text, (t) => {
-			const was = t.prefix + t.body;
-			if (!same(t.sheet ?? own, this.m.sheet)) return was;
-			const p = parseRefBody(t.body);
+			const was = t.prefix + t.body, on = t.sheet ?? own, p = t.prefix.startsWith("[") ? null : parseRefBody(t.body);
+			if (lost && p && same(on, this.m.toSheet)) {
+				const area = { r1: Math.min(p.r1 ?? 1, p.r2 ?? MAX_ROW), r2: Math.max(p.r1 ?? 1, p.r2 ?? MAX_ROW), c1: Math.min(p.c1 ?? 1, p.c2 ?? MAX_COL), c2: Math.max(p.c1 ?? 1, p.c2 ?? MAX_COL) };
+				const all = same(on, this.m.sheet) && inside(area, this.m.from), fixed = !reach.row && !reach.col || (!!p.abs.r1 && !!p.abs.r2 && !!p.abs.c1 && !!p.abs.c2);
+				const left = all ? area : fixed ? this.left(area, same(on, this.m.sheet)) : inside(area, this.to) ? null : area;
+				const prefix = t.sheet === undefined && !same(own, home) ? sheetPrefix(on) : t.prefix;
+				if (!left) return prefix + "#REF!";
+				// Whole columns stay whole, and corners written the other way round (B2:A1) as they are.
+				const by = p.r1 !== undefined && p.r1 <= p.r2! && (left.r1 !== area.r1 || left.r2 !== area.r2), bc = p.c1 !== undefined && p.c1 <= p.c2! && (left.c1 !== area.c1 || left.c2 !== area.c2);
+				if (by || bc) return prefix + refBodyText({ ...p, ...(by ? { r1: left.r1, r2: left.r2 } : {}), ...(bc ? { c1: left.c1, c2: left.c2 } : {}) });
+			}
+			if (!same(on, this.m.sheet)) return was;
 			if (p) {
 				const span = {
 					r1: p.r1 ?? 1, r2: p.r2 === undefined ? MAX_ROW : p.r2 + (p.abs.r2 ? 0 : reach.row),
@@ -94,6 +107,39 @@ class Mover {
 		});
 	}
 
+	/**
+	 * What a range on the sheet the cells went to is after the move, when it wasn't cut whole; null when none of it is
+	 * left. As in Excel (checked there), one whose end was cut and moved along it follows that end, unless it went past
+	 * the other end, and one whose end was pasted over loses those cells. `from`: the cells came from that sheet too.
+	 */
+	private left(area: Rect, from: boolean): Rect | null {
+		interface Span { a: number; b: number }
+		const rows = (r: Rect): Span => ({ a: r.r1, b: r.r2 }), cols = (r: Rect): Span => ({ a: r.c1, b: r.c2 });
+		const has = (x: Span, y: Span) => x.a <= y.a && x.b >= y.b;
+		for (const [along, across, d, aside] of [[rows, cols, this.dRow, this.dCol], [cols, rows, this.dCol, this.dRow]] as const) {
+			if (!has(across(this.to), across(area))) continue;
+			const r = along(area), f = along(this.m.from), t = along(this.to);
+			// Written out in full (A1:A1048576), it's whole columns or rows, which stay whole.
+			if (r.a === 1 && r.b === (along === rows ? MAX_ROW : MAX_COL)) continue;
+			const put = (s: Span): Rect => (along === rows ? { ...area, r1: s.a, r2: s.b } : { ...area, c1: s.a, c2: s.b });
+			const first = f.a <= r.a && f.b >= r.a, last = f.a <= r.b && f.b >= r.b;
+			if (from && !aside && first !== last) {
+				if (first ? t.a > r.b : t.b < r.a) return area;
+				if (has(r, t) && !has(r, f)) return put(first ? { a: r.a + d, b: r.b } : { a: r.a, b: r.b + d });
+				// The cells of it that moved, and those that neither moved nor were pasted over.
+				let a = Math.max(r.a, f.a) + d, b = Math.min(r.b, f.b) + d;
+				for (const s of [first ? { a: f.b + 1, b: r.b } : { a: r.a, b: f.a - 1 }]) {
+					for (const k of [{ a: s.a, b: Math.min(s.b, t.a - 1) }, { a: Math.max(s.a, t.b + 1), b: s.b }]) if (k.a <= k.b) [a, b] = [Math.min(a, k.a), Math.max(b, k.b)];
+				}
+				return put({ a, b });
+			}
+			if (has(t, r)) return null;
+			if (t.a <= r.a && t.b >= r.a && t.a < r.a) return put({ a: t.b + 1, b: r.b });
+			if (t.b >= r.b && t.a <= r.b && t.b > r.b) return put({ a: r.a, b: t.a - 1 });
+		}
+		return area;
+	}
+
 	/** Where a cell of the sheet the cells went to was before ("Sheet!A1"), or null for one emptied by the move. */
 	source(sheet: string, ref: string): string | null {
 		const p = parseA1(ref);
@@ -101,6 +147,66 @@ class Mover {
 		const cell = { r1: p.row, c1: p.col, r2: p.row, c2: p.col };
 		if (same(sheet, this.m.toSheet) && inside(cell, this.to)) return `${this.m.sheet}!${indexToCol(p.col - this.dCol)}${p.row - this.dRow}`;
 		return same(sheet, this.m.sheet) && inside(cell, this.m.from) ? null : `${sheet}!${ref}`;
+	}
+}
+
+/** The formulas of a rule or check: Excel 2010's kinds keep theirs in an <xm:f>, some inside another element. */
+export function formulasOf(el: Element): Element[] {
+	return ["formula", "formula1", "formula2", "f"].flatMap((n) => all(el, n)).filter((f) => !kids(f).length);
+}
+
+/** Has rules from another sheet come after the ones there, in the order they had, before addRule puts them in. */
+export function ranked(doc: Document, blocks: Element[]): void {
+	const rank = (r: Element) => Number(r.getAttribute("priority")) || 0;
+	let last = all(doc, "cfRule").reduce((n, r) => Math.max(n, rank(r)), 0);
+	for (const rule of blocks.flatMap((b) => all(b, "cfRule")).filter((r) => r.getAttribute("priority")).sort((a, b) => rank(a) - rank(b))) rule.setAttribute("priority", String(++last));
+}
+
+/** Puts a rule or check moved from another sheet among this one's. */
+export function addRule(doc: Document, el: Element, kind: "conditionalFormatting" | "dataValidation", x14: boolean): void {
+	const ws = doc.documentElement;
+	const plural = `${kind}s`;
+	if (!x14) {
+		if (kind === "conditionalFormatting") {
+			insertInOrder(ws, el, SHEET_ORDER);
+			return;
+		}
+		let list = kids(ws, plural)[0];
+		if (!list) {
+			list = newElement(doc, plural);
+			insertInOrder(ws, list, SHEET_ORDER);
+		}
+		list.appendChild(el);
+		list.setAttribute("count", String(kids(list).length));
+		return;
+	}
+	let list = all(doc, plural).find((l) => l.namespaceURI === NS_X14);
+	if (!list) {
+		let exts = kids(ws, "extLst")[0];
+		if (!exts) {
+			exts = newElement(doc, "extLst");
+			insertInOrder(ws, exts, SHEET_ORDER);
+		}
+		const ext = newElement(doc, "ext");
+		ext.setAttribute("uri", EXT_URI[plural]!);
+		ext.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:x14", NS_X14);
+		list = doc.createElementNS(NS_X14, `x14:${plural}`);
+		ext.appendChild(list);
+		// Excel wants conditional formats before checks here.
+		exts.insertBefore(ext, plural === "conditionalFormattings" ? exts.firstChild : kids(exts).find((e) => e.getAttribute("uri") !== EXT_URI.conditionalFormattings) ?? null);
+	}
+	list.appendChild(el);
+	if (kind === "dataValidation") list.setAttribute("count", String(kids(list).length));
+}
+
+/** Takes a rule or check away, and what held it once that's empty. */
+export function dropRule(el: Element): void {
+	let gone: Element = el, parent = el.parentNode as Element;
+	parent.removeChild(gone);
+	while (["dataValidations", "conditionalFormattings", "ext", "extLst"].includes(parent.localName) && !kids(parent).length) {
+		gone = parent;
+		parent = gone.parentNode as Element;
+		parent.removeChild(gone);
 	}
 }
 
@@ -112,14 +218,14 @@ export function movedFrom(move: CellMove): (sheet: string, ref: string) => strin
 
 /**
  * Moves cells: `cells` are what was cut, by where they were, with their formulas and values. `rules`: whether checks and
- * conditional formats move too. `under`: cells there already that whole columns
+ * conditional formats move too, and so for `links` and `notes`. `under`: cells there already that whole columns
  * or rows land on where they had nothing, which go.
  */
-export async function moveCells(data: Uint8Array, move: CellMove, cells: CellEdit[], parseXml: ParseXml, serialize: SerializeXml, { rules = true, under = [] as string[] } = {}): Promise<Uint8Array> {
+export async function moveCells(data: Uint8Array, move: CellMove, cells: CellEdit[], parseXml: ParseXml, serialize: SerializeXml, { rules = true, links = true, notes = true, under = [] as string[] } = {}): Promise<Uint8Array> {
 	const m = new Mover(move);
 	if (!m.across && !m.dRow && !m.dCol) return data;
 	if (m.to.r2 > MAX_ROW || m.to.c2 > MAX_COL) throw new Error("There isn't room there for what was cut.");
-	const spills = await spillsIn(data, move, parseXml);
+	const spills = await spillsIn(data, move, parseXml), whatIfs = await dataTablesIn(data, move, parseXml);
 	data = await moveTables(data, m, parseXml, serialize);
 	const landing: CellEdit[] = under.map((ref) => ({ sheet: move.toSheet, ref, value: null, style: 0 })), left: CellEdit[] = [];
 	for (const c of cells) {
@@ -132,7 +238,15 @@ export async function moveCells(data: Uint8Array, move: CellMove, cells: CellEdi
 	landing.sort((a, b) => Number(!!a.formula) - Number(!!b.formula));
 	const emptied = spills.length ? await applyEdits(data, cells.map((c) => ({ sheet: move.sheet, ref: c.ref, value: null, style: 0 })), parseXml, serialize) : data;
 	const placed = await applyEdits(emptied, spills.length ? landing : [...left, ...landing], parseXml, serialize);
-	return new Follow(await openPackage(placed, parseXml), m, parseXml, serialize).run(spills, rules);
+	return new Follow(await openPackage(placed, parseXml), m, parseXml, serialize).run(spills, { rules, links, notes }, whatIfs);
+}
+
+/** The formulas of the what-if data tables whose results were all cut. The cells land with just the results. */
+async function dataTablesIn(data: Uint8Array, move: CellMove, parseXml: ParseXml): Promise<Element[]> {
+	const pkg = await openPackage(data, parseXml);
+	const xml = await pkg.read(await pkg.sheetPath(move.sheet));
+	if (!xml || !/\bt="dataTable"/.test(xml)) return [];
+	return all(parseXml(xml), "f").filter((f) => { const r = f.getAttribute("t") === "dataTable" ? rectOf(f.getAttribute("ref") ?? "") : null; return !!r && inside(r, move.from); });
 }
 
 /** The ranges of the formulas that spill inside what was cut. */
@@ -174,6 +288,7 @@ async function moveTables(data: Uint8Array, m: Mover, parseXml: ParseXml, serial
 			if (r) el.setAttribute("ref", rectText(m.shifted(r)));
 		}
 		put(t.path, t.doc);
+		m.tables.add(t.path.toLowerCase());
 	}
 	if (m.across) {
 		const from = parseXml((await pkg.read(source))!), to = parseXml((await pkg.read(target))!);
@@ -219,7 +334,7 @@ class Follow {
 
 	constructor(private pkg: Pkg, private m: Mover, private parseXml: ParseXml, private serialize: SerializeXml) {}
 
-	async run(spills: Rect[], rules: boolean): Promise<Uint8Array> {
+	async run(spills: Rect[], { rules, links, notes: withNotes }: { rules: boolean; links: boolean; notes: boolean }, whatIfs: Element[] = []): Promise<Uint8Array> {
 		const { pkg, m } = this;
 		const wb = (await this.load(pkg.wbPath))!;
 		const sheets: { name: string; path: string }[] = [];
@@ -247,7 +362,7 @@ class Follow {
 		for (const s of sheets) {
 			const doc = await this.load(s.path);
 			if (!doc) continue;
-			this.cellFormulas(doc, s.name, spills);
+			this.cellFormulas(doc, s.name, spills, whatIfs);
 			this.outside(doc, s.name);
 			mapAttrRefs(doc, (f) => m.formula(f, s.name));
 			for (const r of await this.rels(s.path)) {
@@ -259,7 +374,8 @@ class Follow {
 					if (moved && moved !== xml) pkg.zip.file(pkg.find(r.target) ?? r.target, moved);
 				} else if (r.type.endsWith("/table")) {
 					const t = await this.load(r.target);
-					for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of t ? all(t, n) : []) this.follow(el, s.name);
+					if (t && same(s.name, m.m.sheet) && !m.tables.has(r.target.toLowerCase())) this.stayingRow(t);
+					for (const n of ["calculatedColumnFormula", "totalsRowFormula"]) for (const el of t ? all(t, n) : []) this.follow(el, m.tables.has(r.target.toLowerCase()) ? m.m.sheet : s.name, s.name);
 				}
 			}
 		}
@@ -271,8 +387,8 @@ class Follow {
 		}
 		this.names(wb, sheets.length === 1 && all(wb, "sheet").length === 1 ? sheets[0]!.name : "\u0000");
 		await this.elsewhere();
-		await this.links(from, to, source.path, target.path);
-		await this.moveNotes(target.path);
+		if (links) await this.links(from, to, source.path, target.path);
+		if (withNotes) await this.moveNotes(target.path);
 		await this.recalc(wb, wbRels);
 		for (const [key, doc] of this.docs) pkg.zip.file(pkg.find(key) ?? this.paths.get(key) ?? key, this.serialize(doc));
 		let out = await save(pkg.zip);
@@ -298,18 +414,51 @@ class Follow {
 		}));
 	}
 
-	private follow(el: Element, own: string, home = own, over?: Rect[]): void {
+	/** Before cells of a table's rows go: a column formula that reads them from its own row, or one near it, is written for a row where it reads none of them. */
+	private stayingRow(table: Document): void {
+		const root = table.documentElement, p = parseRefBody(root.getAttribute("ref") ?? ""), { from, sheet } = this.m.m;
+		const spots = same(sheet, this.m.m.toSheet) ? [from, this.m.to] : [from];
+		if (p?.r1 === undefined || p.r2 === undefined) return;
+		const top = p.r1 + Number(root.getAttribute("headerRowCount") ?? 1), bottom = p.r2 - Number(root.getAttribute("totalsRowCount") ?? 0);
+		/** Whether something that's different for each row of the formula is among the cells that go or are pasted over. */
+		const reads = (f: string) => {
+			let hit = false;
+			mapRefs(f, (t) => {
+				const q = parseRefBody(t.body);
+				if (q?.r1 !== undefined && q.r2 !== undefined && !(q.abs.r1 && q.abs.r2) && !t.prefix.startsWith("[") && (t.sheet === undefined || same(t.sheet, sheet))) {
+					const [r1, r2] = [Math.min(q.r1, q.r2), Math.max(q.r1, q.r2)], [c1, c2] = [Math.min(q.c1 ?? 1, q.c2 ?? MAX_COL), Math.max(q.c1 ?? 1, q.c2 ?? MAX_COL)];
+					hit ||= spots.some((x) => x.r1 <= r2 && x.r2 >= r1 && x.c1 <= c2 && x.c2 >= c1);
+				}
+				return t.prefix + t.body;
+			});
+			return hit;
+		};
+		for (const el of all(table, "calculatedColumnFormula")) {
+			const text = el.textContent ?? "", at = text && firstRow(text);
+			if (!at || !reads(text)) continue;
+			for (let row = top; row <= bottom; row++) {
+				if (spots.some((x) => row >= x.r1 && row <= x.r2)) continue;
+				const now = moveFormula(text, row - at, 0);
+				if (now.split("#REF!").length !== text.split("#REF!").length || reads(now)) continue;
+				el.textContent = now;
+				break;
+			}
+		}
+	}
+
+	private follow(el: Element, own: string, home = own, over?: Rect[], lost = !over): void {
 		const was = el.textContent ?? "";
-		const now = was && this.m.formula(was, own, home, over);
+		const now = was && this.m.formula(was, own, home, over, lost);
 		if (now !== was) el.textContent = now;
 	}
 
 	/** Formulas in cells. One that was cut still means the sheet it was on by a reference without a sheet. */
-	private cellFormulas(doc: Document, sheet: string, spills: Rect[]): void {
+	private cellFormulas(doc: Document, sheet: string, spills: Rect[], whatIfs: Element[]): void {
 		const { m } = this;
 		const landed = same(sheet, m.m.toSheet);
 		const shared = new Map<string, { text: string; row: number; col: number }>();
 		for (const data of all(doc, "sheetData")) nameCells(data);
+		if (landed) this.putTables(doc, whatIfs);
 		for (const f of all(doc, "f")) {
 			const cell = f.parentNode as Element;
 			if (cell.localName !== "c") continue;
@@ -326,22 +475,51 @@ class Follow {
 			}
 			const own = moved ? m.m.sheet : sheet;
 			this.follow(f, own, sheet);
-			if (f.getAttribute("t") === "dataTable" && !m.across && same(sheet, m.m.sheet)) {
-				for (const a of ["r1", "r2"]) {
-					const was = f.getAttribute(a);
-					if (was) f.setAttribute(a, m.formula(was, sheet));
-				}
-			}
+			if (f.getAttribute("t") === "dataTable") this.inputs(f, doc, own, sheet);
 			// What it had spilled moved with it.
 			const spill = moved && f.getAttribute("t") === "array" ? spills.find((r) => r.r1 + m.dRow === p.row && r.c1 + m.dCol === p.col) : undefined;
 			if (spill) f.setAttribute("ref", rectText(m.shifted(spill)));
 		}
 	}
 
+	/** A data table's input cells follow a cut on their sheet, where the table has to be too. One cut to another sheet, or
+	 *  pasted over, is gone: the table's results are #REF!, as in Excel. `own`: the sheet the table was on. */
+	private inputs(f: Element, doc: Document, own: string, home: string): void {
+		const { m } = this;
+		for (const a of ["r1", "r2"]) {
+			const at = parseA1(f.getAttribute(a) ?? ""), cell = at && { r1: at.row, c1: at.col, r2: at.row, c2: at.col }, gone = a === "r1" ? "del1" : "del2";
+			if (!cell || /^(1|true)$/.test(f.getAttribute(gone) ?? "")) continue;
+			const went = same(own, m.m.sheet) && inside(cell, m.m.from);
+			if (same(went ? m.m.toSheet : own, home) && (went || !same(own, m.m.toSheet) || !inside(cell, m.to))) {
+				if (went) f.setAttribute(a, rectText(m.shifted(cell)));
+				continue;
+			}
+			f.setAttribute(gone, "1");
+			const filled = rectOf(f.getAttribute("ref") ?? "");
+			for (const c of filled ? all(doc, "c") : []) {
+				const p = parseA1(c.getAttribute("r") ?? "");
+				if (p && inside({ r1: p.row, c1: p.col, r2: p.row, c2: p.col }, filled!)) setError(c, "#REF!");
+			}
+		}
+	}
+
+	/** Puts the formulas of data tables that were cut whole back over their results, where those are now. */
+	private putTables(doc: Document, whatIfs: Element[]): void {
+		const cells = whatIfs.length ? new Map(all(doc, "c").map((c) => [c.getAttribute("r") ?? "", c])) : null;
+		for (const was of whatIfs) {
+			const ref = this.m.shifted(rectOf(was.getAttribute("ref")!)!), c = cells!.get(`${indexToCol(ref.c1)}${ref.r1}`);
+			if (!c) continue;
+			const f = newElement(doc, "f");
+			for (const a of Array.from(was.attributes)) if (a.name !== "xmlns") f.setAttribute(a.name, a.value);
+			f.setAttribute("ref", rectText(ref));
+			c.insertBefore(f, c.firstChild);
+		}
+	}
+
 	/** Formulas on a sheet that aren't in its cells, its rules or its checks: what sparklines draw, and where they are. */
 	private outside(doc: Document, sheet: string): void {
 		for (const line of all(doc, "sparkline")) {
-			for (const f of kids(line, "f")) this.follow(f, sheet);
+			for (const f of kids(line, "f")) this.follow(f, sheet, sheet, undefined, false);
 			const at = kids(line, "sqref")[0], rect = rectOf(at?.textContent ?? "");
 			if (!at || !rect) continue;
 			if (!this.m.across && same(sheet, this.m.m.sheet) && inside(rect, this.m.m.from)) at.textContent = rectText(this.m.shifted(rect));
@@ -370,7 +548,7 @@ class Follow {
 				list.appendChild(line);
 			}
 			// The date axis it goes by, and what it draws, are read from the sheet it was on.
-			for (const f of all(copy, "f")) this.follow(f, this.m.m.sheet, this.m.m.toSheet);
+			for (const f of all(copy, "f")) this.follow(f, this.m.m.sheet, this.m.m.toSheet, undefined, false);
 			for (const a of Array.from(copy.attributes)) if (a.localName === "uid" || a.name.endsWith(":uid")) copy.setAttribute(a.name, `{${crypto.randomUUID().toUpperCase()}}`);
 			out.push(copy);
 			if (all(group, "sparkline").length) continue;
@@ -447,6 +625,7 @@ class Follow {
 		const { m } = this;
 		const isSource = same(sheet, m.m.sheet), isTarget = same(sheet, m.m.toSheet);
 		for (const kind of ["conditionalFormatting", "dataValidation"] as const) {
+			const came: Element[] = [];
 			for (const el of all(doc, kind)) {
 				const sqrefEl = el.getAttribute("sqref") === null ? kids(el, "sqref")[0] : undefined;
 				const sqref = el.getAttribute("sqref") ?? sqrefEl?.textContent ?? "";
@@ -457,7 +636,7 @@ class Follow {
 				let stay = cells;
 				if (cut.length) stay = stay.flatMap((r) => rectMinus(r, m.m.from));
 				if (isTarget) stay = stay.flatMap((r) => rectMinus(r, m.to));
-				const texts = this.formulasOf(el);
+				const texts = formulasOf(el);
 				if (!cut.length && stay.length === cells.length && stay.every((r, i) => rectText(r) === rectText(cells[i]!))) {
 					for (const f of texts) this.follow(f, sheet, sheet, cells);
 					continue;
@@ -472,7 +651,7 @@ class Follow {
 				// Each formula is written for the top-left cell, so it's rewritten for the one that is now.
 				const rewrite = (e: Element, rects: Rect[], home: string) => {
 					const at = originOf(rects);
-					for (const f of this.formulasOf(e)) f.textContent = m.formula(moveFormula(f.textContent ?? "", at.row - was.row, at.col - was.col), sheet, home, rects);
+					for (const f of formulasOf(e)) f.textContent = m.formula(moveFormula(f.textContent ?? "", at.row - was.row, at.col - was.col, true), sheet, home, rects);
 				};
 				const landed = cut.map((r) => m.shifted(r));
 				const goes = m.across && cut.length ? other : null;
@@ -480,7 +659,7 @@ class Follow {
 					const copy = goes.importNode(el, true);
 					rewrite(copy, cut, m.m.toSheet);
 					setCells(copy, landed);
-					this.addRule(goes, copy, kind, el.namespaceURI === NS_X14);
+					came.push(copy);
 				} else if (cut.length && stay.length && texts.some((f) => relative(f.textContent ?? ""))) {
 					// Part went and part stayed, and what each cell compares with depends on where it is: two of them now.
 					const copy = el.cloneNode(true) as Element;
@@ -496,15 +675,14 @@ class Follow {
 				if (stay.length) {
 					rewrite(el, stay, sheet);
 					setCells(el, stay);
-				} else this.dropRule(el);
+				} else dropRule(el);
+			}
+			if (other) {
+				ranked(other, came);
+				for (const el of came) addRule(other, el, kind, el.namespaceURI === NS_X14);
 			}
 			for (const list of all(doc, "dataValidations")) if (list.getAttribute("count") !== null) list.setAttribute("count", String(kids(list).length));
 		}
-	}
-
-	/** The formulas of a rule or check: Excel 2010's kinds keep theirs in an <xm:f>, some inside another element. */
-	private formulasOf(el: Element): Element[] {
-		return ["formula", "formula1", "formula2", "f"].flatMap((n) => all(el, n)).filter((f) => !kids(f).length);
 	}
 
 	/** Gives a copied block of rules priorities of its own, just after the ones it was copied from. */
@@ -525,64 +703,13 @@ class Follow {
 		}
 	}
 
-	/** Puts a rule or check moved from another sheet among this one's. */
-	private addRule(doc: Document, el: Element, kind: "conditionalFormatting" | "dataValidation", x14: boolean): void {
-		const ws = doc.documentElement;
-		// Its rules come after the ones there, in the order they had.
-		let last = Math.max(0, ...all(doc, "cfRule").map((r) => Number(r.getAttribute("priority")) || 0));
-		for (const rule of all(el, "cfRule").sort((a, b) => Number(a.getAttribute("priority")) - Number(b.getAttribute("priority")))) if (rule.getAttribute("priority")) rule.setAttribute("priority", String(++last));
-		const plural = `${kind}s`;
-		if (!x14) {
-			if (kind === "conditionalFormatting") {
-				insertInOrder(ws, el, SHEET_ORDER);
-				return;
-			}
-			let list = kids(ws, plural)[0];
-			if (!list) {
-				list = newElement(doc, plural);
-				insertInOrder(ws, list, SHEET_ORDER);
-			}
-			list.appendChild(el);
-			list.setAttribute("count", String(kids(list).length));
-			return;
-		}
-		let list = all(doc, plural).find((l) => l.namespaceURI === NS_X14);
-		if (!list) {
-			let exts = kids(ws, "extLst")[0];
-			if (!exts) {
-				exts = newElement(doc, "extLst");
-				insertInOrder(ws, exts, SHEET_ORDER);
-			}
-			const ext = newElement(doc, "ext");
-			ext.setAttribute("uri", EXT_URI[plural]!);
-			ext.setAttributeNS("http://www.w3.org/2000/xmlns/", "xmlns:x14", NS_X14);
-			list = doc.createElementNS(NS_X14, `x14:${plural}`);
-			ext.appendChild(list);
-			// Excel wants conditional formats before checks here.
-			exts.insertBefore(ext, plural === "conditionalFormattings" ? exts.firstChild : kids(exts).find((e) => e.getAttribute("uri") !== EXT_URI.conditionalFormattings) ?? null);
-		}
-		list.appendChild(el);
-		if (kind === "dataValidation") list.setAttribute("count", String(kids(list).length));
-	}
-
-	/** Takes a rule or check away, and what held it once that's empty. */
-	private dropRule(el: Element): void {
-		let gone: Element = el, parent = el.parentNode as Element;
-		parent.removeChild(gone);
-		while (["dataValidations", "conditionalFormattings", "ext", "extLst"].includes(parent.localName) && !kids(parent).length) {
-			gone = parent;
-			parent = gone.parentNode as Element;
-			parent.removeChild(gone);
-		}
-	}
-
 	private names(wb: Document, only: string): void {
 		for (const el of all(wb, "definedName")) {
 			const name = el.getAttribute("name") ?? "";
 			// A sheet's filter and print settings are that sheet's.
 			if ((name === "_xlnm._FilterDatabase" && !this.filterMoved) || (this.m.across && name.startsWith("_xlnm."))) continue;
 			// A name with a relative reference means another cell from each cell that uses it.
-			if (!relative(el.textContent ?? "")) this.follow(el, only);
+			if (!relative(el.textContent ?? "")) this.follow(el, only, only, undefined, !name.startsWith("_xlnm."));
 		}
 	}
 
@@ -594,7 +721,7 @@ class Follow {
 		for (const path of paths) {
 			if (/^xl\/(?:charts\/chart|chartsheets\/)[^/]*\.xml$/i.test(path)) {
 				const doc = await this.load(path);
-				for (const n of ["f", "sqref"]) for (const f of doc ? all(doc, n) : []) this.follow(f, "\u0000");
+				for (const n of ["f", "sqref"]) for (const f of doc ? all(doc, n) : []) this.follow(f, "\u0000", "\u0000", undefined, false);
 			} else if (/^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/i.test(path)) {
 				const doc = await this.load(path);
 				for (const src of doc ? all(doc, "worksheetSource") : []) {
@@ -613,7 +740,8 @@ class Follow {
 		const { m } = this;
 		for (const doc of this.docs.values()) for (const h of all(doc, "hyperlink")) {
 			const place = h.getAttribute("location");
-			if (place) h.setAttribute("location", m.formula(place, "\u0000"));
+			// One with a relationship is to a place in another file.
+			if (place && !relId(h)) h.setAttribute("location", m.formula(place, "\u0000"));
 		}
 		const cut = all(from, "hyperlink").filter((h) => { const r = rectOf(h.getAttribute("ref") ?? ""); return r && inside(r, m.m.from); });
 		for (const h of all(to, "hyperlink")) {

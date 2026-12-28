@@ -3,7 +3,7 @@
 // an array formula can't be merged.
 import JSZip from "jszip";
 import { indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
-import { expandSharedFormula, insertInOrder } from "./xlsx-write";
+import { expandSharedFormula, insertInOrder, nameCells } from "./xlsx-write";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
@@ -44,6 +44,12 @@ export function setMerge(data: ArrayBuffer | Uint8Array, sheetName: string, rect
  */
 export async function pasteMerges(data: Uint8Array, sheetName: string, rects: Rect[], keep: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
 	return rects.length ? (await change(data, sheetName, rects, true, parseXml, serialize, { keep, skip: true })).bytes : data;
+}
+
+/** Merges what was pasted or filled brings, once those in the cells it landed on have come apart, as in Excel. */
+export async function replaceMerges(data: Uint8Array, sheetName: string, gone: Rect[], rects: Rect[], keep: boolean, parseXml: ParseXml, serialize: SerializeXml): Promise<Uint8Array> {
+	const apart = gone.length ? (await change(data, sheetName, gone, false, parseXml, serialize, { skip: true })).bytes : data;
+	return pasteMerges(apart, sheetName, rects, keep, parseXml, serialize);
 }
 
 /** Moves a pivot table's merged labels: those in `from` go, and `to` are merged. */
@@ -90,6 +96,7 @@ async function change(data: ArrayBuffer | Uint8Array, sheetName: string, rects: 
 			if (tr) tables.push(tr);
 		}
 		const sheetData = kids(ws, "sheetData")[0];
+		if (sheetData) nameCells(sheetData);
 		const cells = new Map<string, Element>();
 		const arrays: Rect[] = [];
 		for (const c of sheetData ? Array.from(sheetData.getElementsByTagNameNS("*", "c")) : []) {

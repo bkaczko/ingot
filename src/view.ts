@@ -8,7 +8,8 @@ import { ConfirmModal, SheetNameModal, pickLinkedFile } from "./sheet-modal";
 import { linkFileName, resolveLink, updateLinks } from "./link-update";
 import type { LinkReport } from "./link-update";
 import { ColorModal, NumberFormatModal } from "./format-modal";
-import { MergeError, pasteMerges, setMerge } from "./merge";
+import { MergeError, replaceMerges, setMerge } from "./merge";
+import { type Copied, type CopyExtras, copyExtras, hasExtras, putBlocks } from "./copy-extras";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy, tableBlock } from "./sort";
 import { SortLevel, SortModal } from "./sort-modal";
 import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter } from "./filter";
@@ -317,7 +318,7 @@ export class XlsxView extends FileView {
 	/** Tables growing in saves still under way, or only just done, which the workbook on screen may not show yet. */
 	private growing: { file: string; name: string; ref: string; until: number; reading: number }[] = [];
 	/** What Ingot last copied, so pasting it back keeps formulas (moved along) rather than their shown values. */
-	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; values: PastedValue[][]; cut: boolean; whole: { rows: boolean; cols: boolean }; /** The merges copied, counted from its first cell. */ merges: Rect[] } | null = null;
+	private clip: { text: string; file: string; sheet: string; r1: number; c1: number; cells: CellInput[][]; values: PastedValue[][]; cut: boolean; whole: { rows: boolean; cols: boolean }; /** The merges copied, counted from its first cell. */ merges: Rect[]; /** The parts copied of old array formulas, counted the same way, and each formula with the cell it's written for. */ blocks: { at: Rect; formula: string; row: number; col: number }[] } | null = null;
 	/** The file's charts, as last read, and the reading they're from. */
 	private charts: { reading: number; list: ChartResult[] } = { reading: 0, list: [] };
 	/** Frees the charts on screen. */
@@ -2539,7 +2540,7 @@ export class XlsxView extends FileView {
 		const found = validationAt(sheet, `${indexToCol(rect.c1)}${rect.r1}`);
 		// Its formulas are written for its own top left: shown, and saved again, as they read for the cells picked.
 		const from = found && originOf(found.ranges);
-		const here = (f?: string) => (f === undefined || !from ? undefined : moveFormula(f, rect.r1 - from.row, rect.c1 - from.col));
+		const here = (f?: string) => (f === undefined || !from ? undefined : moveFormula(f, rect.r1 - from.row, rect.c1 - from.col, true));
 		const had = found && { ...found, formula1: here(found.formula1), formula2: here(found.formula2) };
 		const shown = (f?: string) => (f === undefined ? "" : this.dialogFormula(f));
 		const sep = this.inputLocale().sep;
@@ -2960,7 +2961,7 @@ export class XlsxView extends FileView {
 		const dxfs = wb?.dxfs ?? [], date1904 = !!wb?.date1904;
 		const now: NonNullable<typeof this.cond> = { sheet, looks: conditionalLooks(sheet, dxfs, date1904) };
 		this.cond = now;
-		const jobs = formulaJobs(sheet);
+		const jobs = formulaJobs(sheet, wb ?? undefined);
 		const file = this.file;
 		if (!jobs.length || !file || !wb) return;
 		now.done = this.plugin.editor.evaluate(file, wb, this.shown.mtime, jobs.map((j) => onSheet(j.formula, j.sheet)), sheet.name).then((results) => {
@@ -4054,30 +4055,50 @@ export class XlsxView extends FileView {
 			at.reverse();
 			to.reverse();
 		}
-		const places = [...at, ...to];
 		const source = (ref: string) => {
 			const c = this.contents(sheet, ref);
-			return { value: c.value ?? null, error: c.error, formula: sheet.cells.get(ref)?.formula ? c.input.slice(1) : undefined, fmt: styles[c.style ?? 0]?.fmt, style: c.style };
+			return { value: c.value ?? null, error: c.error, formula: sheet.cells.get(ref)?.formula ? c.input.slice(1) : undefined, fmt: styles[c.style ?? 0]?.fmt, style: c.style, ...(c.vm ? { vm: c.vm } : {}) };
 		};
 		const across = list(lines[0]!, lines[1]!, !vertical);
+		const within = (sheet.merges ?? []).filter((m) => m.r1 >= sel.r1 && m.r2 <= sel.r2 && m.c1 >= sel.c1 && m.c2 <= sel.c2);
 		for (const [i, line] of across.entries()) {
 			const place = (n: number, l: number) => (vertical ? `${indexToCol(l)}${n}` : `${indexToCol(n)}${l}`);
 			const refOf = (n: number) => place(n, line);
-			const sources = at.map((n) => source(refOf(n)));
+			// The cells a merged one covers aren't filled from, so merged pairs with 1 and 2 go on with 3, as in Excel.
+			const shows = at.map((n) => { const [r, c] = vertical ? [n, line] : [line, n]; return !within.some((m) => r >= m.r1 && r <= m.r2 && c >= m.c1 && c <= m.c2 && (r !== m.r1 || c !== m.c1)); });
+			const held = shows.every(Boolean) || !shows.some(Boolean) ? at.map((_, i) => i) : at.flatMap((_, i) => (shows[i] ? [i] : []));
+			const steps = to.flatMap((_, k) => (held.includes(k % at.length) ? [k] : []));
+			const sources = held.map((i) => source(refOf(at[i]!)));
 			const beside = at.length === 1 && across.length > 1 ? [across[i - 1], across[i + 1]].flatMap((l) => (l === undefined ? [] : [source(place(at[0]!, l))])) : undefined;
-			const out = fillValues(sources, to.length, (f, steps, from) => {
-				const by = places[from + steps]! - places[from]!;
+			const out = fillValues(sources, steps.length, (f, by1, from) => {
+				const into = from + by1 - held.length, by = to[steps[into]!]! - at[held[from]!]!;
 				return moveFormula(f, vertical ? by : 0, vertical ? 0 : by);
 			}, { back: backward, date1904: !!this.workbook?.date1904, beside });
 			const errors = new Set(sources.filter((x) => x.error).map((x) => x.value));
 			// A formula filled from one that doesn't spill stays the old kind, as in Excel, and an array formula stays one.
 			const array = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !!c.spill; });
 			const legacy = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !c.spill; });
+			for (const k of to.keys()) if (!steps.includes(k)) inputs.push({ ref: refOf(to[k]!), input: "", value: null, style: source(refOf(at[k % at.length]!)).style });
 			out.forEach((o, k) => {
-				inputs.push({ ref: refOf(to[k]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(o.input.startsWith("=") ? { ...(legacy ? { legacy: true } : {}), ...(array ? { array: true } : {}) } : errors.has(o.value ?? null) ? { error: true } : {}) });
+				inputs.push({ ref: refOf(to[steps[k]!]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(o.vm ? { vm: o.vm } : {}), ...(o.input.startsWith("=") ? { ...(legacy ? { legacy: true } : {}), ...(array ? { array: true } : {}) } : errors.has(o.value ?? null) ? { error: true } : {}) });
 			});
 		}
-		const saving = this.saveMany(sheet, inputs);
+		// Merged cells filled from come again every time their rows (or columns) do.
+		const run = at.length, whole = run === (vertical ? sel.r2 - sel.r1 : sel.c2 - sel.c1) + 1 && to.length === (vertical ? target.r2 - target.r1 : target.c2 - target.c1) + 1;
+		const merges = !whole ? [] : (sheet.merges ?? []).filter((m) => m.r1 >= sel.r1 && m.r2 <= sel.r2 && m.c1 >= sel.c1 && m.c2 <= sel.c2).flatMap((m) => Array.from({ length: Math.ceil(to.length / run) }, (_, k) => {
+			const by = (k + 1) * run * (backward ? -1 : 1), down = vertical ? by : 0, over = vertical ? 0 : by;
+			return { r1: m.r1 + down, c1: m.c1 + over, r2: m.r2 + down, c2: m.c2 + over };
+		})).filter((m) => m.r1 >= target.r1 && m.r2 <= target.r2 && m.c1 >= target.c1 && m.c2 <= target.c2);
+		const apart = this.filledMerges(sheet, target, merges);
+		if (apart === null) return;
+		const shown = new Set(across), bands = across.length ? runsOf(across[0]!, across.at(-1)!, (l) => !shown.has(l)) : [];
+		const parts = to.flatMap((n, k): Copied[] => bands.map(({ r1: a, r2: b }) => {
+			const s = at[k % run]!;
+			return vertical ? { from: { r1: s, c1: a, r2: s, c2: b }, row: n, col: a } : { from: { r1: a, c1: s, r2: b, c2: s }, row: a, col: n };
+		}));
+		const extras = this.carried(sheet, sheet, parts, "fill");
+		const also = apart || extras ? async (bytes: Uint8Array) => { const out = apart ? await apart(bytes) : bytes; return extras ? extras(out) : out; } : undefined;
+		const saving = this.saveMany(sheet, inputs, undefined, also);
 		// Filled on past a table's end, it takes the new rows in.
 		if (this.file) this.growTable(this.file, sheet, target, false);
 		if (!(await saving)) return;
@@ -4133,7 +4154,7 @@ export class XlsxView extends FileView {
 		const cell = sheet.cells.get(ref);
 		const style = cell?.style ?? this.emptyStyle(sheet, ref);
 		// A formula that doesn't spill goes on as the old kind wherever it's moved or copied, as Excel keeps it.
-		return cell?.formula ? { input: this.editText(cell), style, ...(cell.spill ? { array: true } : { legacy: true }) } : { input: "", value: cell?.value ?? null, style, ...(cell?.rich ? { rich: cell.rich } : {}), ...(cell?.error ? { error: true } : {}) };
+		return cell?.formula ? { input: this.editText(cell), style, ...(cell.spill ? { array: true } : { legacy: true }) } : { input: "", value: cell?.value ?? null, style, ...(cell?.rich ? { rich: cell.rich } : {}), ...(cell?.error ? { error: true } : {}), ...(cell?.vm ? { vm: cell.vm } : {}) };
 	}
 
 	/** A range grown to take in all of every merge it touches, as Excel's selections do. */
@@ -4190,7 +4211,15 @@ export class XlsxView extends FileView {
 			if (cell?.formula && cell.value === null) return { value: cell.text || null };
 			return cell?.error ? { value: cell.value, error: true } : { value: cell?.value ?? null };
 		}));
-		this.clip = { text, file: this.file?.path ?? "", sheet: sheet.name, r1: parseA1(cells[0]![0]!.ref)!.row, c1: r.c1, cells, values, cut, whole, merges };
+		// Part of an old array formula's range is pasted as a block of its own, as in Excel, where all of it would spread.
+		const blocks = cut || cells.length <= r.r2 - r.r1 ? [] : [...sheet.cells].flatMap(([ref, c]) => {
+			const p = c.spill && c.formula && !c.dynamic ? parseA1(ref) : null, q = p && parseRefBody(c.spill!);
+			if (!p || !q || (q.r2! <= r.r2 && q.r1! >= r.r1 && q.c2! <= r.c2 && q.c1! >= r.c1)) return [];
+			const at = { r1: Math.max(q.r1!, r.r1) - r.r1, c1: Math.max(q.c1!, r.c1) - r.c1, r2: Math.min(q.r2!, r.r2) - r.r1, c2: Math.min(q.c2!, r.c2) - r.c1 };
+			return at.r1 <= at.r2 && at.c1 <= at.c2 ? [{ at, formula: this.editText(c).slice(1), row: p.row, col: p.col }] : [];
+		});
+		for (const b of blocks) for (let i = b.at.r1; i <= b.at.r2; i++) for (let k = b.at.c1; k <= b.at.c2; k++) { const { ref, style } = cells[i]![k]!; cells[i]![k] = { ref, input: "", value: null, ...(style !== undefined ? { style } : {}) }; }
+		this.clip = { blocks, text, file: this.file?.path ?? "", sheet: sheet.name, r1: parseA1(cells[0]![0]!.ref)!.row, c1: r.c1, cells, values, cut, whole, merges };
 		return { text, html: toHtml(shown) };
 	}
 
@@ -4268,14 +4297,44 @@ export class XlsxView extends FileView {
 		const selH = sel.r2 - sel.r1 + 1, selW = sel.c2 - sel.c1 + 1;
 		// A selection that's a whole number of copies of what's pasted gets filled with it, as in Excel.
 		// A cut moves once.
-		const tile = !own?.cut && (selH % h === 0 && selW % w === 0 && (selH > h || selW > w));
+		// One cell pasted on a merged one goes in it, and it stays merged, as in Excel.
+		const onto = h === 1 && w === 1 && !own?.cut && !!sheet.merges?.some((m) => m.r1 === sel.r1 && m.c1 === sel.c1 && m.r2 === sel.r2 && m.c2 === sel.c2);
+		const tile = !own?.cut && !onto && (selH % h === 0 && selW % w === 0 && (selH > h || selW > w));
 		const rows = tile ? selH : h, cols = tile ? selW : w;
 		if (rows * cols > 200_000) {
 			new Notice("That's too much to paste at once in Ingot.");
 			return false;
 		}
+		if (sel.r1 + rows - 1 > MAX_ROW || sel.c1 + cols - 1 > MAX_COL) {
+			new Notice("There isn't room there for all that was copied. Paste it higher up or further left.");
+			return false;
+		}
+		// Values and formulas alone leave merged cells as they are, and nothing goes in the ones a merge covers.
+		const contentsOnly = mode === "values" || mode === "formulas";
+		const area = { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 };
+		const under = (sheet.merges ?? []).filter((m) => m.r1 <= area.r2 && m.r2 >= area.r1 && m.c1 <= area.c2 && m.c2 >= area.c1);
+		const hides = (row: number, col: number) => contentsOnly && under.some((m) => row >= m.r1 && row <= m.r2 && col >= m.c1 && col <= m.c2 && (row !== m.r1 || col !== m.c1));
 		const pasted = new Map<string, CellInput>();
 		const formats = new Map<string, CellFormat>();
+		// A table can't hold an array formula over several cells, nor its heading any: their results go there instead.
+		const wb = this.workbook, grown = wb && own?.blocks.length ? tableToGrow(wb, sheet.name, area)?.to : undefined;
+		const boxes = own?.blocks.length ? (wb?.tables ?? []).filter((t) => t.sheet === sheet.name).flatMap((t) => { const at = sqrefRects(t.ref)[0]; return at ? [{ at, first: at.r1 + (t.headerRows ?? 1) }] : []; }) : [];
+		const inTable = (at: Rect): boolean => {
+			const meets = (x: Rect) => x.r1 <= at.r2 && x.r2 >= at.r1 && x.c1 <= at.c2 && x.c2 >= at.c1, one = at.r1 === at.r2 && at.c1 === at.c2;
+			return boxes.some((t) => meets(t.at) && (!one || at.r1 < t.first)) || (!!grown && meets(grown) && (!one || at.r1 === grown.r1));
+		};
+		// The row each row copied was, and the run of rows next to each other it's in.
+		const rowsAt = (own?.cells ?? []).map((r) => parseA1(r[0]?.ref ?? "")?.row);
+		let run = { a: 0, b: -1 };
+		const runAt = (i: number) => {
+			if (i < run.a || i > run.b) {
+				let a = i, b = i;
+				while (a > 0 && rowsAt[a - 1] === rowsAt[a]! - 1) a--;
+				while (rowsAt[b + 1] === rowsAt[b]! + 1) b++;
+				run = { a, b };
+			}
+			return run;
+		};
 		const styles = new Map<string, number>();
 		const merges: Rect[] = [];
 		for (let r = 0; r < rows; r++) {
@@ -4284,7 +4343,7 @@ export class XlsxView extends FileView {
 				const from = slot.from;
 				const row = sel.r1 + r, col = sel.c1 + c;
 				// One row filling a filtered selection goes only in the rows that show, as in Excel.
-				if (tile && h === 1 && filteredOut(sheet, row)) continue;
+				if ((tile && h === 1 && filteredOut(sheet, row)) || hides(row, col)) continue;
 				const ref = `${indexToCol(col)}${row}`;
 				const looks = mode === "all" || mode === "transpose" || mode === "formats";
 				if (looks && from?.format) formats.set(ref, from.format);
@@ -4296,24 +4355,25 @@ export class XlsxView extends FileView {
 					if (own && cell.style !== undefined) styles.set(ref, cell.style);
 					continue;
 				}
-				if (mode === "values" && own) {
+				// Part of an old array formula can't be turned, so its results are.
+				const block = own?.blocks.find((b) => slot.sr >= b.at.r1 && slot.sr <= b.at.r2 && slot.sc >= b.at.c1 && slot.sc <= b.at.c2)?.at;
+				const turned = block && (mode === "transpose" || inTable({ r1: row - slot.sr + block.r1, c1: col - slot.sc + block.c1, r2: row - slot.sr + block.r2, c2: col - slot.sc + block.c2 }));
+				if ((mode === "values" || turned) && own) {
 					const got = own.values[slot.sr]?.[slot.sc] ?? { value: null };
 					// An unsaved formula's result isn't known yet: nothing to paste there.
 					if (got.typed !== undefined) pasted.set(ref, got.typed.trim().startsWith("=") ? { ref, input: "" } : { ref, input: got.typed });
-					else pasted.set(ref, { ref, input: "", value: got.value, ...(got.error ? { error: true } : {}), ...(cell.rich ? { rich: cell.rich } : {}) });
+					else pasted.set(ref, { ref, input: "", value: got.value, ...(got.error ? { error: true } : {}), ...(cell.rich ? { rich: cell.rich } : {}), ...(cell.vm ? { vm: cell.vm } : {}) });
 					continue;
 				}
 				// What another app copied is read like typing, in the reader's language; Ingot's own cells are exact already.
 				let v = own ? cell.input : this.fromShown(sheet, ref, cell.input);
 				if (own && !own.cut && v.startsWith("=")) {
 					// Rows a filter hid weren't copied, so a row's own number counts, and the rows copied with it that are next to it.
-					const rowAt = (i: number) => parseA1(own.cells[i]?.[0]?.ref ?? "")?.row;
-					const fromRow = rowAt(slot.sr)!, fromCol = own.c1 + slot.sc;
-					let a = slot.sr, b = slot.sr;
-					while (rowAt(a - 1) === fromRow - (slot.sr - a) - 1) a--;
-					while (rowAt(b + 1) === fromRow + (b - slot.sr) + 1) b++;
-					const block = { r1: rowAt(a)!, c1: own.c1, r2: rowAt(b)!, c2: own.c1 + (own.cells[0]?.length ?? 1) - 1 };
-					v = `=${mode === "transpose" ? transposeFormula(v.slice(1), { row: fromRow, col: fromCol }, { row, col }, block, { row: sel.r1, col: sel.c1 + a }) : moveFormula(v.slice(1), row - fromRow, col - fromCol)}`;
+					const fromRow = rowsAt[slot.sr]!, fromCol = own.c1 + slot.sc;
+					if (mode === "transpose") {
+						const { a, b } = runAt(slot.sr), block = { r1: rowsAt[a]!, c1: own.c1, r2: rowsAt[b]!, c2: own.c1 + (own.cells[0]?.length ?? 1) - 1 };
+						v = `=${transposeFormula(v.slice(1), { row: fromRow, col: fromCol }, { row, col }, block, { row: sel.r1, col: sel.c1 + a })}`;
+					} else v = `=${moveFormula(v.slice(1), row - fromRow, col - fromCol)}`;
 				}
 				// Formulas (and values) without the copied cells' formats keep the formats already there.
 				const { style, ...rest } = cell;
@@ -4335,7 +4395,9 @@ export class XlsxView extends FileView {
 			}
 		}
 		// A merge that would cut through one that's there can't go in, and pasting only its cells would empty the other's.
-		const cuts = merges.map((m) => (sheet.merges ?? []).find((x) => x.r1 <= m.r2 && x.r2 >= m.r1 && x.c1 <= m.c2 && x.c2 >= m.c1 && (x.r1 < m.r1 || x.r2 > m.r2 || x.c1 < m.c1 || x.c2 > m.c2))).find((x) => x);
+		const reached = across ? { ...area, r2: own.whole.rows ? MAX_ROW : area.r2, c2: own.whole.cols ? MAX_COL : area.c2 } : area;
+		const cut = (m: Rect) => (sheet.merges ?? []).find((x) => x.r1 <= m.r2 && x.r2 >= m.r1 && x.c1 <= m.c2 && x.c2 >= m.c1 && (x.r1 < m.r1 || x.r2 > m.r2 || x.c1 < m.c1 || x.c2 > m.c2));
+		const cuts = merges.map(cut).find((x) => x) ?? (onto || contentsOnly || own?.cut ? undefined : cut(reached));
 		if (cuts) {
 			new Notice(`Pasting here would cut through the merged cells ${rectText(cuts)}. Unmerge them first, or paste somewhere else.`);
 			return false;
@@ -4346,9 +4408,29 @@ export class XlsxView extends FileView {
 		}
 		this.selectRect(sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 });
 		// Formats and merged cells pasted from another app go in with the values, as one step.
-		const also = formats.size || merges.length ? async (bytes: Uint8Array) => {
-			const out = await applyCellFormats(bytes, sheet.name, formats, parseXml, serialize);
-			return pasteMerges(out, sheet.name, merges, !!own || mode === "formats", parseXml, serialize);
+		// Those it lands on come apart, and conditional formats, checks, links and notes come along from Ingot's own cells.
+		const apart = onto || contentsOnly ? [] : across ? (sheet.merges ?? []).filter((m) => m.r1 <= reached.r2 && m.r2 >= reached.r1 && m.c1 <= reached.c2 && m.c2 >= reached.c1) : under;
+		const extras = own && !contentsOnly ? this.extrasOf(own, sheet, area, h, w, tile, mode, !!across) : undefined;
+		const blocks = own && mode !== "values" && mode !== "formats" && mode !== "transpose" ? own.blocks : [];
+		const put: { at: Rect; formula: string }[] = [];
+		if (blocks.length) for (let r = area.r1; r <= area.r2; r += h) {
+			if (tile && h === 1 && filteredOut(sheet, r)) continue;
+			for (let c = area.c1; c <= area.c2; c += w) for (const b of blocks) {
+				const at = { r1: r + b.at.r1, c1: c + b.at.c1, r2: r + b.at.r2, c2: c + b.at.c2 };
+				if ((at.r1 === at.r2 && at.c1 === at.c2 && hides(at.r1, at.c1)) || inTable(at)) continue;
+				if (contentsOnly && (at.r1 !== at.r2 || at.c1 !== at.c2) && under.some((m) => m.r1 <= at.r2 && m.r2 >= at.r1 && m.c1 <= at.c2 && m.c2 >= at.c1)) {
+					new Notice("An array formula can't go over merged cells. Unmerge them first, or paste somewhere else.");
+					return false;
+				}
+				put.push({ at, formula: toFileFormula(moveFormula(b.formula, at.r1 - b.row, at.c1 - b.col)) });
+			}
+		}
+		const also = formats.size || merges.length || apart.length || extras || put.length ? async (bytes: Uint8Array) => {
+			let out = formats.size ? await applyCellFormats(bytes, sheet.name, formats, parseXml, serialize) : bytes;
+			if (apart.length || merges.length) out = await replaceMerges(out, sheet.name, apart, merges, !!own || mode === "formats", parseXml, serialize);
+			if (extras) out = await extras(out);
+			if (!put.length) return out;
+			return this.plugin.editor.reworked(out, await putBlocks(out, sheet.name, put, parseXml, serialize));
 		} : undefined;
 		// Formats alone: nothing typed in, only the looks, from this workbook's own formats or another app's.
 		if (mode === "formats") {
@@ -4363,9 +4445,61 @@ export class XlsxView extends FileView {
 			return true;
 		}
 		if (!pasted.size) return false;
-		const saving = this.saveMany(sheet, [...pasted.values()], check, also);
+		// The calculator hasn't seen what array formulas pasted in part became: it reads the file again.
+		const saving = this.saveMany(sheet, [...pasted.values()], check, also).then((done) => { if (put.length) this.plugin.editor.forget(file.path); return done; });
 		this.growTable(file, sheet, { r1: sel.r1, c1: sel.c1, r2: sel.r1 + rows - 1, c2: sel.c1 + cols - 1 }, [...pasted.values()].every((p) => p.input.trim().startsWith("=")));
 		return saving;
+	}
+
+	/** What cells copied in Ingot bring to `area` besides what's in them, as a step of the same save; undefined when nothing. */
+	private extrasOf(own: NonNullable<XlsxView["clip"]>, sheet: Sheet, area: Rect, h: number, w: number, tile: boolean, mode: PasteMode, across: boolean): ((bytes: Uint8Array) => Promise<Uint8Array>) | undefined {
+		const from = this.workbook?.sheets.find((x) => x.name === own.sheet);
+		// Not once the cells copied have changed, or are somewhere else.
+		const there = !!from && own.cells.every((row) => row.every((c) => {
+			if (!c.input && (c.value ?? null) === null) return true;
+			const now = this.contents(from, c.ref);
+			// What was typed just before may have been saved since: "1" is 1 now.
+			return now.input === c.input && (now.value ?? null) === (c.value ?? null) || (c.value === undefined && !now.input.startsWith("=") && String(now.value ?? "") === c.input);
+		}));
+		if (!from || !there) return undefined;
+		const places = own.cells.map((row) => parseA1(row[0]!.ref)!), parts: Copied[] = [];
+		const wide = own.cells[0]!.length;
+		if (across && places.length === places.at(-1)!.row - places[0]!.row + 1) {
+			// Whole columns or rows take all of theirs.
+			parts.push({ from: { r1: own.r1, c1: own.c1, r2: own.whole.rows ? MAX_ROW : places.at(-1)!.row, c2: own.whole.cols ? MAX_COL : own.c1 + wide - 1 }, row: area.r1, col: area.c1 });
+		} else for (let r = area.r1; r <= area.r2; r += h) for (let c = area.c1; c <= area.c2; c += w) {
+			if (tile && h === 1 && filteredOut(sheet, r)) continue;
+			places.forEach((p, i) => {
+				if (mode === "transpose") for (let k = 0; k < wide; k++) parts.push({ from: { r1: p.row, c1: own.c1 + k, r2: p.row, c2: own.c1 + k }, row: r + k, col: c + i });
+				else {
+					const last = parts.at(-1);
+					// Rows next to each other go together.
+					if (i && last?.from.r2 === p.row - 1) last.from.r2 = p.row;
+					else parts.push({ from: { r1: p.row, c1: own.c1, r2: p.row, c2: own.c1 + wide - 1 }, row: r + i, col: c });
+				}
+			});
+		}
+		return this.carried(from, sheet, parts, mode === "formats" ? "formats" : "all");
+	}
+
+	/** The step that gives cells just pasted or filled the rules, checks, links and notes of the ones they came from, when there are any. */
+	private carried(from: Sheet, to: Sheet, parts: Copied[], what: CopyExtras["what"]): ((bytes: Uint8Array) => Promise<Uint8Array>) | undefined {
+		if (!this.file || isCsv(this.file) || !hasExtras(from, to, parts, what)) return undefined;
+		return (bytes) => copyExtras(bytes, { sheet: from.name, toSheet: to.name, parts, what }, parseXml, serialize);
+	}
+
+	/**
+	 * What a fill does to merged cells: those it lands on come apart, and those it's filled from come again (`merges`), as
+	 * in Excel. Null, with a notice, when it would cut through one.
+	 */
+	private filledMerges(sheet: Sheet, target: Rect, merges: Rect[]): ((bytes: Uint8Array) => Promise<Uint8Array>) | null | undefined {
+		const under = (sheet.merges ?? []).filter((m) => m.r1 <= target.r2 && m.r2 >= target.r1 && m.c1 <= target.c2 && m.c2 >= target.c1);
+		const cut = under.find((m) => m.r1 < target.r1 || m.r2 > target.r2 || m.c1 < target.c1 || m.c2 > target.c2);
+		if (cut) {
+			new Notice(`Filling here would cut through the merged cells ${rectText(cut)}. Unmerge them first.`);
+			return null;
+		}
+		return under.length || merges.length ? (bytes) => replaceMerges(bytes, sheet.name, under, merges, true, parseXml, serialize) : undefined;
 	}
 
 	/**
@@ -4391,7 +4525,7 @@ export class XlsxView extends FileView {
 				const now = wb.sheets.find((s) => s.name === own.sheet)?.cells;
 				const edits = cells.map((c): CellEdit => {
 					const formula = c.input.startsWith("=") ? toFileFormula(c.input.slice(1)) : undefined;
-					return { sheet: own.sheet, ref: c.ref, value: now?.get(c.ref)?.value ?? null, style: c.style, ...(formula ? { formula } : {}), ...(c.rich ? { rich: c.rich } : {}), ...(c.legacy ? { legacy: true } : {}), ...(c.array ? { array: true } : {}), ...(now?.get(c.ref)?.error ? { error: true } : {}) };
+					return { sheet: own.sheet, ref: c.ref, value: now?.get(c.ref)?.value ?? null, style: c.style, ...(formula ? { formula } : {}), ...(c.rich ? { rich: c.rich } : {}), ...(c.legacy ? { legacy: true } : {}), ...(c.array ? { array: true } : {}), ...(now?.get(c.ref)?.error ? { error: true } : {}), ...(now?.get(c.ref)?.vm ? { vm: now.get(c.ref)!.vm } : {}) };
 				});
 				const under = this.under(wb.sheets.find((s) => s.name === sheet.name), { r1: sel.r1, c1: sel.c1, r2: sel.r1 + r2 - own.r1, c2: sel.c1 + c2 - own.c1 }, (ref) => pasted.has(ref));
 				const after = await moveCells(before, move, edits, parseXml, serialize, { under });
@@ -4458,27 +4592,63 @@ export class XlsxView extends FileView {
 	}
 
 	private fillCells(sheet: Sheet, sel: Rect, down: boolean): void {
-		// One row (or column) selected fills from the one above (or to the left), as in Excel.
+		// One row (or column) selected fills from the one above (or to the left), as in Excel. A merged cell counts as one.
+		const one = !!sheet.merges?.some((m) => m.r1 === sel.r1 && m.c1 === sel.c1 && m.r2 === sel.r2 && m.c2 === sel.c2);
+		if (one) sel = { r1: sel.r1, c1: sel.c1, r2: sel.r1, c2: sel.c1 };
 		const above = down ? sel.r1 === sel.r2 && sel.r1 > 1 : sel.c1 === sel.c2 && sel.c1 > 1;
 		const r = this.usedPart(sheet, sel);
 		// Rows a filter hides aren't filled, nor is the first of several filled from; one row alone takes the row above, hidden or not, as in Excel.
 		let fromR = above && down ? sel.r1 - 1 : sel.r1;
 		while (down && !above && filteredOut(sheet, fromR)) fromR++;
 		const fromC = above && !down ? sel.c1 - 1 : sel.c1;
-		const inputs: CellInput[] = [];
+		const inputs: CellInput[] = [], parts: Copied[] = [];
+		// Merged cells that are filled from stay as they are.
+		const kept = one ? [] : (sheet.merges ?? []).filter((m) => m.r1 >= sel.r1 && m.r2 <= sel.r2 && m.c1 >= sel.c1 && m.c2 <= sel.c2 && (down ? m.r1 === fromR : m.c1 === fromC));
+		const covered = (row: number, col: number) => !!sheet.merges?.some((m) => row >= m.r1 && row <= m.r2 && col >= m.c1 && col <= m.c2 && (row !== m.r1 || col !== m.c1));
+		// Whether the merged cells `m` can come again where row (or column) `n` is.
+		const tables = (this.workbook?.tables ?? []).filter((t) => t.sheet === sheet.name).flatMap((t) => { const p = parseRefBody(t.ref); return p?.r1 === undefined || p.c1 === undefined ? [] : [{ r1: p.r1, c1: p.c1, r2: p.r2!, c2: p.c2! }]; });
+		const repeats = (m: Rect, n: number): boolean => {
+			const size = down ? m.r2 - m.r1 + 1 : m.c2 - m.c1 + 1, first = down ? m.r1 : m.c1, at = n - (n - first) % size;
+			const to = down ? { ...m, r1: at, r2: at + size - 1 } : { ...m, c1: at, c2: at + size - 1 };
+			if ((down ? to.r2 > sel.r2 : to.c2 > sel.c2) || tables.some((t) => t.r1 <= to.r2 && t.r2 >= to.r1 && t.c1 <= to.c2 && t.c2 >= to.c1)) return false;
+			for (let l = to.r1; l <= to.r2; l++) if (filteredOut(sheet, l)) return false;
+			return true;
+		};
 		for (let row = r.r1; row <= (above ? r.r2 : sel.r2); row++) {
 			if (filteredOut(sheet, row)) continue;
 			for (let col = r.c1; col <= (above ? r.c2 : sel.c2); col++) {
-				const fromRow = down ? fromR : row, fromCol = down ? col : fromC;
-				if (fromRow === row && fromCol === col) continue;
+				// Under (or beside) a merged one of several rows, that one comes again and again, as in Excel.
+				const like = kept.find((m) => (down ? col >= m.c1 && col <= m.c2 : row >= m.r1 && row <= m.r2));
+				// Where that can't be merged again (rows a filter hides, a table, no room for all of it), every cell gets its first one's.
+				const by = like && repeats(like, down ? row : col) ? (down ? (row - fromR) % (like.r2 - like.r1 + 1) : (col - fromC) % (like.c2 - like.c1 + 1)) : 0;
+				const fromRow = down ? fromR + by : row, fromCol = down ? col : fromC + by;
+				if ((fromRow === row && fromCol === col) || (like && row >= like.r1 && row <= like.r2 && col >= like.c1 && col <= like.c2)) continue;
+				// Alone right under (or beside) a merged one, a cell stays as it is, as in Excel, and one row's merged cells stay merged.
+				if (above && (covered(row, col) || covered(fromRow, fromCol))) continue;
 				const source = `${indexToCol(fromCol)}${fromRow}`;
 				const from = sheet.cells.get(source);
 				const cell = this.contents(sheet, source);
 				if (from?.formula) cell.input = `=${moveFormula(cell.input.slice(1), row - fromRow, col - fromCol)}`;
 				inputs.push({ ...cell, ref: `${indexToCol(col)}${row}` });
+				parts.push({ from: { r1: fromRow, c1: fromCol, r2: fromRow, c2: fromCol }, row, col });
 			}
 		}
-		void this.saveMany(sheet, inputs);
+		if (!inputs.length) return;
+		const into = parts.reduce((a, p) => ({ r1: Math.min(a.r1, p.row), c1: Math.min(a.c1, p.col), r2: Math.max(a.r2, p.row), c2: Math.max(a.c2, p.col) }), { r1: Infinity, c1: Infinity, r2: 0, c2: 0 });
+		const gone = (sheet.merges ?? []).filter((m) => !one && !above && !kept.includes(m) && m.r1 <= into.r2 && m.r2 >= into.r1 && m.c1 <= into.c2 && m.c2 >= into.c1);
+		// Merged cells filled from are merged where they come again too, as in Excel.
+		const again = above ? [] : kept.flatMap((m) => {
+			const size = down ? m.r2 - m.r1 + 1 : m.c2 - m.c1 + 1, first = down ? m.r1 : m.c1, out: Rect[] = [];
+			for (let n = first + size; n + size - 1 <= (down ? sel.r2 : sel.c2); n += size) {
+				if (repeats(m, n)) out.push(down ? { ...m, r1: n, r2: n + size - 1 } : { ...m, c1: n, c2: n + size - 1 });
+			}
+			return out;
+		});
+		const extras = this.carried(sheet, sheet, parts, "fill");
+		void this.saveMany(sheet, inputs, undefined, gone.length || again.length || extras ? async (bytes) => {
+			const out = gone.length || again.length ? await replaceMerges(bytes, sheet.name, gone, again, true, parseXml, serialize) : bytes;
+			return extras ? extras(out) : out;
+		} : undefined);
 		// Filled down past a table's end, it takes the new rows in.
 		if (this.file && inputs.length) this.growTable(this.file, sheet, down ? { r1: (above ? r : { r1: fromR + 1 }).r1, c1: r.c1, r2: above ? r.r2 : sel.r2, c2: above ? r.c2 : sel.c2 } : { r1: r.r1, c1: above ? r.c1 : fromC + 1, r2: above ? r.r2 : sel.r2, c2: above ? r.c2 : sel.c2 }, false);
 	}
@@ -5065,6 +5235,17 @@ export class XlsxView extends FileView {
 	 * Merges the selected cells (`center`: and centers what's in them), or unmerges the merges among them, as one undo
 	 * step. Merging keeps only the top-left cell's contents, so it asks first when others have some, as Excel does.
 	 */
+	/** The file with one cell moved to the empty top-left cell of `rect`, as cutting and pasting it does. That cell keeps its own note, link and rules. */
+	private async movedInto(data: Uint8Array, sheet: Sheet, at: { ref: string; row: number; col: number }, rect: Rect): Promise<Uint8Array> {
+		const c = this.contents(sheet, at.ref), cell = sheet.cells.get(at.ref), formula = cell?.formula ? toFileFormula(c.input.slice(1)) : undefined;
+		const first = `${indexToCol(rect.c1)}${rect.r1}`;
+		const edit: CellEdit = { sheet: sheet.name, ref: at.ref, value: cell?.value ?? null, style: c.style, ...(formula ? { formula } : {}), ...(c.rich ? { rich: c.rich } : {}), ...(c.legacy ? { legacy: true } : {}), ...(c.array ? { array: true } : {}), ...(cell?.error ? { error: true } : {}), ...(c.vm ? { vm: c.vm } : {}) };
+		return moveCells(data, { sheet: sheet.name, from: { r1: at.row, c1: at.col, r2: at.row, c2: at.col }, toSheet: sheet.name, row: rect.r1, col: rect.c1 }, [edit], parseXml, serialize, {
+			links: !sheet.hyperlinks?.has(first), notes: !sheet.comments?.has(first),
+			rules: ![...sheet.conditions ?? [], ...sheet.validations ?? []].some((x) => x.ranges.some((r) => rect.r1 >= r.r1 && rect.r1 <= r.r2 && rect.c1 >= r.c1 && rect.c1 <= r.c2)),
+		});
+	}
+
 	private async mergeCells(sheet: Sheet, sel: { r1: number; c1: number; r2: number; c2: number }, merge: boolean, center: boolean): Promise<void> {
 		if (!this.file || this.cantChange()) return;
 		// Not on a protected sheet, as in Excel, even one that lets cells be formatted.
@@ -5074,25 +5255,28 @@ export class XlsxView extends FileView {
 		}
 		const file = this.file;
 		const rect = { r1: sel.r1, c1: sel.c1, r2: Math.min(sel.r2, this.size.rows), c2: Math.min(sel.c2, this.size.cols) };
+		let lone: { ref: string; row: number; col: number } | undefined;
 		const run = async () => {
 			this.refocus = true;
 			try {
-				await this.plugin.editor.replace(file, async (before) => {
+				await this.plugin.editor.replace(file, async (data) => {
+					const before = lone ? await this.movedInto(data, sheet, lone, rect) : data;
 					const { bytes } = await setMerge(before, sheet.name, rect, merge, parseXml, serialize);
 					const after = center ? await applyFormat(bytes, sheet.name, rect, { align: "center" }, parseXml, serialize) : bytes;
-					return merge ? this.plugin.editor.recalculated(before, after) : after;
+					return !merge ? after : lone ? this.plugin.editor.reworked(data, after, movedFrom({ sheet: sheet.name, from: { r1: lone.row, c1: lone.col, r2: lone.row, c2: lone.col }, toSheet: sheet.name, row: rect.r1, col: rect.c1 })) : this.plugin.editor.recalculated(before, after);
 				});
 			} catch (e) {
 				new Notice(e instanceof MergeError ? e.message : `Couldn't ${merge ? "merge" : "unmerge"}: ${(e as Error).message}`);
 			}
 		};
 		const anchor = `${indexToCol(rect.c1)}${rect.r1}`;
-		const others = merge && [...sheet.cells].some(([ref, c]) => {
-			if (ref === anchor || (c.value === null && !c.formula)) return false;
-			const p = parseA1(ref);
-			return !!p && p.row >= rect.r1 && p.row <= rect.r2 && p.col >= rect.c1 && p.col <= rect.c2;
-		});
-		if (others) new ConfirmModal(this.app, "Merge cells?", `Merging keeps only what's in ${anchor}; the other cells' contents go. Undo brings them back.`, "Merge", () => void run()).open();
+		const filled = !merge ? [] : [...sheet.cells].flatMap(([ref, c]) => {
+			const p = c.value === null && !c.formula ? null : parseA1(ref);
+			return p && p.row >= rect.r1 && p.row <= rect.r2 && p.col >= rect.c1 && p.col <= rect.c2 ? [{ ref, ...p }] : [];
+		}).sort((a, b) => a.row - b.row || a.col - b.col);
+		// With nothing in the first cell, the merged one holds the first that has something, moved there, as in Excel.
+		if (filled[0] && filled[0].ref !== anchor) lone = filled[0];
+		if (filled.length > 1) new ConfirmModal(this.app, "Merge cells?", `Merging keeps only what's in ${filled[0]!.ref}; the other cells' contents go. Undo brings them back.`, "Merge", () => void run()).open();
 		else await run();
 	}
 

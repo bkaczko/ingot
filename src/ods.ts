@@ -12,7 +12,7 @@ import { toFileFormula } from "./file-formula";
 import { notesVml } from "./comments";
 import { autoFilterXml, odsFilterDxf, readOdsFilters } from "./ods-filter";
 import type { AutoFilter } from "./filter";
-import { moveFormula } from "./refs";
+import { mapRefs, moveFormula, parseRefBody, rebase } from "./refs";
 import { HELD_METADATA } from "./xlsx-write";
 import { isQuarter } from "./pictures";
 import { frameTurn } from "./ods-drawings";
@@ -381,7 +381,7 @@ function fullFormat(name: string, styles: Map<string, Element>, depth = 0): stri
 /** An OpenDocument formula ("of:=SUM([.B2:.C4])") as Excel writes it in a file ("SUM(B2:C4)"), or null when it can't be. */
 export function excelFormula(f: string): string | null {
 	let s = f.trim();
-	const prefix = /^([a-z]+):=/i.exec(s);
+	const prefix = /^([a-z]+):=/i.exec(s), old = prefix?.[1]!.toLowerCase() === "oooc";
 	if (prefix) {
 		const ns = prefix[1]!.toLowerCase();
 		s = s.slice(prefix[0].length);
@@ -430,8 +430,12 @@ export function excelFormula(f: string): string | null {
 			i += error[0].length;
 			continue;
 		}
-		// The union of ranges has no simple form in Excel's formulas.
-		if (ch === "~") return null;
+		// The union of ranges: a comma in Excel, in parentheses (below).
+		if (ch === "~") {
+			out += UNION;
+			i++;
+			continue;
+		}
 		// The intersection of ranges: a space in Excel.
 		if (ch === "!") {
 			out = out.trimEnd() + " ";
@@ -442,15 +446,93 @@ export function excelFormula(f: string): string | null {
 		out += ch;
 		i++;
 	}
-	// Functions OpenDocument names its own way.
-	out = out.replace(/\b(?:COM\.MICROSOFT|LEGACY)\.(?=[A-Z])/gi, "").replace(/\bERRORTYPE\(/gi, "ERROR.TYPE(").replace(/\bFORMULA\(/gi, "FORMULATEXT(").replace(/\b(CEILING|FLOOR)\.XCL\(/gi, "$1(");
+	// Functions OpenDocument names its own way. (OpenOffice's older formulas have Excel's older FDIST and FINV.)
+	out = out.split(QUOTED).map((part, i) => (i % 2 ? part : part.replace(/(^|[^\w.])([A-Z][\w.]*)(?=\()/gi, (_m, before: string, name: string) => before + excelName(name, old)))).join("");
 	// LibreOffice's own functions, which Excel doesn't have: the cell keeps its value only.
 	if (/\b(?:ORG\.(?:OPENOFFICE|LIBREOFFICE)\.|MULTIPLE\.OPERATIONS\b)/i.test(out)) return null;
+	const joined = unions(out);
+	if (joined === null) return null;
 	try {
-		return toFileFormula(out);
+		return toFileFormula(joined);
 	} catch {
 		return null;
 	}
+}
+
+/** Text and sheet names in quotes, as a split keeps them. */
+const QUOTED = /("(?:[^"]|"")*"|'(?:[^']|'')*')/;
+/** Stands for a union's "~" until its place in the formula is known. */
+const UNION = "\uE002";
+
+/**
+ * Unions as Excel writes them: a comma, in parentheses of their own ("RANK(1,(A1,B1))"). Null when one is part of a sum
+ * or the like, which Ingot doesn't take apart. F.DIST gets the last argument OpenDocument can leave out.
+ */
+function unions(formula: string): string | null {
+	if (!formula.includes(UNION) && !/\bF\.DIST\(/i.test(formula)) return formula;
+	interface Part { call: string | null; args: number; start: number; union: boolean; sum: boolean }
+	let braces = 0;
+	const stack: Part[] = [{ call: "", args: 1, start: 0, union: false, sum: false }];
+	let out = "";
+	const end = (): boolean => {
+		const p = stack.at(-1)!;
+		if (p.union && p.sum) return false;
+		if (p.union && p.call !== null) out = `${out.slice(0, p.start)}(${out.slice(p.start).trim()})`;
+		return true;
+	};
+	for (const [k, part] of formula.split(QUOTED).entries()) {
+		if (k % 2) { out += part; continue; }
+		for (const ch of part) {
+			const p = stack.at(-1)!;
+			if (ch === "{") braces++;
+			else if (ch === "}") braces--;
+			if (braces) { out += ch; continue; }
+			if (ch === "(") {
+				const name = /[\p{L}\p{N}_.)]$/u.test(out.slice(-1)) ? /[\w.]*$/.exec(out.slice(-40))![0] : null;
+				out += ch;
+				stack.push({ call: name, args: 1, start: out.length, union: false, sum: false });
+				continue;
+			}
+			if (ch === ")" && stack.length > 1) {
+				if (!end()) return null;
+				if (/^F\.DIST$/i.test(p.call ?? "") && p.args === 3) out += ",TRUE()";
+				stack.pop();
+			} else if (ch === ",") {
+				if (!end()) return null;
+				Object.assign(p, { args: p.args + 1, start: out.length + 1, union: false, sum: false });
+			} else if (ch === UNION) {
+				p.union = true;
+				out += ",";
+				continue;
+			} else if (/[-+*/^&=<>%]/.test(ch)) p.sum = true;
+			out += ch;
+		}
+	}
+	return stack.length === 1 && end() ? out : null;
+}
+
+/** What OpenDocument calls some of Excel's functions. Its FDIST and FINV are F.DIST and F.INV: Excel's own older two are LEGACY.FDIST and LEGACY.FINV. */
+const RENAMED: Record<string, string> = { ERRORTYPE: "ERROR.TYPE", FORMULA: "FORMULATEXT", "CEILING.XCL": "CEILING", "FLOOR.XCL": "FLOOR", FDIST: "F.DIST", FINV: "F.INV", SKEWP: "SKEW.P" };
+const excelName = (name: string, old: boolean): string => {
+	if (old && /^(?:FDIST|FINV)$/i.test(name)) return name;
+	const theirs = /^(?:COM\.MICROSOFT|LEGACY)\.(?=[A-Z])/i.exec(name);
+	return theirs ? name.slice(theirs[0].length) : RENAMED[name.toUpperCase()] ?? name;
+};
+
+/**
+ * A name's formula written for the cell `base` as Excel stores it, for A1. What's relative goes round the sheet's edge:
+ * the cell to the left of A1 is XFD1.
+ */
+function fromA1(formula: string, base: string | null, only: boolean): string {
+	const m = /^(.*)\.\$?([A-Z]{1,3})\$?(\d+)$/i.exec(base ?? ""), at = m && parseA1(m[2]! + m[3]!);
+	if (!at) return formula;
+	// One without a sheet means the one it was written on; the only sheet there is, or for cells that don't move.
+	const sheet = /^(.*!)\$A\$1$/.exec(reference(`${m[1]}.$A$1`) ?? "")?.[1] ?? "";
+	return mapRefs(rebase(formula, 1 - at.row, 1 - at.col), (t) => {
+		const p = t.prefix ? null : parseRefBody(t.body);
+		const fixed = p && (p.r1 === undefined || (p.abs.r1 && p.abs.r2)) && (p.c1 === undefined || (p.abs.c1 && p.abs.c2));
+		return (p && (only || fixed) ? sheet : t.prefix) + t.body;
+	});
 }
 
 /** One OpenDocument reference ("$Sheet1.A1:.B2", ".A1", "'My Sheet'.$A$1") in Excel's form. */
@@ -682,7 +764,7 @@ interface OdsName {
 }
 
 /** Named ranges and expressions, as Excel's defined names; those Excel can't hold are left out. */
-function names(el: Element, scope: number | undefined, out: OdsName[]): void {
+function names(el: Element, scope: number | undefined, out: OdsName[], only: boolean): void {
 	const list = children(el).find((c) => c.namespaceURI === TABLE && c.localName === "named-expressions");
 	if (!list) return;
 	for (const n of children(list)) {
@@ -696,7 +778,7 @@ function names(el: Element, scope: number | undefined, out: OdsName[]): void {
 			// Several ranges are separated by spaces outside quoted sheet names; Excel's names hold one.
 			formula = /\s/.test(range.trim().replace(/'(?:[^']|'')*'/g, "''")) ? null : reference(range);
 		} else if (n.localName === "named-expression") formula = excelFormula(attr(n, TABLE, "expression") ?? "");
-		if (formula) out.push({ name, scope, formula });
+		if (formula) out.push({ name, scope, formula: fromA1(formula, attr(n, TABLE, "base-cell-address"), only) });
 	}
 }
 
@@ -797,7 +879,7 @@ function validations(body: Element | undefined): Map<string, OdsCheck> {
 /** A check on the cells `spans` as Excel's element: its formulas written for their top left. */
 function checkXml(c: OdsCheck, spans: Span[], rename: (f: string) => string): string {
 	const to = topLeft(spans), from = c.base ?? to;
-	const f = (n: number, text: string | null) => (text === null ? "" : `<formula${n}>${esc(rename(moveFormula(text, to.row - from.row, to.col - from.col)))}</formula${n}>`);
+	const f = (n: number, text: string | null) => (text === null ? "" : `<formula${n}>${esc(rename(moveFormula(text, to.row - from.row, to.col - from.col, true)))}</formula${n}>`);
 	const ref = (s: Span) => { const a = `${indexToCol(s.c1)}${s.r1}`, b = `${indexToCol(s.c2)}${s.r2}`; return a === b ? a : `${a}:${b}`; };
 	return `<dataValidation ${c.attrs} sqref="${spans.map(ref).join(" ")}">${f(1, c.f1)}${f(2, c.f2)}</dataValidation>`;
 }
@@ -879,7 +961,7 @@ function conditionalFormats(el: Element, dxf: (style: string) => number, rename:
 			const fn = call?.[1] ?? v, args = call ? topArgs(call[2]!) : [];
 			// Written for the rule's base cell; Excel's are for the top left of its cells.
 			const base = baseCell(attr(r, CALCEXT, "base-cell-address")) ?? first;
-			const home = (x: string) => moveFormula(x, first.row - base.row, first.col - base.col);
+			const home = (x: string) => moveFormula(x, first.row - base.row, first.col - base.col, true);
 			const formulas = (fs: (string | null)[]) => (fs.every((x) => x !== null) ? fs.map((x) => `<formula>${esc(home(x))}</formula>`).join("") : null);
 			const cmp = /^(<=|>=|!=|<|>|=)(.*)$/s.exec(v);
 			let rule: string | null = null;
@@ -1088,18 +1170,18 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 	let total = 0;
 	const body = doc.getElementsByTagNameNS(OFFICE, "spreadsheet")[0];
 	if (!body) throw new OdsError("The file isn't a spreadsheet: it has no sheets.");
-	names(body, undefined, definedNames);
 	const filters = readOdsFilters(body);
 	// A filter by colour points at a format in the copy's styles, as Excel's does.
 	for (const af of filters.values()) {
 		for (const f of af.columns.values()) if ("color" in f && f.color.dxf === undefined) f.color.dxf = dxfs.push(odsFilterDxf(f.color.css ?? null, f.color.cell)) - 1;
 	}
 	const tables = children(body).filter((t) => t.namespaceURI === TABLE && t.localName === "table");
+	names(body, undefined, definedNames, tables.length === 1);
 	// Sheets whose names Excel doesn't allow, as the copy names them.
 	const ownNames = tables.map((t, i) => attr(t, TABLE, "name") ?? `Sheet${i + 1}`), copyNames = sheetNames(ownNames);
 	const excelNames = new Map(ownNames.map((n, i) => [n, copyNames[i]!] as const).filter(([a, b]) => a !== b));
 	for (const table of tables) {
-		names(table, sheets.length, definedNames);
+		names(table, sheets.length, definedNames, tables.length === 1);
 		const sheet: OdsSheet = { name: attr(table, TABLE, "name") ?? `Sheet${sheets.length + 1}`, filter: filters.get(attr(table, TABLE, "name") ?? ""), rows: [], widths: new Map(), merges: [], hidden: hiddenTables.has(attr(table, TABLE, "style-name") ?? ""), protected: attr(table, TABLE, "protected") === "true", comments: new Map(), conditions: [], validity: new Map(), drawings: [], links: new Map(), colLevels: new Map(), collapsedCols: new Set(), collapsedRows: new Set(), hiddenCols: new Set(), colLooks: [] };
 		const tab = tabColors.get(attr(table, TABLE, "style-name") ?? "");
 		if (tab) sheet.tabColor = tab;
@@ -1211,7 +1293,7 @@ async function readOds(bytes: Uint8Array, parseXml: ParseXml): Promise<{ sheets:
 						const vname = attr(cell, TABLE, "content-validation-name"), run = checked[checked.length - 1];
 						if (vname && run?.name === vname && run.c2 === c - 1) run.c2 = c + n - 1;
 						else if (vname && n) checked.push({ name: vname, c1: c, c2: c + n - 1 });
-						if ((spanC > 1 || spanR > 1) && repeat === 1 && cell.localName === "table-cell") sheet.merges.push(`${indexToCol(c)}${row}:${indexToCol(c + spanC - 1)}${row + spanR - 1}`);
+						if ((spanC > 1 || spanR > 1) && cell.localName === "table-cell") for (let j = 0; j < (spanR === 1 ? Math.min(repeat, 10_000) : 1); j++) sheet.merges.push(`${indexToCol(c)}${row + j}:${indexToCol(c + spanC - 1)}${row + j + spanR - 1}`);
 						c += n;
 					}
 					for (const x of checked) {

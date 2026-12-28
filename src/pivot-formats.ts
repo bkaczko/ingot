@@ -22,7 +22,7 @@ export interface FormatArea {
 }
 
 /** A pivot table as laid out. `valuesAt`: the values' place among the row fields, when they're listed along the rows. */
-export interface PivotShape { layout: Layout; rowOrder: number[]; colOrder: number[]; compact: boolean; colCompact: boolean; valuesAt?: number }
+export interface PivotShape { layout: Layout; rowOrder: number[]; colOrder: number[]; compact: boolean; colCompact: boolean; valuesAt?: number; /** Its filters leave it no rows, or no columns. */ emptied?: boolean }
 /** What a format sets on a cell. */
 export type Look = Partial<CellStyle>;
 

@@ -3,7 +3,7 @@ import { type ArrayResult, RANDOM, type Recalculated, VOLATILE, withTable, compl
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { ChangedMeanwhile, fingerprint, guarded, onNewest } from "./newest";
 import { CellEdit, applyEdits, stampSaved } from "./xlsx-write";
-import { CellValue, Workbook, parseA1, readWorkbook } from "./xlsx";
+import { CellValue, Workbook, parseA1, readWorkbook, styleIndex } from "./xlsx";
 import type IngotPlugin from "./main";
 import { csvStyle, isCsv, isOdsFile, readSheetFile, setSavePassword, writeSheetFile } from "./files";
 import { parseXml, serializeXml as serialize } from "./xml";
@@ -482,7 +482,7 @@ export class WorkbookEditor {
 				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
 				return { ...base, formula: "", value: shown || null };
 			}
-			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value, ...(i.rich && typeof i.value === "string" ? { rich: i.rich } : {}), ...(i.error ? { error: true } : {}) };
+			if (i.value !== undefined) return { ...base, formula: "", value: i.value === "" ? null : i.value, ...(i.rich && typeof i.value === "string" ? { rich: i.rich } : {}), ...(i.error ? { error: true } : {}), ...(i.vm ? { vm: i.vm } : {}) };
 			const input = i.input.trim();
 			if (input.startsWith("=") && input.length > 1) {
 				const whole = csv ? input.slice(1) : completeFormula(input.slice(1));
@@ -492,8 +492,9 @@ export class WorkbookEditor {
 				return { ...base, formula: "", value: input };
 			}
 			return { ...base, formula: "", ...typedValue(i.input, { csv, text: formats.get(i.ref) === "@", fraction: isFractionFormat(formats.get(i.ref)), date1904: wb.date1904 }) };
-		}).filter((t) => t.formula || t.value !== null || target.cells.has(t.ref) || !!t.style);
-		if (!todo.length) return;
+		}).filter((t) => t.formula || t.value !== null || target.cells.has(t.ref) || !!t.style || (t.style !== undefined && styleIndex(target, t.ref) !== 0));
+		// Empty cells pasted on empty ones may still bring their checks or rules along.
+		if (!todo.length && !also) return;
 		if (notFormulas[0]) new Notice(`What's typed in ${notFormulas[0]} isn't a formula Excel can read, so it's kept as text.`);
 		const typed = new Set(todo.map((i) => i.ref));
 		// A CSV file's cells have no formats; the decimals a number was read with ("12.50") don't carry over to what's typed.
@@ -504,11 +505,11 @@ export class WorkbookEditor {
 
 		const edits: CellEdit[] = [];
 		let arrays: ArrayResult[] = [];
-		let recalculated = false;
+		let recalculated = !todo.length;
 		let stale = false;
 		// Saved with the moment TODAY() and NOW() were worked out at, which the file's save time tells the next opening.
 		let dated = false;
-		if (!this.tooSlow.has(file.path)) {
+		if (todo.length && !this.tooSlow.has(file.path)) {
 			// A heavy workbook takes a while: a note says so, until it's done.
 			let working: Notice | null = null;
 			const slow = window.setTimeout(() => { working = new Notice(`Recalculating ${file.basename}…`, 0); }, 3000);
@@ -612,6 +613,8 @@ export interface CellInput {
 	array?: boolean;
 	/** `value` is an error (#N/A and the like) to keep as one: Paste special › Values of a cell showing an error. */
 	error?: boolean;
+	/** A picture in the cell or a linked data type, moved or copied with `value`: the file's number for it. */
+	vm?: string;
 }
 
 /** A cell about to change: a formula ("=A1*2"), or else a value. */
@@ -623,6 +626,7 @@ interface Todo extends Typed {
 	legacy?: boolean;
 	array?: boolean;
 	error?: boolean;
+	vm?: string;
 }
 
 const extension = (path: string) => path.slice(path.lastIndexOf(".") + 1).toLowerCase();
@@ -705,7 +709,7 @@ function heldAt(wb: Workbook): number | null {
 
 /** The edit for the typed cell itself. `result` is what its formula came to. */
 function editFor(sheet: string, t: Todo, result: CellValue, isError: boolean): CellEdit {
-	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}), ...(t.error ? { error: true } : {}) };
+	if (!t.formula) return { sheet, ref: t.ref, value: t.value, ...(t.rich ? { rich: t.rich } : {}), ...(t.error ? { error: true } : {}), ...(t.vm ? { vm: t.vm } : {}) };
 	const unknown = isError && isEngineGap(result, null) && !isOwnError(t.formula, result);
 	return { sheet, ref: t.ref, formula: toFileFormula(upperRefs(t.formula.slice(1))), value: unknown ? null : result, ...(t.legacy ? { legacy: true } : {}), ...(t.array ? { array: true } : {}) };
 }

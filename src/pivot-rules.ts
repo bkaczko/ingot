@@ -68,9 +68,10 @@ export function rulesFit(rules: PivotRule[], sheet: Document, s: PivotShape, whe
 	const cells = cellsOf(rules, s);
 	return rules.every((rule) => {
 		const [own, ...more] = blocksOf(sheet, rule.priority), want = cells.get(rule.priority)!;
-		if (!own || !want.size || kids(own, "cfRule").length !== 1 || more.some((b) => b.getAttribute("sqref") !== null || kids(b, "cfRule").length !== 1)) return false;
+		if (!own || (!want.size && !s.emptied) || kids(own, "cfRule").length !== 1 || more.some((b) => b.getAttribute("sqref") !== null || kids(b, "cfRule").length !== 1)) return false;
 		// A formula about other cells goes by the first one's place.
 		if (Array.from(own.getElementsByTagNameNS("*", "formula")).some((f) => /\$?[A-Z]{1,3}\$?\d/i.test((f.textContent ?? "").replace(/"[^"]*"/g, "")))) return false;
+		if (!want.size) return true;
 		const has = new Set<string>();
 		for (const part of (own.getAttribute("sqref") ?? "").trim().split(/\s+/)) {
 			const m = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(part);
@@ -83,8 +84,9 @@ export function rulesFit(rules: PivotRule[], sheet: Document, s: PivotShape, whe
 	});
 }
 
-/** Where each rule goes now (nowhere: an empty text), by its priority. */
-export const rulePlaces = (rules: PivotRule[], s: PivotShape, where: Rect): Map<string, string> => new Map([...cellsOf(rules, s)].map(([p, cells]) => [p, rangesOf(cells, where)]));
+/** Where each rule goes now (nowhere: an empty text), by its priority. In a table its filters leave nothing, those with no
+ *  cells aren't listed: they stay where they are until it has rows again. */
+export const rulePlaces = (rules: PivotRule[], s: PivotShape, where: Rect): Map<string, string> => new Map([...cellsOf(rules, s)].flatMap(([p, cells]): [string, string][] => (s.emptied && !cells.size ? [] : [[p, rangesOf(cells, where)]])));
 
 /** Puts the sheet's rules on their new cells, and takes away those with none. */
 export function placeRules(sheet: Document, places: Map<string, string>): void {

@@ -415,6 +415,8 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const range = `<rangePr${g.start === undefined ? "" : ` autoStart="0"`}${g.end === undefined ? "" : ` autoEnd="0"`} startNum="${of.start}" endNum="${of.end}" groupInterval="${g.step}"/>`;
 		addOwn({ key: lower[g.field]!, base: g.field, name: "", after: 0, items: of.items, range, made: true, blankLast: g.start === undefined && vals.some(blank), index: (v) => numberGroup(v, of.start, of.end, g.step, of.items.length) });
 	}
+	const twice = headings.find((h, f) => f >= width && headings.findIndex((x) => x.trim().toLowerCase() === h.trim().toLowerCase()) < f);
+	if (twice !== undefined) throw new PivotError(`There's already a field named ${twice.trim()}.`);
 	const real = (n: number) => numbers.get(n) ?? n;
 	spec = { ...spec, rows: spec.rows.map(real), cols: spec.cols.map(real), pages: spec.pages?.map(real), values: spec.values.map((v) => ({ ...v, field: real(v.field), ...(v.show?.base === undefined ? {} : { show: { ...v.show, base: real(v.show.base) } }) })), filters: spec.filters?.map((f) => ({ ...f, field: real(f.field) })), sorts: spec.sorts?.map((s) => ({ ...s, field: real(s.field), ...(s.at ? { at: s.at.map((x) => ({ ...x, field: real(x.field) })) } : {}) })) };
 	// A field that's not in the table can keep a sort by a value, unless the value is gone or can't be sorted by.
@@ -427,7 +429,7 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const made = owns.get(f);
 		if (made) {
 			const k = made.index(rec[made.base] ?? null, !!rec.errors?.has(made.base));
-			if (k === null) throw new PivotError(`Its data has items that the groups of ${headings[made.base]!} don't take in. Refresh the pivot table in Excel first.`);
+			if (k === null) throw new PivotError(`Its data has items that the groups of ${headings[made.base]!} don't take in. Refresh the pivot table first.`);
 			return ownKey(k);
 		}
 		const g = groups.get(f);
@@ -604,18 +606,24 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		if (!has.one && axisOf(f) && !place?.sliced?.has(lower[f]!) && has.hidden.size === 1 && has.hidden.has(keyOf(null)) && !all.includes(keyOf(null))) continue;
 		const takesNew = !has.one && fieldAttrs[f]!["includeNewItemsInFilter"] === "1";
 		const out = new Set(all.flatMap((k, i) => ((takesNew || sorted[f]![i]!.calc ? has.hidden.has(k) : !has.shown.has(k)) ? [i] : [])));
-		if (!out.size) continue;
+		// It picks all there is just now: still that filter, for when there's more.
+		if (!out.size && !(pages.includes(f) && !takesNew && (has.one || has.hidden.size))) continue;
+		// Excel always shows one item: those this filter shows are gone from the data, which this pivot table is made from.
+		if (out.size && out.size === all.length) throw new PivotError(`The items that the filter on ${headings[f]!} shows aren't in the data any more. Show others in Excel first.`);
 		if (has.one && pages.includes(f)) one.set(f, all.findIndex((k) => has.shown.has(k)));
 		else {
 			left.set(f, out);
 			fieldAttrs[f]!["multipleItemSelectionAllowed"] = "1";
 		}
 	}
-	const kept = records.filter((rec) => [...left].every(([f, out]) => !out.has(posOf[f]!.get(keyAt(rec, f))!)) && [...one].every(([f, k]) => posOf[f]!.get(keyAt(rec, f)) === k));
-	if (!kept.length) throw new PivotError("The pivot table's filters leave nothing to show. Show more items in Excel first.");
+	const shown = records.filter((rec) => [...left].every(([f, out]) => !out.has(posOf[f]!.get(keyAt(rec, f))!)) && [...one].every(([f, k]) => posOf[f]!.get(keyAt(rec, f)) === k));
+	// Filters that leave nothing: laid out with one record, for filling it in to empty as a refresh does.
+	const kept = shown.length ? shown : records.slice(0, 1);
 	pages.forEach((f, i) => {
 		put(i + 1, 1, place?.fieldNames?.get(lower[f]!) ?? headings[f]!);
 		if (one.has(f)) putItem(i + 1, 2, label(f, sorted[f]![one.get(f)!]!), f);
+		// With one item left of several, Excel says which.
+		else if (left.has(f) && sorted[f]!.length - left.get(f)!.size === 1) { const k = sorted[f]!.findIndex((_, x) => !left.get(f)!.has(x)); putItem(i + 1, 2, label(f, sorted[f]![k]!), f); }
 		else put(i + 1, 2, left.has(f) ? place?.words?.several ?? "(Multiple Items)" : place?.words?.all ?? "(All)");
 	});
 
@@ -751,7 +759,6 @@ export async function createPivot(data: Uint8Array, spec: PivotSpec, parseXml: P
 		const keeps = filteredRecords(parseXml(defXml), parseXml((await pkg.read(cachePath))!), records, wb.date1904);
 		if (typeof keeps === "string") throw new PivotError(`Ingot can't work out the pivot table's filters: ${keeps}. Change them in Excel.`);
 		const at = new Map(records.map((rec, i) => [rec, i]));
-		// Filters that leave nothing: laid out with one record, for filling it in to empty as a refresh does.
 		if (!keeps[0].length) { const one = new Set([at.get(kept[0]!)!]); return createPivot(data, asked, parseXml, serialize, place, [one, one]); }
 		const nth = (recs: PivotRecord[]) => new Set(recs.flatMap((rec) => at.get(rec) ?? []));
 		return createPivot(data, asked, parseXml, serialize, place, [nth(keeps[0]), nth(keeps[1])]);

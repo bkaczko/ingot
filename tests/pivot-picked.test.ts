@@ -12,6 +12,7 @@ import { changePivot, pivotFieldsAt, pivotItemsAt } from "../src/pivot-change";
 import { nextGroupName, withGroup } from "../src/pivot-picked";
 import type { PickedField } from "../src/pivot-picked";
 import { refreshPivots } from "../src/pivot-refresh";
+import { applyNumberFormats } from "../src/styles";
 import { pickedGroups } from "./pivot-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -92,4 +93,155 @@ void test("what can't be grouped is refused in words", async () => {
 	assert.match(String(await pivotItemsAt(m.bytes, m.sheet, 4, 2, parseXml)), /Pick a row or column label/);
 	const tens = await book({ rows: [2], values: [{ field: 2, fn: "count" }], numberGroups: [{ field: 2, step: 10 }] });
 	assert.match(String(await pivotItemsAt(tens.bytes, tens.sheet, 4, 1, parseXml)), /ranges of numbers/);
+});
+
+/** The definition's items of the groups' field, which comes last. */
+const defOf = async (b: Uint8Array) => { const zip = await JSZip.loadAsync(b); return zip.file(Object.keys(zip.files).find((x) => /pivotTables\/pivotTable\d+\.xml$/.test(x))!)!.async("string"); };
+const cacheOf = async (b: Uint8Array) => { const zip = await JSZip.loadAsync(b); return zip.file(Object.keys(zip.files).find((x) => /pivotCacheDefinition\d+\.xml$/.test(x))!)!.async("string"); };
+const rowOf = async (b: Uint8Array, sheet: string, label: string) => (await lines(b, sheet)).findIndex((l) => l.startsWith(`${label}|`)) + 3;
+/** Leaves a group out as Excel's filter does. */
+async function hide(b: Uint8Array, group: string) {
+	const zip = await JSZip.loadAsync(b), n = Object.keys(zip.files).find((x) => /pivotTables\/pivotTable\d+\.xml$/.test(x))!, def = await zip.file(n)!.async("string");
+	const k = [.../<groupItems.*?<\/groupItems>/.exec(await cacheOf(b))![0].matchAll(/ v="([^"]*)"/g)].findIndex((x) => x[1] === group), last = def.match(/<pivotField\b[^>]*?(?:\/>|>.*?<\/pivotField>)/gs)!.at(-1)!;
+	assert.ok(last.includes(`<item x="${k}"/>`));
+	zip.file(n, def.replace(last, last.replace(`<item x="${k}"/>`, `<item h="1" x="${k}"/>`)));
+	return refreshed(await zip.generateAsync({ type: "uint8array" }));
+}
+
+void test("changing one group leaves the others hidden, collapsed, picked and in their order", async () => {
+	const m = await book(), one = await group(m.bytes, m.sheet, 4, "Coast", ["East", "West"]);
+	// Hidden: another group is made, and then the hidden one is renamed.
+	const hid = await hide(one, "Coast");
+	assert.equal((await lines(hid, m.sheet)).at(-1), "Grand Total|51");
+	let b = await group(hid, m.sheet, await rowOf(hid, m.sheet, "Centre"), "Inland", ["Centre", "South"]), l = await steady(b, m.sheet);
+	assert.ok(l.includes("Inland|18") && !l.some((x) => /Coast|East|West/.test(x)) && l.at(-1) === "Grand Total|51", l.join());
+	const p = await at(b, m.sheet, await rowOf(b, m.sheet, "Inland")), to = p.groups.map((g) => (g.name === "Coast" ? { ...g, name: "Sea" } : g));
+	b = (await changePivot(b, m.sheet, await rowOf(b, m.sheet, "Inland"), 1, { groups: to }, parseXml, serialize)).bytes;
+	assert.equal((await steady(b, m.sheet)).at(-1), "Grand Total|51");
+	// An item taken out of a hidden group stays out; one put in a group that shows is shown.
+	const q = withGroup(p, "Inland", p.items.filter((i) => ["Centre", "South", "East"].includes(i.label)).map((i) => i.key), p.group);
+	assert.ok(typeof q !== "string");
+	assert.equal((await steady((await changePivot(b, m.sheet, await rowOf(b, m.sheet, "Inland"), 1, { groups: q }, parseXml, serialize)).bytes, m.sheet)).at(-1), "Grand Total|55");
+	// Collapsed.
+	const shut = (await changePivot(one, m.sheet, await rowOf(one, m.sheet, "Coast"), 1, "toggle", parseXml, serialize)).bytes;
+	l = await steady(await group(shut, m.sheet, await rowOf(shut, m.sheet, "Centre"), "Inland", ["Centre", "South"]), m.sheet);
+	assert.ok(l.includes("Coast|12") && !l.some((x) => /^(East|West)/.test(x)) && l.includes("South|2"), l.join());
+	// Picked over the table.
+	const own = await pickedGroups(parseXml, serialize), f = await pivotFieldsAt(own.bytes, own.sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const over = (await changePivot(own.bytes, own.sheet, 4, 1, { ...f.spec, rows: [0], pages: [f.grouped[0]!] }, parseXml, serialize)).bytes, zip = await JSZip.loadAsync(over), def = "xl/pivotTables/pivotTable1.xml", xml = await zip.file(def)!.async("string");
+	const xs = [.../<pivotField axis="axisPage".*?<\/pivotField>/s.exec(xml)![0].matchAll(/<item x="(\d)"/g)].map((x) => x[1]);
+	zip.file(def, xml.replace(/<pageField fld="5"/, `<pageField fld="5" item="${xs.indexOf("1")}"`));
+	const coast = await refreshed(await zip.generateAsync({ type: "uint8array" }));
+	assert.equal((await lines(coast, own.sheet)).at(-1), "Grand Total|16");
+	const more = await group(coast, own.sheet, await rowOf(coast, own.sheet, "East"), "Inland", ["North"]);
+	assert.equal((await steady(more, own.sheet)).at(-1), "Grand Total|16");
+	assert.equal((await readWorkbook(more, parseXml)).sheets.find((s) => s.name === own.sheet)!.cells.get("B1")?.value, "Coast");
+});
+
+void test("values between two fields across stay where they are as items are grouped", async () => {
+	const rows = [["Region", "Kind", "Amt"], ["North", "A", 1], ["South", "B", 2], ["East", "A", 4]];
+	const three = await book({ rows: [2], cols: [0, 1], values: [{ field: 2, fn: "sum" }, { field: 2, fn: "count" }], valuesAt: 1 }, rows);
+	const across = async (b: Uint8Array) => [.../<colFields.*?<\/colFields>/s.exec(await defOf(b))![0].matchAll(/x="(-?\d+)"/g)].map((x) => Number(x[1]));
+	assert.deepEqual(await across(three.bytes), [0, -2, 1]);
+	const rowed = await group(three.bytes, three.sheet, 7, "Few", ["1", "2"]);
+	assert.deepEqual(await across(rowed), [0, -2, 1]);
+	const first = await group(three.bytes, three.sheet, 4, "Coast", ["East", "South"], 2);
+	assert.deepEqual(await across(first), [3, 0, -2, 1]);
+	assert.deepEqual(await across(await group(first, three.sheet, 4, "Coast", [], 2)), [0, -2, 1]);
+});
+
+void test("the groups' field gets a name no other field has", async () => {
+	const m = await book({}, [["Region", "Region2", "Amt"], ["North", "x", 1], ["South", "y", 2], ["East", "x", 4]]), g = await group(m.bytes, m.sheet, 4, "Coast", ["East", "South"]);
+	assert.deepEqual([...(await cacheOf(g)).matchAll(/<cacheField name="([^"]*)"/g)].map((x) => x[1]), ["Region", "Region2", "Amt", "Region3"]);
+	const f = await pivotFieldsAt(g, m.sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	await assert.rejects(changePivot(g, m.sheet, 4, 1, { ...f.spec, calculated: [{ name: "Region3", formula: "Amt*2" }] }, parseXml, serialize), /already a field named Region3/);
+});
+
+void test("an item that's new as the fields change joins the groups of its field", async () => {
+	const { bytes, sheet } = await pickedGroups(parseXml, serialize), b = await applyEdits(bytes, [{ sheet: S, ref: "J2", value: "West" }], parseXml, serialize), f = await pivotFieldsAt(b, sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const c = (await changePivot(b, sheet, 4, 1, { ...f.spec, layout: "tabular" }, parseXml, serialize)).bytes, cache = await cacheOf(c);
+	assert.match(cache, /<discretePr count="4">.*<x v="2"\/><\/discretePr><groupItems count="3">.*<s v="West"\/><\/groupItems>/s);
+	const again = await pivotFieldsAt(c, sheet, 4, 1, parseXml);
+	assert.ok(typeof again !== "string", String(again));
+	const l = await steady((await changePivot(c, sheet, 4, 1, { ...again.spec, layout: "compact", rows: [again.grouped[0]!, 0] }, parseXml, serialize)).bytes, sheet);
+	assert.equal(l.filter((x) => x.startsWith("West|")).length, 2, l.join());
+});
+
+void test("dates aren't grouped by hand", async () => {
+	const cells = [["When", "Kind", "Amt"], [45300, "x", 1], [45301, "y", 2]], b = await book({}, cells);
+	const dated = await applyNumberFormats(b.bytes, S, new Map([["J2", "m/d/yyyy"], ["J3", "m/d/yyyy"]]), parseXml, serialize);
+	assert.match(String(await pivotItemsAt(dated, b.sheet, 4, 1, parseXml)), /has dates, which are grouped under/);
+});
+
+void test("items that are new to groups made by hand are saved as Excel saves them", async () => {
+	const m = await book(), one = await group(m.bytes, m.sheet, 5, "Group1", ["East", "West"]), put = async (b: Uint8Array, ref: string, value: string | number | null) => refreshPivots(await applyEdits(b, [{ sheet: S, ref, value }], parseXml, serialize), parseXml, serialize);
+	const field = async (b: Uint8Array, name: string) => new RegExp(`<cacheField name="${name}".*?</cacheField>`, "s").exec(await cacheOf(b))![0];
+	const odd = (await put(one, "J3", "x\u000by")).bytes;
+	assert.match(await field(odd, "Region"), /<s v="x_x000B_y"\/>/);
+	assert.match(await field(odd, "Region2"), /<s v="x_x000B_y"\/>/);
+	assert.match(await field((await put(one, "J3", 5)).bytes, "Region"), /<sharedItems containsMixedTypes="1" containsNumber="1" containsInteger="1" minValue="5" maxValue="5" count="6">/);
+	const n = await book({}, [["Size", "Kind", "Amt"], [1, "A", 1], [2, "B", 2], [7, "A", 4], [30, "B", 8]]), g = await group(n.bytes, n.sheet, 4, "Small", ["1", "2"]);
+	assert.match(await field((await put(g, "J4", null)).bytes, "Size"), /<sharedItems containsString="0" containsBlank="1" containsNumber="1" containsInteger="1" minValue="1" maxValue="30" count="5">|<sharedItems containsString="0" containsNumber="1" containsInteger="1" minValue="1" maxValue="30" containsBlank="1" count="5">/);
+	assert.match(await field((await put(g, "J4", "txt")).bytes, "Size"), /containsMixedTypes="1"/);
+	// One with a group's own name is a group beside it, as in Excel.
+	const clash = await put(one, "J3", "GROUP1");
+	assert.deepEqual([clash.report.newItems, (await lines(clash.bytes, m.sheet)).filter((l) => /^group1/i.test(l)).sort()], [[], ["GROUP1|2", "GROUP1|2", "Group1|12"]]);
+});
+
+void test("what goes by a group goes by the same one when groups change", async () => {
+	const rows = [["Region", "Kind", "Amt"], ["East", "A", 1], ["West", "B", 2], ["North", "A", 300], ["Isle", "B", 100], ["North", "C", 60], ["East", "C", 900], ["Peak", "C", 500]];
+	const m = await book({ rows: [1], cols: [0], sorts: [{ field: 1, down: true, measure: 0, at: [{ field: 0, key: "snorth" }] }] }, rows);
+	const kinds = async (b: Uint8Array) => (await steady(b, m.sheet)).map((l) => l.split("|")[0]!).filter((l) => /^[ABC]$/.test(l)).join("");
+	assert.equal(await kinds(m.bytes), "ACB");
+	// By North's column still, inside its group; then by the group's.
+	const a = await group(m.bytes, m.sheet, 4, "Alpha", ["East", "West"], 2);
+	assert.equal(await kinds(a), "ACB");
+	const f = await pivotFieldsAt(a, m.sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const g = f.grouped[0]!, p = await at(a, m.sheet, 4, 2), beta = p.items.filter((i) => ["North", "Isle"].includes(i.label)).map((i) => i.key);
+	const two = (await changePivot(a, m.sheet, 4, 2, { groups: [...p.groups, { name: "Beta", keys: beta }] }, parseXml, serialize)).bytes, h = await pivotFieldsAt(two, m.sheet, 4, 1, parseXml);
+	assert.ok(typeof h !== "string", String(h));
+	const cache = await cacheOf(two), k = [.../<groupItems.*?<\/groupItems>/s.exec(cache)![0].matchAll(/ v="([^"]*)"/g)].findIndex((x) => x[1] === "Beta");
+	const by = (await changePivot(two, m.sheet, 4, 1, { ...h.spec, cols: [g], sorts: [{ field: 1, down: true, measure: 0, at: [{ field: g, key: `o${k}` }] }] }, parseXml, serialize)).bytes;
+	assert.equal(await kinds(by), "ABC");
+	const q = await at(by, m.sheet, 4, 2);
+	const less = (await changePivot(by, m.sheet, 4, 2, { groups: q.groups.filter((x) => x.name === "Beta") }, parseXml, serialize)).bytes;
+	assert.equal(await kinds(less), "ABC");
+	// The group it went by is gone: the order stays.
+	const gone = (await changePivot(by, m.sheet, 4, 2, { groups: q.groups.filter((x) => x.name === "Alpha") }, parseXml, serialize)).bytes;
+	assert.equal(await kinds(gone), "ABC");
+	// A value compared with a group follows its new name.
+	const diff = (await changePivot(two, m.sheet, 4, 1, { ...h.spec, cols: [g], sorts: [], values: [{ field: 2, fn: "sum", show: { as: "difference", base: g, item: "Alpha" } }] }, parseXml, serialize)).bytes, r = await at(diff, m.sheet, 4, 2);
+	const named = (await changePivot(diff, m.sheet, 4, 2, { groups: r.groups.map((x) => (x.name === "Alpha" ? { ...x, name: "Omega" } : x)) }, parseXml, serialize)).bytes;
+	assert.match(await defOf(named), /showDataAs="difference"/);
+	assert.deepEqual((await steady(named, m.sheet)).map((l) => l.replace("Omega", "Alpha")), await lines(diff, m.sheet));
+});
+
+void test("a picked group that's replaced leaves what its items are in picked", async () => {
+	const own = await pickedGroups(parseXml, serialize), f = await pivotFieldsAt(own.bytes, own.sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	const over = (await changePivot(own.bytes, own.sheet, 4, 1, { ...f.spec, rows: [0], pages: [f.grouped[0]!] }, parseXml, serialize)).bytes, zip = await JSZip.loadAsync(over), def = "xl/pivotTables/pivotTable1.xml", xml = await zip.file(def)!.async("string");
+	const xs = [.../<pivotField axis="axisPage".*?<\/pivotField>/s.exec(xml)![0].matchAll(/<item x="(\d)"/g)].map((x) => x[1]);
+	zip.file(def, xml.replace(/<pageField fld="5"/, `<pageField fld="5" item="${xs.indexOf("1")}"`));
+	const coast = await refreshed(await zip.generateAsync({ type: "uint8array" })), row = await rowOf(coast, own.sheet, "East"), p = await at(coast, own.sheet, row), key = (n: string) => p.items.find((i) => i.label === n)!.key;
+	const to = async (groups: PickedField["groups"]) => { const b = (await changePivot(coast, own.sheet, row, 1, { groups }, parseXml, serialize)).bytes; return [(await readWorkbook(b, parseXml)).sheets.find((s) => s.name === own.sheet)!.cells.get("B1")?.value, (await steady(b, own.sheet)).at(-1)]; };
+	assert.deepEqual(await to([{ name: "Sea", keys: [key("East"), key("South")] }]), ["Sea", "Grand Total|16"]);
+	assert.deepEqual(await to([{ name: "Sea", keys: [key("East"), key("North")] }]), ["(All)", "Grand Total|31"]);
+	// Its items by themselves, both still shown and nothing else.
+	assert.deepEqual(await to([{ name: "Hill", keys: [key("North")] }]), ["(Multiple Items)", "Grand Total|16"]);
+});
+
+void test("an item that's new to a group's filter doesn't stand in the way of the next change", async () => {
+	const m = await book(), one = await hide(await group(m.bytes, m.sheet, 4, "Coast", ["East", "West"]), "Centre");
+	const next = await refreshed(await applyEdits(one, [{ sheet: S, ref: "J3", value: "Reef" }], parseXml, serialize)), l = await steady(next, m.sheet);
+	assert.ok(!l.some((x) => /Reef/.test(x)), l.join());
+	const p = await at(next, m.sheet, await rowOf(next, m.sheet, "North"));
+	assert.ok(p.items.some((i) => i.label === "Reef"));
+	assert.ok((await steady(await group(next, m.sheet, await rowOf(next, m.sheet, "North"), "Hill", ["North"]), m.sheet)).includes("Hill|33"));
+	const f = await pivotFieldsAt(next, m.sheet, 4, 1, parseXml);
+	assert.ok(typeof f !== "string", String(f));
+	assert.deepEqual((await steady((await changePivot(next, m.sheet, 4, 1, { ...f.spec, layout: "outline" }, parseXml, serialize)).bytes, m.sheet)).at(-1)!.split("|").at(-1), l.at(-1)!.split("|").at(-1));
 });

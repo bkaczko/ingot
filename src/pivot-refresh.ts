@@ -13,7 +13,7 @@ import { applyEdits } from "./xlsx-write";
 import { formatNumber, isDateFormat } from "./format";
 import { followPivots } from "./pivot-chart";
 import { keyOf, NO_ITEM, carried, sameNumber, secondsOf, subtotalsOf, withEmpty } from "./pivot-layout";
-import { AHEAD, itemsOfField, SPARE, itemBreaks, itemValue, pivotAreas, relayPivot } from "./pivot-relay";
+import { narrowed, AHEAD, itemsOfField, SPARE, itemBreaks, itemValue, pivotAreas, rectOf, relayPivot } from "./pivot-relay";
 import type { Relaid } from "./pivot-relay";
 import { moveMerges } from "./merge";
 
@@ -22,7 +22,7 @@ import { awayFor, bringHome } from "./pivot-away";
 import type { AwayCell } from "./pivot-away";
 import { growPicked } from "./pivot-picked";
 import type { MovedGroups } from "./pivot-numbers";
-import { dropSpare, growNumbers, markMoved, movedGroups, numberGroup } from "./pivot-numbers";
+import { dropSpare, growEnds, growNumbers, markMoved, movedGroups, numberGroup } from "./pivot-numbers";
 import { CALC_ITEM_FNS, cacheHasCalcItems, calcItems, calcRows, isCalcItem, withWorked } from "./pivot-items";
 import type { CalcItem } from "./pivot-items";
 
@@ -69,6 +69,8 @@ export interface PivotPlan {
 	date1904: boolean;
 	/** Values each record must have, by cache field: the page filters' picks and the items not hidden. */
 	keep: Map<number, El[]>;
+	/** The one item picked in each filter over the table. */
+	picked: Map<number, El>;
 	/** The items hidden in fields whose filter takes in new items: a record with one of them is left out. */
 	drop: Map<number, El[]>;
 	cells: ValueCell[];
@@ -78,7 +80,7 @@ export interface PivotPlan {
 	is: (f: number, rec: PivotRecord, item: El) => boolean;
 	/** The row fields and the column fields, outermost first, with each line laid out: its items' numbers in `axes`, a
 	 *  path of them joined by commas, and each path outside it. A record with items on no line needs one of its own. */
-	layout: { order: number[]; paths: Set<string>; closed: Set<number>[]; empties: boolean }[];
+	layout: { order: number[]; paths: Set<string>; closed: Set<number>[]; empties: boolean; every: (string[] | null)[] }[];
 	/** The row and column fields that show their items with no data, when label or value filters go by those too. */
 	full: Map<number, "grouped" | "plain">;
 	/** The field each field's values are read from: a grouped field's are its base's. */
@@ -210,7 +212,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 	const pfItems = pivotFields.map((pf) => kids(kid(pf, "items"), "item"));
 
 	const used = new Set<number>();
-	const keep = new Map<number, El[]>(), without = new Map<number, El[]>();
+	const keep = new Map<number, El[]>(), without = new Map<number, El[]>(), picked = new Map<number, El>();
 	// Items hidden by a filter on the field (rows, columns or page) leave their records out.
 	pivotFields.forEach((pf, f) => {
 		const items = pfItems[f]!;
@@ -231,6 +233,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		if (isCalcItem(shared[f]![Number(x)])) return "a calculated item is picked in its filter";
 		without.delete(f);
 		keep.set(f, [shared[f]![Number(x)]!]);
+		picked.set(f, shared[f]![Number(x)]!);
 	}
 
 	const rowOrder = kids(kid(root, "rowFields"), "field").map((f) => num(f.getAttribute("x"))).filter((f) => f >= 0);
@@ -294,16 +297,20 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 		const order = kids(kid(root, fieldsName), "field").map((f) => num(f.getAttribute("x")));
 		for (const f of order) if (f >= 0) { used.add(f); axes.set(f, shared[f]!); }
 		const lines: { match: [number, El][]; data: number; fn?: Fn; skip?: boolean }[] = [];
-		// Fields on the axis but no lines saved: its filters leave nothing, or Excel lays them out on Refresh, so their
-		// places aren't known.
+		// Fields on the axis but no lines saved: its filters leave nothing (and it has no room for any), or Excel lays them
+		// out on Refresh, so their places aren't known.
 		const none = order.length > 0 && !kids(kid(root, itemsName), "i").length;
-		if (none && !kid(root, "filters")) return null;
+		const at = none ? rectOf(kid(root, "location")?.getAttribute("ref") ?? "") : null, heads = (a: string) => num(kid(root, "location")?.getAttribute(a));
+		const bodyless = !!at && narrowed(root) && (fieldsName === "rowFields" ? at.r2 - at.r1 + 1 - heads("firstDataRow") : at.c2 - at.c1 + 1 - heads("firstDataCol")) <= (fieldsName === "rowFields" ? 1 : order.length);
+		if (none && !kid(root, "filters") && !bodyless) return null;
 		const prev: number[] = [];
 		const paths = new Set<string>();
 		const own = order.filter((f) => f >= 0), values = order.indexOf(-2);
 		// The items collapsed in each field but the innermost: those inside them have no lines.
 		const closed = own.map((f, k) => new Set(k === own.length - 1 ? [] : (pfItems[f] ?? []).filter((it) => /^(0|false)$/.test(it.getAttribute("sd") ?? "") && it.getAttribute("x") !== null).map((it) => num(it.getAttribute("x")))));
-		layout.push({ order: own, paths, closed, empties: own.some(showsAll) && !kid(root, "filters") });
+		// The items shown whether they have data or not. One marked as gone counts once it has a line.
+		const every = own.map((f) => (showsAll(f) && !kid(root, "filters") ? (pfItems[f] ?? []).filter((it) => it.getAttribute("x") !== null && !/^(1|true)$/.test(it.getAttribute("h") ?? "") && !/^(1|true)$/.test(it.getAttribute("m") ?? "")).map((it) => it.getAttribute("x")!) : null));
+		layout.push({ order: own, paths, closed, empties: every.some(Boolean), every });
 		if (kid(root, "filters")) for (const f of own) if (showsAll(f)) full.set(f, groups[f] || own.some((g) => g !== f && from0[g] === from0[f]) ? "grouped" : "plain");
 		for (const i of kids(kid(root, itemsName), "i")) {
 			const t = i.getAttribute("t") ?? "data";
@@ -429,7 +436,7 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 	const empty = unescapeText(root.getAttribute("missingCaption") ?? "");
 	if (/^(0|false)$/.test(root.getAttribute("showMissing") ?? "")) shows.empty = 0;
 	else if (empty) shows.empty = Number.isFinite(Number(empty)) && empty.trim() ? Number(empty) : empty;
-	return { sheet, name, source, fields, date1904, keep, drop: without, cells, axes, is, layout, full, from, tests, calc, calcReads, valueFilters, items, values: dataFields.map((d) => ({ fld: d.fld, fn: d.fn })), shows };
+	return { sheet, name, source, fields, date1904, keep, picked, drop: without, cells, axes, is, layout, full, from, tests, calc, calcReads, valueFilters, items, values: dataFields.map((d) => ({ fld: d.fld, fn: d.fn })), shows };
 }
 
 /** A value or top-10 filter as Ingot follows it, or why it can't. */
@@ -1003,6 +1010,10 @@ function sameLines(plan: PivotPlan, lines: AxisRecords, laid = false): boolean {
 	});
 }
 
+/** Whether a field that shows its items with no data has no line for one of them: a filter that left it out shows it again. */
+const lacksEmpty = (plan: PivotPlan): boolean => plan.layout.some(({ order, paths, closed, every }) => every.some((xs, k) => !!xs?.length &&
+	(k ? [...paths].filter((p) => { const at = p.split(","); return at.length === k && !at.some((x, i) => closed[i]!.has(Number(x))); }) : [""]).some((p) => xs.some((x) => !paths.has(k ? `${p},${x}` : x))) && order.length > 0));
+
 /** Whether rows or columns its filters leave none of have a grand total they shouldn't, or the reverse: which filter took
  *  the last of them says, and that can change while they're empty. */
 function grandMoves(def: Document, lines: AxisRecords, bare: [boolean, boolean]): boolean {
@@ -1151,6 +1162,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 	};
 	/** Groups moved in a cache that other pivot tables show too, and those still to be laid out again. */
 	const moving = new Map<string, { groups: MovedGroups; left: Set<string> }>();
+	let ended = false;
 	for (const s of sheets) {
 		const part = partOf(s);
 		const sheetName = s.getAttribute("name") ?? "";
@@ -1159,7 +1171,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 		for (const r of (await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable") && (!opts.only || x.target.toLowerCase() === opts.only.toLowerCase()))) {
 			let defXml = await text(r.target);
 			const cacheRel = (await relsOf(r.target)).find((x) => x.type.endsWith("/pivotCacheDefinition"));
-			const cacheXml = cacheRel ? await text(cacheRel.target) : null;
+			let cacheXml = cacheRel ? await text(cacheRel.target) : null;
 			if (!defXml || !cacheXml || (opts.cache && cacheRel!.target.toLowerCase() !== opts.cache.toLowerCase())) continue;
 			const elsewhere = opts.away?.get(cacheRel!.target.toLowerCase());
 			if (elsewhere === null) continue;
@@ -1174,6 +1186,12 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const replan = () => { const p = pivotPlan(sheetName, def, cache, wb.date1904, own); if (typeof p === "string") throw new Error(`${sheetName}: ${p}`); return p; };
 			const rows = opts.fromCache ? await cacheRecords(cacheRel!.target, cache, text, relsOf, parseXml) : records(plan, wb);
 			if (typeof rows === "string") { cant(rows); report.skipped.push(`${plan.name}: ${rows}`); continue; }
+			if (growEnds(cache, rows)) {
+				cacheXml = serialize(cache);
+				write(cacheRel!.target, cacheXml);
+				ended = true;
+				plan = replan();
+			}
 			// Groups by year get the years that are new, as Excel's Refresh gives them; undone with the rest if it can't be laid out.
 			const sharing = await sharersOf(cacheRel!.target, r.target);
 			const sliced = new Set<string>();
@@ -1194,16 +1212,19 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			if (clearBlankFilters(def, cache, rows, sliced)) { defXml = serialize(def); plan = replan(); }
 			let got = evaluate(plan, rows);
 			if (got.why) { cant(got.why); report.skipped.push(`${plan.name}: ${got.why}`); continue; }
-			if (!got.kept.length) cant("nothing in its data is left to show");
+			// Excel goes on to another item there, one of its own choosing.
+			const gone = got.kept.length || !rows.length ? undefined : [...plan.picked].find(([f, it]) => !rows.some((rec) => plan.is(f, rec, it)));
+			if (gone) { report.skipped.push(`${plan.name}: the item picked in its filter, ${itemText(gone[1])}, isn't in its data any more. Pick another in Excel`); continue; }
 			// Rows or columns to add or drop: laid out again, as Excel's Refresh does, where Ingot can.
 			let moved: Map<string, { value: CellValue; style: number }> | null = null;
 			const same = sameLines(plan, got.lines) && !grandMoves(def, got.lines, got.bare);
-			if ((got.kept.length || (rows.length && kid(def.documentElement, "filters"))) && (!same || renamed?.size || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
+			const lacks = same && lacksEmpty(plan);
+			if (rows.length && (!same || lacks || renamed?.size || grown.size || def.getElementsByTagNameNS("*", "autoSortScope").length)) {
 				const others = (await Promise.all((await relsOf(part)).filter((x) => x.type.endsWith("/pivotTable") && x.target !== r.target).map((x) => text(x.target)))).flatMap((x) => (x ? pivotAreas(parseXml(x)) : []));
 				const codes = kids(kid(def.documentElement, "dataFields"), "dataField").some((d) => Number(d.getAttribute("numFmtId")) > 163) ? await codesOf() : new Map<number, string>();
-				const re = relayPivot({ def, cache, plan, recs: got.kept, lines: got.lines, bare: got.bare, dates: () => dateFormats(plan, wb), numFmt: (id) => codes.get(id) ?? (id ? BUILTIN_FORMATS[id] : undefined), renamed, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml, ...(def.getElementsByTagNameNS("*", "format").length ? { dxfs: await dxfsOf() } : {}), ...(def.getElementsByTagNameNS("*", "conditionalFormat").length || itemBreaks(def.documentElement) ? { sheetDoc: parseXml((await text(part)) ?? "<worksheet/>") } : {}) });
+				const re = relayPivot({ def, cache, plan, recs: got.kept, lines: got.lines, bare: got.bare, dates: () => dateFormats(plan, wb), grew: grown.size > 0, numFmt: (id) => codes.get(id) ?? (id ? BUILTIN_FORMATS[id] : undefined), renamed, sheet: here, wb, others, sharing: sharing.map((x) => x.def), total: valueTotal(def, got.summary), parseXml, ...(def.getElementsByTagNameNS("*", "format").length ? { dxfs: await dxfsOf() } : {}), ...(def.getElementsByTagNameNS("*", "conditionalFormat").length || itemBreaks(def.documentElement) ? { sheetDoc: parseXml((await text(part)) ?? "<worksheet/>") } : {}) });
 				if ("why" in re && opts.sorted) { report.skipped.push(re.why); continue; }
-				if (("same" in re && re.same) || ("why" in re && same)) {
+				if (("same" in re && re.same) || ("why" in re && same && !(lacks && re.over))) {
 					// Sorted by a value, and in that order still (or in one Ingot can't tell).
 					def = markAhead(r.target, parseXml(defXml));
 					cache = parseXml(cacheXml);
@@ -1227,6 +1248,7 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 					if (typeof next === "string" || !fits || !sameLines(next, fits.lines, true)) {
 						// Never half done: it stays as it is, and the others are refreshed.
 						const why = "its rows and columns couldn't be laid out again";
+						move?.left.add(r.target);
 						cant(why);
 						report.skipped.push(`${plan.name}: ${why}`);
 						continue;
@@ -1255,7 +1277,8 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 				}
 			}
 			const { kept, summary } = got;
-			for (const t of got.refiltered) report.refiltered.push(t);
+			// Laid out again, it shows what they pick, or nothing where one inside leaves an item no lines.
+			if (!moved) for (const t of got.refiltered) report.refiltered.push(t);
 			// Items Excel doesn't know yet: Refresh in Excel gives them rows or columns.
 			for (const [f, items] of plan.axes) {
 				for (const rec of kept) {
@@ -1301,8 +1324,8 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 	// Groups that several pivot tables show move for all of them, or for none.
 	const stuck = [...moving].filter(([, m]) => m.left.size).map(([k]) => k);
 	if (stuck.length) return refreshPivots(bytes, parseXml, serialize, { ...opts, apart: new Set([...(opts.apart ?? []), ...stuck]) });
-	if (!edits.length && !report.relaid.length) return { bytes, report };
-	const base = report.relaid.length ? await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }) : bytes;
+	if (!edits.length && !report.relaid.length && !ended) return { bytes, report };
+	const base = report.relaid.length || ended ? await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }) : bytes;
 	let out = edits.length ? await applyEdits(base, edits, parseXml, serialize) : base;
 	for (const [name, f] of formats) out = await applyCellFormats(out, name, f, parseXml, serialize);
 	// The cache's own copy of the records is Excel's last; it reads the cells again on open.

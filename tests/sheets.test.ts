@@ -224,3 +224,23 @@ test("a pivot table of another workbook's data doesn't follow a sheet here of th
 	assert.match((await part(await change(book, { kind: "rename", sheet: "S", name: "New" }), path))!, /sheet="S"/);
 	assert.match((await part(await change(book, { kind: "delete", sheet: "S" }), path))!, /refreshOnLoad="1"/);
 });
+
+test("moving a sheet that ends a 3-D run changes the run as Excel does", async () => {
+	const names = ["Tot", "Jan", "Feb", "Mar", "Apr"], book = (f: string) => smallBook(Object.fromEntries(names.map((n) => [n, rowsXml({ 1: { A: n === "Tot" ? [f, 0] : 1 } })])));
+	for (const [f, sheet, to, now] of [
+		["SUM(Jan:Apr!A1)", "Jan", 4, "SUM(Feb:Apr!A1)"], ["SUM(Jan:Apr!A1)", "Apr", 0, "SUM(Jan:Mar!A1)"],
+		["SUM(Jan:Apr!A1)", "Jan", 2, "SUM(Jan:Apr!A1)"], ["SUM(Jan:Apr!A1)", "Feb", 4, "SUM(Jan:Apr!A1)"], ["SUM(Feb:Mar!A1)", "Feb", 4, "SUM(Mar!A1)"],
+	] as const) {
+		const wb = await readWorkbook(await change(await book(f), { kind: "move", sheet, to }), parseXml);
+		assert.equal(wb.sheets.find((s) => s.name === "Tot")!.cells.get("A1")?.formula, now, `${f} ${sheet} ${to}`);
+	}
+});
+
+test("renaming a sheet leaves links into other workbooks, and a new one isn't declared twice", async () => {
+	const linked = await smallBook({ Data: `${rowsXml({ 1: { A: 1 } })}<hyperlinks><hyperlink ref="A1" r:id="rId9" location="Data!A1"/></hyperlinks>` });
+	assert.match((await part(await change(linked, { kind: "rename", sheet: "Data", name: "New" }), "xl/worksheets/sheet1.xml"))!, /location="Data!A1"/);
+	const spare = '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>', zip = await JSZip.loadAsync(await smallBook({ Data: rowsXml({ 1: { A: 1 } }) }));
+	zip.file("[Content_Types].xml", (await zip.file("[Content_Types].xml")!.async("string")).replace("</Types>", `${spare}</Types>`));
+	const added = (await part(await change(await zip.generateAsync({ type: "uint8array" }), { kind: "add", name: "Two", after: "Data" }), "[Content_Types].xml"))!;
+	assert.equal(added.match(/PartName="\/xl\/worksheets\/sheet2\.xml"/g)?.length, 1);
+});

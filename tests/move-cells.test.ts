@@ -259,3 +259,91 @@ test("a table cut whole moves with its name and columns, to another sheet too, b
 	zip.file(path, (await zip.file(path)!.async("string")).replace("<tableColumns", '<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter><tableColumns'));
 	await assert.rejects(cut(await zip.generateAsync({ type: "uint8array" }), { sheet: "S", from: rect(1, 1, 3, 1), toSheet: "S", row: 9, col: 1 }), /filtered/);
 });
+
+test("a reference to just cells that are pasted over becomes #REF!, as in Excel", async () => {
+	const book = await smallBook({ Data: rowsXml({ 1: { A: 5, C: 7, E: ["C1*2", 14], F: ["SUM(C1:C2)", 7], G: ["$C$1+A1", 12] } }), Other: rowsXml({ 1: { A: ["Data!C1", 7], B: ["C1", 0] } }) },
+		{ wb: '<definedNames><definedName name="Cell">Data!$C$1</definedName><definedName name="More">Data!$C$1:$C$2</definedName></definedNames>' });
+	const { wb } = await cut(book, { sheet: "Data", from: rect(1, 1, 1, 1), toSheet: "Data", row: 1, col: 3 });
+	assert.deepEqual(formulas(wb), { E1: "#REF!*2", F1: "SUM(C1:C2)", G1: "#REF!+C1" });
+	assert.deepEqual(formulas(wb, 1), { A1: "Data!#REF!", B1: "C1" });
+	assert.deepEqual(wb.names.map((n) => n.formula), ["Data!#REF!", "Data!$C$1:$C$2"]);
+});
+
+test("a table cut to another sheet keeps its calculated column's formula", async () => {
+	const book = await smallBook({ S: rowsXml({ 1: { A: "Qty", B: "Dbl" }, 2: { A: 1, B: ["A2*2", 2] } }) + TABLE_PART, T: rowsXml({ 1: { A: 1 } }) }, salesTable("A1:B2", ["Qty", "Dbl"], { Dbl: "A2*2" }));
+	const { xml } = await cut(book, { sheet: "S", from: rect(1, 1, 2, 2), toSheet: "T", row: 5, col: 4 });
+	assert.match(await xml("xl/tables/table1.xml"), /<calculatedColumnFormula>D6\*2</);
+});
+
+test("a link to a place in another workbook is left alone by a cut", async () => {
+	const book = await smallBook({ Data: `${rowsXml({ 1: { A: 1 } })}<hyperlinks><hyperlink ref="A1" r:id="rId9" location="Data!A1"/></hyperlinks>` });
+	const { xml } = await cut(book, { sheet: "Data", from: rect(1, 1, 1, 1), toSheet: "Data", row: 5, col: 4 });
+	assert.match(await xml("xl/worksheets/sheet1.xml"), /location="Data!A1"/);
+});
+
+test("a data table cut whole goes along, and its input cell is followed on its sheet; cut to another, or pasted over, the results are #REF!, as in Excel", async () => {
+	const S = '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="H1"><v>3</v></c></row><row r="4"><c r="D4"><f>A1*2</f><v>2</v></c></row><row r="5"><c r="C5"><v>5</v></c><c r="D5"><f t="dataTable" ref="D5:D6" dt2D="0" dtr="0" r1="A1"/><v>10</v></c></row><row r="6"><c r="C6"><v>6</v></c><c r="D6"><v>12</v></c></row></sheetData>';
+	const run = async (from: Rect, toSheet: string, row: number, col: number) => {
+		const { wb } = await cut(await smallBook({ S, T: rowsXml({ 2: { A: 1 } }) }), { sheet: "S", from, toSheet, row, col }), s = wb.sheets[0]!, t = s.dataTables![0]!;
+		return [t.input1, !!t.lost, s.cells.get("D5")!.value, s.cells.get("D6")!.value];
+	};
+	// Cut whole, the table goes along and is still one.
+	const whole = async (from: Rect, toSheet: string, row: number, col: number) => {
+		const { wb } = await cut(await smallBook({ S, T: rowsXml({ 2: { A: 1 } }) }), { sheet: "S", from, toSheet, row, col });
+		return wb.sheets.flatMap((s) => (s.dataTables ?? []).map((t) => [s.name, `${indexToCol(t.c1)}${t.r1}:${indexToCol(t.c2)}${t.r2}`, t.input1, !!t.lost, s.cells.get(`${indexToCol(t.c1)}${t.r1}`)!.value, s.cells.get(`${indexToCol(t.c2)}${t.r2}`)!.value]));
+	};
+	assert.deepEqual(await whole(rect(4, 3, 6, 4), "S", 10, 5), [["S", "F11:F12", "A1", false, 10, 12]]);
+	assert.deepEqual(await whole(rect(4, 3, 6, 4), "S", 5, 3), [["S", "D6:D7", "A1", false, 10, 12]], "over itself");
+	assert.deepEqual(await whole(rect(1, 1, 6, 4), "T", 3, 2), [["T", "E7:E8", "B3", false, 10, 12]], "with its input cell");
+	assert.deepEqual(await whole(rect(4, 3, 6, 4), "T", 10, 5), [["T", "F11:F12", "A1", true, "#REF!", "#REF!"]], "without it");
+	assert.deepEqual(await run(rect(1, 1, 1, 1), "S", 1, 2), ["B1", false, 10, 12]);
+	assert.deepEqual(await run(rect(1, 1, 1, 1), "T", 3, 3), ["A1", true, "#REF!", "#REF!"]);
+	assert.deepEqual(await run(rect(1, 8, 1, 8), "S", 1, 1), ["A1", true, "#REF!", "#REF!"]);
+	assert.deepEqual(await run(rect(1, 8, 1, 8), "S", 9, 9), ["A1", false, 10, 12]);
+	assert.deepEqual(await run(rect(1, 8, 1, 8), "T", 1, 1), ["A1", false, 10, 12]);
+});
+
+test("a range whose end is cut or pasted over ends where Excel has it end", async () => {
+	const after = async (from: [number, number], row: number, ranges: string[], col = 1) => {
+		const src = await smallBook({ S: rowsXml({ 1: { A: 1 } }).replace("</sheetData>", ranges.map((r, i) => `<row r="${i + 20}"><c r="H${i + 20}"><f>SUM(${r})</f></c></row>`).join("") + "</sheetData>") });
+		const out = await moveCells(src, { sheet: "S", from: { r1: from[0], c1: col, r2: from[1], c2: col }, toSheet: "S", row, col: 1 }, [], parseXml, serialize);
+		return Array.from((await (await JSZip.loadAsync(out)).file("xl/worksheets/sheet1.xml")!.async("string")).matchAll(/<f>SUM\((.*?)\)<\/f>/g)).map((m) => m[1]!.replace(/A/g, "")).join(" ");
+	};
+	const A = "A1:A4 A4:A5 A3:A7 A5:A7 A4:A6 A6:A8 A2:A6 A1:A8 A2:A4 A6:A7".split(" "), B = "A1:A4 A1:A5 A3:A5 A5:A7 A6:A8 A2:A6 A1:A8 A2:A4 A3:A6 A1:A2".split(" ");
+	// What Excel for the web made of each.
+	// Whole columns written out in full stay whole.
+	assert.equal(await after([1, 1], 10, ["A1:A1048576"]), "1:1048576");
+	assert.equal(await after([4, 4], 6, A), "1:6 4:5 3:7 5:7 5:6 6:8 2:6 1:8 2:6 6:7");
+	assert.equal(await after([1, 1], 3, A), "2:4 4:5 3:7 5:7 4:6 6:8 2:6 2:8 2:4 6:7");
+	assert.equal(await after([1, 2], 6, A), "1:4 4:5 3:7 5:7 4:5 6:8 3:7 3:8 2:4 #REF!");
+	assert.equal(await after([6, 6], 2, A), "1:4 4:5 3:7 5:7 4:6 2:8 2:5 1:8 2:4 2:7");
+	assert.equal(await after([3, 4], 6, B), "1:7 1:5 3:5 5:7 6:8 2:5 1:8 2:7 5:7 1:2");
+	assert.equal(await after([4, 6], 4, B, 2), "1:3 1:3 3:3 7:7 7:8 2:6 1:8 2:3 3:6 1:2");
+	assert.equal(await after([2, 3], 1, B), "1:4 1:5 2:5 5:7 6:8 1:6 1:8 1:4 2:6 1:1");
+	assert.equal(await after([1, 2], 4, B), "3:5 3:5 3:5 6:7 6:8 5:6 3:8 3:5 3:6 4:5");
+	assert.equal(await after([1, 2], 2, ["A2:A3", "A1:A2", "A1:A3", "A1:A4", "A3:A4", "A2:A4"]), "3:3 2:3 2:3 2:4 4:4 3:4");
+	// Cells beside a range, whole columns, and only part of a wider one's end.
+	assert.equal(await after([1, 1], 6, ["A:A", "A1:B4", "A1:B8", "$A$1:$A$8"]), ": 1:B4 1:B8 $$2:$$8");
+});
+
+test("cutting a table's first row of data leaves its column's formula written for a row that stays", async () => {
+	const table = '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T1" displayName="T1" ref="A1:B4" totalsRowShown="0"><autoFilter ref="A1:B4"/><tableColumns count="2"><tableColumn id="1" name="Qty"/><tableColumn id="2" name="Double"><calculatedColumnFormula>A2*2*$H$1</calculatedColumnFormula></tableColumn></tableColumns></table>';
+	const rows = '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Qty</t></is></c><c r="B1" t="inlineStr"><is><t>Double</t></is></c><c r="H1"><v>1</v></c></row>' + [2, 3, 4].map((r) => `<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><f>A${r}*2*$H$1</f><v>${r * 2}</v></c></row>`).join("") + "</sheetData>";
+	const zip = await JSZip.loadAsync(await smallBook({ S: `${rows}<tableParts count="1"><tablePart r:id="rId1"/></tableParts>`, T: "<sheetData/>" }));
+	zip.file("xl/tables/table1.xml", table);
+	zip.file("xl/worksheets/_rels/sheet1.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>');
+	const src = await zip.generateAsync({ type: "uint8array" });
+	const formula = async (move: { r1: number; r2: number; to: string; row: number; col: number; c1?: number; c2?: number; reads?: string }) => {
+		const zip = await JSZip.loadAsync(src);
+		if (move.reads) zip.file("xl/tables/table1.xml", table.replace("A2*2*$H$1", move.reads));
+		const out = await moveCells(await zip.generateAsync({ type: "uint8array" }), { sheet: "S", from: { r1: move.r1, c1: move.c1 ?? 1, r2: move.r2, c2: move.c2 ?? 2 }, toSheet: move.to, row: move.row, col: move.col }, [], parseXml, serialize);
+		return /<calculatedColumnFormula>(.*?)<\/calculatedColumnFormula>/.exec(await (await JSZip.loadAsync(out)).file("xl/tables/table1.xml")!.async("string"))?.[1];
+	};
+	assert.equal(await formula({ r1: 2, r2: 2, to: "T", row: 3, col: 3 }), "A3*2*$H$1");
+	assert.equal(await formula({ r1: 2, r2: 3, to: "S", row: 12, col: 1 }), "A4*2*$H$1");
+	assert.equal(await formula({ r1: 4, r2: 4, to: "T", row: 3, col: 3 }), "A2*2*$H$1");
+	// One that reads the row above, too: only when it reads a cell that goes, and never for a row that would.
+	assert.equal(await formula({ r1: 2, r2: 2, c1: 2, to: "S", row: 2, col: 10, reads: "A2+N(B1)" }), "A2+N(B1)");
+	assert.equal(await formula({ r1: 2, r2: 2, c2: 1, to: "T", row: 2, col: 10, reads: "A2+N(A1)" }), "A4+N(A3)");
+	assert.equal(await formula({ r1: 2, r2: 2, c1: 5, c2: 5, to: "T", row: 2, col: 10 }), "A2*2*$H$1");
+});

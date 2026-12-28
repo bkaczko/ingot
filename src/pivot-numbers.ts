@@ -102,6 +102,35 @@ export function dropSpare(cache: Document, defs: Document[]): void {
 	}
 }
 
+/** Whether groups of numbers from `from` to `to` are named as Excel names them, for whole numbers or for others: the
+ *  cache's own word on which they are can be from before. */
+const namedSo = (g: NumberGroups, from: number, to: number, had: string[]): boolean => [[], [0.5]].some((like) => {
+	const was = numberGroups({ ...g, start: from, end: to }, like);
+	return typeof was !== "string" && was.items.length === had.length && was.items.every((v, i) => i === 0 || v === had[i]);
+});
+
+/** A column's numbers and whether it has empty cells; null when it has anything else, or no numbers. */
+function numbersOf(records: PivotRecord[], f: number): { nums: number[]; empty: boolean } | null {
+	const vals = records.map((r) => r[f] ?? null), nums = vals.filter((v): v is number => typeof v === "number"), none = vals.filter((v) => v === null || v === "").length;
+	return nums.length && nums.length + none === vals.length ? { nums, empty: none > 0 } : null;
+}
+
+/** Moves the end Excel sets itself to the most there is now, where that leaves every group its name (25 to 26 in
+ *  "23-32"). Returns whether any moved. */
+export function growEnds(cache: Document, records: PivotRecord[]): boolean {
+	let grew = false;
+	for (const [f, cf] of kids(kid(cache.documentElement, "cacheFields"), "cacheField").entries()) {
+		const g = kid(cf, "fieldGroup"), range = kid(g, "rangePr"), of = range && numbersOf(records, f);
+		if (!g || !range || !of || (range.getAttribute("groupBy") ?? "range") !== "range" || Number(g.getAttribute("base") ?? f) !== f || off(range.getAttribute("autoEnd"))) continue;
+		const had = elements(kid(g, "groupItems")).map((it) => it.getAttribute("v") ?? ""), from = Number(range.getAttribute("startNum") ?? 0), to = Number(range.getAttribute("endNum") ?? 0);
+		const now = numberGroups(groupsOf(f, range), of.nums);
+		if (typeof now === "string" || now.start !== from || now.end === to || now.items.length !== had.length || now.items.some((v, i) => i > 0 && v !== had[i])) continue;
+		range.setAttribute("endNum", String(now.end));
+		grew = true;
+	}
+	return grew;
+}
+
 /** Groups the numbers, and dates grouped by several days, again from the records' first to their last, where Excel sets
  *  those ends itself, as its Refresh does: in the cache, and the pivot tables on it (`defs`). Returns the groups now
  *  named otherwise, with the names they had, which the cells still show; null when nothing changed. Groups that other
@@ -119,12 +148,14 @@ export function growNumbers(cache: Document, defs: Document[], records: PivotRec
 		const before = dated ? groupsNow(range, date1904) : null;
 		if (typeof before === "string") continue;
 		const from = Number(range.getAttribute("startNum") ?? 0), to = Number(range.getAttribute("endNum") ?? 0);
-		const vals = records.map((r) => r[f] ?? null), empty = vals.some((v) => v === null || v === ""), nums = vals.filter((v): v is number => typeof v === "number");
-		if (!nums.length || nums.length + vals.filter((v) => v === null || v === "").length !== vals.length) continue;
+		const of = numbersOf(records, f);
+		if (!of) continue;
+		const { nums, empty } = of;
 		// Named as Excel names them: anything else is left.
-		const integers = kid(cf, "sharedItems")?.getAttribute("containsInteger");
-		const was = before ? { items: before.items("days") } : numberGroups({ ...groupsOf(f, range), start: from, end: to }, integers === "1" || integers === "true" ? [] : [0.5]);
-		if (typeof was === "string" || was.items.length !== had.length || was.items.some((v, i) => i > 0 && v !== had[i])) continue;
+		if (before) {
+			const was = before.items("days");
+			if (was.length !== had.length || was.some((v, i) => i > 0 && v !== had[i])) continue;
+		} else if (!namedSo(groupsOf(f, range), from, to, had)) continue;
 		const days = dated ? nums.some((v) => v < 0) ? "some aren't dates" : dateGroups(nums, date1904, rule) : null;
 		if (typeof days === "string") continue;
 		const now = days ? { start: days.start, end: days.end, items: days.items("days", undefined, empty ? "(blank)" : undefined) } : numberGroups(groupsOf(f, range), nums, empty ? "(blank)" : undefined);
@@ -137,7 +168,7 @@ export function growNumbers(cache: Document, defs: Document[], records: PivotRec
 		const moves = before ? now.start !== before.start : now.start !== from;
 		if (pfs.some((pf) => kids(kid(pf, "items"), "item").some((it) => (moves || gone(Number(it.getAttribute("x") ?? -1))) && (it.getAttribute("h") === "1" || it.getAttribute("n") !== null)))) continue;
 		// Nor where the one picked in a filter would be another, or something goes by a group that's gone.
-		if (defs.some((d) => pickedItem(d, f, (x) => x > 0 && x < had.length - 1 && had[x] !== now.items[x]))) continue;
+		if (defs.some((d) => pickedItem(d, f, (x) => x > 0 && (x < had.length - 1 || now.items.length > had.length) && had[x] !== now.items[x]))) continue;
 		if (gone(had.length - 1) && defs.some((d) => usesItem(d, f, gone))) continue;
 		// Nor can another pivot table on this cache follow, laid out by the names it shows.
 		const shown = gone(had.length - 1) || had.some((v, i) => v !== now.items[i] && i < had.length - 1) ? pfs.flatMap((pf, i) => (i && /^axis(Row|Col)$/.test(pf?.getAttribute("axis") ?? "") ? [i] : [])) : [];

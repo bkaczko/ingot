@@ -5,7 +5,8 @@ import { ALONG, PivotError, calcItemKey, createPivot, isPercent, keyOf, lineKey,
 import type { OwnGroup, PivotCalc, PivotFilter, PivotFn, PivotForm, PivotPlace, PivotShow, PivotSort, PivotSpec, PivotSubtotals } from "./pivot-create";
 import { serializeXml } from "./xml";
 import { awayAt, bringHome } from "./pivot-away";
-import { pickedField } from "./pivot-picked";
+import { pickedField, sameGroups } from "./pivot-picked";
+import { isDateFormat } from "./format";
 import type { PickedField, PickedGroup, PickedItem } from "./pivot-picked";
 import { groupsOf, numberColumns } from "./pivot-numbers";
 import { calcAt, calcNumber, dateColumns, fieldKey, fieldUnit, groupField, groupItemKey, isDateUnit, readGroups } from "./pivot-dates";
@@ -469,13 +470,19 @@ async function findPivot(data: Uint8Array, sheetName: string, row: number, col: 
 				if (of.some(([, g]) => isDateUnit(g.unit) || g.own === "range") || kid(kid(cacheFields[base], "sharedItems"), "d")) return `${heading} is dates or ranges of numbers. Group those under "Change pivot table fields…".`;
 				if (of.length > 1) return no(`${heading} has groups of groups`);
 				const has = new Set<string>();
-				for (let r = srcRect.r1 + 1; r <= srcRect.r2; r++) { const c = source.cells.get(`${indexToCol(srcRect.c1 + colOf(base))}${r}`), v = c?.value ?? null; has.add(keyOf(v === "" ? null : v, !!c?.error)); }
+				for (let r = srcRect.r1 + 1; r <= srcRect.r2; r++) { const c = source.cells.get(`${indexToCol(srcRect.c1 + colOf(base))}${r}`), v = c?.value ?? null; if (typeof v === "number" && isDateFormat(wb.styles?.[c?.style ?? 0]?.fmt ?? "")) return `${heading} has dates, which are grouped under "Change pivot table fields…".`; has.add(keyOf(v === "" ? null : v, !!c?.error)); }
 				const listed = hasItems(pivotFields[base]!).filter((it) => it.getAttribute("x") !== null), shared = Array.from(kid(cacheFields[base], "sharedItems")?.childNodes ?? []).filter((n): n is El => n.nodeType === 1);
 				const all = (listed.length ? listed.map((it) => ({ x: Number(it.getAttribute("x")), own: nameOf(it, "n") })) : shared.map((_, x) => ({ x, own: null }))).flatMap(({ x, own }): (PickedItem & { x: number })[] => {
 					const el = shared[x], raw = itemValue(el, date1904), value = raw === "" ? null : raw, key = keyOf(value, el?.localName === "e");
 					return el && has.has(key) ? [{ x, key, value, label: own ?? (value === null ? words.blank ?? "(blank)" : typeof value === "boolean" ? String(value).toUpperCase() : String(value)) }] : [];
 				});
-				if (all.length !== has.size) return no("its data has changed since it was last refreshed. Refresh it first");
+				// Those that are new, or that a filter kept out when it was refreshed, follow.
+				const seen = new Set(all.map((i) => i.key)), label = (v: CellValue) => (v === null ? words.blank ?? "(blank)" : typeof v === "boolean" ? String(v).toUpperCase() : String(v));
+				for (let r = srcRect.r1 + 1; r <= srcRect.r2; r++) {
+					const c = source.cells.get(`${indexToCol(srcRect.c1 + colOf(base))}${r}`), v = c?.value === "" ? null : c?.value ?? null, key = keyOf(v, !!c?.error);
+					if (!seen.has(key)) all.push({ x: -1, key, value: v, label: label(v) });
+					seen.add(key);
+				}
 				const at = group === undefined ? [] : kids(kid(kid(cacheFields[group], "fieldGroup"), "discretePr"), "x").map((x) => Number(x.getAttribute("v"))), made = new Map<number, PickedGroup>();
 				if (group !== undefined) {
 					const names = new Map(hasItems(pivotFields[group]!).map((it) => [Number(it.getAttribute("x") ?? -1), nameOf(it, "n")]));
@@ -487,11 +494,17 @@ async function findPivot(data: Uint8Array, sheetName: string, row: number, col: 
 				}
 				const k = Number(hasItems(pivotFields[f]!)[cell.item.k]?.getAttribute("x") ?? -1), here = f === base ? all.find((i) => i.x === k) : all.find((i) => at[i.x] === k);
 				const n = f === base ? -1 : [...made.keys()].indexOf(k), sort = pivotFields[base]!.getAttribute("sortType");
-				return { field: colOf(base), heading, name: group === undefined ? `${heading}2` : nameOf(cacheFields[group]!, "name") ?? `${heading}2`, items: all.map(({ key, value, label }) => ({ key, value, label })), groups: [...made.values()], ...(n >= 0 ? { group: n } : here ? { item: here.key } : {}), ...(sort === "ascending" || sort === "descending" ? { sort } : {}) };
+				return { field: colOf(base), heading, name: (group === undefined ? null : nameOf(cacheFields[group]!, "name")) ?? freeName(heading, cacheFields.map((cf) => nameOf(cf, "name") ?? "")), items: all.map(({ key, value, label }) => ({ key, value, label })), groups: [...made.values()], ...(n >= 0 ? { group: n } : here ? { item: here.key } : {}), ...(sort === "ascending" || sort === "descending" ? { sort } : {}) };
 			},
 			index: () => pivotFields.map((pf, f) => { const at = headings[colOf(f)]; return at === undefined || (!pf.getAttribute("axis") && !slicers.has(f)) ? null : { key: fieldKey(at, groups.get(f)?.unit), items: hasItems(pf).map((it) => (it.getAttribute("x") === null ? [] : keysOf(f, it))) }; }) };
 	}
 	return "Select a cell of a pivot table first.";
+}
+
+/** The name Excel gives a field's groups: Region2, or the next number no field has. */
+function freeName(heading: string, names: string[]): string {
+	const taken = new Set(names.map((n) => n.trim().toLowerCase()));
+	for (let n = 2; ; n++) if (!taken.has(`${heading}${n}`.trim().toLowerCase())) return `${heading}${n}`;
 }
 
 /** The items `L` levels into `paths`, in one order for all the groups they're in: each group's own, where they agree. */
@@ -569,10 +582,11 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		const lay = (list: number[]) => (!groups.length ? (used.includes(f) ? list.filter((x) => x !== g) : list.map((x) => (x === g ? f : x))) : used.includes(g) ? list : list.flatMap((x) => (x === f ? [g, f] : [x])));
 		const there = <T extends { field: number }>(list: T[] | undefined) => (groups.length ? list : list?.filter((x) => x.field !== g));
 		// Values listed before a field stay before it.
-		const rows = lay(was.rows), valuesAt = was.valuesAt === undefined ? undefined : was.valuesAt + (rows.length > was.rows.length ? Number(was.rows.indexOf(f) < was.valuesAt) : rows.length < was.rows.length ? -Number(was.rows.indexOf(g) < was.valuesAt) : 0);
-		spec = { ...was, valuesAt, rows, cols: lay(was.cols), pages: was.pages && lay(was.pages), filters: there(was.filters), sorts: there(was.sorts) };
+		const rows = lay(was.rows), cols = lay(was.cols), [had, has] = was.valuesOnRows ? [was.rows, rows] : [was.cols, cols];
+		const valuesAt = was.valuesAt === undefined ? undefined : was.valuesAt + (has.length > had.length ? Number(had.indexOf(f) < was.valuesAt) : has.length < had.length ? -Number(had.indexOf(g) < was.valuesAt) : 0);
+		spec = { ...was, valuesAt, rows, cols, pages: was.pages && lay(was.pages), filters: there(was.filters), sorts: there(was.sorts) };
 	}
-	const wants: PivotSpec = spec;
+	let wants: PivotSpec = spec;
 	if (wants.items?.length && (away || found.tied)) throw new PivotError(`Ingot can't give this pivot table calculated items: ${away ? "its data is in another workbook" : "a slicer or timeline filters it"}.`);
 	const pages = wants.pages?.length ?? 0;
 	// The table's first row stays where it is when there's room above for its filters.
@@ -601,8 +615,10 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		place.closed = without(place.closed);
 		if (found.tied && !found.tied.slicers.size && !found.tied.timelines.size && !place.own?.length) found.tied = null;
 	}
+	const regroupedTo = new Map<string, string[]>();
 	if (picked) {
-		const key = fieldKey(picked.heading, "group"), had = place.itemNames?.get(key), base = picked.field;
+		const key = fieldKey(picked.heading, "group"), had = place.itemNames?.get(key), base = picked.field, oldOwn = place.own?.find((g) => g.base === base);
+		const wasOrder = place.itemOrder?.get(key), wasFiltered = place.filtered?.get(key), wasClosed = place.closed?.get(key), wasSort = place.fieldOptions?.get(key)?.["sortType"];
 		if (found.tied && !found.tied.slicers.size && !found.tied.timelines.size && !place.own?.some((g) => g.base !== base)) found.tied = null;
 		if (had || place.closed?.has(key) || place.filtered?.has(key) || place.itemOrder?.has(key)) for (const m of ["itemNames", "closed", "filtered", "itemOrder"] as const) { const next = new Map<string, unknown>(place[m] ?? []); next.delete(key); (place as unknown as Record<string, unknown>)[m] = next; }
 		regroupedKeys.add(key);
@@ -610,9 +626,50 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		if (groups.length) {
 			const { own, order } = pickedField(picked, groups, (wants.calculated ?? []).length);
 			place.own = [...(place.own ?? []), own];
-			if (picked.sort) place.fieldOptions = new Map([...(place.fieldOptions ?? []), [key, { ...place.fieldOptions?.get(key), sortType: picked.sort }]]);
-			else place.itemOrder = new Map([...(place.itemOrder ?? []), [key, order]]);
+			const same = oldOwn && sameGroups(picked, groups, oldOwn, own);
+			if (same && wasOrder) {
+				// Each stays where it was, a new one where the first of its items was.
+				const from = (k: string) => Math.min(...(same.from.get(k) ?? []).map((x) => { const i = wasOrder.indexOf(x); return i < 0 ? wasOrder.length : i; }), wasOrder.length);
+				place.itemOrder = new Map([...(place.itemOrder ?? []), [key, [...order].sort((a, b) => from(a) - from(b))]]);
+			} else if (!same || (wasSort !== "ascending" && wasSort !== "descending")) {
+				if (picked.sort) place.fieldOptions = new Map([...(place.fieldOptions ?? []), [key, { ...place.fieldOptions?.get(key), sortType: picked.sort }]]);
+				else place.itemOrder = new Map([...(place.itemOrder ?? []), [key, order]]);
+			}
+			if (same) {
+				for (const [k, x] of same.is) regroupedTo.set(x, [...(regroupedTo.get(x) ?? []), k]);
+				const goes = (keys: Set<string>) => [...keys].flatMap((k) => regroupedTo.get(k) ?? []);
+				if (wasClosed) place.closed = new Map([...(place.closed ?? []), [key, new Set(goes(wasClosed))]]);
+				if (wasFiltered) {
+					// The one picked over the table stays picked, or what its items are in now; a new group shows unless all its items were left out.
+					const picks = wasFiltered.one ? order.filter((k) => same.from.get(k)?.some((o) => wasFiltered.shown.has(o))) : [], kept = picks.filter((k) => wasFiltered.shown.has(same.is.get(k) ?? ""));
+					const shows = (k: string) => { if (wasFiltered.one) return (kept.length ? kept : picks).includes(k); const x = same.is.get(k); return x !== undefined ? wasFiltered.shown.has(x) : !!same.from.get(k)?.some((o) => wasFiltered.shown.has(o)); };
+					place.filtered = new Map([...(place.filtered ?? []), [key, { hidden: new Set(order.filter((k) => !shows(k))), shown: new Set(order.filter(shows)), one: wasFiltered.one && (kept.length ? kept : picks).length === 1 }]]);
+				}
+				if (place.lineOrder?.size) place.lineOrder = new Map([...place.lineOrder].flatMap(([line, n]): [string, number][] => {
+					const path = (JSON.parse(line) as [string, string][]).map(([field, k]) => ({ field, key: field === key ? regroupedTo.get(k)?.[0] : k }));
+					return path.every((x): x is { field: string; key: string } => x.key !== undefined) ? [[lineKey(path), n]] : [];
+				}));
+			}
 		}
+	}
+	if (picked) {
+		// What goes by a group goes by the same one now: a sort by its column, a value compared with it.
+		const f = picked.field, g = groupField(width, f, "group"), now = groups.length ? place.own?.find((x) => x.base === f) : undefined, old = found.fields.place.own?.find((x) => x.base === f), across = [...wants.rows, ...wants.cols].includes(g);
+		const inNow = (key: string) => { const i = picked.items.find((x) => x.key === key), k = i && now ? now.index(i.value, i.key !== keyOf(i.value)) : null; return k === null ? undefined : ownKey(k); };
+		wants = {
+			...wants,
+			sorts: wants.sorts?.flatMap((s) => {
+				if (!s.at?.some((x) => x.field === g || x.field === f)) return [s];
+				const at = s.at.flatMap((x) => (x.field !== g ? [x] : now ? [{ field: g, key: regroupedTo.get(x.key)?.[0] }] : [])), own = at.find((x) => x.field === f);
+				if (own?.key !== undefined && now && across && !at.some((x) => x.field === g)) at.unshift({ field: g, key: inNow(own.key) });
+				// By one that's gone, its items stay in the order they're in.
+				return at.length && at.every((x): x is { field: number; key: string } => x.key !== undefined) ? [{ ...s, at }] : [];
+			}),
+			values: wants.values.map((v) => {
+				const k = v.show?.base === g && old && now ? old.items.findIndex((x) => x === v.show!.item) : -1, to = k < 0 ? undefined : regroupedTo.get(ownKey(k))?.[0];
+				return to === undefined ? v : { ...v, show: { ...v.show!, item: now!.items[Number(to.slice(1))]! } };
+			}),
+		};
 	}
 	// A value shown as a percentage now, or no longer, takes the format for it.
 	const nth = (of: PivotSpec, i: number) => of.values.slice(0, i).filter((_, j) => valueKey(of, j, width) === valueKey(of, i, width)).length;
@@ -724,7 +781,7 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 		// The formats kept with it go to the same fields, items and values, where they are now.
 		const next = await findPivot(bytesNow, sheet, now.r1, now.c1, parseXml);
 		if (typeof next === "string" || (typeof next.was === "string" && (found.formats.areas.length || found.formats.rules.length))) throw new PivotError("Ingot can't put the pivot table's own formats back after this change. Change it in Excel.");
-		const before = found.index().map((x) => (x && regroupedKeys.has(x.key) ? { ...x, items: x.items.map(() => []) } : x)), after = next.index();
+		const before = found.index().map((x) => (x && regroupedKeys.has(x.key) ? { ...x, items: x.items.map((ks) => ks.flatMap((k) => regroupedTo.get(k) ?? [])) } : x)), after = next.index();
 		// A value summarised another way is still that value, unless another is a closer match.
 		const from = fields.spec.values, to = wants.values, goes = new Map<number, number>();
 		from.forEach((_, d) => { const i = to.findIndex((_x, j) => valueKey(wants, j, width) === valueKey(fields.spec, d, width) && nth(wants, j) === nth(fields.spec, d)); if (i >= 0) goes.set(d, i); });
@@ -751,7 +808,7 @@ export async function changePivot(data: Uint8Array, sheet: string, row: number, 
 			if (found.formats.rules.length) {
 				// Its rules in the sheet go where their items are now, or away with them.
 				const now = shape ? rulePlaces(pivotRules(root.documentElement)!, shape, rectOf(made.ref)!) : new Map<string, string>();
-				const places = new Map(found.formats.rules.map((r) => [r.priority, now.get(r.priority) ?? ""])), path = p.find(await p.sheetPath(sheet))!, doc = parseXml((await p.read(path))!);
+				const left = new Set(pivotRules(root.documentElement)!.map((r) => r.priority)), places = new Map(found.formats.rules.filter((r) => !shape?.emptied || !left.has(r.priority) || now.has(r.priority)).map((r) => [r.priority, now.get(r.priority) ?? ""])), path = p.find(await p.sheetPath(sheet))!, doc = parseXml((await p.read(path))!);
 				placeRules(doc, places);
 				dropRules(root.documentElement, places);
 				p.zip.file(path, serialize(doc));

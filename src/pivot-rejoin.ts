@@ -199,6 +199,28 @@ export async function rejoinCache(bytes: Uint8Array, defPath: string, oldPath: s
 		rule.setAttribute("count", String(items.length));
 		list.setAttribute("count", String(elements(list).length));
 	}
+	// Groups that stay take in the items that are new, each a group by itself, as when they're refreshed.
+	for (const [t, f] of theirs.entries()) {
+		const g = kid(f, "fieldGroup"), rule = kid(g, "discretePr"), list = kid(g, "groupItems"), base = fromNewBase(mine[t]!);
+		if (replaced.has(f) || !rule || !list || base < 0 || !kids(kid(pivotFields[base], "items"), "item").length) continue;
+		const to = merge(base), known = elements(rule).length;
+		if (typeof to === "string") return to;
+		const fresh = added.get(base)?.xs ?? [], own = elements(kid(theirs[base], "sharedItems"));
+		if (!fresh.length || own.length === known) continue;
+		// Dates, and groups of groups, are Excel's to follow.
+		if (fresh.length !== own.length - known || theirs.some((x, i) => x !== f && kid(kid(x, "fieldGroup"), "discretePr") && fromNewBase(mine[i]!) === base) || fresh.some((x) => own[x]!.localName === "d" || own[x]!.localName === "e")) return "its data has items its groups don't take in. Refresh it in Excel first";
+		const n = elements(list).length;
+		fresh.forEach((x, i) => {
+			list.appendChild(own[x]!.cloneNode(true));
+			const el = old.createElementNS(old.documentElement.namespaceURI, "x");
+			el.setAttribute("v", String(n + i));
+			rule.appendChild(el);
+		});
+		rule.setAttribute("count", String(own.length));
+		list.setAttribute("count", String(n + fresh.length));
+		added.set(t, { xs: fresh.map((_, i) => n + i), values: elements(list).map((e) => itemValue(e, date1904)) });
+		changed = true;
+	}
 	// The items' own field names the first field of its groups.
 	for (const [t, f] of theirs.entries()) {
 		if (replaced.has(f)) continue;

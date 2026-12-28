@@ -11,6 +11,8 @@ export interface FillSource {
 	/** The cell's number format, to tell a date from a number. */
 	fmt?: string;
 	style?: number;
+	/** A picture in the cell, or a linked data type (Cell.vm). */
+	vm?: string;
 }
 
 export interface FillOut {
@@ -18,6 +20,7 @@ export interface FillOut {
 	input: string;
 	value?: CellValue;
 	style?: number;
+	vm?: string;
 }
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -90,7 +93,9 @@ function seriesOf(sources: FillSource[], kind: string, one: number, date1904: bo
 	const n = sources.length;
 	if (kind === "number" || kind === "date") {
 		const ys = sources.map((s) => s.value as number);
-		const round = (v: number) => Math.round(v * 1e12) / 1e12;
+		// Without the noise of the arithmetic, however large or small the numbers are.
+		const size = (v: number) => (v ? Math.floor(Math.log10(Math.abs(v))) : -Infinity), most = Math.max(...ys.map(size));
+		const round = (v: number) => { const at = Math.max(most, size(v)); return at === -Infinity ? v : Number(v.toFixed(Math.min(100, Math.max(0, 14 - at)))); };
 		if (n === 1) {
 			const v = ys[0]!;
 			// Before midnight comes the evening before, not a negative time, which can't be shown.
@@ -102,7 +107,10 @@ function seriesOf(sources: FillSource[], kind: string, one: number, date1904: bo
 		let sxy = 0, sxx = 0;
 		ys.forEach((y, x) => { sxy += (x - mx) * (y - my); sxx += (x - mx) ** 2; });
 		const b = sxy / sxx, a = my - b * mx;
-		const line = (kind === "date" ? byMonth(ys, date1904) : null) ?? ((x: number) => a + b * x);
+		// Evenly spaced numbers go on by their step without its noise, which would show many cells on.
+		const step = Number(b.toFixed(Math.min(100, Math.max(0, 14 - most))));
+		const even = ys.every((y, x) => round(ys[0]! + step * x) === round(y));
+		const line = (kind === "date" ? byMonth(ys, date1904) : null) ?? ((x: number) => (even ? ys[0]! + step * x : a + b * x));
 		return (x) => round(line(x));
 	}
 	const words = sources.map((s) => s.value as string);
@@ -159,7 +167,7 @@ export function fillValues(sources: FillSource[], count: number, move: (formula:
 		const style = src.style !== undefined ? { style: src.style } : {};
 		if (run) out.push({ input: "", value: run.at((Math.floor((k - 1) / n) + 1) * run.length + at - run.from), ...style });
 		else if (src.formula) out.push({ input: `=${move(src.formula, n - 1 + k - at, at)}`, ...style });
-		else out.push({ input: "", value: src.value, ...style });
+		else out.push({ input: "", value: src.value, ...style, ...(src.vm ? { vm: src.vm } : {}) });
 	}
 	return out;
 }

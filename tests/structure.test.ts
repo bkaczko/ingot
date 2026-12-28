@@ -533,3 +533,41 @@ test("a table column isn't deleted when its slicer is on a sheet protected again
 	const out = await JSZip.loadAsync(await dropCol(await lock("")(), 1));
 	assert.ok(!out.file("xl/slicers/slicer1.xml"));
 });
+
+test("deleting a table's first row keeps its calculated column's formula for new rows", async () => {
+	const at = (r: number) => `A${r}*2`, book = await smallBook({ S: rowsXml({ 1: { A: "Qty", B: "Dbl" }, 2: { A: 1, B: [at(2), 2] }, 3: { A: 2, B: [at(3), 4] }, 4: { A: 3, B: [at(4), 6] } }) + TABLE_PART }, salesTable("A1:B4", ["Qty", "Dbl"], { Dbl: "A2*2" }));
+	let b = await shiftStructure(book, { sheet: "S", axis: "row", at: 2, count: -1 }, parseXml, serialize);
+	assert.match(await part(b, "xl/tables/table1.xml"), /<calculatedColumnFormula>A2\*2</);
+	b = await shiftStructure(b, { sheet: "S", axis: "row", at: 3, count: 1 }, parseXml, serialize);
+	assert.equal((await readWorkbook(b, parseXml)).sheets[0]!.cells.get("B3")?.formula, "A3*2");
+});
+
+test("ranges written over every row or column stay whole", async () => {
+	assert.equal(shiftFormula("SUM(A1:A1048576)+SUM($1:$1048576)", "S", { sheet: "S", axis: "row", at: 2, count: 3 }), "SUM(A1:A1048576)+SUM($1:$1048576)");
+	assert.equal(shiftFormula("SUM(A2:XFD2)", "S", { sheet: "S", axis: "col", at: 1, count: -1 }), "SUM(A2:XFD2)");
+	assert.equal(shiftSqref("A1:A1048576", { axis: "row", at: 1, count: -1 }), "A1:A1048576");
+});
+
+test("deleting a filter's heading row takes the filter with it and shows what it hid", async () => {
+	const book = await smallBook({ S: `${rowsXml({ 1: { A: "Name" }, 2: { A: "a" }, 3: { A: "b" } }, { 2: ' hidden="1"' })}<autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="b"/></filters></filterColumn></autoFilter>` },
+		{ wb: '<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">S!$A$1:$A$3</definedName></definedNames>' });
+	const b = await shiftStructure(book, { sheet: "S", axis: "row", at: 1, count: -1 }, parseXml, serialize), sheet = await part(b, "xl/worksheets/sheet1.xml");
+	assert.doesNotMatch(sheet, /autoFilter|hidden/);
+	assert.doesNotMatch(await part(b, "xl/workbook.xml"), /definedName/);
+});
+
+test("a data table whose input cell is deleted says so", async () => {
+	const book = await smallBook({ S: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="3"><c r="C3"><v>1</v></c><c r="D3"><f t="dataTable" ref="D3:D4" dt2D="0" dtr="0" r1="A1"/><v>2</v></c></row></sheetData>' });
+	assert.match(await part(await shiftStructure(book, { sheet: "S", axis: "row", at: 1, count: -1 }, parseXml, serialize), "xl/worksheets/sheet1.xml"), /<f [^>]*del1="1"/);
+});
+
+test("frozen rows that are all deleted leave no pane, and page breaks are counted again", async () => {
+	const view = '<sheetViews><sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A3" sqref="A3"/></sheetView></sheetViews>';
+	const book = await smallBook({ S: `${view}${rowsXml({ 1: { A: 1 }, 4: { A: 2 }, 9: { A: 3 } })}<rowBreaks count="2" manualBreakCount="2"><brk id="3" max="16383" man="1"/><brk id="6" max="16383" man="1"/></rowBreaks>` });
+	const xml = async (at: number, count: number) => part(await shiftStructure(book, { sheet: "S", axis: "row", at, count }, parseXml, serialize), "xl/worksheets/sheet1.xml");
+	const gone = await xml(1, -2);
+	assert.doesNotMatch(gone, /<pane|pane=/);
+	assert.match(await xml(1, -1), /<pane ySplit="1" topLeftCell="A2"/);
+	assert.match(await xml(4, -1), /<rowBreaks count="1" manualBreakCount="1">/);
+	assert.doesNotMatch(await xml(4, -4), /rowBreaks/);
+});

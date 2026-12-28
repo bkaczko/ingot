@@ -168,3 +168,27 @@ test("a pivot table that can't be read doesn't stop the others", async () => {
 	const r = await refreshAll(await zip.generateAsync({ type: "uint8array" }), new Map(), parseXml, serialize);
 	assert.deepEqual([r.report.tables, r.report.skipped], [2, [`${bad.sheet}: its rows or columns can't be read`]]);
 });
+
+void test("the copy's lists say what they hold, those gone from the data too, and odd text stays as it is", async () => {
+	const { bytes, sheet } = await away({ rows: [0], pages: [4] }), list = async (b: Uint8Array, name: string) => new RegExp(`<cacheField name="${name}"[^>]*>(<sharedItems.*?</sharedItems>)`).exec((await part(b, "xl/pivotCache/pivotCacheDefinition1.xml"))!)![1]!;
+	const to = (v: string | number | null, region = "East") => sales(SALES_ROWS.map((r, i) => (i === 1 ? [region, r[1]!, r[2]!, r[3]!, v] : r)) as Rows);
+	// Text among the numbers, then gone: the list still has it, and says so.
+	const text = await refresh(bytes, await to("none")), gone = await refresh(text.bytes, await to(7));
+	for (const b of [text.bytes, gone.bytes]) {
+		const l = await list(b, "Qty");
+		assert.match(l, /<s v="none"\/>/);
+		assert.match(l, /containsMixedTypes="1"/);
+		assert.doesNotMatch(l, /containsString="0"|containsSemiMixedTypes="0"/);
+	}
+	// The same for a blank, which is listed once when it comes back.
+	const blank = await refresh(bytes, await to(null)), full = await refresh(blank.bytes, await to(7)), back = await refresh(full.bytes, await to(null));
+	for (const b of [blank.bytes, full.bytes, back.bytes]) {
+		const l = await list(b, "Qty");
+		assert.match(l, /containsBlank="1"/);
+		assert.equal(l.match(/<m\/>/g)!.length, 1);
+	}
+	// What looks like Excel's own code for a character is text here.
+	const odd = await refresh(bytes, await to(1, "Order_x0020_Date"));
+	assert.ok((await lines(odd.bytes, sheet)).includes("Order_x0020_Date|5"), String(await lines(odd.bytes, sheet)));
+	assert.match(await list(odd.bytes, "Region"), /v="Order_x005F_x0020_Date"/);
+});

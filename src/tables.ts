@@ -15,6 +15,9 @@ const children = (el: Element, name: string): Element[] => Array.from(el.childNo
 /** A column's name as Excel writes it in an attribute: a line break as _x000a_, a tab as _x0009_. */
 export const columnAttr = (name: string): string => escapeText(name).replace(/[\n\t]/g, (c) => `_x000${c === "\n" ? "a" : "9"}_`);
 
+/** A column's name, from its <tableColumn>. */
+export const columnName = (el: Element): string => unescapeText(el.getAttribute("name") ?? "");
+
 /**
  * Renames a table's columns for edits to its headings. A heading is always text, and unlike the others: the edits
  * returned are the ones given, with headings made so as Excel does (an emptied one becomes "Column1").
@@ -27,14 +30,20 @@ export function nameColumns(doc: Document, edits: CellEdit[]): { edits: CellEdit
 	const list = children(table, "tableColumns")[0];
 	const cols = list ? children(list, "tableColumn") : [];
 	if (cols.length !== p.c2! - p.c1 + 1) return none;
-	const names = cols.map((c) => unescapeText(c.getAttribute("name") ?? ""));
+	const names = cols.map(columnName);
 	const before = [...names];
 	const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
-	const out = edits.map((e): CellEdit => {
+	const column = (e: CellEdit): number => {
 		const at = parseRefBody(e.ref);
-		if (e.resultOnly || !at || at.r1 !== p.r1 || at.c1 === undefined || at.c1 < p.c1! || at.c1 > p.c2!) return e;
-		const i = at.c1 - p.c1!;
-		const taken = new Set(names.filter((_, j) => j !== i).map((n) => n.toLowerCase()));
+		return e.resultOnly || !at || at.r1 !== p.r1 || at.c1 === undefined || at.c1 < p.c1! || at.c1 > p.c2! ? -1 : at.c1 - p.c1!;
+	};
+	// Names about to change are free, so two headings can swap (and Undo puts back what was there).
+	const waiting = new Set(edits.map(column));
+	const out = edits.map((e): CellEdit => {
+		const i = column(e);
+		if (i < 0) return e;
+		waiting.delete(i);
+		const taken = new Set(names.filter((_, j) => j !== i && !waiting.has(j)).map((n) => n.toLowerCase()));
 		const base = typeof e.value === "boolean" ? String(e.value).toUpperCase() : String(e.value ?? "");
 		let name = base;
 		for (let n = base ? 2 : 1; !name || taken.has(name.toLowerCase()); n++) name = `${base || "Column"}${n}`;

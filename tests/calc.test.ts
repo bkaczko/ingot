@@ -154,6 +154,18 @@ test("AGGREGATE calculated: every function 1-19, with and without skipping error
 	calc.free();
 });
 
+test("a data table whose input cell was deleted shows #REF!, as in Excel", async () => {
+	const { shiftStructure } = await import("../src/structure"), { smallBook } = await import("./small-book"), { XMLSerializer } = await import("@xmldom/xmldom");
+	const book = await smallBook({ S: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="4"><c r="D4"><f>A1*2</f><v>2</v></c></row><row r="5"><c r="C5"><v>5</v></c><c r="D5"><f t="dataTable" ref="D5:D6" dt2D="0" dtr="0" r1="A1"/><v>10</v></c></row><row r="6"><c r="C6"><v>6</v></c><c r="D6"><v>12</v></c></row></sheetData>' });
+	const wb = await readWorkbook(await shiftStructure(book, { sheet: "S", axis: "row", at: 1, count: -1 }, parseXml, (d) => new XMLSerializer().serializeToString(d as never)), parseXml);
+	const calc = new Calculator(wb);
+	assert.deepEqual(["D3", "D4", "D5"].map((r) => calc.value("S", r)), ["#REF!", "#REF!", "#REF!"]);
+	assert.deepEqual(["D4", "D5"].map((r) => wb.sheets[0]!.cells.get(r)?.value), ["#REF!", "#REF!"]);
+	calc.set("S", "B9", "1");
+	assert.equal(calc.value("S", "D5"), "#REF!");
+	calc.free();
+});
+
 test("what-if data tables are worked out again when what they depend on changes, as in Excel", async () => {
 	const wb = await load("libreoffice-data-table.xlsx");
 	assert.equal(wb.sheets[0]!.dataTables?.length, 2);

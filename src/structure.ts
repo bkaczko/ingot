@@ -12,12 +12,13 @@ import { RuleError, convertTable, filtersSomething, listTables, rowsFreed, showR
 import { openPackage, save } from "./styles";
 import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget } from "./xlsx";
 import { standardVmlPrefixes } from "./xml";
-import { MAX_COL, MAX_ROW, Shift, mapAttrRefs, mapRefs, mapVmlRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
+import { MAX_COL, MAX_ROW, Shift, mapAttrRefs, mapRefs, mapVmlRefs, moveFormula, parseRefBody, shiftCell, shiftFormula, shiftRule, shiftName, shiftRefBody, shiftSpan, shiftSqref } from "./refs";
 
 type ParseXml = (xml: string) => Document;
 type SerializeXml = (doc: Document) => string;
 
 export class StructureError extends Error {}
+import { columnName } from "./tables";
 
 const NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const REL = {
@@ -208,6 +209,16 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, parseXml, s
 		}
 	}
 
+	// A filter whose heading row goes, goes with it, and the rows it hid show again, as in Excel.
+	const heading = row && !s.band && shift.count < 0 ? first((await load(target.path))?.documentElement ?? wb.documentElement, "autoFilter") : undefined, over = parseRefBody(heading?.getAttribute("ref") ?? "");
+	if (heading && over?.r1 !== undefined && over.r1 >= shift.at && over.r1 < shift.at - shift.count) {
+		if (children(heading, "filterColumn").length) showRows((await load(target.path))!, Array.from({ length: over.r2! - over.r1 }, (_, i) => over.r1! + 1 + i));
+		heading.parentNode?.removeChild(heading);
+		const k = String(sheets.indexOf(target));
+		for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) if (el.getAttribute("name") === "_xlnm._FilterDatabase" && el.getAttribute("localSheetId") === k) el.parentNode?.removeChild(el);
+		for (const el of children(wb.documentElement, "definedNames")) if (!children(el).length) wb.documentElement.removeChild(el);
+	}
+
 	// New rows and columns look like the one before them, but not like a table's headings: under those, like its first row.
 	let like = shift.at - 1;
 	if (row && shift.count > 0) for (const r of sheetRels.filter((x) => x.type.endsWith(REL.table))) {
@@ -225,6 +236,11 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, parseXml, s
 		if (sheetData) {
 			if (isTarget) nameCells(sheetData);
 			expandShared(sheetData, isTarget ? null : sheetName, own);
+			// A column's formula is written for one of its rows. When that row goes it's written for one that stays.
+			if (isTarget && row && shift.count < 0) for (const r of (await rels(sh.path)).filter((x) => x.type.endsWith(REL.table))) {
+				const t = await load(r.target);
+				if (t) keepColumns(t.documentElement, shift, sheetData, own);
+			}
 			for (const f of Array.from(sheetData.getElementsByTagNameNS("*", "f"))) {
 				if (!f.textContent) continue;
 				const moved = shiftFormula(f.textContent, own, shift);
@@ -277,7 +293,8 @@ async function shiftOnce({ zip, names, find, read, load, rels, docs, parseXml, s
 	// with one sheet a reference without a sheet can only mean that one.
 	const onlySheet = wb.getElementsByTagNameNS("*", "sheet").length === 1 ? sheetName : "\u0000";
 	for (const el of Array.from(wb.getElementsByTagNameNS("*", "definedName"))) {
-		if (el.textContent) el.textContent = shiftFormula(el.textContent, onlySheet, shift);
+		// A sheet's print settings and filter are its own cells, however they're written.
+		if (el.textContent) el.textContent = ((el.getAttribute("name") ?? "").startsWith("_xlnm.") ? shiftFormula : shiftName)(el.textContent, onlySheet, shift);
 	}
 
 	// Tables on the sheet. A column inserted or deleted inside one adds or removes one of its columns, so first gather
@@ -447,7 +464,7 @@ const hasRid = (el: Element) => !!(el.getAttributeNS(NS_REL, "id") || el.getAttr
 const hasRefError = (formula: string) => formula.split('"').some((part, i) => i % 2 === 0 && part.includes("#REF!"));
 
 /** Saves an error as a formula cell's result. */
-function setError(c: Element, error: string): void {
+export function setError(c: Element, error: string): void {
 	for (const v of children(c, "v")) c.removeChild(v);
 	c.setAttribute("t", "e");
 	const v = newElement(c.ownerDocument, "v");
@@ -459,7 +476,7 @@ function setText(zip: JSZip, name: string, text: string): void {
 	zip.file(name, text);
 }
 
-/** Gives rows, columns or cells just put in the formats of the row or column `like` (numbered as they are now). */
+/** Gives rows, columns or cells just put in the formats, and the height or width, of the row or column `like` (numbered as they are now). */
 function formatNew(doc: Document, s: Shift, like: number, max: number): void {
 	const ws = doc.documentElement, sheetData = first(ws, "sheetData");
 	if (!sheetData) return;
@@ -480,7 +497,8 @@ function formatNew(doc: Document, s: Shift, like: number, max: number): void {
 		const lined = !!from.getAttribute("s") || !!first(ws, "cols");
 		const own = looks.filter((c) => c.style !== "0" || lined);
 		const whole = !s.band && from.getAttribute("customFormat") === "1" ? from.getAttribute("s") : null;
-		if ((!own.length && !whole) || own.length * (end - s.at + 1) > 200_000) return;
+		const height = !s.band && /^(?:1|true)$/.test(from.getAttribute("customHeight") ?? "") ? from.getAttribute("ht") : null;
+		if ((!own.length && !whole && !height) || own.length * (end - s.at + 1) > 200_000) return;
 		const later = [...rows.keys()].filter((n) => n > s.at).sort((a, b) => a - b);
 		for (let n = s.at; n <= end; n++) {
 			let r = rows.get(n);
@@ -489,6 +507,10 @@ function formatNew(doc: Document, s: Shift, like: number, max: number): void {
 				r.setAttribute("r", String(n));
 				const next = later.find((x) => x > n);
 				sheetData.insertBefore(r, next === undefined ? null : rows.get(next)!);
+			}
+			if (height) {
+				r.setAttribute("ht", height);
+				r.setAttribute("customHeight", "1");
 			}
 			if (whole) {
 				r.setAttribute("s", whole);
@@ -581,6 +603,8 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 		c.removeAttribute("vm");
 		c.removeAttribute("cm");
 	};
+	/** Data tables that lost an input cell: their results are #REF! now. */
+	const lost: ReturnType<typeof sqrefRects> = [];
 	const shiftCellFormula = (c: Element) => {
 		const f = first(c, "f");
 		for (const attr of ["ref", "r1", "r2"]) {
@@ -589,6 +613,10 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 			// A data table's r1/r2 name input cells; an array formula's ref is its block.
 			const body = attr === "ref" ? shiftRefBody(v, s.axis, s.at, s.count, s.band) : shiftCell(v, s);
 			if (body && body !== "#REF!") f.setAttribute(attr, body);
+			else if (attr !== "ref") {
+				f.setAttribute(attr === "r1" ? "del1" : "del2", "1");
+				lost.push(...sqrefRects(f.getAttribute("ref") ?? ""));
+			}
 		}
 	};
 	if (sheetData && s.band && rowAxis) {
@@ -666,6 +694,10 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 				shiftCellFormula(c);
 			}
 		}
+	}
+	if (lost.length && sheetData) for (const c of Array.from(sheetData.getElementsByTagNameNS("*", "c"))) {
+		const at = parseA1(c.getAttribute("r") ?? "");
+		if (at && lost.some((t) => at.row >= t.r1 && at.row <= t.r2 && at.col >= t.c1 && at.col <= t.c2)) setError(c, "#REF!");
 	}
 
 	// Column widths and formats; cells shifting in a band leave them be.
@@ -778,6 +810,9 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 			if (!moved) breaks!.removeChild(brk);
 			else brk.setAttribute("id", String(moved[0] - 1));
 		}
+		const left = breaks ? children(breaks, "brk") : [];
+		if (breaks && !left.length) ws.removeChild(breaks);
+		else if (breaks) for (const [k, n] of [["count", left.length], ["manualBreakCount", left.filter((b) => /^(1|true)$/.test(b.getAttribute("man") ?? "")).length]] as const) if (breaks.hasAttribute(k)) breaks.setAttribute(k, String(n));
 	}
 	// Frozen rows or columns grow or shrink with what's inserted or deleted among them.
 	for (const pane of Array.from(ws.getElementsByTagNameNS("*", "pane"))) {
@@ -798,6 +833,29 @@ function shiftSheet(doc: Document, s: Shift, what: string, max: number): void {
 	for (const el of [...Array.from(ws.getElementsByTagNameNS("*", "pane")), ...Array.from(ws.getElementsByTagNameNS("*", "sheetView"))]) {
 		const top = el.getAttribute("topLeftCell");
 		if (top) el.setAttribute("topLeftCell", shiftCell(top, s) ?? "A1");
+	}
+	// Below (and right of) the frozen ones, the first cell is one that isn't; with none left, nothing's frozen.
+	for (const pane of Array.from(ws.getElementsByTagNameNS("*", "pane"))) {
+		if (!/^frozen/.test(pane.getAttribute("state") ?? "")) continue;
+		const y = Number(pane.getAttribute("ySplit") ?? 0), x = Number(pane.getAttribute("xSplit") ?? 0), view = pane.parentNode as Element;
+		if (y || x) {
+			const from = parseA1(first(ws, "sheetViews") && view.getAttribute("topLeftCell") ? view.getAttribute("topLeftCell")! : "A1") ?? { row: 1, col: 1 }, at = parseA1(pane.getAttribute("topLeftCell") ?? "");
+			if (at) pane.setAttribute("topLeftCell", `${indexToCol(Math.max(at.col, from.col + x))}${Math.max(at.row, from.row + y)}`);
+			if (y && x) continue;
+			// Its other panes are gone, when it had four.
+			const want = y ? "bottomLeft" : "topRight", was = pane.getAttribute("activePane") ?? "topLeft", none = (p: string) => p !== want && p !== "topLeft";
+			if (none(was)) {
+				for (const sel of children(view, "selection")) if (sel.getAttribute("pane") === want) view.removeChild(sel);
+				for (const sel of children(view, "selection")) if (sel.getAttribute("pane") === was) sel.setAttribute("pane", want);
+				pane.setAttribute("activePane", want);
+			}
+			for (const sel of children(view, "selection")) if (none(sel.getAttribute("pane") ?? "topLeft")) view.removeChild(sel);
+			continue;
+		}
+		const keep = children(view, "selection").find((sel) => sel.getAttribute("pane") === pane.getAttribute("activePane")) ?? children(view, "selection")[0];
+		for (const sel of children(view, "selection")) if (sel !== keep) view.removeChild(sel);
+		keep?.removeAttribute("pane");
+		view.removeChild(pane);
 	}
 }
 
@@ -943,6 +1001,26 @@ function shiftTable(doc: Document, s: Shift, uses: TableUses | null, sheetDoc: D
 	shiftSorts(doc, s);
 }
 
+/** Before rows go: a table column's formula that would lose a cell it reads with them is written for a row that stays. */
+function keepColumns(table: Element, s: Shift, sheetData: Element, own: string): void {
+	const p = parseRefBody(table.getAttribute("ref") ?? "");
+	const list = table.getElementsByTagNameNS("*", "tableColumns")[0];
+	if (!list || p?.r1 === undefined || p.r2 === undefined || p.c1 === undefined) return;
+	const top = p.r1 + Number(table.getAttribute("headerRowCount") ?? 1), bottom = p.r2 - Number(table.getAttribute("totalsRowCount") ?? 0), end = s.at - s.count - 1;
+	children(list, "tableColumn").forEach((c, i) => {
+		const el = first(c, "calculatedColumnFormula"), formula = el?.textContent ?? "";
+		if (!el || !formula || moveFormula(formula, 1, 0) === formula || hasRefError(formula) || !hasRefError(shiftFormula(formula, own, s))) return;
+		const stays = (row: number) => row >= top && row <= bottom && (row < s.at || row > end);
+		// A cell that has it says which row that is. Else it's the table's first.
+		for (const r of children(sheetData, "row")) {
+			const n = Number(r.getAttribute("r"));
+			const cell = stays(n) ? children(r, "c").find((x) => parseA1(x.getAttribute("r") ?? "")?.col === p.c1! + i) : undefined, f = cell && first(cell, "f")?.textContent;
+			if (f && moveFormula(formula, firstRow(f) - firstRow(formula), 0) === f) { el.textContent = f; return; }
+		}
+		for (let n = top; n <= bottom; n++) if (stays(n)) { el.textContent = moveFormula(formula, n - top, 0); return; }
+	});
+}
+
 /** Gives rows inserted in a table its calculated columns' formulas, as Excel does; their results are worked out after. */
 function fillColumns(table: Element, s: Shift, c1: number, sheetDoc: Document): void {
 	const sheetData = first(sheetDoc.documentElement, "sheetData");
@@ -1041,14 +1119,14 @@ function changeTableColumns(doc: Document, s: Shift, name: string, p: { r1?: num
 		if (from === 0 && to === cols.length - 1) throw new StructureError(`That would delete every column of table ${name}.`);
 		const gone = cols.slice(from, to + 1);
 		const sliced = gone.find((c) => slicing.includes(c.getAttribute("id") ?? ""));
-		if (sliced) throw new SlicedColumn(refuse(`A slicer filters its column "${sliced.getAttribute("name")}".`).message, table.getAttribute("id") ?? "", sliced.getAttribute("id") ?? "");
+		if (sliced) throw new SlicedColumn(refuse(`A slicer filters its column "${columnName(sliced)}".`).message, table.getAttribute("id") ?? "", sliced.getAttribute("id") ?? "");
 		for (const col of gone) list.removeChild(col);
 		if (refresh && fieldList) dropQueryFields(refresh, fieldList, gone.map((c) => c.getAttribute("id") ?? ""));
 		const tables = [table.getAttribute("name"), table.getAttribute("displayName")].filter((n): n is string => !!n).map((n) => n.toLowerCase());
-		uses?.removed.push({ name, tables, cols: gone.map((c) => (c.getAttribute("name") ?? "").toLowerCase()) });
+		uses?.removed.push({ name, tables, cols: gone.map((c) => columnName(c).toLowerCase()) });
 	} else {
 		const at = s.at - p.c1!;
-		const taken = new Set(cols.map((c) => (c.getAttribute("name") ?? "").toLowerCase()));
+		const taken = new Set(cols.map((c) => columnName(c).toLowerCase()));
 		let id = Math.max(0, ...cols.map((c) => Number(c.getAttribute("id")) || 0));
 		let n = 1;
 		const headerRow = Number(table.getAttribute("headerRowCount") ?? 1) > 0 ? p.r1! : null;
@@ -1427,13 +1505,13 @@ export function reanchor(formula: string, sqref: string, s: Shift, own: string):
 		const went = shiftCell(`${indexToCol(wasC)}${wasR}`, s);
 		const wp = went ? parseA1(went) : null;
 		const moved = (v: number, axis: Shift["axis"]) => (wp ? (axis === "row" ? wp.row : wp.col) : axis === s.axis && v >= s.at ? v + s.count : v);
-		const shifted = shiftFormula(formula, own, s);
+		const shifted = shiftRule(formula, own, s, { row: wasR, col: wasC }, { row: moved(wasR, "row"), col: moved(wasC, "col") });
 		const dRow = nowR - moved(wasR, "row"), dCol = nowC - moved(wasC, "col");
-		return dRow || dCol ? moveFormula(shifted, dRow, dCol) : shifted;
+		return dRow || dCol ? moveFormula(shifted, dRow, dCol, true) : shifted;
 	}
 	// Deleting may remove it: move to the cell that becomes the new top-left, then shift.
 	const inBand = !s.band || ((s.axis === "row" ? nowC : nowR) >= s.band[0] && (s.axis === "row" ? nowC : nowR) <= s.band[1]);
 	const back = (v: number) => (inBand && v >= s.at ? v - s.count : v);
 	const dRow = (s.axis === "row" ? back(nowR) : nowR) - wasR, dCol = (s.axis === "col" ? back(nowC) : nowC) - wasC;
-	return shiftFormula(dRow || dCol ? moveFormula(formula, dRow, dCol) : formula, own, s);
+	return shiftRule(formula, own, s, { row: wasR, col: wasC }, { row: nowR, col: nowC }, { row: dRow, col: dCol });
 }

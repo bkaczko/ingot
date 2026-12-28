@@ -159,7 +159,13 @@ export async function moveRowExtras(data: Uint8Array, sheetName: string, rows: M
 	const rid = sheetEl?.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id") ?? sheetEl?.getAttribute("r:id");
 	const path = (await relsOf(wbPath)).find((r) => r.id === rid)?.target;
 	if (!path) return data;
-	const moved = (ref: string) => {
+	const moved = (ref: string): string | null => {
+		// A link over several cells of a row goes with it.
+		const ends = ref.split(":");
+		if (ends.length === 2) {
+			const [a, b] = ends.map(parseA1), at = a && b && a.row === b.row && b.col >= c1 && b.col <= c2 ? moved(ends[0]!) : null;
+			return at && `${at}:${indexToCol(b!.col)}${parseA1(at)!.row}`;
+		}
 		const p = parseA1(ref);
 		if (!p || p.col < c1 || p.col > c2) return null;
 		const to = rows.get(p.row);

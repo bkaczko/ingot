@@ -14,6 +14,7 @@ import { isDateFormat } from "./format";
 import { sheetPrefix } from "./sheets";
 import { editText, typedValue } from "./typed";
 import { indexToCol, newElement, readWorkbook, relsPath, resolveTarget } from "./xlsx";
+import { columnAttr, columnName } from "./tables";
 import type { ParseXml } from "./xlsx";
 import type { SerializeXml } from "./xlsx-write";
 
@@ -85,7 +86,7 @@ function follow(el: Element, was: string, now: string): boolean {
 	for (const n of ["formula", "formula1", "formula2", "f"]) {
 		for (const f of Array.from(el.getElementsByTagNameNS("*", n))) {
 			if (kids(f).length || !f.textContent) continue;
-			const moved = moveFormula(f.textContent, to.row - from.row, to.col - from.col);
+			const moved = moveFormula(f.textContent, to.row - from.row, to.col - from.col, true);
 			if (moved === f.textContent) continue;
 			if (moved.split("#REF!").length > f.textContent.split("#REF!").length) fits = false;
 			f.textContent = moved;
@@ -455,7 +456,8 @@ export async function addCondition(data: ArrayBuffer | Uint8Array, sheetName: st
 	if (!rects.length) throw new RuleError("Select the cells first.");
 	const pkg = await openPackage(data, parseXml);
 	const { path, doc } = await sheetDoc(pkg, sheetName, parseXml);
-	for (const r of Array.from(doc.getElementsByTagNameNS("*", "cfRule"))) r.setAttribute("priority", String((Number(r.getAttribute("priority")) || 0) + 1));
+	// The Excel 2010 part of a data bar has none: its priority is its other part's.
+	for (const r of Array.from(doc.getElementsByTagNameNS("*", "cfRule"))) if (r.hasAttribute("priority")) r.setAttribute("priority", String((Number(r.getAttribute("priority")) || 0) + 1));
 	const rule = buildRule(doc, spec, originOf(rects));
 	const sqref = rects.map(rectText).join(" "), there = inX14(spec);
 	if (!there && !isScale(spec)) rule.setAttribute("dxfId", String(await addDxf(pkg, look, parseXml, serialize)));
@@ -879,7 +881,7 @@ export async function clearConditions(data: ArrayBuffer | Uint8Array, sheetName:
 export function tableHeadings(texts: string[]): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
-	const given = texts.map((raw) => raw.replace(/[\r\n]+/g, " ").trim());
+	const given = texts.map((raw) => raw.replace(/\r\n?/g, "\n").trim());
 	// A blank one takes the first number no heading has.
 	const free = () => { for (let n = 1; ; n++) if (!seen.has(`column${n}`) && !given.some((g) => g.toLowerCase() === `column${n}`)) return `Column${n}`; };
 	given.forEach((raw) => {
@@ -947,7 +949,7 @@ export async function addTable(data: ArrayBuffer | Uint8Array, sheetName: string
 	const ref = rectText(rect);
 	const part = freePath(pkg, "xl/tables/table", ".xml");
 	const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-	const columns = headings.map((h, i) => `<tableColumn id="${i + 1}" name="${esc(h)}"/>`).join("");
+	const columns = headings.map((h, i) => `<tableColumn id="${i + 1}" name="${esc(columnAttr(h))}"/>`).join("");
 	pkg.zip.file(part, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="${NS_MAIN}" id="${id}" name="${name}" displayName="${name}" ref="${ref}" totalsRowShown="0"><autoFilter ref="${ref}"/><tableColumns count="${headings.length}">${columns}</tableColumns><tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/></table>`);
 	await addContentType(pkg, parseXml, serialize, part, "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml");
 	const relsName = relsPath(path);
@@ -1060,7 +1062,7 @@ export async function convertTable(data: ArrayBuffer | Uint8Array, name: string,
 	const root = t.doc.documentElement;
 	const header = Number(root.getAttribute("headerRowCount") ?? 1);
 	const totals = Number(root.getAttribute("totalsRowCount") ?? 0);
-	const columns = Array.from(t.doc.getElementsByTagNameNS("*", "tableColumn")).map((c) => c.getAttribute("name") ?? "");
+	const columns = Array.from(t.doc.getElementsByTagNameNS("*", "tableColumn")).map(columnName);
 	const place: TablePlace = { name: t.name, sheet: t.sheet, ...t.rect, columns, headerRows: header, totalsRows: totals };
 	// Its slicers go with it, as in Excel.
 	const id = root.getAttribute("id"), bytes = data instanceof Uint8Array ? data : new Uint8Array(data);

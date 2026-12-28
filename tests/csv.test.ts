@@ -26,6 +26,8 @@ test("parses quoted fields with delimiters, quotes and line breaks", () => {
 	assert.deepEqual(parseCsv("a,\"b,c\",\"say \"\"hi\"\"\"\n\"two\nlines\",,x\r\n", ","), [["a", "b,c", "say \"hi\""], ["two\nlines", "", "x"]]);
 	assert.deepEqual(parseCsv("", ","), []);
 	assert.deepEqual(parseCsv("only", ","), [["only"]]);
+	assert.deepEqual(parseCsv("a\n\"\"", ","), [["a"], [""]]);
+	assert.deepEqual(parseCsv("a\n", ","), [["a"]]);
 });
 
 test("reads numbers only where nothing is lost, and writes the file back as it was", async () => {

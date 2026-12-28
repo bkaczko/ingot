@@ -7,6 +7,7 @@ import { colToIndex, indexToCol, readWorkbook, relsPath, resolveTarget, unescape
 import type { SerializeXml } from "./xlsx-write";
 import { quoteSheet } from "./chart-edit";
 import { NO_ITEM, carried } from "./pivot-layout";
+import { narrowed, rectOf } from "./pivot-relay";
 
 type El = Element;
 const elements = (el: El | null | undefined): El[] => (el ? Array.from(el.childNodes).filter((n): n is El => n.nodeType === 1) : []);
@@ -115,6 +116,32 @@ function matches(doc: Document, s: Shown): boolean {
 		if (!s.depth) return !cat;
 		return !!cat && !!kid(cat, s.depth > 1 ? "multiLvlStrRef" : "strRef") && cellsIn(refIn(ser, "cat")) === want.cat;
 	});
+}
+
+/** What a chart showed of a pivot table that its filters have left nothing since: its series and points by the names in it.
+ *  Null when they aren't in cells the table would have them in. */
+function drawnBefore(doc: Document, now: Shown): Shown | null {
+	const texts = (el: El | undefined) => { const out: string[] = []; for (const pt of all(el ?? doc.createElement("none"), "pt")) out[num(pt.getAttribute("idx"))] = all(pt, "v")[0]?.textContent ?? ""; return out; };
+	const sers = seriesIn(doc), cells = (s: El, part: string) => rectOf((cellsIn(refIn(s, part)) ?? "").replace(/\$/g, ""));
+	const at = sers.map((s) => ({ tx: cells(s, "tx"), cat: cells(s, "cat"), val: cells(s, "val") }));
+	const one = at[0];
+	if (!one?.tx || !one.val || one.tx.r1 !== now.top || (now.depth > 0) !== !!one.cat) return null;
+	const heads = one.tx.r2 - one.tx.r1 + 1, labelCols = one.cat ? one.cat.c2 - one.cat.c1 + 1 : now.labelCols;
+	const line = (label: string[], of: Line[], n: number): Line => { const same = of.find((l) => l.labels.join(" - ") === label.join(" - ")); return { at: n, labels: same?.labels ?? label, refs: same?.refs ?? (of[0]?.refs ?? []).map(([f]): [number, number] => [f, -1]) }; };
+	const cat = kid(sers[0], "cat"), levels = kids(kid(kid(cat, "multiLvlStrRef"), "multiLvlStrCache"), "lvl").reverse().map((l) => texts(l));
+	const count = one.val.r2 - one.val.r1 + 1, first = texts(kid(cat, "strRef"));
+	const cats = Array.from({ length: count }, (_, i): string[] => {
+		if (!levels.length) return first[i] === undefined ? [] : [first[i]];
+		return levels.map((l) => { let k = i; while (k > 0 && l[k] === undefined) k--; return l[k] ?? ""; });
+	}).flatMap((l, i) => (l.length || !now.depth ? [line(l, now.cats, i)] : []));
+	const named = sers.map((s) => texts(kid(s, "tx"))[0]);
+	if (named.some((x) => x === undefined)) return null;
+	const was: Shown = {
+		...now, heads, bottom: one.val.r2, labelCols, cats,
+		series: named.map((x, k) => (sers.length === 1 && now.series.length === 1 && !now.series[0]!.labels.length ? { ...now.series[0]! } : line([x!], now.series, 0))).map((l, k) => ({ ...l, at: (at[k]!.val?.c1 ?? 0) - now.left - labelCols })),
+		values: [], formats: [],
+	};
+	return was.series.every((s) => s.at >= 0) && matches(doc, was) ? was : null;
 }
 
 /** The accent colours in a look, and the look with them changed for another. */
@@ -335,7 +362,9 @@ export async function followPivots(before: Uint8Array, after: Uint8Array, parseX
 		const mine = (p: { name: string; sheet: Sheet }) => source.toLowerCase().endsWith(`!${p.name}`.toLowerCase()) && (on !== null ? p.sheet.name.toLowerCase() === on.toLowerCase() : [`]${p.sheet.name}!`, `]${p.sheet.name}'!`, `]${quoteSheet(p.sheet.name)}!`].some((x) => source.toLowerCase().includes(x.toLowerCase())));
 		const p0 = pivots0.find(mine), p1 = pivots1.find(mine);
 		if (!p0 || !p1) continue;
-		const was = shownBy(p0.root, p0.sheet, wb0), now = shownBy(p1.root, p1.sheet, wb1);
+		const now = shownBy(p1.root, p1.sheet, wb1);
+		// Filled again after its filters left it nothing: the chart still has what it showed before that.
+		const was = shownBy(p0.root, p0.sheet, wb0) ?? (now && isEmptied(p0.root) ? drawnBefore(doc0, now) : null);
 		if (was && now ? JSON.stringify(was) === JSON.stringify(now) : unchanged(p0, p1)) continue;
 		if (!was || !now || !matches(doc0, was) || !matches(doc, was) || !redraw(doc, p1.root, was, now)) {
 			if (!left.includes(p1.name)) left.push(p1.name);
@@ -346,6 +375,9 @@ export async function followPivots(before: Uint8Array, after: Uint8Array, parseX
 	}
 	return { bytes: changed ? await zip.generateAsync({ type: "uint8array", compression: "DEFLATE", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }) : after, left };
 }
+
+/** Whether a pivot table's filters leave it no rows, or no columns. */
+const isEmptied = (root: El) => narrowed(root) && [["rowFields", "rowItems"], ["colFields", "colItems"]].some(([fields, items]) => kids(kid(root, fields!), "field").some((f) => num(f.getAttribute("x")) >= 0) && !kids(kid(root, items!), "i").some((i) => (i.getAttribute("t") ?? "data") === "data"));
 
 /** Whether a pivot table Ingot can't read as a chart's shows just what it did. */
 function unchanged(a: { sheet: Sheet; root: El }, b: { sheet: Sheet; root: El }): boolean {

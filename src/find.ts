@@ -131,7 +131,11 @@ export class FindBar {
 
 	private replaceEvery(): void {
 		const bySheet = new Map<number, string[]>();
-		for (const m of this.matches) bySheet.set(m.sheet, [...(bySheet.get(m.sheet) ?? []), m.ref]);
+		for (const m of this.matches) {
+			const list = bySheet.get(m.sheet);
+			if (list) list.push(m.ref);
+			else bySheet.set(m.sheet, [m.ref]);
+		}
 		for (const [sheet, refs] of bySheet) this.host.replace(sheet, refs, this.input.value, this.replaceInput.value, this.findOptions());
 	}
 }

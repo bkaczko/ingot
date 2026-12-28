@@ -77,3 +77,22 @@ void test("Refresh groups the numbers again past the ends Excel sets", async () 
 		assert.deepEqual(await lines(got, m.sheet), await lines(fresh.bytes, fresh.sheet), `${ref}=${value}`);
 	}
 });
+
+void test("Refresh follows a new end that leaves the groups their names, and whole numbers that become others", async () => {
+	const to = async (nums: number[], ...ends: number[]) => {
+		const m = await book(nums, { step: 10 });
+		let b = m.bytes;
+		for (const [i, v] of ends.entries()) {
+			b = await applyEdits(b, [{ sheet: S, ref: `J${nums.length + 1}`, value: v }], parseXml, serialize);
+			const r = await refreshPivots(b, parseXml, serialize), fresh = await book([...nums.slice(0, -1), v], { step: 10 });
+			assert.deepEqual([r.report.newItems, r.report.skipped, await lines(r.bytes, m.sheet)], [[], [], await lines(fresh.bytes, fresh.sheet)], `${ends.slice(0, i + 1).join()}`);
+			b = r.bytes;
+		}
+		const f = await pivotFieldsAt(b, m.sheet, 4, 1, parseXml);
+		assert.ok(typeof f !== "string", String(f));
+		assert.deepEqual(await lines((await changePivot(b, m.sheet, 4, 1, { ...f.spec, layout: "outline" }, parseXml, serialize)).bytes, m.sheet).then((l) => l.at(-1)), "Grand Total|15");
+	};
+	await to([3, 7, 12, 25], 26, 30, 32, 33, 24);
+	await to([3, 7, 12, 25], 30.5, 61.5, 61, 28);
+	await to([3, 7, 12.5, 25], 61, 40.25);
+});

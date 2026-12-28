@@ -632,21 +632,40 @@ export function inlineNames(formula: string, sheet: string | undefined, find: (s
 		if (tok.k !== "name" || bound.has(tok.v.toLowerCase())) { out += tok.v; continue; }
 		const after = at(t, next(i));
 		// A cell or range (Data!A1, A:C), a table (Tbl[Col]) or a sheet's name before its "!".
-		if (after.k === "!" || after.k === ":" || after.k === "bracket" || at(t, prev(i)).k === ":") { out += tok.v; continue; }
+		if (after.k === "!" || after.k === "bracket") { out += tok.v; continue; }
 		const bang = prev(i);
+		// One end of a range (Total:B6): a name that's just a cell or range is written as that, without brackets.
+		const end = after.k === ":" || at(t, bang).k === ":" || (at(t, bang).k === "!" && at(t, prev(prev(bang))).k === ":");
+		const other = at(t, after.k === ":" ? next(next(i)) : prev(bang)).v, column = /^\$?[A-Z]{1,3}$/i;
+		if (end && column.test(tok.v) && column.test(other)) { out += tok.v; continue; }
 		let to: string | null = null;
+		const cell = (x: string | null) => (end && x !== null && !/^(?:(?:'(?:[^']|'')+'|[^'!:(),\s]+)!)?\$?[A-Z]{1,3}\$?\d+$/i.test(x.trim()) ? null : x);
 		if (at(t, bang).k === "!") {
 			const s = at(t, prev(bang));
 			// Not another workbook's ([1]Data!Rate, '[1]Data'!Rate).
 			if ((s.k === "sheet" && !s.v.includes("[")) || (s.k === "name" && at(t, prev(prev(bang))).k !== "bracket")) {
-				to = find(s.k === "sheet" ? s.v.slice(1, -1).replace(/''/g, "'") : s.v, tok.v, true);
+				to = cell(find(s.k === "sheet" ? s.v.slice(1, -1).replace(/''/g, "'") : s.v, tok.v, true));
 			}
 			// This workbook's own name, [0]!Rate.
-			else if (s.k === "bracket" && s.v === "[0]") to = find(undefined, tok.v, false);
+			else if (s.k === "bracket" && s.v === "[0]") to = cell(find(undefined, tok.v, false));
 			// Drop the sheet and "!" already written.
 			if (to !== null) out = out.slice(0, out.length - t.slice(prev(bang), i).map((x) => x.v).join("").length);
-		} else to = find(sheet, tok.v, false);
+		} else to = cell(find(sheet, tok.v, false));
 		if (to === null) { out += tok.v; continue; }
+		if (end) {
+			// The second end goes without its sheet, which the first one gives.
+			const second = at(t, bang).k === ":" || (at(t, bang).k === "!" && at(t, prev(prev(bang))).k === ":");
+			const a1 = /^\$?[A-Z]{1,3}\$?\d+$/i;
+			if (second) out += /(?:^|[!(,;+\-*/^&=<>\s])\$?[A-Z]{1,3}\$?\d+\s*:\s*$/i.test(out) ? to.trim().slice(to.trim().lastIndexOf("!") + 1) : to.trim();
+			else {
+				// Before a name IronCalc works out itself, a cell needs brackets.
+				const k = next(next(i)), on = at(t, next(k)).k === "!", name = on ? at(t, next(next(k))).v : at(t, k).v;
+				const from = on ? (at(t, k).k === "sheet" ? at(t, k).v.slice(1, -1).replace(/''/g, "'") : at(t, k).v) : sheet;
+				out += at(t, k).k !== "name" && !on || a1.test(name) || cell(find(from, name, on)) !== null ? to.trim() : `(${to.trim()})`;
+			}
+			changed = true;
+			continue;
+		}
 		// IronCalc calls LAMBDA(x,x*2)(3) but not (LAMBDA(x,x*2))(3), so one function call goes in as it is.
 		const u = lex(to.trim());
 		out += u[0]?.k === "name" && u[1]?.k === "(" && closing(u, 1) === u.length - 1 && u.at(-1)?.k === ")" ? to.trim() : `(${to})`;

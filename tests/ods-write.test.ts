@@ -12,6 +12,10 @@ import { Workbook, readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
 import { applyFormat, setColumnWidths, setRowHeights } from "../src/styles";
 import { setComment } from "../src/comments";
+import { copyExtras } from "../src/copy-extras";
+import { replaceMerges } from "../src/merge";
+import { addCondition, changeName, setValidation } from "../src/rules";
+import { setHyperlink } from "../src/sheet-props";
 import { setFrozen } from "../src/structure";
 import { Calculator, resultEdits } from "../src/calc";
 
@@ -62,7 +66,10 @@ test("formulas in OpenDocument's form, which read back as they were", () => {
 		["_xlfn.CONCAT(A1,A2)", "COM.MICROSOFT.CONCAT([.A1];[.A2])"],
 		["_xlfn._xlws.FILTER(A1:A9,B1:B9>0)", "COM.MICROSOFT.FILTER([.A1:.A9];[.B1:.B9]>0)"],
 		["NORMSDIST(1)", "LEGACY.NORMSDIST(1)"],
-		["ERROR.TYPE(A1)", "ERRORTYPE([.A1])"],
+		["ERROR.TYPE(A1)", "ERROR.TYPE([.A1])"],
+		["_xlfn.F.DIST(1,2,3,TRUE())+FDIST(1,2,3)", "FDIST(1;2;3;TRUE())+LEGACY.FDIST(1;2;3)"],
+		["RANK(1,(B1:B2,B3),0)+SUM({1,2},(3))", "RANK(1;([.B1:.B2]~[.B3]);0)+SUM({1;2};(3))"],
+		["_xlfn.F.INV(A1,2,3)+FINV(A1,2,3)+_xlfn.SKEW.P(A1,2,3)", "FINV([.A1];2;3)+LEGACY.FINV([.A1];2;3)+SKEWP([.A1];2;3)"],
 		["_xlfn.FORMULATEXT(F4)", "FORMULA([.F4])"],
 		["SUM(A:A)", "SUM([.A:.A])"],
 		["SUM(1:3)", "SUM([.1:.3])"],
@@ -626,4 +633,132 @@ test("an .ods array formula keeps the cells it fills when its result changes siz
 	const cleared = await applyEdits(await odsToXlsx(file, parseXml), [{ sheet: "S", ref: "B1", value: null }], parseXml, serialize);
 	assert.deepEqual(await shown(await saveOds(file, cleared, parseXml, serialize), "B"), [null, null, null, undefined]);
 	calc.free();
+});
+
+const num = (n: number, more = "") => `<table:table-cell ${more} office:value-type="float" office:value="${n}"><text:p>${n}</text:p></table:table-cell>`;
+const contentOf = async (b: Uint8Array) => (await JSZip.loadAsync(b)).file("content.xml")!.async("string");
+
+test("a character XML can't hold never makes it into the file: Word's line break starts a new line", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(1)}</table:table-row></table:table>`);
+	const edited = await applyEdits(await odsToXlsx(src, parseXml), [{ sheet: "S", ref: "A1", value: "one\u000btwo\u0002\uffff" }], parseXml, serialize);
+	const out = await saveOds(src, edited, parseXml, serialize);
+	// eslint-disable-next-line no-control-regex
+	assert.doesNotMatch(await contentOf(out), /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/);
+	assert.equal((await read(out)).sheets[0]!.cells.get("A1")?.value, "one\ntwo");
+});
+
+test("a relative name reads from its own cell, and stays as it is when rows or columns move", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(1)}${num(2)}</table:table-row></table:table><table:named-expressions><table:named-expression table:name="LEFTY" table:base-cell-address="$S.$C$3" table:expression="[.B3]"/><table:named-range table:name="Fixed" table:base-cell-address="$S.$C$3" table:cell-range-address="$S.$B$1:.$B$2"/></table:named-expressions>`);
+	assert.deepEqual((await read(src)).names.map((n) => [n.name, n.formula]), [["LEFTY", "S!XFD1"], ["Fixed", "S!$B$1:$B$2"]]);
+	for (const axis of ["row", "col"] as const) {
+		const s = { sheet: "S", axis, at: 1, count: 1 };
+		const out = await saveOds(src, await shiftStructure(await odsToXlsx(src, parseXml), s, parseXml, serialize), parseXml, serialize, s);
+		assert.match(await contentOf(out), /table:name="LEFTY" table:base-cell-address="\$S\.\$C\$3" table:expression="\[\.B3\]"/);
+		assert.deepEqual((await read(out)).names.map((n) => n.formula), ["S!XFD1", axis === "row" ? "S!$B$2:$B$3" : "S!$C$1:$C$2"]);
+	}
+});
+
+test("relative names of every kind keep meaning the same place when rows or columns come and go, and when changed", async () => {
+	const named = (name: string, attrs: string) => `<table:named-expression table:name="${name}" ${attrs}/>`;
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(1)}${num(2)}${num(3)}${num(4)}</table:table-row></table:table><table:named-expressions>${named("ColL", 'table:base-cell-address="$S.$C$1" table:expression="SUM([.B:.B])"')}${named("RowU", 'table:base-cell-address="$S.$A$3" table:expression="SUM([.2:.2])"')}<table:named-range table:name="LeftR" table:base-cell-address="$S.$C$3" table:cell-range-address="$S.B3"/></table:named-expressions>`);
+	const list = async (b: Uint8Array) => (await contentOf(b)).match(/<table:named-expressions>.*<\/table:named-expressions>/)![0];
+	const was = await list(src);
+	for (const [axis, at, count] of [["col", 2, 1], ["row", 2, 1], ["row", 3, -1], ["col", 3, -1]] as const) {
+		const s = { sheet: "S", axis, at, count };
+		assert.equal(await list(await saveOds(src, await shiftStructure(await odsToXlsx(src, parseXml), s, parseXml, serialize), parseXml, serialize, s)), was, `${axis} ${at} ${count}`);
+	}
+	// Changed in Ingot, a name is written for the cell it was; a new one far enough in that LibreOffice needn't go round the edge.
+	let b = await odsToXlsx(src, parseXml);
+	b = await changeName(b, { old: (await readWorkbook(b, parseXml)).names.find((n) => n.name === "LeftR")!, next: { name: "LeftR", formula: "S!XFD1*2" } }, parseXml, serialize);
+	b = await changeName(b, { next: { name: "Above", formula: "S!A1048576" } }, parseXml, serialize);
+	const now = await list(await saveOds(src, b, parseXml, serialize));
+	assert.match(now, /table:name="LeftR" table:base-cell-address="\$S\.\$C\$3" table:expression="\[\$S\.B3\]\*2"/);
+	assert.match(now, /table:name="Above" table:base-cell-address="\$S\.\$[A-Z]+\$524288" table:cell-range-address="\$S\.[A-Z]+524287"/);
+});
+
+test("a rule and a check comparing with the cell above, from the first row, are written where that isn't round the edge", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(1)}${num(2)}</table:table-row></table:table>`);
+	let b = await odsToXlsx(src, parseXml);
+	b = await addCondition(b, "S", [{ r1: 1, c1: 1, r2: 9, c2: 1 }], { kind: "expression", formula: "A1=A1048576" }, { fill: "#ff0000" }, parseXml, serialize);
+	b = await setValidation(b, "S", [{ r1: 1, c1: 2, r2: 9, c2: 2 }], { type: "custom", formula1: "B1>B1048576", allowBlank: true, arrow: true, errorStyle: "stop" }, parseXml, serialize);
+	const out = await saveOds(src, b, parseXml, serialize), xml = await contentOf(out);
+	assert.match(xml, /calcext:value="formula-is\(\[\.[A-Z]+524288\]=\[\.[A-Z]+524287\]\)"/);
+	assert.match(await (await JSZip.loadAsync(await odsToXlsx(out, parseXml))).file("xl/worksheets/sheet1.xml")!.async("string"), /<formula>A1=A1048576<\/formula>[^]*<formula1>B1&gt;B1048576<\/formula1>/);
+	assert.match(xml, /is-true-formula\(\[\.[A-Z]+524288\]&gt;\[\.[A-Z]+524287\]\)/);
+});
+
+test("a rule on a whole column stays on all of it, in the file as on screen", () => {
+	assert.equal(shiftList("S.A1:S.A1048576", null, { sheet: "S", axis: "row", at: 1, count: 1 }), "S.A1:S.A1048576");
+	assert.equal(shiftList("S.A1:S.A1048576", null, { sheet: "S", axis: "row", at: 5, count: -1 }), "S.A1:S.A1048576");
+});
+
+test("a repeated row's merged cells are merged in each row, and stay so when one is inserted among them", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row table:number-rows-repeated="3">${num(1, 'table:number-columns-spanned="2" table:number-rows-spanned="1"')}<table:covered-table-cell/>${num(3)}</table:table-row></table:table>`);
+	const merged = async (b: Uint8Array) => (await read(b)).sheets[0]!.merges?.map((m) => `${m.r1}:${m.c1}-${m.c2}`);
+	assert.deepEqual(await merged(src), ["1:1-2", "2:1-2", "3:1-2"]);
+	const s = { sheet: "S", axis: "row" as const, at: 2, count: 1 };
+	assert.deepEqual(await merged(await saveOds(src, await shiftStructure(await odsToXlsx(src, parseXml), s, parseXml, serialize), parseXml, serialize, s)), ["1:1-2", "3:1-2", "4:1-2"]);
+});
+
+test("copied cells take their rules, checks, links and notes along in an .ods file too, and merged cells come apart", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>one</text:p></table:table-cell>${num(2)}${num(3, 'table:number-columns-spanned="2" table:number-rows-spanned="1"')}<table:covered-table-cell/></table:table-row><table:table-row>${num(2)}</table:table-row></table:table>`);
+	const save = async (b: Uint8Array, change: (x: Uint8Array) => Promise<Uint8Array>) => saveOds(b, await change(await odsToXlsx(b, parseXml)), parseXml, serialize);
+	const A = [{ r1: 1, c1: 1, r2: 2, c2: 1 }];
+	const dressed = await save(src, async (b) => {
+		b = await addCondition(b, "S", A, { kind: "expression", formula: "A1>1" }, { fill: "#92d050" }, parseXml, serialize);
+		b = await setValidation(b, "S", A, { type: "whole", operator: "greaterThan", formula1: "0", allowBlank: true, arrow: true, errorStyle: "stop" }, parseXml, serialize);
+		return setComment(await setHyperlink(b, "S", "A1", { url: "https://example.com/" }, parseXml, serialize), "S", "A1", "mine", parseXml, serialize);
+	});
+	const out = await save(dressed, async (b) => {
+		b = await applyEdits(b, [{ sheet: "S", ref: "D1", value: "one" }, { sheet: "S", ref: "D2", value: 2 }], parseXml, serialize);
+		b = await copyExtras(b, { sheet: "S", toSheet: "S", what: "all", parts: [{ from: A[0]!, row: 1, col: 4 }] }, parseXml, serialize);
+		return replaceMerges(b, "S", [{ r1: 1, c1: 3, r2: 1, c2: 4 }], [], false, parseXml, serialize);
+	});
+	const s = (await read(out)).sheets[0]!, at = (list?: { ranges: { c1: number }[] }[]) => list?.flatMap((x) => x.ranges.map((r) => r.c1)).sort();
+	assert.deepEqual([at(s.conditions), at(s.validations), s.merges?.length ?? 0], [[1, 4], [1, 4], 0]);
+	assert.ok(s.hyperlinks?.has("D1") && s.comments?.has("D1") && s.comments.has("A1"));
+	assert.equal(s.cells.get("D1")?.value, "one");
+});
+
+test("formulas with ranges joined or crossed in ways only OpenDocument writes apart", () => {
+	for (const [excel, odf] of [
+		["S!$A$1:$A$2,S!$C$1:$C$2", "[$S.$A$1:.$A$2]~[$S.$C$1:.$C$2]"],
+		["SUM(A1:B2 (A1,B2))", "SUM([.A1:.B2]!([.A1]~[.B2]))"],
+		["SUM(Rows Cols)", "SUM(Rows!Cols)"],
+		["SUM(A1:C3 OFFSET(A1,1,1))", "SUM([.A1:.C3]!OFFSET([.A1];1;1))"],
+		["A1 + B1", "[.A1] + [.B1]"],
+		["IF(A1, B1 ,{1,2})", "IF([.A1]; [.B1] ;{1;2})"],
+	] as const) assert.equal(odfFormula(excel), odf);
+	// F.DIST without its last argument, with a list among the others.
+	assert.match(excelFormula("of:=COM.MICROSOFT.F.DIST({1;2;3};2;3;TRUE())"), /F\.DIST\(\{1,2,3\},2,3,TRUE\(\)\)/);
+	assert.equal(shiftOdfFormula("of:=SUM([.$2:.$5])", "S", { sheet: "S", axis: "row", at: 1, count: 1 }), "of:=SUM([.$3:.$6])");
+});
+
+test("a name that works something out from a cell is saved as that, not as a range", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(5)}</table:table-row></table:table>`);
+	const out = await saveOds(src, await changeName(await odsToXlsx(src, parseXml), { next: { name: "Tax", formula: "0.2*S!$A$1" } }, parseXml, serialize), parseXml, serialize);
+	assert.match(await contentOf(out), /<table:named-expression [^>]*table:expression="0\.2\*\[\$S\.\$A\$1\]"/);
+	assert.deepEqual((await read(out)).names.map((n) => [n.name, n.formula]), [["Tax", "0.2*S!$A$1"]]);
+});
+
+test("a check on a whole column stays on all of it when rows are inserted or deleted, in the file as on screen", async () => {
+	const src = await ods(`<table:table table:name="S">${`<table:table-row>${num(1)}${num(2)}</table:table-row>`.repeat(3)}</table:table>`);
+	const checked = await saveOds(src, await setValidation(await odsToXlsx(src, parseXml), "S", [{ r1: 1, c1: 2, r2: 1048576, c2: 2 }], { type: "list", formula1: '"Yes,No"', allowBlank: true, arrow: true, errorStyle: "stop" }, parseXml, serialize), parseXml, serialize);
+	const where = async (b: Uint8Array) => (await read(b)).sheets[0]!.validations?.map((v) => v.ranges);
+	const whole = [[{ r1: 1, c1: 2, r2: 1048576, c2: 2 }]];
+	assert.deepEqual(await where(checked), whole);
+	for (const [at, count] of [[1, 1], [1, -1], [2, 1], [3, -1], [3, 2]] as const) {
+		const s = { sheet: "S", axis: "row" as const, at, count };
+		const out = await saveOds(checked, await shiftStructure(await odsToXlsx(checked, parseXml), s, parseXml, serialize), parseXml, serialize, s);
+		assert.deepEqual(await where(out), whole, `${count} at ${at}`);
+		assert.equal((await read(out)).sheets[0]!.cells.get("A1")?.value ?? null, at === 1 && count === 1 ? null : 1);
+	}
+});
+
+test("a rule's range down to the sheet's last row is saved as it is", async () => {
+	const src = await ods(`<table:table table:name="S"><table:table-row>${num(1)}${num(2)}</table:table-row></table:table>`);
+	for (const formula of ["SUM(B4:B1048576)>1", "AND(SUM(B2:B1048576)>0,A1048576<9)"]) {
+		const b = await addCondition(await odsToXlsx(src, parseXml), "S", [{ r1: 1, c1: 2, r2: 8, c2: 2 }], { kind: "expression", formula }, { fill: "#ff0000" }, parseXml, serialize);
+		assert.deepEqual((await read(await saveOds(src, b, parseXml, serialize))).sheets[0]!.conditions?.map((c) => c.rules[0]!.formulas), [[formula]]);
+	}
 });
