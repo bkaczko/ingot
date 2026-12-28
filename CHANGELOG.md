@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.8
 
 - Fixed: changing one group of a pivot table's items cleared the filter on the groups, opened collapsed ones and undid their order. The others now stay as they were.
 - Fixed: grouping items moved the values when they were listed between two column fields, and the groups' field could get the name of a column the data has already. Checked against Excel.
