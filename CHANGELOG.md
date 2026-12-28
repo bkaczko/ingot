@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.7
 
 - **Group pivot items…** in the cell menu groups items of a pivot table you pick (East and West as "Coast"), and renames, changes or ungroups groups, those made in Excel too. Refresh gives a new item a group by itself, as Excel does.
 - Items, numbers and dates can be grouped, and calculated fields added, in pivot tables with slicers, timelines or groups made in Excel. Checked against Excel.
