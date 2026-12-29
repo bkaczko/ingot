@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { editText, isFractionFormat, typedValue } from "../src/typed";
+import { editText, isFractionFormat, isPercentFormat, typedValue } from "../src/typed";
 import { formatNumber } from "../src/format";
 import type { Cell } from "../src/xlsx";
 
@@ -97,4 +97,23 @@ test("an error value typed is one, as in Excel, unless the cell is text", () => 
 	assert.deepEqual(typedValue("#DIV/0!"), { value: "#DIV/0!", error: true });
 	assert.deepEqual(typedValue("#N/A", { text: true }), { value: "#N/A" });
 	assert.deepEqual(typedValue("#1"), { value: "#1" });
+});
+
+test("numbers typed in a cell that shows percentages are percents, and it's edited as one", () => {
+	const percent = { percent: true };
+	for (const [s, n] of [["60", 0.6], [".6", 0.6], ["-7.5", -0.075], ["60%", 0.6], ["1", 0.01], ["0", 0]] as const) assert.ok(Math.abs((value(s, percent) as number) - n) < 1e-12, `${s} gave ${String(value(s, percent))}`);
+	assert.equal(value("n/a", percent), "n/a");
+	assert.equal(value("60"), 60);
+	assert.equal(editText({ value: 1.5, text: "150%" }, "0%", percent), "150%");
+	assert.equal(value(editText({ value: 0.005, text: "1%" }, "0%", percent), percent), 0.005);
+	for (const v of [0, 1e-300, 2.220446049250313e-16, 3e-9, 1e-8, 0.00001, 12345]) assert.equal(value(editText({ value: v, text: "" }, "0%", percent), percent), v, `${v} left as it is`);
+	assert.equal(isPercentFormat("0.0%"), true);
+	assert.equal(isPercentFormat('0"%"'), false);
+});
+
+test("an hour with AM or PM is a time", () => {
+	assert.deepEqual(typedValue("5 PM"), { value: 17 / 24, numFmt: "h:mm AM/PM" });
+	assert.equal(value("5 p"), 17 / 24);
+	assert.equal(value("5PM"), "5PM");
+	assert.equal(value("13 PM"), "13 PM");
 });

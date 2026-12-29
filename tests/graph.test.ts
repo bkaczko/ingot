@@ -130,3 +130,25 @@ test("the sheet overview joins sheets that read each other; a sheet's detail add
 	const d = sheetDetail(g, "Out");
 	assert.deepEqual(d.nodes.map((n) => n.id).sort(), ["Calc!A2", "Out!A1"]);
 });
+
+test("sheets and names in any script, a sheet's own names, and names made of names", () => {
+	const wb = book({ Données: { A1: 2 }, 売上: { A1: 3 }, Main: { B1: "=Données!A1*2", B2: "=売上!A1*2", B3: "=Data!Rate*2", B4: "=Double*3", B5: "=taux_é+1" }, Data: { A1: 5 } },
+		[{ name: "Rate", formula: "Data!$A$1", scope: 3 }, { name: "Base", formula: "Data!$A$1" }, { name: "Double", formula: "Base*2" }, { name: "Loop", formula: "Loop" }, { name: "taux_é", formula: "Data!$A$1" }] as Workbook["names"]);
+	const got = edges(wb).join("\n");
+	for (const want of ["Données!A1 -> Main!B1", "売上!A1 -> Main!B2", "Data!A1 -> Main!B3", "Data!A1 -> Main!B4", "Data!A1 -> Main!B5"]) assert.ok(got.includes(want), `${want} in\n${got}`);
+	assert.ok(edges(book({ S: { A1: 1, B1: "=a1*2" } })).includes("S!A1 -> S!B1"), "a .csv file's formula in small letters");
+	assert.doesNotThrow(() => buildGraph(book({ S: { B1: "=Loop+1" } }, [{ name: "Loop", formula: "Loop+1" }] as Workbook["names"])));
+});
+
+test("a tall sheet's graph takes no longer per row than a short one's", () => {
+	const tall: Record<string, string | number> = { A1: "Name", B1: "Amount" };
+	for (let r = 2; r < 20000; r++) { tall[`B${r}`] = r; if (r % 3 === 0) tall[`D${r}`] = `=B${r}*${r}`; }
+	const t = Date.now();
+	buildGraph(book({ S: tall }));
+	assert.ok(Date.now() - t < 5000);
+});
+
+test("[0] in a formula is the workbook itself", () => {
+	const wb = book({ S: { A1: 1, B1: "=[0]!Rate*2" } }, [{ name: "Rate", formula: "S!$A$1" }] as Workbook["names"]);
+	assert.deepEqual(edges(wb), ["S!A1 -> S!B1"]);
+});

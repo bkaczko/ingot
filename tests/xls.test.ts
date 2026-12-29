@@ -6,6 +6,7 @@ import JSZip from "jszip";
 import { CFB, utils, write } from "xlsx";
 import { XlsError, fixNames, spellRefs, markLinks, xlsToXlsx, xlsbToXlsx } from "../src/xls";
 import { readXlsLinks, readXlsPages } from "../src/xls-page";
+import { type XlsRules, addRules } from "../src/xls-rules";
 import { readXlsLooks } from "../src/xls-styles";
 import { readWorkbook } from "../src/xlsx";
 import { writeCompound } from "../src/crypt/cfb";
@@ -317,4 +318,28 @@ test("a damaged .xlsb workbook whose text claims to be endless opens or is refus
 		assert.ok(e instanceof XlsError);
 	}
 	assert.ok(Date.now() - start < 5000);
+});
+
+test("a damaged byte gives a message or the workbook, and never runs out of memory", async () => {
+	for (const [name, at, to] of [["budget.xls", 6684, 0], ["styled.xls", 4151, 127]] as const) {
+		const b = new Uint8Array(readFileSync(`tests/fixtures/${name}`));
+		b[at] = to;
+		assert.ok(xlsToXlsx(b).length, name);
+	}
+	for (const [name, part, at, to] of [["poi-bug66682.xlsb", "xl/metadata.bin", 37, 51], ["calamine-merge-cells.xlsb", "xl/worksheets/sheet1.bin", 467, 207]] as const) {
+		const zip = await JSZip.loadAsync(readFileSync(`tests/fixtures/${name}`)), d = await zip.file(part)!.async("uint8array");
+		d[at] = to;
+		zip.file(part, d);
+		const b = await zip.generateAsync({ type: "uint8array" });
+		try {
+			assert.ok(xlsbToXlsx(b).length, name);
+		} catch (e) {
+			assert.ok(e instanceof XlsError, `${name}: ${String(e)}`);
+		}
+	}
+});
+
+test("a rule's number format with $ and quotes comes through whole", () => {
+	const dxf = '<dxf><numFmt numFmtId="NEXT" formatCode="&quot;$&quot;#,##0"/></dxf>';
+	for (const styles of ['<styleSheet><dxfs count="0"/></styleSheet>', "<styleSheet></styleSheet>"]) assert.ok(addRules({ dxfs: [dxf], sheets: [] } as unknown as XlsRules, styles, [])?.styles.includes('formatCode="&quot;$&quot;#,##0"'), styles);
 });

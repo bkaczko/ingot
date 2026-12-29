@@ -410,3 +410,11 @@ test("a table isn't converted while a slicer that can't be removed filters it", 
 	const out = await JSZip.loadAsync(await convertTable(await guard(""), "T", parseXml, serialize));
 	assert.ok(!Object.keys(out.files).some((n) => /slicer.*\.xml/i.test(n)));
 });
+
+test("a check whose error alert is off is saved so", async () => {
+	const wb = await setValidation(fixture("openpyxl-budget.xlsx"), "Budget", [rect(2, 6, 2, 6)], { type: "whole", operator: "between", formula1: "1", formula2: "10", allowBlank: true, arrow: true, errorStyle: "none" }, parseXml, serialize);
+	const xml = /<dataValidation [^>]*sqref="F2"[^>]*>/.exec(await part(wb, "xl/worksheets/sheet1.xml"))?.[0] ?? "";
+	assert.match(xml, /showErrorMessage="0"/);
+	assert.doesNotMatch(xml, /errorStyle/);
+	assert.equal(validationAt(findSheet(await readWorkbook(wb, parseXml), "Budget")!, "F2")?.errorStyle, "none");
+});

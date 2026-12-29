@@ -3,7 +3,7 @@
 import { CFB as SheetCFB, read, utils, write, type CellObject, type WorkBook, type WorkSheet } from "xlsx";
 import { Inflate } from "pako/lib/inflate";
 import { deflateRaw } from "pako/lib/deflate";
-import { isCompoundFile, readCompound, writeCompound } from "./crypt/cfb";
+import { EndlessFile, isCompoundFile, readCompound, writeCompound } from "./crypt/cfb";
 import { XlsKey, decryptXlsStream, filePass, xlsKey } from "./crypt/biff";
 import { DEFAULT_PASSWORD } from "./crypt/office";
 import { toFileFormula } from "./file-formula";
@@ -54,7 +54,7 @@ export function defaultXlsKey(bytes: Uint8Array): XlsKey | null {
 }
 
 /** The part of SheetJS's reader of compound files used here (its types leave it untyped). */
-interface Container { readonly kind?: "container" }
+interface Container { readonly kind?: "container"; FullPaths?: string[]; FileIndex?: { content?: ArrayLike<number>; size?: number }[] }
 const CFB = SheetCFB as {
 	read(data: Uint8Array, options: { type: "array" }): Container;
 	find(container: Container, path: string): { content?: ArrayLike<number>; size?: number } | null;
@@ -138,6 +138,48 @@ function checkRecords(bytes: Uint8Array): void {
 		}
 		at += 4 + length;
 	}
+}
+
+const bytesOf = (content: ArrayLike<number>) => (content instanceof Uint8Array ? content : Uint8Array.from(content));
+
+/** Refuses an .xls file whose parts go round in a circle, which SheetJS would follow without end. It puts up with more damage than Ingot's own reader, so nothing else counts. */
+function checkChains(bytes: Uint8Array): void {
+	try {
+		readCompound(bytes);
+	} catch (e) {
+		if (e instanceof EndlessFile) throw damaged();
+	}
+}
+
+/** Checks an .xlsb workbook's records for what SheetJS would go on about without end: rows and columns past the last there can be. */
+function checkXlsbRecords(bytes: Uint8Array): void {
+	let book: Container;
+	try {
+		book = CFB.read(bytes, { type: "array" });
+	} catch {
+		throw damaged();
+	}
+	book.FullPaths?.forEach((path, n) => {
+		const content = book.FileIndex?.[n]?.content;
+		if (!content || !/\/(?:worksheets|macrosheets|chartsheets|dialogsheets)\/[^/]+\.bin$/i.test(path)) return;
+		const d = bytesOf(content), v = new DataView(d.buffer, d.byteOffset, d.byteLength);
+		for (let i = 0; i < d.length;) {
+			let type = d[i++]!;
+			if (type & 0x80) type = (type & 0x7f) | ((d[i++]! & 0x7f) << 7);
+			let length = 0;
+			for (let k = 0; k < 4 && i < d.length; k++) {
+				const b = d[i++]!;
+				length |= (b & 0x7f) << (7 * k);
+				if (!(b & 0x80)) break;
+			}
+			// SheetJS reads what's there of a record cut off by the end.
+			const u32 = (at: number) => (i + at + 4 <= d.length ? v.getUint32(i + at, true) : 0);
+			// BrtColInfo, BrtRowHdr and BrtMergeCell.
+			const wrong = type === 60 ? u32(0) >= MAX_COLS || u32(4) >= MAX_COLS : type === 0 ? u32(0) >= MAX_ROWS : type === 176 && (u32(4) >= MAX_ROWS || u32(12) >= MAX_COLS);
+			if (wrong) throw damaged();
+			i += length;
+		}
+	});
 }
 
 /** The workbook stream of an .xls compound file, or null. By its full path: a workbook embedded in a sheet has a stream of the same name. */
@@ -507,6 +549,7 @@ function quietly<T>(run: () => T): T {
 export function xlsbToXlsx(bytes: Uint8Array): Uint8Array {
 	if (isCompoundFile(bytes)) throw new XlsError("This .xlsb workbook is password-protected, which Ingot can't open. Open it in Excel and save it as .xlsx.");
 	useSafeZlib();
+	checkXlsbRecords(bytes);
 	let wb: WorkBook;
 	try {
 		wb = quietly(() => read(bytes, { type: "array", cellFormula: true, cellNF: true, cellDates: false, cellStyles: true, sheetStubs: false, WTF: false }));
@@ -739,6 +782,7 @@ export function xlsToXlsx(bytes: Uint8Array, key?: XlsKey): Uint8Array {
 	const bare = bytes.length > 4 && bytes[0] === 0x09 && (bytes[1] === 0x00 || bytes[1] === 0x02 || bytes[1] === 0x04);
 	if (!compound && !bare) throw new XlsError("The file isn't an Excel .xls workbook, or it's damaged.");
 	useSafeZlib();
+	if (compound) checkChains(bytes);
 	checkRecords(bytes);
 	let wb: WorkBook;
 	try {

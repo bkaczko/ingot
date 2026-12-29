@@ -3,16 +3,17 @@ import { type ArrayResult, RANDOM, type Recalculated, VOLATILE, withTable, compl
 import { CalcClient, CalcTimeout } from "./calc-client";
 import { ChangedMeanwhile, fingerprint, guarded, onNewest } from "./newest";
 import { CellEdit, applyEdits, stampSaved } from "./xlsx-write";
-import { CellValue, Workbook, parseA1, readWorkbook, styleIndex } from "./xlsx";
+import { forgetLabels, CellValue, Workbook, parseA1, readWorkbook, styleIndex } from "./xlsx";
 import type IngotPlugin from "./main";
 import { csvStyle, isCsv, isOdsFile, readSheetFile, setSavePassword, writeSheetFile } from "./files";
 import { parseXml, serializeXml as serialize } from "./xml";
 import { CsvStyle, CsvWidths, csvWidths, shiftShort, withoutAdded } from "./csv";
+import { legacyIntersect } from "./file-formula";
 import { Shift, parseRefBody, upperRefs } from "./refs";
 import { saveResults } from "./structure";
 import { boolText, formatNumber } from "./format";
 import { applyNumberFormats, cellFormats, type RichRun } from "./styles";
-import { Typed, isFractionFormat, typedValue } from "./typed";
+import { Typed, isFractionFormat, isPercentFormat, typedValue } from "./typed";
 
 /** Saves kept per workbook for undo, as many as Excel keeps. */
 const UNDO_DEPTH = 100;
@@ -30,6 +31,16 @@ interface Step {
 
 /** Looks at what a cell just typed in comes to, `evaluate` working formulas out with it there: why it isn't saved, or null. */
 export type Judge = (value: CellValue, isError: boolean, evaluate: (formulas: string[]) => Promise<CellValue[] | null>) => Promise<string | null>;
+
+/** Whether a formula typed over another is that one changed, not a new one: it has the old one in it, or half of it or more is as it was. */
+function edited(was: string, now: string): boolean {
+	if (now.includes(was)) return true;
+	const short = Math.min(was.length, now.length);
+	let a = 0, z = 0;
+	while (a < short && was[a] === now[a]) a++;
+	while (z < short - a && was[was.length - 1 - z] === now[now.length - 1 - z]) z++;
+	return (a + z) * 2 >= Math.max(was.length, now.length);
+}
 
 /** What's typed isn't saved, as the cell's own check doesn't let it in. */
 export class Refused extends Error {}
@@ -130,6 +141,7 @@ export class WorkbookEditor {
 					cell.text = typeof c.value === "number" ? formatNumber(c.value, wb.styles?.[cell.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof c.value === "boolean" ? boolText(c.value) : c.value ?? "";
 					any = true;
 				}
+				if (any) for (const s of wb.sheets) forgetLabels(s);
 				return any;
 			} catch (e) {
 				this.forget(file.path);
@@ -213,6 +225,9 @@ export class WorkbookEditor {
 		const stack = from.get(file.path)!;
 		const step = stack[stack.length - 1]!;
 		const current: Step = { bytes: await this.snapshot(file, await readSheetFile(this.plugin.app.vault, file)), own: this.csvSizes.get(file.path), moves: step.moves };
+		// Notes follow a sheet's name back, too.
+		const names = async () => (this.plugin.noteRefs.pointAt(file.path) ? (await this.plugin.workbooks.get(file)).sheets.map((s) => s.name) : []);
+		const had = await names();
 		this.forget(file.path);
 		if (step.moves) landing?.();
 		try {
@@ -226,6 +241,12 @@ export class WorkbookEditor {
 		// Only once it's saved, so that a step that couldn't be saved can be tried again.
 		stack.pop();
 		push(to, file.path, current);
+		try {
+			const now = await names(), at = now.findIndex((n, i) => n !== had[i]);
+			if (now.length === had.length && at >= 0 && now.every((n, i) => i === at || n === had[i])) await this.plugin.noteRefs.renameSheet(file.path, had[at]!, now[at]!);
+		} catch {
+			// The file is back as it was; a link that didn't follow says so itself.
+		}
 		return true;
 	}
 
@@ -473,10 +494,10 @@ export class WorkbookEditor {
 		// Clearing a cell that's already empty changes nothing.
 		const csv = isCsv(file);
 		const literal = inputs.filter((i) => i.value === undefined).map((i) => i.ref);
-		const formats = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@" || isFractionFormat(s.fmt)) ? await cellFormats(before, target.name, literal, wb.styles, parseXml) : new Map<string, string>();
+		const formats = !csv && literal.length && wb.styles?.some((s) => s.fmt === "@" || isFractionFormat(s.fmt) || isPercentFormat(s.fmt)) ? await cellFormats(before, target.name, literal, wb.styles, parseXml) : new Map<string, string>();
 		const notFormulas: string[] = [];
 		const todo = inputs.map((i): Todo => {
-			const base = { ref: i.ref, style: i.style, ...(i.legacy ? { legacy: true } : {}), ...(i.array ? { array: true } : {}) };
+			const base: { ref: string; style?: number; legacy?: boolean; array?: boolean } = { ref: i.ref, style: i.style, ...(i.legacy ? { legacy: true } : {}), ...(i.array ? { array: true } : {}) };
 			// A table's headings are text, as typed or shown.
 			if (isHeading(wb, target.name, i.ref)) {
 				const shown = typeof i.value === "number" ? formatNumber(i.value, wb.styles?.[i.style ?? 0]?.fmt ?? "General", wb.date1904) : typeof i.value === "boolean" ? String(i.value).toUpperCase() : i.value ?? (i.value === null ? "" : i.input.trim());
@@ -487,11 +508,15 @@ export class WorkbookEditor {
 			if (input.startsWith("=") && input.length > 1) {
 				const whole = csv ? input.slice(1) : completeFormula(input.slice(1));
 				const formula = whole === null ? null : withTable(whole, tableAt(wb, target.name, i.ref));
+				// An old formula that reads its own row of a range (=IF(A:A>1,1,0)) goes on doing so when it's changed. In Excel
+				// it's shown with the @ that says so.
+				const had = target.cells.get(i.ref);
+				if (formula !== null && !csv && !i.array && had?.formula && !had.spill && legacyIntersect(had.formula) !== had.formula && legacyIntersect(formula) !== formula && edited(had.formula, formula)) base.legacy = true;
 				if (formula !== null) return { ...base, formula: `=${formula}`, value: null };
 				notFormulas.push(i.ref);
 				return { ...base, formula: "", value: input };
 			}
-			return { ...base, formula: "", ...typedValue(i.input, { csv, text: formats.get(i.ref) === "@", fraction: isFractionFormat(formats.get(i.ref)), date1904: wb.date1904 }) };
+			return { ...base, formula: "", ...typedValue(i.input, { csv, text: formats.get(i.ref) === "@", fraction: isFractionFormat(formats.get(i.ref)), percent: !i.pasted && isPercentFormat(formats.get(i.ref)), date1904: wb.date1904 }) };
 		}).filter((t) => t.formula || t.value !== null || target.cells.has(t.ref) || !!t.style || (t.style !== undefined && styleIndex(target, t.ref) !== 0));
 		// Empty cells pasted on empty ones may still bring their checks or rules along.
 		if (!todo.length && !also) return;
@@ -522,7 +547,7 @@ export class WorkbookEditor {
 					this.calcs.set(file.path, entry);
 					await (entry.ready = loadCalc(entry, wb));
 				}
-				const r = await entry.client.set(target.name, todo.map((t) => ({ ref: t.ref, input: t.formula || (inputFor(t.calc ?? t.value) ?? "") })));
+				const r = await entry.client.set(target.name, todo.map((t) => ({ ref: t.ref, input: (t.legacy ? `=${legacyIntersect(t.formula.slice(1))}` : t.formula) || (inputFor(t.calc ?? t.value) ?? "") })));
 				const first = r.values?.[0];
 				const why = judge && first ? await judge(first.value, first.isError, async (list) => (await entry.client.evaluate(list, target.name)).results ?? null) : null;
 				if (why) throw new Refused(why);
@@ -593,7 +618,11 @@ export class WorkbookEditor {
 		if (own) this.csvSizes.set(file.path, own);
 		this.saved(file.path, undo);
 		const entry = this.calcs.get(file.path);
-		if (entry) entry.mtime = file.stat.mtime;
+		// The calculator knows a table's columns by the headings it was opened with.
+		const heads = (wb.tables ?? []).filter((t) => t.sheet === target.name).map((t) => t.ref.split("$").join("").split(":").map(parseA1));
+		const renamed = todo.some((t) => { const p = parseA1(t.ref); return p && heads.some(([a, b]) => a && p.row === a.row && p.col >= a.col && p.col <= (b ?? a).col); });
+		if (entry && renamed) this.forget(file.path);
+		else if (entry) entry.mtime = file.stat.mtime;
 	}
 }
 
@@ -601,6 +630,8 @@ export interface CellInput {
 	ref: string;
 	/** As typed: "12", "Groceries", "=SUM(B2:B4)", or "" to clear. */
 	input: string;
+	/** `input` came from another app: a number pasted in a cell that shows percentages is that number, as in Excel. */
+	pasted?: boolean;
 	/** The exact value to give the cell, not read as if typed (pasting a copied cell); null clears it. `input` is then ignored. */
 	value?: CellValue;
 	/** A format from the file's style list to give the cell (pasting cells copied in the same workbook). */
@@ -641,7 +672,7 @@ function tableAt(wb: Workbook, sheet: string, ref: string): string | undefined {
 }
 
 /** Whether a cell is a table's heading. */
-function isHeading(wb: Workbook, sheet: string, ref: string): boolean {
+export function isHeading(wb: Workbook, sheet: string, ref: string): boolean {
 	const p = parseA1(ref);
 	return !!p && !!wb.tables?.some((t) => {
 		const r = parseRefBody(t.ref);

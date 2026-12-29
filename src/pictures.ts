@@ -37,7 +37,10 @@ export interface Picture {
 	/** A slicer: what it filters (a table's column, or the pivot tables of a slicer cache), and where each of its buttons
 	 *  is in the picture (`item` is a pivot slicer's item in its pivot cache). A slicer's own name is `name`;
 	 *  a timeline's `strip` is what it's drawn from, to draw another part of it. */
-	slicer?: { name?: string; table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; strip?: { data: TimelineData; accent?: string }; buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
+	slicer?: { name?: string; table?: string; sheet?: string; col?: number; pivot?: string; timeline?: string; strip?: { data: TimelineData; accent?: string };
+		/** All of a slicer's values, those with no room for a button too. */
+		items?: { text: string; picked: boolean; item?: number }[];
+		buttons: { text: string; picked: boolean; x: number; y: number; w: number; h: number; item?: number; start?: string; end?: string }[] };
 }
 
 const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", svg: "image/svg+xml", webp: "image/webp" };
@@ -210,8 +213,9 @@ export async function readPictures(data: Uint8Array, parseXml: ParseXml, workboo
 						if (!slicer) continue;
 						const svg = slicerSvg(slicer, w, h, await themeOf());
 						const buttons = slicerLayout(slicer, w, h).map((b) => ({ text: b.item.text, picked: b.item.picked, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.item.x !== undefined ? { item: b.item.x } : {}) }));
+						const items = slicer.items.map((i) => ({ text: i.text, picked: i.picked, ...(i.x !== undefined ? { item: i.x } : {}) }));
 						out.push({ sheet: sheetName, from, width: w, height: h, mime: "image/svg+xml", data: new TextEncoder().encode(svg), name: slicer.caption, ...at,
-							...(slicer.table ? { slicer: { name: name!, table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons } } : slicer.pivot ? { slicer: { name: name!, pivot: slicer.pivot, buttons } } : {}) });
+							...(slicer.table ? { slicer: { name: name!, table: slicer.table.name, sheet: slicer.table.sheet, col: slicer.table.col, buttons, items } } : slicer.pivot ? { slicer: { name: name!, pivot: slicer.pivot, buttons, items } } : {}) });
 						continue;
 					}
 					// A shape, line or group, drawn as SVG.

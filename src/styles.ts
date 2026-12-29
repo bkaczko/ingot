@@ -607,6 +607,10 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 	if (rect.r1 === 1 && rect.r2 >= MAX_ROW) styleColumns(doc, rect, restyle, !!change.borders);
 	else if (rect.c1 === 1 && rect.c2 >= MAX_COL) styleRows(doc, rect, restyle);
 	else styleCells(doc, rect, restyle);
+	if (change.borders) {
+		const start = bordersAt(change.borders, rect, rect.r1, rect.c1) ?? {}, end = bordersAt(change.borders, rect, rect.r2, rect.c2) ?? {};
+		clearShared(doc, rect, { top: start.top, left: start.left, bottom: end.bottom, right: end.right }, styles, (s, sides) => book.derive(s, {}, sides));
+	}
 	if (changesFont(change)) await restyleRuns(pkg, all(doc, "c").flatMap((c): [Element, FormatChange][] => {
 		const p = parseA1(c.getAttribute("r") ?? "");
 		return p && p.row >= rect.r1 && p.row <= rect.r2 && p.col >= rect.c1 && p.col <= rect.c2 ? [[c, change]] : [];
@@ -614,6 +618,56 @@ export async function applyFormat(data: ArrayBuffer | Uint8Array, sheetName: str
 	zip.file(sheetZip, serialize(doc));
 	if (book.changed) zip.file(pkg.find(stylesPath) ?? stylesPath, serialize(styles));
 	return save(zip);
+}
+
+/**
+ * The range's new edges (or none) take the place of the lines the cells beside have there, as in Excel. A plain line
+ * that's the same stays. `edges`: each edge that changed.
+ */
+function clearShared(doc: Document, rect: Rect, edges: Partial<Record<Side, BorderLine | null>>, styles: Document, derive: (s: number, sides: SideChange) => number): void {
+	const list = (name: string) => children(children(styles.documentElement, name)[0] ?? styles.documentElement, name === "borders" ? "border" : "xf");
+	const xfs = list("cellXfs"), borders = list("borders");
+	const edgeOf = (s: number, side: Side) => {
+		const line = children(borders[Number(xfs[s]?.getAttribute("borderId") ?? 0)] ?? styles.documentElement).find((c) => SIDE_NAMES[c.localName] === side), style = line?.getAttribute("style");
+		const now = edges[({ left: "right", right: "left", top: "bottom", bottom: "top" } as const)[side]];
+		if (!line || !style || style === "none" || now === undefined) return false;
+		const color = children(line, "color")[0];
+		return now?.style !== style || !!color && !color.getAttribute("auto") && color.getAttribute("indexed") !== "64";
+	};
+	/** Each format without its line on a side it has to lose it on, worked out once. */
+	const memo = new Map<string, number>();
+	const restyled = (s: number, side: Side): number => {
+		const k = `${s} ${side}`;
+		let t = memo.get(k);
+		if (t === undefined) memo.set(k, (t = edgeOf(s, side) ? derive(s, { [side]: null }) : s));
+		return t;
+	};
+	rowElements(doc);
+	let row: Node | null = null, at = 0;
+	for (const c of all(doc, "c")) {
+		// A cell or row that doesn't say its place follows the one before.
+		if (c.parentNode !== row) [row, at] = [c.parentNode, 0];
+		const s = Number(c.getAttribute("s") ?? 0), said = parseA1(c.getAttribute("r") ?? "");
+		const p = said ?? { row: Number((row as Element).getAttribute("r")), col: at + 1 };
+		at = p.col;
+		if (!s) continue;
+		const inRows = p.row >= rect.r1 && p.row <= rect.r2, inCols = p.col >= rect.c1 && p.col <= rect.c2;
+		const side = inRows && p.col === rect.c1 - 1 ? "right" : inRows && p.col === rect.c2 + 1 ? "left" : inCols && p.row === rect.r1 - 1 ? "bottom" : inCols && p.row === rect.r2 + 1 ? "top" : null;
+		if (side && restyled(s, side) !== s) c.setAttribute("s", String(restyled(s, side)));
+	}
+	// Cells not in the file, which take their line from their row's or column's format.
+	const cols = children(children(doc.documentElement, "cols")[0] ?? doc.documentElement, "col").map((el) => ({ min: Number(el.getAttribute("min")), max: Number(el.getAttribute("max")), s: Number(el.getAttribute("style") ?? 0) })).filter((c) => c.s);
+	const rows = children(children(doc.documentElement, "sheetData")[0]!, "row").filter((r) => /^(?:1|true)$/.test(r.getAttribute("customFormat") ?? "")).map((r) => ({ r: Number(r.getAttribute("r")), s: Number(r.getAttribute("s") ?? 0) })).filter((r) => r.s);
+	const wholeCols = rect.r1 === 1 && rect.r2 >= MAX_ROW, wholeRows = rect.c1 === 1 && rect.c2 >= MAX_COL;
+	const strips: [Side, Rect][] = [["right", { ...rect, c1: rect.c1 - 1, c2: rect.c1 - 1 }], ["left", { ...rect, c1: rect.c2 + 1, c2: rect.c2 + 1 }], ["bottom", { ...rect, r1: rect.r1 - 1, r2: rect.r1 - 1 }], ["top", { ...rect, r1: rect.r2 + 1, r2: rect.r2 + 1 }]];
+	for (const [side, at] of strips) {
+		if (at.c1 < 1 || at.r1 < 1 || at.c2 > MAX_COL || at.r2 > MAX_ROW) continue;
+		if (!cols.some((c) => c.min <= at.c2 && c.max >= at.c1 && edgeOf(c.s, side)) && !rows.some((r) => r.r >= at.r1 && r.r <= at.r2 && edgeOf(r.s, side))) continue;
+		const restyle = (s: number) => restyled(s, side);
+		if (wholeCols) styleColumns(doc, at, restyle, false);
+		else if (wholeRows) styleRows(doc, at, restyle);
+		else styleCells(doc, at, restyle);
+	}
 }
 
 const changesFont = (c: FormatChange) => !!c.clear || [c.bold, c.italic, c.underline, c.strike, c.color, c.size, c.font].some((x) => x !== undefined);
@@ -1087,7 +1141,7 @@ function styleCells(doc: Document, rect: Rect, restyle: (s: number, r: number, c
 	}
 	for (let r = rect.r1; r <= rect.r2; r++) {
 		const rowEl = rows.get(r) ?? rows.add(r);
-		const rowStyle = rowEl.getAttribute("customFormat") === "1" ? Number(rowEl.getAttribute("s") ?? 0) : 0;
+		const rowStyle = /^(?:1|true)$/.test(rowEl.getAttribute("customFormat") ?? "") ? Number(rowEl.getAttribute("s") ?? 0) : 0;
 		const cells = new Map<number, Element>();
 		let col = 0, addedCell = false;
 		for (const c of children(rowEl, "c")) {
@@ -1198,7 +1252,7 @@ function styleColumns(doc: Document, rect: Rect, restyle: Restyle, edges: boolea
 	if (!children(list, "col").length) ws.removeChild(list);
 	if (edges && !all && !rows.get(1)) for (let c = rect.c1; c <= rect.c2; c++) if (restyle(before(c), 1, c) !== restyle(before(c), 2, c)) { rows.add(1); break; }
 	for (const rowEl of children(children(ws, "sheetData")[0]!, "row")) {
-		const r = Number(rowEl.getAttribute("r")), own = rowEl.getAttribute("customFormat") === "1" ? Number(rowEl.getAttribute("s") ?? 0) : null;
+		const r = Number(rowEl.getAttribute("r")), own = /^(?:1|true)$/.test(rowEl.getAttribute("customFormat") ?? "") ? Number(rowEl.getAttribute("s") ?? 0) : null;
 		const cells = rowCells(doc, rowEl, r);
 		for (const [c, el] of cells.get) if (c >= rect.c1 && c <= rect.c2) setStyle(el, restyle(Number(el.getAttribute("s") ?? 0), r, c));
 		if (all) {
@@ -1225,7 +1279,7 @@ function styleRows(doc: Document, rect: Rect, restyle: Restyle): void {
 	const most = [...wide].sort((a, b) => b[1] - a[1])[0]![0];
 	for (let r = rect.r1; r <= rect.r2; r++) {
 		const rowEl = rows.get(r) ?? rows.add(r);
-		const own = rowEl.getAttribute("customFormat") === "1" ? Number(rowEl.getAttribute("s") ?? 0) : null;
+		const own = /^(?:1|true)$/.test(rowEl.getAttribute("customFormat") ?? "") ? Number(rowEl.getAttribute("s") ?? 0) : null;
 		const cells = rowCells(doc, rowEl, r), base = own ?? most;
 		const at = (c: number) => own ?? cols.find((x) => c >= x.min && c <= x.max)?.s ?? 0;
 		for (const [c, el] of cells.get) setStyle(el, restyle(Number(el.getAttribute("s") ?? 0), r, c));
@@ -1501,8 +1555,10 @@ class StyleBook {
 
 	/** The id of a number format, adding a custom one if it isn't built in or already listed. */
 	private numFmt(code: string): number {
-		for (const [id, c] of Object.entries(BUILTIN_FORMATS)) if (c === code) return Number(id);
 		let list = children(this.root, "numFmts")[0];
+		// Some files give a built-in id a format of their own.
+		const own = new Set((list ? children(list, "numFmt") : []).filter((nf) => nf.getAttribute("formatCode") !== code).map((nf) => nf.getAttribute("numFmtId")));
+		for (const [id, c] of Object.entries(BUILTIN_FORMATS)) if (c === code && !own.has(id)) return Number(id);
 		let max = 163;
 		for (const nf of list ? children(list, "numFmt") : []) {
 			if (nf.getAttribute("formatCode") === code) return Number(nf.getAttribute("numFmtId"));

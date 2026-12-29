@@ -1,11 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
-import { DOMParser } from "@xmldom/xmldom";
+import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { readWorkbook } from "../src/xlsx";
 import { xlsToXlsx, xlsbToXlsx } from "../src/xls";
 import { xlsbLooks } from "../src/xlsb-styles";
 import JSZip from "jszip";
+import { smallBook } from "./small-book";
+import { applyFormat } from "../src/styles";
+import { applyEdits } from "../src/xlsx-write";
 import { fodsToOds, odsToXlsx } from "../src/ods";
 import { decodeCsv, encodeCsv } from "../src/csv";
 
@@ -169,4 +172,63 @@ test("a password-protected .xlsb is encrypted as an .xlsx is, and opens once unl
 	assert.throws(() => xlsbToXlsx(locked), /password-protected/);
 	const wb = await readWorkbook(xlsbToXlsx((await decryptWorkbook(locked, "secret")).xlsx), parseXml);
 	assert.deepEqual([wb.sheets[0]!.cells.get("A1")?.value, wb.sheets[0]!.cells.get("A1")?.formula], [3, "1+2"]);
+});
+
+test("a built-in number format the file redefines isn't used, and LibreOffice's row formats are seen", async () => {
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const styles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="10" formatCode="&quot;$&quot;0"/></numFmts><fonts count="1"><font><sz val="11"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>`;
+	const book = await smallBook({ S: '<sheetData><row r="1"><c r="A1"><v>0.5</v></c></row><row r="2" s="1" customFormat="true"><c r="A2" s="1"><v>1</v></c></row></sheetData>' }, { wbRels: [["rIdS", "styles", "styles.xml"]], parts: { "xl/styles.xml": styles }, types: '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' });
+	const wb = await readWorkbook(await applyEdits(await applyFormat(book, "S", { r1: 1, c1: 1, r2: 1, c2: 1 }, { numFmt: "0.00%" }, parseXml, serialize), [{ sheet: "S", ref: "C2", value: 0.25 }], parseXml, serialize), parseXml);
+	assert.equal(wb.sheets[0]!.cells.get("A1")?.text, "50.00%");
+	assert.equal(wb.sheets[0]!.cells.get("C2")?.text, "25%");
+});
+
+test("No border clears the edges shared with the cells beside, and only those", async () => {
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const cell = (r: number, c: number) => ({ r1: r, c1: c, r2: r, c2: c });
+	let book = await smallBook({ S: `<sheetData>${[1, 2, 3].map((r) => `<row r="${r}">${["A", "B", "C"].map((c) => `<c r="${c}${r}"><v>1</v></c>`).join("")}</row>`).join("")}</sheetData>` });
+	for (const [r, c] of [[2, 1], [1, 2], [2, 3], [3, 2], [1, 1]] as const) book = await applyFormat(book, "S", cell(r, c), { borders: "outside" }, parseXml, serialize);
+	const wb = await readWorkbook(await applyFormat(book, "S", cell(2, 2), { borders: "none" }, parseXml, serialize), parseXml);
+	const sides = (ref: string) => Object.entries(wb.styles![wb.sheets[0]!.cells.get(ref)!.style ?? 0]!.border ?? {}).filter(([, v]) => v).map(([k]) => k).sort().join(" ");
+	assert.deepEqual(["A2", "B1", "C2", "B3", "A1", "B2"].map(sides), ["bottom left top", "left right top", "bottom right top", "bottom left right", "bottom left right top", ""]);
+});
+
+test("No border clears a shared edge that comes from a whole column's or row's format", async () => {
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const run = async (base: Uint8Array, rect: Parameters<typeof applyFormat>[2], borders: "all" | "none") => applyFormat(base, "S", rect, { borders }, parseXml, serialize);
+	const MAXR = 1048576, MAXC = 16384;
+	const blank = await smallBook({ S: "<sheetData/>" });
+	const sheetXml = async (b: Uint8Array) => (await (await JSZip.loadAsync(b)).file("xl/worksheets/sheet1.xml")!.async("string"));
+	const sides = async (b: Uint8Array, s: number) => { const wb = await readWorkbook(b, parseXml); return Object.entries(wb.styles![s]!.border ?? {}).filter(([, v]) => v).map(([k]) => k).sort().join(" "); };
+	const colA = await run(blank, { r1: 1, c1: 1, r2: MAXR, c2: 1 }, "all");
+	const one = await run(colA, { r1: 5, c1: 2, r2: 5, c2: 2 }, "none");
+	assert.equal(await sides(one, Number(/r="A5"[^>]*s="(\d+)"/.exec(await sheetXml(one))![1])), "bottom left top");
+	const colB = await run(colA, { r1: 1, c1: 2, r2: MAXR, c2: 2 }, "none");
+	assert.equal(await sides(colB, Number(/<col [^>]*min="1"[^>]*style="(\d+)"/.exec(await sheetXml(colB))![1])), "bottom left top");
+	const row3 = await run(await run(blank, { r1: 3, c1: 1, r2: 3, c2: MAXC }, "all"), { r1: 4, c1: 1, r2: 4, c2: MAXC }, "none");
+	assert.equal(await sides(row3, Number(/<row [^>]*r="3"[^>]*\bs="(\d+)"/.exec(await sheetXml(row3))![1])), "left right top");
+});
+
+test("a new border takes the place of a different line on the edge a cell shares, and leaves the others", async () => {
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const at = (c: number) => ({ r1: 1, c1: c, r2: 1, c2: c });
+	const book = await smallBook({ S: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>1</v></c></row></sheetData>' });
+	const thick = await applyFormat(book, "S", at(1), { borders: "thick-outside" }, parseXml, serialize);
+	const sides = async (b: Uint8Array) => { const wb = await readWorkbook(b, parseXml); return Object.entries(wb.styles![wb.sheets[0]!.cells.get("A1")!.style ?? 0]!.border ?? {}).filter(([, v]) => v).map(([k]) => k).sort().join(" "); };
+	assert.equal(await sides(await applyFormat(thick, "S", at(2), { borders: "all" }, parseXml, serialize)), "bottom left top");
+	assert.equal(await sides(await applyFormat(thick, "S", at(2), { borders: "bottom" }, parseXml, serialize)), "bottom left right top");
+	assert.equal(await sides(await applyFormat(thick, "S", at(2), { borders: "thick-outside" }, parseXml, serialize)), "bottom left right top");
+});
+
+test("No border finds a neighbour's line named start or end, and cells that don't say their place", async () => {
+	const serialize = (d: Document) => new XMLSerializer().serializeToString(d as never);
+	const at = (r: number, c: number) => ({ r1: r, c1: c, r2: r, c2: c });
+	const book = await smallBook({ S: `<sheetData>${[1, 2, 3].map((r) => `<row r="${r}">${["A", "B", "C"].map((c) => `<c r="${c}${r}"><v>1</v></c>`).join("")}</row>`).join("")}</sheetData>` });
+	const zip = await JSZip.loadAsync(await applyFormat(book, "S", { r1: 1, c1: 1, r2: 3, c2: 3 }, { borders: "all" }, parseXml, serialize));
+	const swap = async (name: string, f: (s: string) => string) => { zip.file(name, f(await zip.file(name)!.async("string"))); };
+	await swap("xl/styles.xml", (s) => s.replace(/<(\/?)left\b/g, "<$1start").replace(/<(\/?)right\b/g, "<$1end"));
+	await swap("xl/worksheets/sheet1.xml", (s) => s.replace(/<c r="[A-Z]\d+"/g, "<c"));
+	const wb = await readWorkbook(await applyFormat(await zip.generateAsync({ type: "uint8array" }), "S", at(2, 2), { borders: "none" }, parseXml, serialize), parseXml);
+	const sides = (ref: string) => Object.entries(wb.styles![wb.sheets[0]!.cells.get(ref)!.style ?? 0]!.border ?? {}).filter(([, v]) => v).map(([k]) => k).sort().join(" ");
+	assert.deepEqual(["A2", "B1", "C2", "B3", "B2"].map(sides), ["bottom left top", "left right top", "bottom right top", "bottom left right", ""]);
 });

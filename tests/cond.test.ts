@@ -200,7 +200,7 @@ test("a check goes by the value typed, dates and times too, and lets in what it 
 
 test("a choice picked is its cell's value, not what the cell shows", () => {
 	const pick = (value: number | string | boolean, text: string, fmt?: string, text2 = false) => pickedInput({ text, cell: { value, text } }, fmt, { text: text2 });
-	assert.deepEqual(pick(0.125, "13%", "0%"), { typed: "0.125" });
+	assert.deepEqual(pick(0.125, "13%", "0%"), { typed: "12.5%" });
 	assert.deepEqual(pick(46023, "1-Jan", "d-mmm"), { typed: "2026-01-01" });
 	assert.deepEqual(pick(46023.123456789, "1-Jan", "d-mmm"), { typed: "46023.123456789" });
 	assert.deepEqual(pick("007", "007"), { typed: "'007" });
@@ -278,4 +278,22 @@ test("a check that's a formula is worked out with what's typed in the cell, and 
 	assert.equal(await allows("A1", "4", "A1>$D$1+9"), false);
 	assert.equal(await allows("A1", "4", "A1>$D$1+9", true), undefined);
 	calc.free();
+});
+
+test("a rule about text that another cell holds goes by its formula", () => {
+	const rule = (type: string, formula: string) => sheetConditions(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><conditionalFormatting sqref="A1:A3"><cfRule type="${type}" dxfId="0" priority="1" operator="${type}"><formula>${formula}</formula></cfRule></conditionalFormatting></worksheet>`, parseXml, theme);
+	for (const [type, formula, want] of [["containsText", "NOT(ISERROR(SEARCH($C$1,A1)))", ["A1", "A3"]], ["notContainsText", "ISERROR(SEARCH($C$1,A1))", ["A2"]], ["beginsWith", "LEFT(A1,LEN($C$1))=$C$1", ["A1"]]] as const) {
+		const sheet = sheetOf({ A1: "pear", A2: "fig", A3: "grapea", C1: "pea" });
+		sheet.cells.get("A3")!.text = "a pea";
+		sheet.conditions = rule(type, formula);
+		const jobs = formulaJobs(sheet);
+		assert.equal(jobs.length, 3, type);
+		const looks = conditionalLooks(sheet, dxfs, false, new Map(jobs.map((j) => [j.key, want.some((ref) => j.at === ref)])));
+		assert.deepEqual([...looks.keys()].sort(), [...want], type);
+	}
+});
+
+test("a check lets anything in unless the file turns its error message on", () => {
+	const style = (attr: string) => sheetValidations(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dataValidations count="1"><dataValidation type="whole"${attr} error="No" sqref="A1"><formula1>1</formula1><formula2>9</formula2></dataValidation></dataValidations></worksheet>`, parseXml)[0]!.errorStyle;
+	assert.deepEqual(["", ' showErrorMessage="0"', ' showErrorMessage="false"', ' showErrorMessage="1"', ' showErrorMessage="true" errorStyle="warning"'].map(style), ["none", "none", "none", "stop", "warning"]);
 });

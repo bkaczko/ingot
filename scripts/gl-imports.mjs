@@ -2,9 +2,10 @@ import { readFile } from 'fs/promises';
 
 // Some of SheetJS's loops don't end on damaged .xls and .xlsb files, which would freeze Obsidian: it reads a formula
 // until it lands exactly on its end, and a text for as long as the file says, however little is left of it.
+// A list is read for as many items as the file says too, so well past the end it stops.
 const SHEETJS = [
 	['while(target != blob.l) {', 'while(target > blob.l) {'],
-	['var o="", oI/*:: :number = 0*/, oR, oo=[], w, vv, i, loc;\n', 'var o="", oI, oR, oo=[], w, vv, i, loc;\n\tif(typeof t === "string" && size > this.length - this.l) size = Math.max(0, this.length - this.l);\n'],
+	['var o="", oI/*:: :number = 0*/, oR, oo=[], w, vv, i, loc;\n', 'var o="", oI, oR, oo=[], w, vv, i, loc;\n\tif(typeof t === "string" && size > this.length - this.l) size = Math.max(0, this.length - this.l);\n\tif(this.l > this.length + 65536) throw new Error("read past the end");\n'],
 	['while((w=__readUInt8(this, this.l + size++))!==0)', 'while((w=__readUInt8(this, this.l + size++)))'],
 	['while((w=__readUInt16LE(this,this.l +size))!==0)', 'while((w=__readUInt16LE(this,this.l +size)))'],
 	['var dwSizeStrRun = data.read_shift(4);\n', 'var dwSizeStrRun = Math.min(data.read_shift(4), Math.max(0, data.length - data.l) >> 2);\n'],

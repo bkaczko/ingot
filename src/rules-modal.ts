@@ -204,7 +204,7 @@ export class ValidationModal extends Modal {
 		}
 		if (d.type !== "any") {
 			new Setting(el).setName("Ignore blank").addToggle((t) => t.setValue(d.allowBlank).onChange((v) => { d.allowBlank = v; }));
-			new Setting(el).setName("On a wrong entry").addDropdown((dd) => dd.addOption("stop", "Stop").addOption("warning", "Warn").addOption("information", "Tell")
+			new Setting(el).setName("On a wrong entry").addDropdown((dd) => dd.addOption("stop", "Stop").addOption("warning", "Warn").addOption("information", "Tell").addOption("none", "Do nothing")
 				.setValue(d.errorStyle).onChange((v) => { d.errorStyle = v as ValidationDraft["errorStyle"]; }));
 			textInput(new Setting(el).setName("Error title"), d.errorTitle, "Error title", (v) => { d.errorTitle = v; }).maxLength = 32;
 			textInput(new Setting(el).setName("Error message"), d.error, "Error message", (v) => { d.error = v; }).maxLength = 255;

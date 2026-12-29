@@ -218,9 +218,11 @@ export async function encryptOds(plain: Uint8Array, like: Uint8Array, key: OdsKe
 	const template = parts.find((e) => /content\.xml$/.test(e.path)) ?? parts[0];
 	if (!template) return plain;
 	const encrypt = new Set(parts.map((e) => e.path));
+	const open = new Set([...wasManifest.matchAll(/manifest:full-path="([^"]*)"/g)].map((m) => m[1]!).filter((p) => !encrypt.has(p) && !/\.xml$/.test(p)));
 	for (const m of manifest.matchAll(/<manifest:file-entry\b[^>]*?(?:\/>|>[\s\S]*?<\/manifest:file-entry>)/g)) {
 		const path = attr(m[0], "manifest:full-path") ?? "";
-		if (/\.xml$/.test(path) && path !== "META-INF/manifest.xml" && zip.file(path)) encrypt.add(path);
+		// Everything else that's new too, such as a picture put in; what the file itself left unencrypted stays so.
+		if (!path.startsWith("META-INF/") && path !== "mimetype" && !open.has(path) && zip.file(path)) encrypt.add(path);
 	}
 	for (const path of encrypt) {
 		const file = zip.file(path);

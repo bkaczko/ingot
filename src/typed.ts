@@ -12,6 +12,8 @@ export interface TypedContext {
 	text?: boolean;
 	/** The cell is formatted as a fraction: "1/2" is a half there, not a date. */
 	fraction?: boolean;
+	/** The cell is formatted as a percentage: "50" is 50% there. */
+	percent?: boolean;
 	/** The workbook counts days from 1904. */
 	date1904?: boolean;
 	/** Today, for a date typed without its year ("Jan 5"); the clock's when not given. */
@@ -45,7 +47,10 @@ export function typedValue(input: string, ctx: TypedContext = {}): Typed {
 	if (ctx.text) return { value: input };
 	if (/^(true|false)$/i.test(s)) return { value: s.toLowerCase() === "true" };
 	if (/^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A)$/i.test(s)) return { value: s.toUpperCase(), error: true };
-	return number(s) ?? negative(s) ?? fraction(s) ?? (ctx.fraction ? division(s) : null) ?? date(s, !!ctx.date1904) ?? worded(s, !!ctx.date1904, (ctx.today ?? new Date()).getFullYear()) ?? { value: input };
+	const n = number(s) ?? negative(s);
+	// As Excel has it: 50 is 50% and 0.5 is too, so only what's 1 or more is taken for the number before the sign.
+	if (n && ctx.percent && !/[%$€£¥]/.test(s) && typeof n.value === "number" && Math.abs(n.value) >= 1) return { value: Number((n.value / 100).toPrecision(15)) };
+	return n ?? fraction(s) ?? (ctx.fraction ? division(s) : null) ?? date(s, !!ctx.date1904) ?? worded(s, !!ctx.date1904, (ctx.today ?? new Date()).getFullYear()) ?? { value: input };
 }
 
 function number(s: string): Typed | null {
@@ -87,6 +92,9 @@ function division(s: string): Typed | null {
 
 /** Whether a number format shows fractions ("# ?/?", "# ??/16"). */
 export const isFractionFormat = (fmt = "General"): boolean => !isDateFormat(fmt) && /[#?0]\s*\/\s*[?#\d]/.test(fmt.replace(/"[^"]*"|\\./g, ""));
+
+/** Whether a number format shows percentages. */
+export const isPercentFormat = (fmt = "General"): boolean => !isDateFormat(fmt) && fmt.replace(/"[^"]*"|\\.|\[[^\]]*\]/g, "").includes("%");
 
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 
@@ -152,8 +160,11 @@ function date(s: string, date1904: boolean): Typed | null {
 	const only = ONLY_TIME.exec(s);
 	if (only) {
 		const t = time(only.slice(1, 5), false);
-		return t === null ? null : { value: t, numFmt: t >= 1 ? "[h]:mm:ss" : only[3] ? "h:mm:ss" : "h:mm" };
+		return t === null ? null : { value: t, numFmt: t >= 1 ? "[h]:mm:ss" : `${only[3] ? "h:mm:ss" : "h:mm"}${only[4] ? " AM/PM" : ""}` };
 	}
+	// "5 PM", but not "5PM", which Excel keeps as text.
+	const hour = /^(\d{1,2}) +([ap])m?$/i.exec(s), at = hour && time([hour[1], "0", undefined, hour[2]], true);
+	if (at !== null) return { value: at, numFmt: "h:mm AM/PM" };
 	const m = DATE_TIME.exec(s);
 	if (!m) return null;
 	let [y, mo, d] = m[1] ? [Number(m[1]), Number(m[3]), Number(m[4])] : m[7] ? [Number(m[7]), Number(m[5]), Number(m[6])] : [Number(m[10]), Number(m[8]), Number(m[9])];
@@ -193,7 +204,10 @@ export function editText(cell: Cell | undefined, fmt = "General", ctx: TypedCont
 		if (ctx.csv) return fmt === "General" ? String(v) : formatNumberPlain(v, fmt, !!ctx.date1904);
 		const shown = isDateFormat(fmt) ? dateText(v, fmt, !!ctx.date1904) : null;
 		// Dates and times are numbers underneath; editing "2026-03-31" is friendlier than 46112.
-		return shown ?? String(v);
+		if (shown !== null) return shown;
+		const percent = Number((v * 100).toPrecision(15)), size = Math.abs(percent);
+		// Too small or large to write out with a % after it.
+		return isPercentFormat(fmt) && (size === 0 || (size >= 1e-6 && size < 1e21)) ? `${percent}%` : String(v);
 	}
 	if (ctx.csv || cell.error) return v;
 	// Text that would turn into something else when typed ("007", "=x") shows the apostrophe that keeps it text.

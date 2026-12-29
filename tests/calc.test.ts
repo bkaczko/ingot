@@ -253,7 +253,12 @@ test("an old formula's range, outside a function, is the cell in its own row or 
 	assert.equal(legacyIntersect("Data!$B$2:$B$9*2"), "@Data!$B$2:$B$9*2");
 	assert.equal(legacyIntersect("'My sheet'!1:1"), "@'My sheet'!1:1");
 	assert.equal(legacyIntersect("SUM(A:A)+(B:B)"), "SUM(A:A)+(@B:B)");
-	for (const kept of ["SUM(A1:A9)", "IF(A1:A3>0,1,0)", "A1", "A1:A3 A2:B2", "A1:A2,B1:B2", "Table1[Col]", "A1:B", '"A1:A3"', "@B:B", "A1:A3#"]) assert.equal(legacyIntersect(kept), kept);
+	assert.equal(legacyIntersect("IF(A1:A3>0,1,0)"), "IF(@A1:A3>0,1,0)", "one value goes in IF, so the cell in the formula's own row");
+	assert.equal(legacyIntersect("VLOOKUP(A:A,D1:E9,2,FALSE)"), "VLOOKUP(@A:A,D1:E9,2,FALSE)");
+	assert.equal(legacyIntersect("COUNTIF(A1:A9,A1:A9)"), "COUNTIF(A1:A9,@A1:A9)");
+	assert.equal(legacyIntersect("SUMIFS(C:C,A:A,A:A,B:B,B:B)"), "SUMIFS(C:C,A:A,@A:A,B:B,@B:B)");
+	assert.equal(legacyIntersect("A1:A9 * 2"), "@A1:A9 * 2");
+	for (const kept of ["SUMPRODUCT(A1:A3*B1:B3)", "SUM(IF(A1:A3>0,1,0))", "MATCH(1,A1:A9,0)", "INDEX(A1:A9,2)", "SUM(CHOOSE({1,2},A1:A3,B1:B3))", "SUM(A1:A9)", "A1", "A1:A3 A2:B2", "A1:A2,B1:B2", "Table1[Col]", "A1:B", '"A1:A3"', "@B:B", "A1:A3#"]) assert.equal(legacyIntersect(kept), kept);
 	const cell = (value: number | string | null, formula?: string, spill?: string) => ({ value, text: String(value), ...formula ? { formula } : {}, ...spill ? { spill } : {} });
 	const wb = {
 		sheets: [{ name: "S", rows: 4, cols: 4, cells: new Map<string, ReturnType<typeof cell>>([

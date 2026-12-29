@@ -728,7 +728,7 @@ export function columnStyles(ws: Element): ColumnStyle[] {
 
 /** The format an empty place on a sheet gives a cell put there: its row's, or its column's. */
 export function newCellStyle(rowEl: Element | null, col: number, cols: ColumnStyle[]): string | null {
-	if (rowEl?.getAttribute("customFormat") === "1" && rowEl.getAttribute("s")) return rowEl.getAttribute("s");
+	if (rowEl && /^(?:1|true)$/.test(rowEl?.getAttribute("customFormat") ?? "") && rowEl.getAttribute("s")) return rowEl.getAttribute("s");
 	return cols.find((c) => col >= c.min && col <= c.max)?.style ?? null;
 }
 

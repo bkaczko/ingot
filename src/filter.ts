@@ -271,6 +271,36 @@ export function columnValues(sheet: Sheet, f: AutoFilter, col: number): { values
 	return { values, blank };
 }
 
+/**
+ * Values ticked in a column's list, its dates as the date groups Excel ticks them by: Excel compares a date's day, not how
+ * it's shown, which depends on the computer. A day is one group when all its cells are ticked, or else goes by the second.
+ */
+export function tickedDates(sheet: Sheet, f: AutoFilter, col: number, keep: { values: string[]; blank: boolean }, isDay: (c: Cell) => boolean, date1904 = false): ColumnFilter {
+	const ticked = new Set(keep.values.map((v) => v.toLowerCase()));
+	const days = new Map<string, { all: boolean; on: number[][] }>(), asText = new Map<string, boolean>();
+	for (let row = f.range.r1 + 1; row <= f.range.r2; row++) {
+		const text = shown(sheet, row, col).toLowerCase(), c = sheet.cells.get(`${indexToCol(col)}${row}`);
+		if (!text) continue;
+		const day = typeof c?.value === "number" && !c.error && c.value >= 1 && isDay(c), on = ticked.has(text);
+		if (!day) {
+			asText.set(text, true);
+			continue;
+		}
+		if (!asText.has(text)) asText.set(text, false);
+		const parts = dateParts(c.value as number, date1904), key = parts.slice(0, 3).join("-");
+		const d = days.get(key) ?? { all: true, on: [] };
+		if (on) d.on.push(parts);
+		else d.all = false;
+		days.set(key, d);
+	}
+	const dates = new Map<string, DateGroupItem>();
+	for (const [key, d] of days) for (const [year, month, day, hour, minute, second] of d.on as [number, number, number, number, number, number][]) {
+		if (d.all) dates.set(key, { grouping: "day", year, month, day });
+		else dates.set(`${key} ${hour}:${minute}:${second}`, { grouping: "second", year, month, day, hour, minute, second });
+	}
+	return { values: keep.values.filter((v) => asText.get(v.toLowerCase()) !== false), blank: keep.blank, ...(dates.size ? { dates: [...dates.values()] } : {}) };
+}
+
 /** The rows (under the headings) that the filter's columns hide. Throws when a column is filtered some other way. */
 export function hiddenBy(sheet: Sheet, f: AutoFilter, date1904 = false, isDate: (c: Cell) => boolean = () => true, looks?: FilterLooks, now = new Date()): { hide: number[]; show: number[] } {
 	const rows = Array.from({ length: Math.max(0, f.range.r2 - f.range.r1) }, (_, i) => f.range.r1 + 1 + i);

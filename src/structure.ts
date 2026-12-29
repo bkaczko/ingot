@@ -496,7 +496,7 @@ function formatNew(doc: Document, s: Shift, like: number, max: number): void {
 		// A plain cell counts only where its row or column isn't.
 		const lined = !!from.getAttribute("s") || !!first(ws, "cols");
 		const own = looks.filter((c) => c.style !== "0" || lined);
-		const whole = !s.band && from.getAttribute("customFormat") === "1" ? from.getAttribute("s") : null;
+		const whole = !s.band && /^(?:1|true)$/.test(from.getAttribute("customFormat") ?? "") ? from.getAttribute("s") : null;
 		const height = !s.band && /^(?:1|true)$/.test(from.getAttribute("customHeight") ?? "") ? from.getAttribute("ht") : null;
 		if ((!own.length && !whole && !height) || own.length * (end - s.at + 1) > 200_000) return;
 		const later = [...rows.keys()].filter((n) => n > s.at).sort((a, b) => a - b);

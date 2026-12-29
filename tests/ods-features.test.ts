@@ -313,3 +313,32 @@ test("Shrink to fit goes with a cell's format in an .ods file, and comes off wit
 	const now = await readWorkbook(await odsToXlsx(saved, parseXml), parseXml);
 	assert.deepEqual(["A1", "B1"].map((r) => !!now.styles![now.sheets[0]!.cells.get(r)!.style ?? 0]!.shrink), [false, true]);
 });
+
+test("text and blank conditions in an .ods filter use LibreOffice's own words, both ways, and Ingot's old words still read", async () => {
+	const table = `<table:table table:name="S"><table:table-column/>${["Name", "50% off", "a*b", "off"].map((t) => `<table:table-row><table:table-cell office:value-type="string"><text:p>${t}</text:p></table:table-cell></table:table-row>`).join("")}</table:table>`;
+	const book = (op: string, value: string) => ods(`${table}<table:database-ranges><table:database-range table:name="__Anonymous_Sheet_DB__0" table:target-range-address="S.A1:S.A4" table:display-filter-buttons="true"><table:filter><table:filter-condition table:field-number="0" table:value="${value}" table:operator="${op}"/></table:filter></table:database-range></table:database-ranges>`);
+	const columns = async (file: Uint8Array) => (await readWorkbook(await odsToXlsx(file, parseXml), parseXml)).sheets[0]!.autoFilters![0]!.columns.get(1);
+	const cases = [
+		["contains", "a*b", "equal", "*a~*b*"], ["does-not-contain", "off", "notEqual", "*off*"], ["begins-with", "50", "equal", "50*"], ["does-not-begin-with", "50", "notEqual", "50*"],
+		["ends-with", "off", "equal", "*off"], ["does-not-end-with", "a~", "notEqual", "*a~~"], ["!empty", "", "notEqual", " "], ["!=", "a*b", "notEqual", "a~*b"],
+	] as const;
+	const plain = await ods(table + '<table:database-ranges><table:database-range table:name="__Anonymous_Sheet_DB__0" table:target-range-address="S.A1:S.A4" table:display-filter-buttons="true"/></table:database-ranges>');
+	for (const [word, value, op, val] of cases) {
+		const want = { custom: [{ op, val }], and: true };
+		assert.deepEqual(await columns(await book(word, value)), { ...want, and: false }, word);
+		const x = await odsToXlsx(plain, parseXml), sheet = (await readWorkbook(x, parseXml)).sheets[0]!;
+		const saved = await saveOds(plain, await saveFilter(x, sheet, sheet.autoFilters![0]!, { columns: new Map([[1, want]]) }, parseXml, serialize), parseXml, serialize);
+		assert.ok((await content(saved)).includes(`table:value="${value}" table:operator="${word}"/>`), word);
+	}
+	for (const [old, op, val] of [["!contains", "notEqual", "*x*"], ["begins", "equal", "x*"], ["!begins", "notEqual", "x*"], ["ends", "equal", "*x"], ["!ends", "notEqual", "*x"]] as const) assert.deepEqual(await columns(await book(old, "x")), { custom: [{ op, val }], and: false }, old);
+});
+
+test("a filter LibreOffice can't have the wildcards of is refused, and one of many tildes doesn't take long", () => {
+	const range = { r1: 1, c1: 1, r2: 5, c2: 1 }, problem = (op: "equal" | "notEqual" | "greaterThan", val: string) => odsFilterProblem({ range, columns: new Map([[1, { custom: [{ op, val }], and: false }]]) });
+	for (const val of ["a*b", "a?b", "*", "*a*b*", "?", "~~*b"]) assert.ok(problem("notEqual", val), val);
+	for (const val of ["a", "*a*", "a*", "*a", "a~*b", "~~*", "a~", "", " "]) assert.equal(problem("equal", val), null, val);
+	assert.equal(problem("greaterThan", "a*b"), null);
+	const start = performance.now();
+	problem("notEqual", `${"~".repeat(5000)}*x*`);
+	assert.ok(performance.now() - start < 500);
+});

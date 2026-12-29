@@ -152,17 +152,69 @@ function formatOf(td: Element, d: Decls, base: Decls): CellFormat | undefined {
 	return { change, ...(hasSides ? { sides } : {}) };
 }
 
-/** The first table in pasted HTML as a grid, or null when there's no table. */
+const BLOCK = /^(?:address|article|aside|blockquote|center|dd|details|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|summary|table|ul)$/i;
+const NOT_SHOWN = /^(?:head|link|meta|script|style|template|title|noscript)$/i;
+const elements = (el: Element) => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1);
+
+/** A table's own rows, not those of a table inside one of its cells. */
+const ownRows = (table: Element): Element[] => elements(table).flatMap((el) => (/^tr$/i.test(el.nodeName) ? [el] : /^(?:thead|tbody|tfoot)$/i.test(el.nodeName) ? elements(el).filter((x) => /^tr$/i.test(x.nodeName)) : []));
+const ownCells = (tr: Element): Element[] => elements(tr).filter((el) => /^(?:td|th)$/i.test(el.nodeName));
+
+/** Text as a cell holds it: line breaks are kept, the spaces HTML adds around them aren't. */
+const cellText = (s: string) => s.replace(/\u00a0/g, " ").replace(/[ \t\r]*\n[ \t\r]*/g, "\n").replace(/[ \t\r]+/g, " ").trim();
+
+/** Pasted HTML with a table in it as a grid, the text around its tables in rows of its own; null when there's no table. */
 export function readPastedHtml(doc: Document): PastedGrid | null {
-	const table = doc.getElementsByTagName("table")[0];
-	if (!table) return null;
+	if (!doc.getElementsByTagName("table")[0]) return null;
 	const { classes, base } = styleRules(doc);
-	const rows = Array.from(table.getElementsByTagName("tr"));
+	const grid: PastedGrid = [];
+	let line = "";
+	const flush = () => {
+		const text = cellText(line);
+		line = "";
+		if (text) grid.push([{ text }]);
+	};
+	const walk = (el: Element) => {
+		for (const n of Array.from(el.childNodes)) {
+			if (n.nodeType === 3) line += (n.nodeValue ?? "").replace(/\s+/g, " ");
+			if (n.nodeType !== 1 || NOT_SHOWN.test(n.nodeName)) continue;
+			const child = n as Element, block = BLOCK.test(child.nodeName);
+			if (block || /^br$/i.test(child.nodeName)) flush();
+			if (/^table$/i.test(child.nodeName)) {
+				const rows = ownRows(child);
+				// A table that only lays a page out, one cell to a row, around another: what's in it, one after the other.
+				if (child.getElementsByTagName("table")[0] && rows.every((tr) => ownCells(tr).length <= 1)) for (const tr of rows) for (const td of ownCells(tr)) { walk(td); flush(); }
+				else {
+					// Such a row with several cells: each holds a table or nothing.
+					const nests = (td: Element) => !!td.getElementsByTagName("table")[0];
+					let own: Element[] = [];
+					const put = () => { for (const row of tableGrid(own, classes, base)) grid.push(row); own = []; };
+					for (const tr of rows) {
+						const cells = ownCells(tr);
+						if (!cells.some(nests) || !cells.every((td) => nests(td) || !cellText(td.textContent ?? ""))) { own.push(tr); continue; }
+						put();
+						for (const td of cells) { walk(td); flush(); }
+					}
+					put();
+				}
+			} else walk(child);
+			if (block) flush();
+		}
+	};
+	walk(doc.getElementsByTagName("body")[0] ?? doc.documentElement);
+	flush();
+	// Fill holes (short rows) so every row is as wide as the widest.
+	const w = grid.reduce((m, row) => Math.max(m, row.length), 0);
+	for (const row of grid) for (let c = 0; c < w; c++) if (row[c] === undefined) row[c] = { text: "" };
+	return grid.length && w ? grid : null;
+}
+
+function tableGrid(rows: Element[], classes: Map<string, Decls>, base: Decls): PastedGrid {
 	const grid: PastedGrid = [];
 	rows.forEach((tr, r) => {
 		grid[r] ??= [];
 		let c = 0;
-		for (const td of Array.from(tr.childNodes).filter((n): n is Element => n.nodeType === 1 && /^(td|th)$/i.test((n as Element).nodeName))) {
+		for (const td of ownCells(tr)) {
 			while (grid[r][c] !== undefined) c++;
 			const decls: Decls = new Map(base);
 			for (const cls of (td.getAttribute("class") ?? "").split(/\s+/).filter(Boolean)) for (const [k, v] of classes.get(cls.toLowerCase()) ?? []) decls.set(k, v);
@@ -170,7 +222,7 @@ export function readPastedHtml(doc: Document): PastedGrid | null {
 			// Line breaks inside a cell are kept; the spaces HTML adds around them aren't.
 			const brs = Array.from(td.getElementsByTagName("br"));
 			for (const br of brs) br.parentNode?.replaceChild(td.ownerDocument.createTextNode("\n"), br);
-			const text = (td.textContent ?? "").replace(/\u00a0/g, " ").replace(/[ \t\r]*\n[ \t\r]*/g, "\n").replace(/[ \t\r]+/g, " ").trim();
+			const text = cellText(td.textContent ?? "");
 			const num = td.getAttribute("x:num") ?? td.getAttribute("num");
 			const rs = Math.max(1, Number(td.getAttribute("rowspan")) || 1), cs = Math.max(1, Number(td.getAttribute("colspan")) || 1);
 			const cell: PastedCell = { text };
@@ -185,8 +237,5 @@ export function readPastedHtml(doc: Document): PastedGrid | null {
 			c += cs;
 		}
 	});
-	// Fill holes (short rows) so every row is as wide as the widest.
-	const w = grid.reduce((m, row) => Math.max(m, row.length), 0);
-	for (const row of grid) for (let c = 0; c < w; c++) if (row[c] === undefined) row[c] = { text: "" };
-	return grid.length && w ? grid : null;
+	return grid;
 }

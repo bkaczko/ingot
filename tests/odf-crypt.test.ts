@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "fs";
+import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
 import { readWorkbook } from "../src/xlsx";
 import { odsToXlsx } from "../src/ods";
@@ -40,3 +41,14 @@ for (const name of ["libreoffice-password.ods", "libreoffice-password-odf13.ods"
 		assert.equal(back.sheets[0]!.cells.get("A1")?.text, s.cells.get("A1")?.text);
 	});
 }
+
+test("a picture put in a password-protected .ods file is encrypted too", async () => {
+	const bytes = readFileSync("tests/fixtures/libreoffice-password-odf13.ods"), key = await unlockOds(bytes, "ingot-test");
+	const zip = await JSZip.loadAsync(await decryptOds(bytes, key)), picture = new TextEncoder().encode("not really a picture ".repeat(20));
+	zip.file("Pictures/new.png", picture);
+	zip.file("META-INF/manifest.xml", (await zip.file("META-INF/manifest.xml")!.async("string")).replace("</manifest:manifest>", '<manifest:file-entry manifest:full-path="Pictures/new.png" manifest:media-type="image/png"/></manifest:manifest>'));
+	const saved = await encryptOds(await zip.generateAsync({ type: "uint8array" }), bytes, key), out = await JSZip.loadAsync(saved);
+	assert.ok(!Buffer.from(await out.file("Pictures/new.png")!.async("uint8array")).includes("not really"));
+	const back = await JSZip.loadAsync(await decryptOds(saved, await unlockOds(saved, "ingot-test")));
+	assert.deepEqual(await back.file("Pictures/new.png")!.async("uint8array"), picture);
+});

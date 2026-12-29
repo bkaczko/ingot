@@ -3,7 +3,8 @@
 // cache, a table slicer's from the table's column and its filter. Clicking a table slicer's button filters the table;
 // clicking a pivot table's keeps its picked items and refreshes it.
 import type JSZip from "jszip";
-import { hiddenBy } from "./filter";
+import { columnValues, hiddenBy } from "./filter";
+import { isDateFormat } from "./format";
 import { unescapeText } from "./xlsx";
 import type { ParseXml, Workbook } from "./xlsx";
 
@@ -88,28 +89,32 @@ export async function readSlicer(zip: JSZip, name: string, parseXml: ParseXml, w
 		const letters = (n: number) => { let s = ""; for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 		const abs = colNum(m[1]!) + col - 1;
 		target = { name: table.name, sheet: sheet.name, col: abs };
-		const seen = new Map<string, boolean>();
 		const own = sheet.autoFilters?.find((f) => f.table === table.name), filter = own?.columns.get(abs);
-		// Rows the table's other columns filter out; when that can't be worked out here, whichever are hidden.
-		let hidden = sheet.hiddenRows;
-		try {
-			if (own) hidden = new Set(hiddenBy(sheet, { ...own, columns: new Map([...own.columns].filter(([c]) => c !== abs)) }, workbook.date1904).hide);
-		} catch {
-			// a filter by colour or icon, or one Ingot doesn't know
+		const range = { r1: +m[2]! + table.headerRows - 1, c1: colNum(m[1]!), r2: +m[4]! - table.totalsRows, c2: colNum(m[3]!) };
+		// The rows some of the table's filters hide. When that can't be worked out here (a filter by colour or icon, or one
+		// Ingot doesn't know), whichever are hidden.
+		const hiddenFor = (keep: (c: number) => boolean): Set<number> => {
+			try {
+				return new Set(own ? hiddenBy(sheet, { ...own, range, columns: new Map([...own.columns].filter(([c]) => keep(c))) }, workbook.date1904, (c) => isDateFormat(workbook.styles?.[c.style ?? 0]?.fmt ?? "")).hide : []);
+			} catch {
+				return sheet.hiddenRows ?? new Set();
+			}
+		};
+		const others = own ? hiddenFor((c) => c !== abs) : sheet.hiddenRows, mine = filter ? hiddenFor((c) => c === abs) : new Set<number>();
+		// A value is shown with data when a row holding it isn't hidden by another filter, and picked when this one keeps it.
+		const withData = new Set<string>(), kept = new Set<string>();
+		for (let r = range.r1 + 1; r <= range.r2; r++) {
+			const key = (sheet.cells.get(`${letters(abs)}${r}`)?.text ?? "").trim().toLowerCase();
+			if (!others?.has(r)) withData.add(key);
+			if (!mine.has(r)) kept.add(key);
 		}
-		for (let r = +m[2]! + table.headerRows; r <= +m[4]! - table.totalsRows; r++) {
-			const cell = sheet.cells.get(`${letters(abs)}${r}`);
-			const text = cell?.text ?? "";
-			const key = text === "" ? "(blank)" : text;
-			// A value is shown with data when a row holding it isn't hidden by another filter.
-			seen.set(key, (seen.get(key) ?? false) || !hidden?.has(r));
-		}
-		const picked = (v: string) => !filter || (!("values" in filter) ? true : v === "(blank)" ? filter.blank : filter.values.some((x) => x.toLowerCase() === v.toLowerCase()));
-		const sorted = [...seen.keys()].sort((a, b) => (a === "(blank)" ? 1 : b === "(blank)" ? -1 : Number(a) - Number(b) || a.localeCompare(b)));
+		const key = (v: string) => (v === "(blank)" ? "" : v.toLowerCase());
+		// In the order of the values themselves, as the filter's own list has them.
+		const listed = columnValues(sheet, { range, columns: new Map() }, abs), sorted = [...listed.values, ...(listed.blank ? ["(blank)"] : [])];
 		if (tableCache.getAttribute("sortOrder") === "descending") sorted.reverse();
 		// Values with no data go last, unless the slicer keeps them in their place or doesn't tell them apart.
 		const cross = tableCache.getAttribute("crossFilter") ?? "showItemsWithDataAtTop";
-		items = sorted.map((text) => ({ text, picked: picked(text), noData: cross !== "none" && !seen.get(text) }));
+		items = sorted.map((text) => ({ text, picked: kept.has(key(text)), noData: cross !== "none" && !withData.has(key(text)) }));
 		if (cross === "showItemsWithDataAtTop") items = [...items.filter((i) => !i.noData), ...items.filter((i) => i.noData)];
 	} else return null;
 	// No item picked means none is filtered out.

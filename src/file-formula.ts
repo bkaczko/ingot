@@ -725,21 +725,33 @@ export function rewritePivotCalls(formula: string, rewrite: (args: string[]) => 
 
 const RANGE_END = /^\$?(?:[A-Za-z]{1,3}\$?\d*|\d+)$/;
 
+/** Functions whose every argument is one value: an old formula's range there gives the cell in its own row or column. */
+const ONE_VALUE = new Set(("ABS SIGN SQRT EXP LN LOG LOG10 INT ROUND ROUNDUP ROUNDDOWN TRUNC MOD POWER CEILING FLOOR SIN COS TAN ASIN ACOS ATAN ATAN2 DEGREES RADIANS FACT EVEN ODD "
+	+ "LEFT RIGHT MID LEN TRIM UPPER LOWER PROPER CLEAN VALUE TEXT FIND SEARCH SUBSTITUTE REPLACE REPT CHAR CODE EXACT CONCATENATE DOLLAR FIXED DATE YEAR MONTH DAY HOUR MINUTE SECOND TIME WEEKDAY "
+	+ "DATEVALUE TIMEVALUE ISBLANK ISNUMBER ISTEXT ISNONTEXT ISERROR ISERR ISNA ISLOGICAL NOT IF IFERROR IFNA CHOOSE HYPERLINK").split(" "));
+/** Those with only some such arguments, counted from 0. */
+const ONE_VALUE_AT: Record<string, (k: number) => boolean> = {
+	VLOOKUP: (k) => k !== 1, HLOOKUP: (k) => k !== 1, MATCH: (k) => k !== 1, LOOKUP: (k) => k === 0, INDEX: (k) => k > 0, OFFSET: (k) => k > 0,
+	COUNTIF: (k) => k === 1, SUMIF: (k) => k === 1, AVERAGEIF: (k) => k === 1, COUNTIFS: (k) => k % 2 === 1, SUMIFS: (k) => k > 0 && k % 2 === 0, AVERAGEIFS: (k) => k > 0 && k % 2 === 0,
+	LARGE: (k) => k === 1, SMALL: (k) => k === 1, RANK: (k) => k !== 1,
+};
+
 /**
- * An old formula (not an array formula) as Excel reads it: a range used where one value goes, outside any function's
- * arguments (=B:B, =A1:A9*2), takes the cell in the formula's own row or column, as "@" asks. Ranges inside a call are
- * left: whether one is taken whole depends on the function. A formula with a union (A1:A2,B1:B2) is left too.
+ * An old formula (not an array formula) as Excel reads it: a range used where one value goes (=B:B, =A1:A9*2,
+ * =VLOOKUP(A:A,…), =IF(A:A>1,…)) takes the cell in the formula's own row or column, as "@" asks. Ranges in other
+ * functions' arguments are left as they are. A formula with a union (A1:A2,B1:B2) is left too.
  */
 export function legacyIntersect(formula: string): string {
 	const t = lex(formula);
 	const at0 = (i: number) => at(t, i);
-	// What each open "(" is: a call's or a grouping's.
-	const stack: boolean[] = [];
-	let out = "", changed = false, spaced = false, expectOperand = true;
+	// Each open "(" : the call it belongs to (null for a grouping), which argument it's at, and whether one value goes there.
+	const stack: { fn: string | null; arg: number; outer: boolean; one: boolean }[] = [];
+	const takes = (fn: string, arg: number) => ONE_VALUE.has(fn) || !!ONE_VALUE_AT[fn]?.(arg);
+	let out = "", changed = false, spaced = false, expectOperand = true, braces = 0;
 	for (let i = 0; i < t.length; i++) {
 		const tok = at0(i);
-		const inCall = stack.includes(true);
-		if (!inCall && expectOperand && (tok.k === "name" || tok.k === "num" || tok.k === "sheet")) {
+		const one = !braces && (stack.at(-1)?.one ?? true);
+		if (one && expectOperand && (tok.k === "name" || tok.k === "num" || tok.k === "sheet")) {
 			let end = operandEnd(t, i);
 			// Rows (3:5, Sheet1!3:5), which a reference's parts don't cover.
 			const first = tok.k === "num" ? i : at0(i + 1).k === "!" && at0(i + 2).k === "num" ? i + 2 : -1;
@@ -760,23 +772,31 @@ export function legacyIntersect(formula: string): string {
 				}
 			}
 		}
+		const top = stack.at(-1);
 		if (tok.k === "(") {
-			stack.push(i > 0 && at0(i - 1).k === "name");
+			const before = at0(i - 1), fn = i > 0 && before.k === "name" ? before.v.replace(/^(?:_xlfn\.|_xlws\.)+/i, "").toUpperCase() : null;
+			stack.push({ fn, arg: 0, outer: one, one: one && (fn === null || takes(fn, 0)) });
 			expectOperand = true;
 		} else if (tok.k === ")") {
 			stack.pop();
 			expectOperand = false;
+		} else if (tok.v === "{" || tok.v === "}") {
+			braces += tok.v === "{" ? 1 : -1;
+			expectOperand = false;
 		} else if (tok.k === ",") {
-			if (!stack.length) return formula;
+			if (!braces) {
+				if (!top || (top.fn === null && top.one)) return formula;
+				if (top.fn !== null) top.one = top.outer && takes(top.fn, ++top.arg);
+			}
 			expectOperand = true;
 		} else if (tok.k === "@") {
 			// Already intersected: what follows is left as it is.
 			expectOperand = false;
 		} else if (tok.k === "other") {
-			expectOperand = tok.v !== "%" && tok.v !== "}";
+			expectOperand = tok.v !== "%";
 		} else if (tok.k === "ws") {
-			// A space between references intersects them; left as it is.
-			if (!inCall) spaced = true;
+			// A space between references intersects them; left as it is. Around operators it means nothing.
+			if (one && !expectOperand && (["name", "num", "sheet", "("].includes(at0(i + 1).k))) spaced = true;
 		} else {
 			expectOperand = false;
 		}

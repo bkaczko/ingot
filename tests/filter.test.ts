@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
-import { ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, inPeriod, meets, readAutoFilter, saveFilter } from "../src/filter";
+import { ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, inPeriod, meets, readAutoFilter, saveFilter, tickedDates } from "../src/filter";
+import { smallBook } from "./small-book";
 import type { Cell, Sheet } from "../src/xlsx";
 import { readWorkbook } from "../src/xlsx";
 
@@ -217,4 +218,20 @@ test("reads, works out and saves filters by date period, colour and icon", async
 	assert.match(await z.file("xl/styles.xml")!.async("string"), /<dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"\/><bgColor rgb="FF00FF00"\/><\/patternFill><\/fill><\/dxf><\/dxfs>/);
 	// Only row 5 is green and in December.
 	assert.match(ws, /<row r="2"[^>]*hidden="1"/);
+});
+
+test("dates ticked in a filter are saved as days, or to the second when only some of a day's are ticked", () => {
+	const cells = new Map<string, Cell>([["A2", 46000], ["A3", 46000.5], ["A4", 46001], ["A5", 0.25], ["A6", "x"]].map(([ref, value]) => [ref as string, { value: value as number, text: String(value) }]));
+	const sheet = { name: "S", cells, rows: 6, cols: 1 } as Sheet, f = { range: { r1: 1, c1: 1, r2: 6, c2: 1 }, columns: new Map<number, ColumnFilter>() };
+	const ticked = (values: string[]) => tickedDates(sheet, f, 1, { values, blank: false }, () => true);
+	assert.deepEqual(ticked(["46000", "46000.5", "x"]), { values: ["x"], blank: false, dates: [{ grouping: "day", year: 2025, month: 12, day: 9 }] });
+	assert.deepEqual(ticked(["46000.5", "0.25"]), { values: ["0.25"], blank: false, dates: [{ grouping: "second", year: 2025, month: 12, day: 9, hour: 12, minute: 0, second: 0 }] });
+	for (const values of [["46000"], ["46000.5", "46001"], ["0.25", "46000"]]) assert.deepEqual(hiddenBy(sheet, { ...f, columns: new Map([[1, ticked(values)]]) }), hiddenBy(sheet, { ...f, columns: new Map([[1, { values, blank: false }]]) }));
+});
+
+test("a filter kept in a saved Custom View isn't the sheet's own", async () => {
+	const view = '<customSheetViews><customSheetView guid="{1}"><autoFilter ref="A1:A3"><filterColumn colId="0"><filters><filter val="1"/></filters></filterColumn></autoFilter></customSheetView></customSheetViews>';
+	const rows = '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>';
+	assert.equal((await readWorkbook(await smallBook({ S: rows + view }), parseXml)).sheets[0]!.autoFilters, undefined);
+	assert.equal((await readWorkbook(await smallBook({ S: `${rows}<autoFilter ref="A1:A9"/>${view}` }), parseXml)).sheets[0]!.autoFilters?.[0]?.range.r2, 9);
 });

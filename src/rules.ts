@@ -334,7 +334,8 @@ export interface ValidationSpec {
 	allowBlank: boolean;
 	/** A list shows its arrow. */
 	arrow: boolean;
-	errorStyle: "stop" | "warning" | "information";
+	/** "none": the error message is off, so a wrong entry goes in. */
+	errorStyle: "stop" | "warning" | "information" | "none";
 	errorTitle?: string;
 	error?: string;
 	promptTitle?: string;
@@ -386,13 +387,13 @@ export async function setValidation(data: ArrayBuffer | Uint8Array, sheetName: s
 		}
 		const dv = newElement(doc, "dataValidation");
 		dv.setAttribute("type", spec.type);
-		if (spec.errorStyle !== "stop") dv.setAttribute("errorStyle", spec.errorStyle);
+		if (spec.errorStyle !== "stop" && spec.errorStyle !== "none") dv.setAttribute("errorStyle", spec.errorStyle);
 		if (spec.type !== "list" && spec.type !== "custom" && spec.operator && spec.operator !== "between") dv.setAttribute("operator", spec.operator);
 		if (spec.allowBlank) dv.setAttribute("allowBlank", "1");
 		// Excel's showDropDown="1" hides the arrow.
 		if (spec.type === "list" && !spec.arrow) dv.setAttribute("showDropDown", "1");
 		dv.setAttribute("showInputMessage", "1");
-		dv.setAttribute("showErrorMessage", "1");
+		dv.setAttribute("showErrorMessage", spec.errorStyle === "none" ? "0" : "1");
 		for (const [k, v] of [["errorTitle", spec.errorTitle], ["error", spec.error], ["promptTitle", spec.promptTitle ?? prompt.promptTitle], ["prompt", spec.prompt ?? prompt.prompt]] as const) {
 			// Excel repairs a file whose titles pass 32 characters or messages 255, dropping the check.
 			if (v) dv.setAttribute(k, v.slice(0, k.endsWith("Title") ? 32 : 255).replace(/[\uD800-\uDBFF]$/, ""));

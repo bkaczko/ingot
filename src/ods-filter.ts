@@ -24,23 +24,37 @@ export function odsRange(text: string): { sheet: string; rect: Rect } | null {
 
 const quoteSheet = (s: string) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s) ? s : `'${s.replace(/'/g, "''")}'`);
 
+/** Text as itself in Excel's condition, where * and ? are wildcards; and back. */
+const literal = (v: string) => v.replace(/[*?~]/g, "~$&");
+const plain = (v: string) => v.replace(/~([*?~])/g, "$1");
+
 /** The conditions LibreOffice saves, and Excel's for each. Text ones become wildcards, as Excel saves them. */
 const TO_EXCEL: Record<string, (v: string) => [FilterOp, string]> = {
-	"=": (v) => ["equal", v], "!=": (v) => ["notEqual", v], "<": (v) => ["lessThan", v], ">": (v) => ["greaterThan", v],
+	"=": (v) => ["equal", literal(v)], "!=": (v) => ["notEqual", literal(v)], "<": (v) => ["lessThan", v], ">": (v) => ["greaterThan", v],
 	"<=": (v) => ["lessThanOrEqual", v], ">=": (v) => ["greaterThanOrEqual", v],
-	contains: (v) => ["equal", `*${v}*`], "!contains": (v) => ["notEqual", `*${v}*`],
-	"begins": (v) => ["equal", `${v}*`], "!begins": (v) => ["notEqual", `${v}*`],
-	"ends": (v) => ["equal", `*${v}`], "!ends": (v) => ["notEqual", `*${v}`],
+	contains: (v) => ["equal", `*${literal(v)}*`], "does-not-contain": (v) => ["notEqual", `*${literal(v)}*`],
+	"begins-with": (v) => ["equal", `${literal(v)}*`], "does-not-begin-with": (v) => ["notEqual", `${literal(v)}*`],
+	"ends-with": (v) => ["equal", `*${literal(v)}`], "does-not-end-with": (v) => ["notEqual", `*${literal(v)}`],
+	empty: () => ["equal", " "], "!empty": () => ["notEqual", " "],
 };
+/** Words Ingot wrote up to 0.3.9, which LibreOffice doesn't know. */
+const OLD_WORDS: Record<string, string> = { "!contains": "does-not-contain", begins: "begins-with", "!begins": "does-not-begin-with", ends: "ends-with", "!ends": "does-not-end-with" };
+
+/** Text without a wildcard in it (~* is itself), after, before or between Excel's own *. */
+const [INNER, START, END, PLAIN] = ["^\\*(T)\\*$", "^(T)\\*$", "^\\*(T)$", "^(T)$"].map((p) => new RegExp(p.replace("T", "(?:[^*?~]|~[*?~]|~(?![*?~]))+"))) as [RegExp, RegExp, RegExp, RegExp];
 
 /** A condition of Excel's custom filter as LibreOffice's operator and value. */
 function toOds(op: FilterOp, val: string): [string, string] {
-	const inner = /^\*([^*?]+)\*$/.exec(val), start = /^([^*?]+)\*$/.exec(val), end = /^\*([^*?]+)$/.exec(val);
+	const inner = INNER.exec(val), start = START.exec(val), end = END.exec(val);
 	const not = op === "notEqual";
-	if ((op === "equal" || not) && inner) return [not ? "!contains" : "contains", inner[1]!];
-	if ((op === "equal" || not) && start) return [not ? "!begins" : "begins", start[1]!];
-	if ((op === "equal" || not) && end) return [not ? "!ends" : "ends", end[1]!];
-	return [({ equal: "=", notEqual: "!=", lessThan: "<", greaterThan: ">", lessThanOrEqual: "<=", greaterThanOrEqual: ">=" } as const)[op], val];
+	if (op === "equal" || not) {
+		if (!val.trim()) return [not ? "!empty" : "empty", ""];
+		if (inner) return [not ? "does-not-contain" : "contains", plain(inner[1]!)];
+		if (start) return [not ? "does-not-begin-with" : "begins-with", plain(start[1]!)];
+		if (end) return [not ? "does-not-end-with" : "ends-with", plain(end[1]!)];
+		return [not ? "!=" : "=", plain(val)];
+	}
+	return [({ lessThan: "<", greaterThan: ">", lessThanOrEqual: "<=", greaterThanOrEqual: ">=" } as const)[op], val];
 }
 
 interface Cond { field: number; op: string; value: string; set: string[]; numeric: boolean; color?: string }
@@ -103,7 +117,7 @@ export function readOdsFilters(spreadsheet: Element): Map<string, AutoFilter> {
 						const g = byField.get(field) ?? { conds: [], or };
 						g.or = or;
 						const color = k.getAttributeNS(LOEXT, "data-type") || undefined;
-						g.conds.push({ field, op: attr(k, "operator") ?? "=", value: attr(k, "value") ?? "", set: kids(k, "filter-set-item").map((s) => attr(s, "value") ?? ""), numeric: attr(k, "data-type") === "number", ...color ? { color } : {} });
+						g.conds.push({ field, op: OLD_WORDS[attr(k, "operator") ?? ""] ?? attr(k, "operator") ?? "=", value: attr(k, "value") ?? "", set: kids(k, "filter-set-item").map((s) => attr(s, "value") ?? ""), numeric: attr(k, "data-type") === "number", ...color ? { color } : {} });
 						byField.set(field, g);
 					}
 				}
@@ -153,6 +167,8 @@ export function odsFilterProblem(af: AutoFilter): string | null {
 		if ("dynamic" in f) return "an above or below average filter";
 		if ("period" in f) return "a filter by date period";
 		if ("icon" in f) return "a filter by icon";
+		// LibreOffice reads * and ? in a condition as themselves.
+		if ("custom" in f && f.custom.some((c) => (c.op === "equal" || c.op === "notEqual") && c.val.trim() && ![INNER, START, END, PLAIN].some((p) => p.test(c.val)))) return "a filter with * or ? standing for other characters";
 	}
 	return null;
 }
@@ -284,8 +300,8 @@ export function writeOdsFilter(doc: Document, spreadsheet: Element, sheet: strin
 			const all = valueItems(f, col, af, ctx);
 			if (!all.length) continue;
 			// LibreOffice 7's form: one condition with each ticked value as an item.
-			const c = cond("=", all[0]!);
-			for (const v of all) {
+			const c = cond(all.length === 1 && !all[0] ? "empty" : "=", all[0]!);
+			for (const v of all.some((v) => v) ? all : []) {
 				const item = make("filter-set-item");
 				item.setAttributeNS(ns, "table:value", v);
 				c.appendChild(item);

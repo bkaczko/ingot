@@ -2,6 +2,7 @@ import { TFile } from "obsidian";
 import { indexToCol, parseTarget } from "./xlsx";
 import type IngotPlugin from "./main";
 import { LINKED, isSheetFile } from "./files";
+import { relinked, withoutFences } from "./note-links";
 
 /** A note pointing at a cell: `[[Budget.xlsx#Budget!E10]]`, `![[...]]` or `` `cell: Budget.xlsx#Budget!E10` ``. */
 export interface NoteRef {
@@ -14,9 +15,6 @@ export interface NoteRef {
 }
 
 const CELL_CODE = /`cell:\s*([^`]+)`/gi;
-/** Fenced code blocks, where `cell:` is just text. */
-const FENCED = /^(```|~~~)[^\n]*\n[\s\S]*?^\1/gm;
-
 /**
  * Which notes point at which cells, so the grid can mark them. Links come from Obsidian's metadata cache; `cell:` values
  * are inline code, which the cache doesn't index, so those are found by scanning the note's text.
@@ -47,7 +45,7 @@ export class NoteRefIndex {
 		if (LINKED.test(content)) {
 			const cache = metadataCache.getFileCache(file);
 			for (const l of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) add(l.link);
-			for (const m of content.replace(FENCED, "").matchAll(CELL_CODE)) if (m[1]) add(m[1]);
+			for (const m of withoutFences(content).matchAll(CELL_CODE)) if (m[1]) add(m[1]);
 		}
 
 		const before = JSON.stringify(this.byNote.get(file.path) ?? []);
@@ -84,15 +82,22 @@ export class NoteRefIndex {
 			};
 			let did = false;
 			await vault.process(note, (text) => {
-				const out = text
-					.replace(/(!?\[\[)([^\]|]+)/g, (m: string, open: string, spec: string) => open + fix(spec))
-					.replace(/(`cell:\s*)([^`]+)/gi, (m: string, open: string, spec: string) => open + fix(spec));
+				const out = relinked(text, to, fix);
 				did = out !== text;
 				return out;
 			});
-			if (did) changed++;
+			if (did) {
+				changed++;
+				// Until the note is looked at again, so that undoing at once finds it.
+				this.byNote.set(path, (this.byNote.get(path) ?? []).map((r) => (r.workbook === workbook && r.sheet?.toLowerCase() === from.toLowerCase() ? { ...r, sheet: to } : r)));
+			}
 		}
 		return changed;
+	}
+
+	/** Whether any note points at a workbook's cells. */
+	pointAt(workbook: string): boolean {
+		return [...this.byNote.values()].some((refs) => refs.some((r) => r.workbook === workbook));
 	}
 
 	/** Notes pointing at cells of one sheet, keyed by cell reference. */

@@ -12,7 +12,7 @@ import { MergeError, replaceMerges, setMerge } from "./merge";
 import { type Copied, type CopyExtras, copyExtras, hasExtras, putBlocks } from "./copy-extras";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy, tableBlock } from "./sort";
 import { SortLevel, SortModal } from "./sort-modal";
-import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter } from "./filter";
+import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter, tickedDates } from "./filter";
 import { FilterModal } from "./filter-modal";
 import { fillValues, runsOf } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
@@ -22,7 +22,7 @@ import { CheckBook, CondLook, ListChoice, Validation, WorkedCheck, checkAllows, 
 import { formatNumber, isDateFormat } from "./format";
 import { Picture, isQuarter, readPictures } from "./pictures";
 import { parseTsv, toHtml, toTsv } from "./clipboard";
-import { type CellInput, type Judge, Refused } from "./editing";
+import { type CellInput, type Judge, Refused, isHeading } from "./editing";
 import { fitNumber, headerFor, headerParts, paperSize, partRuns, pieces, spill } from "./print-page";
 import { MAX_COL, MAX_ROW, Shift, moveFormula, parseRefBody, shiftedFrom, transposeFormula, withoutHidden } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
@@ -44,7 +44,7 @@ import { fillDownTo, jump } from "./jump";
 import { BorderLine, BorderPreset, CellFormat, CellStyle, FormatChange, RichRun, adjustDecimals, applyCellFormats, applyFormat, clearPartFonts, setColumnWidths, setHidden, setOutline, setRowHeights, unprotectSheet } from "./styles";
 import { MAX_OUTLINE, OutlineGroup, groupBySummary, outlineGroups, summaryButton, toggleGroup } from "./outline";
 import { parseXml, serializeXml as serialize } from "./xml";
-import { TypedContext, editText, isFractionFormat, typedValue } from "./typed";
+import { TypedContext, editText, isFractionFormat, isPercentFormat, typedValue } from "./typed";
 import { chartShapes, drawChart } from "./charts";
 import type { ChartResult } from "./chart-read";
 import { readChartsInWorker } from "./chart-client";
@@ -1851,8 +1851,8 @@ export class XlsxView extends FileView {
 					new Notice("This slicer's table has no filter buttons. Turn them on (Add filters in the table's cell menu) to filter it from the slicer.");
 					return;
 				}
-				const all = slicer.buttons.map((x) => x.text);
-				let picked = new Set(slicer.buttons.filter((x) => x.picked).map((x) => x.text));
+				const every = slicer.items ?? slicer.buttons, all = every.map((x) => x.text);
+				let picked = new Set(every.filter((x) => x.picked).map((x) => x.text));
 				if (evt.ctrlKey || evt.metaKey) {
 					if (picked.has(b.text)) picked.delete(b.text);
 					else picked.add(b.text);
@@ -1860,7 +1860,7 @@ export class XlsxView extends FileView {
 				} else picked = new Set([b.text]);
 				const columns = new Map<number, ColumnFilter>(f.columns);
 				if (all.every((t) => picked.has(t))) columns.delete(slicer.col!);
-				else columns.set(slicer.col!, { values: [...picked].filter((t) => t !== "(blank)"), blank: picked.has("(blank)") });
+				else columns.set(slicer.col!, tickedDates(sheet, f, slicer.col!, { values: [...picked].filter((t) => t !== "(blank)"), blank: picked.has("(blank)") }, (c) => this.isDayCell(c), !!this.workbook?.date1904));
 				void this.changeFilter(sheet, f, { columns });
 			});
 		}
@@ -1969,7 +1969,7 @@ export class XlsxView extends FileView {
 	private pickPivot(slicer: NonNullable<Picture["slicer"]>, b: NonNullable<Picture["slicer"]>["buttons"][number], adding: boolean): void {
 		const file = this.file;
 		if (!file || b.item === undefined || this.cantChange() || this.pivotsLocked("change its pivot tables")) return;
-		let picked = new Set(slicer.buttons.filter((x) => x.picked && x.item !== undefined).map((x) => x.item!));
+		let picked = new Set((slicer.items ?? slicer.buttons).filter((x) => x.picked && x.item !== undefined).map((x) => x.item!));
 		if (adding) {
 			if (picked.has(b.item)) picked.delete(b.item);
 			else picked.add(b.item);
@@ -2423,6 +2423,7 @@ export class XlsxView extends FileView {
 			sort: (descending) => void this.sortCells(sheet, { r1: f.range.r1 + 1, c1: f.range.c1, r2: f.range.r2, c2: f.range.c2 }, descending, col),
 			apply: (keep) => {
 				const columns = new Map<number, ColumnFilter>(f.columns);
+				if (keep && "values" in keep && dates && !ods) keep = tickedDates(sheet, f, col, keep, (c) => this.isDayCell(c), !!this.workbook?.date1904);
 				// A number, money, percent or date typed in a condition is the number Excel saves.
 				if (keep && "custom" in keep) keep = { ...keep, custom: keep.custom.map((c) => {
 					if (/(^|[^~])[*?]/.test(c.val)) return c;
@@ -2900,6 +2901,11 @@ export class XlsxView extends FileView {
 
 	/** Whether a cell's number format shows it as a date, as a filter's date groups need. */
 	private isDateCell = (c: Cell): boolean => isDateFormat(this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "");
+
+	/** Whether a cell's number format shows a day, not only a time or how long something took. */
+	private isDayCell(c: Cell): boolean {
+		return this.isDateCell(c) && /[yd]/i.test((this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "").replace(/"[^"]*"|\\.|\[[^\]]*\]/g, ""));
+	}
 
 	/** Saves a change to a filter, and the rows it hides, as one undo step. */
 	private async changeFilter(sheet: Sheet, f: AutoFilter, how: { columns?: Map<number, ColumnFilter>; add?: boolean; remove?: boolean }): Promise<void> {
@@ -3583,7 +3589,7 @@ export class XlsxView extends FileView {
 
 	private typedContext(cell: Cell | undefined, style = cell?.style ?? 0): TypedContext {
 		const wb = this.workbook, fmt = wb?.styles?.[style]?.fmt;
-		return { csv: !!this.file && isCsv(this.file), date1904: wb?.date1904, text: fmt === "@", fraction: isFractionFormat(fmt) };
+		return { csv: !!this.file && isCsv(this.file), date1904: wb?.date1904, text: fmt === "@", fraction: isFractionFormat(fmt), percent: isPercentFormat(fmt) };
 	}
 
 	/** What typing in a cell goes by, which an empty one's format counts for too. */
@@ -4075,12 +4081,14 @@ export class XlsxView extends FileView {
 				return moveFormula(f, vertical ? by : 0, vertical ? 0 : by);
 			}, { back: backward, date1904: !!this.workbook?.date1904, beside });
 			const errors = new Set(sources.filter((x) => x.error).map((x) => x.value));
+			// Text keeps the looks of its parts, as Ctrl+D has it.
+			const looks = held.map((i) => this.contents(sheet, refOf(at[i]!)));
 			// A formula filled from one that doesn't spill stays the old kind, as in Excel, and an array formula stays one.
 			const array = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !!c.spill; });
 			const legacy = sources.some((x) => x.formula) && at.every((k) => { const c = sheet.cells.get(refOf(k)); return !c?.formula || !c.spill; });
 			for (const k of to.keys()) if (!steps.includes(k)) inputs.push({ ref: refOf(to[k]!), input: "", value: null, style: source(refOf(at[k % at.length]!)).style });
 			out.forEach((o, k) => {
-				inputs.push({ ref: refOf(to[steps[k]!]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(o.vm ? { vm: o.vm } : {}), ...(o.input.startsWith("=") ? { ...(legacy ? { legacy: true } : {}), ...(array ? { array: true } : {}) } : errors.has(o.value ?? null) ? { error: true } : {}) });
+				inputs.push({ ref: refOf(to[steps[k]!]!), input: o.input, ...(o.input ? {} : { value: o.value ?? null }), ...(o.style !== undefined ? { style: o.style } : {}), ...(o.vm ? { vm: o.vm } : {}), ...(!o.input && typeof o.value === "string" && looks[k % looks.length]?.rich && looks[k % looks.length]!.value === o.value ? { rich: looks[k % looks.length]!.rich } : {}), ...(o.input.startsWith("=") ? { ...(legacy ? { legacy: true } : {}), ...(array ? { array: true } : {}) } : errors.has(o.value ?? null) ? { error: true } : {}) });
 			});
 		}
 		// Merged cells filled from come again every time their rows (or columns) do.
@@ -4377,7 +4385,7 @@ export class XlsxView extends FileView {
 				}
 				// Formulas (and values) without the copied cells' formats keep the formats already there.
 				const { style, ...rest } = cell;
-				pasted.set(ref, mode === "formulas" || mode === "values" ? { ...rest, ref, input: v } : { ...rest, ...(style !== undefined ? { style } : {}), ref, input: v });
+				pasted.set(ref, mode === "formulas" || mode === "values" ? { ...rest, ref, input: v } : { ...rest, ...(style !== undefined ? { style } : {}), ...(own ? {} : { pasted: true }), ref, input: v });
 			}
 		}
 		// Whole columns or rows take the place of all that was there, not only of as much as they hold.
@@ -5743,7 +5751,17 @@ export class XlsxView extends FileView {
 						return;
 					}
 					if (this.cantChange() || this.refuseLocked(sheet, inputs.map((i) => i.ref))) return;
-					void this.plugin.editor.editMany(this.file, sheet.name, inputs).then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
+					const file = this.file, wb = this.workbook!, editor = this.plugin.editor;
+					// A table's headings first: formulas are read by the names they have then.
+					const heads = inputs.filter((i) => isHeading(wb, sheet.name, i.ref)), others = inputs.filter((i) => !heads.includes(i));
+					const save = async () => {
+						if (!heads.length || !others.length) return editor.editMany(file, sheet.name, inputs);
+						await editor.editMany(file, sheet.name, heads);
+						const step = editor.lastStep(file.path);
+						await editor.editMany(file, sheet.name, others);
+						editor.joinSteps(file.path, step);
+					};
+					void save().then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
 				});
 			},
 			close: () => {

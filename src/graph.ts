@@ -57,6 +57,8 @@ interface Parsed {
 	key: string;
 	refs: Ref[];
 	names: string[];
+	/** Names written with the sheet they belong to (Data!Rate). */
+	scoped: { sheet: string; name: string }[];
 	numbers: string[];
 	dynamic: boolean;
 }
@@ -64,15 +66,15 @@ interface Parsed {
 const MAX_ROW = 1048576;
 const MAX_COL = 16384;
 
-const SHEET = String.raw`(?:'((?:[^']|'')+)'|(\[\d+\][^\s!'"(),;=<>+\-*/^&]*|[A-Za-z_][\w.]*(?::[A-Za-z_][\w.]*)?))!`;
+const SHEET = String.raw`(?:'((?:[^']|'')+)'|(\[\d+\][^\s!'"(),;=<>+\-*/^&]*|[\p{L}_][\p{L}\p{N}_.]*(?::[\p{L}_][\p{L}\p{N}_.]*)?))!`;
 const CELL = String.raw`\$?[A-Z]{1,3}\$?\d+`;
 // One token at a time, left to right: a string, a reference (with or without its sheet), a name or function, a number.
 const TOKEN = new RegExp(
 	String.raw`("(?:[^"]|"")*")` +
-		String.raw`|(?:${SHEET})?(${CELL}(?::${CELL})?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w(.!\[])` +
-		String.raw`|([A-Za-z_\\][\w.]*)(\s*[([])?` +
+		String.raw`|(?:${SHEET})?(${CELL}(?::${CELL})?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\p{L}\p{N}_(.!\[])` +
+		String.raw`|(?:${SHEET})?([\p{L}_\\][\p{L}\p{N}_.]*)(\s*[(\[])?` +
 		String.raw`|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+)`,
-	"g",
+	"giu",
 );
 
 const DYNAMIC_FUNCTIONS = new Set(["INDIRECT", "OFFSET"]);
@@ -132,8 +134,8 @@ const quote = (sheet: string) => `'${sheet.replace(/'/g, "''")}'`;
 const unquote = (s: string) => s.replace(/^'(.*)'$/, "$1").replace(/''/g, "'");
 const absolute = (range: string) => range.replace(/\$?([A-Z]{1,3})\$?(\d+)/g, (_m, c: string, r: string) => `$${c}$${r}`);
 
-const THREE_D = /(^|[^\w.'\]])(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*:[A-Za-z_][\w.]*))!(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)/g;
-const SPILL = /(^|[^\w.$'])((?:'(?:[^']|'')+'|[A-Za-z_][\w.]*)!)?\$?([A-Z]{1,3})\$?(\d+)#/g;
+const THREE_D = /(^|[^\p{L}\p{N}_.'\]])(?:'((?:[^']|'')+)'|([\p{L}_][\p{L}\p{N}_.]*:[\p{L}_][\p{L}\p{N}_.]*))!(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)/gu;
+const SPILL = /(^|[^\p{L}\p{N}_.$'])((?:'(?:[^']|'')+'|[\p{L}_][\p{L}\p{N}_.]*)!)?\$?([A-Z]{1,3})\$?(\d+)#/gu;
 
 /**
  * Rewrites what the tokenizer can't follow into plain references: Sales[Amount] and [@Amount] become the cells of that
@@ -266,17 +268,17 @@ function tableRange(t: TableDef, inner: string, row: number): string | null {
 /** Splits a formula (without its "=") into what it reads. `row`/`col` place it, for the fill-independent key. */
 export function parseFormula(raw: string, row: number, col: number, ctx?: FormulaContext): Parsed {
 	const formula = ctx ? expandReferences(raw, row, col, ctx) : raw;
-	const out: Parsed = { key: "", refs: [], names: [], numbers: [], dynamic: false };
+	const out: Parsed = { key: "", refs: [], names: [], scoped: [], numbers: [], dynamic: false };
 	let key = "";
 	let last = 0;
 	for (const m of formula.matchAll(TOKEN)) {
-		const [whole, str, quoted, bare, ref, ident, call, num] = m;
+		const [whole, str, quoted, bare, ref, ofQuoted, ofBare, ident, call, num] = m;
 		key += formula.slice(last, m.index);
 		last = m.index + whole.length;
 		if (str !== undefined) {
 			key += str;
 		} else if (ref !== undefined) {
-			const p = parseRef(ref);
+			const p = parseRef(ref.toUpperCase());
 			const sheetName = quoted !== undefined ? quoted.replace(/''/g, "'") : bare;
 			const ext = sheetName ? /^\[(\d+)\]/.exec(sheetName) : null;
 			if (!p || sheetName?.includes(":")) {
@@ -291,6 +293,22 @@ export function parseFormula(raw: string, row: number, col: number, ctx?: Formul
 			key += `${sheetName === undefined ? "" : `'${sheetName}'!`}${p.whole === "cols" ? "" : rel(rect.r1, row, abs.r1, "R")}${p.whole === "rows" ? "" : rel(rect.c1, col, abs.c1, "C")}:${p.whole === "cols" ? "" : rel(rect.r2, row, abs.r2, "R")}${p.whole === "rows" ? "" : rel(rect.c2, col, abs.c2, "C")}`;
 		} else if (ident !== undefined) {
 			key += whole;
+			const of = ofQuoted !== undefined ? ofQuoted.replace(/''/g, "'") : ofBare, book = of === undefined ? null : /^\[(\d+)\]/.exec(of);
+			if (book?.[1] === "0" && !call?.trim()) {
+				// [0] is the workbook itself.
+				const sheet = of!.slice(3);
+				if (sheet) out.scoped.push({ sheet, name: ident });
+				else out.names.push(ident);
+				continue;
+			}
+			if (book) {
+				out.refs.push({ rect: { r1: 1, c1: 1, r2: 1, c2: 1 }, abs: { r1: true, c1: true, r2: true, c2: true }, external: book[1] });
+				continue;
+			}
+			if (of !== undefined && !call?.trim()) {
+				out.scoped.push({ sheet: of, name: ident });
+				continue;
+			}
 			const name = ident.toUpperCase().replace(/^_XLFN\.|^_XLWS\./, "");
 			if (call?.trim() === "(") {
 				if (DYNAMIC_FUNCTIONS.has(name)) out.dynamic = true;
@@ -468,24 +486,31 @@ export function buildGraph(wb: Workbook): FormulaGraph {
 		if (rect.r1 > rect.r2 || rect.c1 > rect.c2) return;
 		reads.push({ sheet, rect, block: b });
 	};
+	// A name's cells, through the names it's made of; one for a typed-in value (TaxRate = 0.0725) is a node of its own.
+	const readName = (b: Block, ident: string, sheet: Sheet, met: Set<string>) => {
+		const name = definedName(wb, ident, sheet);
+		if (!name || met.has(`${name.scope ?? ""}!${name.name}`)) return;
+		met.add(`${name.scope ?? ""}!${name.name}`);
+		const p = parseFormula(name.formula.replace(/^=/, ""), 1, 1, contexts.get(b.sheet));
+		for (const ref of p.refs) readRef(b, ref, true);
+		const inner = [...p.names.map((n) => ({ name: n, sheet })), ...p.scoped.flatMap((n) => { const s = sheetByName.get(n.sheet.toLowerCase()); return s ? [{ name: n.name, sheet: s }] : []; })].filter((n) => definedName(wb, n.name, n.sheet));
+		for (const n of inner) readName(b, n.name, n.sheet, met);
+		if (p.refs.length || inner.length) return;
+		let n = namedConstants.get(name.name);
+		if (!n) {
+			n = { id: `name:${name.name}`, kind: "constant", sheet: "", range: name.name, cells: 0, label: name.formula.replace(/^=/, "") };
+			namedConstants.set(name.name, n);
+			nodes.push(n);
+		}
+		add(n.id, b.node.id);
+	};
 	for (const b of blocks) {
 		for (const ref of b.parsed.refs) readRef(b, ref, false);
-		for (const ident of b.parsed.names) {
-			const name = definedName(wb, ident, b.sheet);
-			if (!name) continue;
-			const p = parseFormula(name.formula.replace(/^=/, ""), 1, 1, contexts.get(b.sheet));
-			if (p.refs.length) {
-				for (const ref of p.refs) readRef(b, ref, true);
-				continue;
-			}
-			// A name for a typed-in value (TaxRate = 0.0725).
-			let n = namedConstants.get(name.name);
-			if (!n) {
-				n = { id: `name:${name.name}`, kind: "constant", sheet: "", range: name.name, cells: 0, label: name.formula.replace(/^=/, "") };
-				namedConstants.set(name.name, n);
-				nodes.push(n);
-			}
-			add(n.id, b.node.id);
+		const met = new Set<string>();
+		for (const ident of b.parsed.names) readName(b, ident, b.sheet, met);
+		for (const n of b.parsed.scoped) {
+			const sheet = sheetByName.get(n.sheet.toLowerCase());
+			if (sheet) readName(b, n.name, sheet, met);
 		}
 	}
 

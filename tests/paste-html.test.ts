@@ -37,3 +37,18 @@ test("reads Google Sheets' inline styles, and keeps line breaks in a cell", () =
 	assert.equal(cssColor("transparent"), null);
 	assert.equal(cssColor("#abc"), "#aabbcc");
 });
+
+test("text around tables, several tables and tables inside others all come along", () => {
+	const texts = (s: string) => readPastedHtml(html(s))?.map((r) => r.map((c) => c?.text ?? null));
+	assert.deepEqual(texts("<html><body><h1>Prices</h1><p>May</p><table><tr><td>a</td><td>1</td></tr></table><p>Total 1</p><table><tr><td>b</td></tr></table></body></html>"),
+		[["Prices", ""], ["May", ""], ["a", "1"], ["Total 1", ""], ["b", ""]]);
+	assert.deepEqual(texts("<html><body><table><tr><td><table><tr><td>x</td><td>y</td></tr></table></td></tr></table></body></html>"), [["x", "y"]]);
+	assert.equal(texts("<html><body><table><tr><td>a</td><td><table><tr><td>in</td></tr></table></td></tr><tr><td>b</td><td>2</td></tr></table></body></html>")?.length, 2);
+});
+
+test("tables laid out side by side or with empty cells round them keep their rows", () => {
+	const texts = (s: string) => readPastedHtml(html(`<html><body>${s}</body></html>`))?.map((r) => r.map((c) => c?.text ?? null));
+	const inner = "<table><tr><td>Name</td><td>Qty</td></tr><tr><td>Ann</td><td>2</td></tr></table>";
+	assert.deepEqual(texts(`<table><tr><td>&#160;</td><td>${inner}</td><td>&#160;</td></tr></table>`), [["Name", "Qty"], ["Ann", "2"]]);
+	assert.deepEqual(texts(`<table><tr><td>h</td><td>i</td></tr><tr><td>${inner}</td><td>${inner}</td></tr></table>`), [["h", "i"], ["Name", "Qty"], ["Ann", "2"], ["Name", "Qty"], ["Ann", "2"]]);
+});

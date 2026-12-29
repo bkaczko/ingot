@@ -464,8 +464,8 @@ export function addRules(rules: XlsRules, stylesXml: string, sheetXml: string[])
 		let id = 400;
 		const list = `<dxfs count="${rules.dxfs.length}">${rules.dxfs.map((d) => d.replace(/<numFmt numFmtId="\d+" formatCode=""\/>/, "").replace('numFmtId="NEXT"', () => `numFmtId="${id++}"`)).join("")}</dxfs>`;
 		styles = /<dxfs\b[^>]*\/>|<dxfs\b[^>]*>[\s\S]*?<\/dxfs>/.test(styles)
-			? styles.replace(/<dxfs\b[^>]*\/>|<dxfs\b[^>]*>[\s\S]*?<\/dxfs>/, list)
-			: styles.replace(/(<tableStyles\b|<colors\b|<extLst\b|<\/styleSheet>)/, `${list}$1`);
+			? styles.replace(/<dxfs\b[^>]*\/>|<dxfs\b[^>]*>[\s\S]*?<\/dxfs>/, () => list)
+			: styles.replace(/(<tableStyles\b|<colors\b|<extLst\b|<\/styleSheet>)/, (at) => list + at);
 	}
 	return { styles, sheets };
 }

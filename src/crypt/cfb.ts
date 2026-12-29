@@ -15,6 +15,9 @@ export class DamagedFile extends Error {
 	}
 }
 
+/** One whose list of parts goes round in a circle: a reader that follows it never gets to the end. */
+export class EndlessFile extends DamagedFile {}
+
 /** Every stream in the file by its path, storages joined with "/". */
 export function readCompound(bytes: Uint8Array): Map<string, Uint8Array> {
 	if (!isCompoundFile(bytes)) throw new DamagedFile();
@@ -45,7 +48,8 @@ export function readCompound(bytes: Uint8Array): Map<string, Uint8Array> {
 	const chain = (start: number, next: number[], limit: number): number[] => {
 		const out: number[] = [];
 		for (let s: number | undefined = start; s !== END; s = next[s]) {
-			if (s === undefined || s >= limit || out.length > limit) throw new DamagedFile();
+			if (out.length > limit) throw new EndlessFile();
+			if (s === undefined || s >= limit) throw new DamagedFile();
 			out.push(s);
 		}
 		return out;

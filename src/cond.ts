@@ -50,7 +50,7 @@ export interface Validation {
 	/** Excel shows no arrow when this is set (its showDropDown="1" means hide it). */
 	noArrow: boolean;
 	allowBlank: boolean;
-	/** "stop" refuses a wrong entry; "warning" and "information" only warn. */
+	/** "stop" refuses a wrong entry; "warning" and "information" only warn; "none" lets it in, its error message being off. */
 	errorStyle: string;
 	error?: string;
 	errorTitle?: string;
@@ -224,10 +224,10 @@ export function sheetValidations(xml: string, parseXml: ParseXml): Validation[] 
 		if (f1 !== undefined) v.formula1 = f1;
 		if (f2 !== undefined) v.formula2 = f2;
 		if (ATTR(el, "operator")) v.operator = ATTR(el, "operator");
-		if (ATTR(el, "showErrorMessage") !== "0" && ATTR(el, "error")) v.error = ATTR(el, "error");
+		if (ATTR(el, "error")) v.error = ATTR(el, "error");
 		if (ATTR(el, "errorTitle")) v.errorTitle = ATTR(el, "errorTitle");
-		// A check whose error message is turned off doesn't stop anything.
-		if (ATTR(el, "showErrorMessage") === "0") v.errorStyle = "none";
+		// A check whose error message is turned off, as it is when the file doesn't say, doesn't stop anything.
+		if (!/^(?:1|true)$/.test(ATTR(el, "showErrorMessage") ?? "")) v.errorStyle = "none";
 		out.push(v);
 	}
 	return out;
@@ -634,6 +634,9 @@ export function onSheet(formula: string, sheet: string): string {
 	return mapRefs(formula, (t) => (t.sheet === undefined && parseRefBody(t.body) ? q + t.body : t.prefix + t.body));
 }
 
+/** A rule about a cell's text that doesn't say which text: it's in another cell, which only its formula names. */
+const byFormula = (rule: CondRule): boolean => rule.text === undefined && !!rule.formulas[0] && /^(?:containsText|notContainsText|beginsWith|endsWith)$/.test(rule.type);
+
 /** The formulas a sheet's rules need the engine for, one per cell. */
 export function formulaJobs(sheet: Sheet, book: Book = { sheets: [sheet], names: [] }): FormulaJob[] {
 	const jobs: FormulaJob[] = [];
@@ -647,7 +650,7 @@ export function formulaJobs(sheet: Sheet, book: Book = { sheets: [sheet], names:
 				if (c.val === undefined || Number.isFinite(Number(c.val)) || simpleOperand(c.val, sheet, 0, 0)) return;
 				jobs.push({ key: `${b}.${i}.stop${k}`, sheet: sheet.name, at: `${indexToCol(from.col)}${from.row}`, formula: put(c.val.replace(/^=/, ""), from) });
 			});
-			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : [];
+			const needs = rule.type === "expression" ? [0] : rule.type === "cellIs" ? rule.formulas.map((_, k) => k) : byFormula(rule) ? [0] : [];
 			for (const k of needs) {
 				const f = rule.formulas[k];
 				if (f === undefined) continue;
@@ -835,6 +838,10 @@ export function conditionalLooks(sheet: Sheet, dxfs: Partial<CellStyle>[], date1
 				}
 				case "expression": hit = truthy(job(0)); break;
 				case "containsText": case "notContainsText": case "beginsWith": case "endsWith": {
+					if (byFormula(rule)) {
+						hit = truthy(job(0));
+						break;
+					}
 					const t = (rule.text ?? "").toLowerCase(), s = (cell?.text ?? "").toLowerCase();
 					hit = rule.type === "containsText" ? s.includes(t) : rule.type === "notContainsText" ? !s.includes(t) : rule.type === "beginsWith" ? s.startsWith(t) : s.endsWith(t);
 					break;

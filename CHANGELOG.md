@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a formula in an older file that uses a whole column or range where one cell goes, such as =VLOOKUP(A:A,…) or =IF(A1:A9>0,…), could show the wrong result once it was worked out again, edited or sorted. It takes the cell in its own row now, as Excel does.
+- Fixed: a table column's new heading couldn't be used in a formula until the file was opened again, and a column with @ in its name broke the table's totals.
+- Pasting from a web page brings the text around a table, and every table, not only the first one.
+- A number typed in a cell that shows percentages is a percent: 60 gives 60%. "5 PM" is a time. Checked against Excel.
+- Fixed: a color rule for text held in another cell colored nothing or the wrong cells.
+- Fixed: filling cells down or across lost the formatting of single words in them.
+- Fixed: a picture added to a password-protected .ods file was saved without protection.
+- Fixed: some damaged .xls and .xlsb files could freeze Obsidian. Ingot opens them or says they're damaged.
+- Fixed: replacing a word in a table's headings and its formulas at once turned the formulas into #REF!.
+- Fixed: a data validation check whose error alert is off still refused entries, and changing one saved a file Excel could call damaged. "Do nothing" in the window is that setting.
+- Fixed: dates ticked in a filter were saved as they're shown, so Excel could hide every row when it applied the filter again.
+- Fixed: whole rows formatted in LibreOffice lost their format in new cells, and when formatted further.
+- Fixed: a number format picked in a file that gives Excel's own format numbers another meaning could show as something else.
+- Fixed: a filter that belongs to a saved Custom View showed as the sheet's own and couldn't be removed.
+- A new border, or No border, also replaces the line the cell beside has on the edge they share. Checked against Excel.
+- Fixed: a table's slicer on a column of dates showed every date as picked when Excel had filtered it, and saved a click in a form Excel reads by the computer's date setting. Its buttons now go in the order of their values, not of how they're written.
+- Fixed: Ctrl-clicking a slicer too small to show all its values also hid the ones out of sight.
+- A filter with * or ? standing for other characters can't be saved in an .ods file, which has no form for it, and Ingot says so.
+- Fixed: in .ods files, filters for text that begins with, ends with or does not contain something were saved in words LibreOffice doesn't know, and those it saved couldn't be changed in Ingot. The same for filters for cells that aren't blank.
+- The formula graph is much faster on tall sheets, and shows cells reached through sheet names with accents or in other scripts, a sheet's own names, and names made of other names.
+- Undoing a sheet's new name changes the links in notes back. Renaming one updates Markdown links too, and leaves links shown as code alone.
+
 ## 0.3.9
 
 - Fixed: a formula on another sheet kept its old result when the cell it reads was deleted, or cells were cut and pasted over it. It shows #REF! now, and what reads it follows.

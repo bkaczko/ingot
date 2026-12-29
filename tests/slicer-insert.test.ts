@@ -10,6 +10,7 @@ import { createPivot } from "../src/pivot-create";
 import { pickPivotSlicer } from "../src/pivot-refresh";
 import { insertPivotSlicers, insertTableSlicers, pivotSlicerFields } from "../src/slicer-insert";
 import { readSlicer } from "../src/slicers";
+import { applyFormat } from "../src/styles";
 import { changeTable } from "../src/table-design";
 import { readWorkbook } from "../src/xlsx";
 import { applyEdits } from "../src/xlsx-write";
@@ -153,4 +154,36 @@ test("a slicer's cache doesn't take a table's name, and follows a heading with a
 		assert.equal((await cache(now))[1], written);
 		assert.ok((await part(now, t)).includes(`name="${written}"`));
 	}
+});
+
+test("a table slicer shows what date groups and conditions keep as picked, one button for a value in two cases", async () => {
+	const zip = await JSZip.loadAsync(await plain());
+	const sheet = "xl/worksheets/sheet1.xml", table = "xl/tables/table1.xml";
+	const days = [45306, 45342, 45660, 45319];
+	let xml = await zip.file(sheet)!.async("string");
+	days.forEach((d, i) => { xml = xml.replace(new RegExp(`(<c r="B${i + 2}"><v>)[^<]*`), `$1${d}`); });
+	zip.file(sheet, xml.replace(/(<c r="A4"[^>]*><is><t>)Apple/, "$1APPLE"));
+	const dated = await applyFormat(await zip.generateAsync({ type: "uint8array" }), "S", { r1: 2, c1: 2, r2: 5, c2: 2 }, { numFmt: "yyyy-mm-dd" }, parseXml, serialize);
+	const b = await insertTableSlicers(dated, "T", [0, 1], parseXml, serialize);
+	const filtered = async (columns: string) => {
+		const z = await JSZip.loadAsync(b), t = await z.file(table)!.async("string");
+		z.file(table, t.replace(/<autoFilter ref="A1:B5"\s*(?:\/>|><\/autoFilter>)/, `<autoFilter ref="A1:B5">${columns}</autoFilter>`));
+		const wb = await readWorkbook(await z.generateAsync({ type: "uint8array" }), parseXml);
+		assert.equal(wb.sheets[0]!.autoFilters![0]!.columns.size, 1);
+		return async (name: string) => (await readSlicer(z, name, parseXml, wb))!.items.filter((i) => i.picked).map((i) => i.text);
+	};
+	const dates = await filtered('<filterColumn colId="1"><filters><dateGroupItem year="2024" month="1" dateTimeGrouping="month"/></filters></filterColumn>');
+	assert.deepEqual(await dates("Qty"), ["2024-01-15", "2024-01-28"]);
+	const over = await filtered('<filterColumn colId="1"><customFilters><customFilter operator="greaterThan" val="45320"/></customFilters></filterColumn>');
+	assert.deepEqual(await over("Qty"), ["2024-02-20", "2025-01-03"]);
+	assert.deepEqual(await over("Fruit"), ["Apple", "Pear", "Plum"]);
+});
+
+test("a slicer too small for all its values still knows the others, so a click keeps them", async () => {
+	const zip = await JSZip.loadAsync(await tableSlicerBook());
+	const d = "xl/drawings/drawing1.xml";
+	zip.file(d, (await zip.file(d)!.async("string")).replace(/(<xdr:to><xdr:col>\d+<\/xdr:col><xdr:colOff>\d+<\/xdr:colOff><xdr:row>)\d+/, "$12"));
+	const b = await zip.generateAsync({ type: "uint8array" }), s = (await readPictures(b, parseXml, await readWorkbook(b, parseXml)))[0]!.slicer!;
+	assert.ok(s.buttons.length < 3, `${s.buttons.length} buttons`);
+	assert.deepEqual(s.items!.map((i) => [i.text, i.picked]), [["Apple", true], ["Pear", false], ["Plum", false]]);
 });

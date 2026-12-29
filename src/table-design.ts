@@ -54,8 +54,8 @@ export function styleSwatch(name: string, theme: string[] = OFFICE): { header: s
 
 const SUBTOTAL: Record<string, number> = { average: 101, count: 103, countNums: 102, max: 104, min: 105, stdDev: 107, sum: 109, var: 110 };
 const kids = (el: Element, name?: string): Element[] => Array.from(el.childNodes).filter((n): n is Element => n.nodeType === 1 && (!name || (n as Element).localName === name));
-/** A column's name in a structured reference: brackets, # and ' escaped with '. */
-const colRef = (name: string) => name.replace(/['#[\]]/g, "'$&");
+/** A column's name in a structured reference: brackets, #, @ and ' escaped with '. */
+const colRef = (name: string) => name.replace(/['#[\]@]/g, "'$&");
 const overlaps = (a: Rect, b: Rect) => a.r1 <= b.r2 && b.r1 <= a.r2 && a.c1 <= b.c2 && b.c1 <= a.c2;
 
 /** What a totals-row function gives for a column's values (SUBTOTAL's, with hidden rows counted). */

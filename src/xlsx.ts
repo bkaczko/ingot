@@ -498,7 +498,7 @@ export async function readWorkbook(data: ArrayBuffer | Uint8Array, parseXml: Par
 			const merges = sheetMerges(xml);
 			if (merges.length) sheet.merges = merges;
 			// Only a filter that's filtering: rows hidden under one that isn't were hidden by hand.
-			const tail = xml.slice(Math.max(0, xml.search(/<\/(?:\w+:)?sheetData>/)));
+			const tail = xml.slice(Math.max(0, xml.search(/<\/(?:\w+:)?sheetData>/))).replace(/<((?:\w+:)?customSheetViews)\b[\s\S]*?<\/\1>/, "");
 			const open = /<(?:\w+:)?autoFilter\b[^>]*\bref\s*=\s*["']([^"']+)["'][^>]*>/.exec(tail);
 			const body = open && !open[0].endsWith("/>") ? tail.slice(open.index, tail.search(/<\/(?:\w+:)?autoFilter>/)) : "";
 			const filter = open && /<(?:\w+:)?filterColumn\b/.test(body) ? open : null;
@@ -1189,6 +1189,33 @@ function numberRowsOf(sheet: Sheet): Set<number> {
 
 const isLabel = (c: Cell | undefined): c is Cell => typeof c?.value === "string" && c.value.trim() !== "" && !c.value.includes("[[");
 
+const headingCache = new WeakMap<Sheet, Map<number, number[]>>();
+
+/** After a sheet's cells were changed in place, its labels are found again. */
+export function forgetLabels(sheet: Sheet): void {
+	numberRowCache.delete(sheet);
+	headingCache.delete(sheet);
+}
+
+/** Each column's rows with text in them and no number beside it, in order, found once per sheet. */
+function headingsOf(sheet: Sheet): Map<number, number[]> {
+	let cols = headingCache.get(sheet);
+	if (!cols) {
+		cols = new Map();
+		const numbers = numberRowsOf(sheet);
+		for (const [ref, cell] of sheet.cells) {
+			const p = isLabel(cell) ? parseA1(ref) : null;
+			if (!p || numbers.has(p.row)) continue;
+			const rows = cols.get(p.col);
+			if (rows) rows.push(p.row);
+			else cols.set(p.col, [p.row]);
+		}
+		for (const rows of cols.values()) rows.sort((a, b) => a - b);
+		headingCache.set(sheet, cols);
+	}
+	return cols;
+}
+
 /**
  * Guesses what a cell means from the text around it, the way a reader does: "C3" in a budget is "Food · Feb". Sheets
  * with labels in unusual places get a wrong or missing guess, so callers show it next to the reference, never instead.
@@ -1204,15 +1231,15 @@ export function cellLabels(sheet: Sheet, ref: string): CellLabels {
 			break;
 		}
 	}
-	const numberRows = numberRowsOf(sheet);
-	const rowHasNumber = (r: number) => numberRows.has(r);
-	for (let r = p.row - 1; r >= 1; r--) {
-		const cell = sheet.cells.get(`${indexToCol(p.col)}${r}`);
-		if (isLabel(cell) && !rowHasNumber(r)) {
-			out.col = cell.text;
-			break;
-		}
+	const rows = headingsOf(sheet).get(p.col) ?? [];
+	let lo = 0, hi = rows.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (rows[mid]! < p.row) lo = mid + 1;
+		else hi = mid;
 	}
+	const above = lo ? sheet.cells.get(`${indexToCol(p.col)}${rows[lo - 1]}`) : undefined;
+	if (above) out.col = above.text;
 	return out;
 }
 
