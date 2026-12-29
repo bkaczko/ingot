@@ -84,6 +84,14 @@ describe("wide sheets", function () {
 			const walked = td(`${right}2`)?.hasClass("is-highlighted") ?? false;
 			const scrolled = wrap().scrollLeft;
 
+			// Escape lets go of a range whose first cell is no longer drawn.
+			const press = (key: string, more = {}) => wrap().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...more }));
+			for (let i = 0; i < 60; i++) press("ArrowRight", { shiftKey: true });
+			const shaded = el().querySelectorAll(".is-in-range").length, startGone = !td(`${right}2`);
+			press("Escape");
+			const escaped = [shaded > 0, startGone, el().querySelectorAll(".is-in-range").length, el().querySelector(".ingot-ref")?.textContent];
+			(leaf.view as any).reveal(2, "nearest", 102);
+
 			// Typing there saves.
 			wrap().dispatchEvent(new KeyboardEvent("keydown", { key: "7", bubbles: true }));
 			const input = document.querySelector<HTMLInputElement>(".ingot-input")!;
@@ -94,7 +102,7 @@ describe("wide sheets", function () {
 			const saved = new Uint8Array(await app.vault.readBinary(file));
 			let b64 = "";
 			for (let i = 0; i < saved.length; i += 0x8000) b64 += String.fromCharCode(...saved.subarray(i, i + 0x8000));
-			return { openMs, drawn, farDrawnAtFirst, tableWidth, widthAfter, farText, farHead, frozenA, aLeft, walked, redraws, scrolled, saved: btoa(b64) };
+			return { openMs, drawn, farDrawnAtFirst, tableWidth, widthAfter, farText, farHead, frozenA, aLeft, walked, escaped, redraws, scrolled, saved: btoa(b64) };
 		}, await book(), far, right);
 		expect(r.farDrawnAtFirst).toBe(false);
 		expect(r.drawn).toBeLessThan(ROWS * 80);
@@ -105,6 +113,7 @@ describe("wide sheets", function () {
 		expect(r.frozenA).toBe(true);
 		expect(r.aLeft).toBeLessThan(60);
 		expect(r.walked).toBe(true);
+		expect(r.escaped).toEqual([true, true, 0, `Wide!${right}2`]);
 		expect(r.redraws).toBeGreaterThan(0);
 		expect(r.redraws).toBeLessThan(30);
 		expect(r.scrolled).toBeGreaterThan(1000);

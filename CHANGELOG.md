@@ -28,6 +28,9 @@
 - Undoing a sheet's new name changes the links in notes back. Renaming one updates Markdown links too, and leaves links shown as code alone.
 - Moving across a sheet of more than 100 columns is much faster.
 - Fixed: a merged cell lost its text, was drawn at the wrong size and couldn't be typed in when its first cell was scrolled far out of view or hidden.
+- Fixed: Escape didn't let go of selected cells once the first of them was scrolled far out of view.
+- Fixed: on phones and tablets, a second tap on a merged cell edited it only on its first cell.
+- Fixed: long numbers could be cut off in a long sheet or .csv file that sets no column widths, on phones from six digits.
 
 ## 0.3.9
 

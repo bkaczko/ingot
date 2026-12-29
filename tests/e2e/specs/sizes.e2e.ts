@@ -168,4 +168,18 @@ describe("Layout at desktop window sizes", function () {
 		await expect($(".workspace-leaf.mod-active .ingot-input")).toExist();
 		await browser.keys("Escape");
 	});
+
+	it("makes a long .csv file's columns wide enough for their numbers", async function () {
+		const cut = await browser.executeObsidian(async ({ app }) => {
+			const line = [123456, 1234567, 88888888, 1234567890, "Total"].join(",");
+			const file = await app.vault.create("Long numbers.csv", Array.from({ length: 1200 }, () => line).join("\n"));
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const el = (leaf.view as any).contentEl as HTMLElement;
+			for (let i = 0; i < 100 && !el.querySelector('td[data-ref="E2"]')?.textContent; i++) await (window as any).__ingotSettle(50);
+			const cells = ["A2", "B2", "C2", "D2", "E2"].map((ref) => el.querySelector<HTMLElement>(`td[data-ref="${ref}"]`)!);
+			return cells.map((td) => [td.textContent, td.scrollWidth > td.clientWidth]);
+		});
+		expect(cut).toEqual([["123456", false], ["1234567", false], ["88888888", false], ["1234567890", false], ["Total", false]]);
+	});
 });

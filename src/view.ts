@@ -3215,8 +3215,10 @@ export class XlsxView extends FileView {
 			}
 			// Phones have no keyboard to type into a selected cell, so a second tap edits it.
 			const tap = () => {
-				if (this.editing?.ref === ref) return;
-				if (Platform.isMobile && this.highlight === ref && !this.extent && !this.editing) this.startEdit(this.live(sheet), ref);
+				// Anywhere in a merge is its first cell.
+				const own = mergeOf(this.live(sheet), ref)?.anchor ?? ref;
+				if (this.editing?.ref === own) return;
+				if (Platform.isMobile && this.highlight === own && !this.extent && !this.editing) this.startEdit(this.live(sheet), ref);
 				else {
 					this.select(this.live(sheet), ref, td, info);
 					// Tapping another cell ends the edit. (Most browsers do that by themselves; iPhones and iPads don't.)
@@ -3451,8 +3453,8 @@ export class XlsxView extends FileView {
 		} else if (evt.key === "Escape" && (this.extent || this.clip)) {
 			evt.preventDefault();
 			this.clip = null;
-			const td = this.cellEl(this.highlight);
-			if (td && this.infoEl) this.select(sheet, this.highlight, td, this.infoEl);
+			// Scrolled too far off to be drawn, the cell is marked when it next is.
+			if (this.infoEl) this.select(sheet, this.highlight, this.cellEl(this.highlight) ?? createEl("td"), this.infoEl);
 		} else if (evt.key === "Enter" || evt.key === "F2") {
 			evt.preventDefault();
 			this.startEdit(sheet, this.highlight);
@@ -3979,10 +3981,7 @@ export class XlsxView extends FileView {
 		this.extent = ref === this.highlight ? null : ref;
 		this.paintRange();
 		if (this.extent) this.showRange(sheet, this.infoEl);
-		else {
-			const td = this.cellEl(this.highlight);
-			if (td) this.select(sheet, this.highlight, td, this.infoEl);
-		}
+		else this.select(sheet, this.highlight, this.cellEl(this.highlight) ?? createEl("td"), this.infoEl);
 	}
 
 	/** Selects a block of cells, its top left active. With `extend`, stretches the current selection to take it in. */
@@ -6443,11 +6442,14 @@ export class XlsxView extends FileView {
  */
 const widthCache = new WeakMap<Sheet, number[]>();
 
+/** How wide a digit is in the grid's text, about, with a little to spare: phones and tablets show cells in larger text. */
+const charPx = (): number => (Platform.isMobile ? 9.5 : 8.5);
+
 function columnWidths(sheet: Sheet, cols: number): number[] {
 	const cached = widthCache.get(sheet);
 	if (cached?.length === cols) return cached;
 	const longest = textLengths(sheet, cols);
-	const widths = longest.slice(1).map((n, i) => (sheet.hiddenCols?.has(i + 1) ? 0 : sheet.widths?.get(i + 1) ?? sheet.defaultWidth ?? Math.min(320, Math.max(64, n * 7 + 18))));
+	const widths = longest.slice(1).map((n, i) => (sheet.hiddenCols?.has(i + 1) ? 0 : sheet.widths?.get(i + 1) ?? sheet.defaultWidth ?? Math.min(320, Math.max(64, n * charPx() + 18))));
 	widthCache.set(sheet, widths);
 	return widths;
 }
@@ -6464,7 +6466,7 @@ function textLengths(sheet: Sheet, cols: number): number[] {
 
 /** A width that fits a column's longest text, for double-clicking its edge. */
 function fitWidth(sheet: Sheet, c: number): number {
-	return Math.min(640, Math.max(40, (textLengths(sheet, c)[c] ?? 0) * 7 + 20));
+	return Math.min(640, Math.max(40, (textLengths(sheet, c)[c] ?? 0) * charPx() + 20));
 }
 
 /** What the file says about a sheet's column widths and row heights, to tell when they change. */

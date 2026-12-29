@@ -61,6 +61,14 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 			td("B1")!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse", button: 0 }));
 			await (window as any).__ingotSettle(200);
 			out.selected = view.highlight;
+			// A second tap, still not on the merge's first cell, edits it on a phone or tablet.
+			const tap = (type: string) => td("B1")!.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "touch", button: 0 }));
+			tap("pointerdown");
+			tap("pointerup");
+			const typing = el().querySelector<HTMLInputElement>(".ingot-input");
+			out.tapped = typing?.value ?? null;
+			typing?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+			await (window as any).__ingotSettle(200);
 			await view.hideLines(view.workbook.sheets[0], "row", [2], true);
 			out.row2Hidden = await until(() => td("A2")?.getBoundingClientRect().height === 0);
 			out.subtotal = await until(() => td("I1")?.innerText.trim() === "20") ? "20" : td("I1")?.innerText.trim();
@@ -87,6 +95,7 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 		expect(r.row2Hidden).toBe(true);
 		expect(r.subtotal).toBe("20");
 		const mobile = !String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop").startsWith("desktop");
+		expect(r.tapped).toBe(mobile ? "Category" : null);
 		expect(r.undoButton).toBe(mobile);
 		if (mobile) {
 			expect(r.undone).toBe(true);
