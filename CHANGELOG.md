@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.9
 
 - Fixed: a formula on another sheet kept its old result when the cell it reads was deleted, or cells were cut and pasted over it. It shows #REF! now, and what reads it follows.
 - Fixed: on a protected sheet, pasting a whole column took away merged cells, checks and notes in its locked cells, and pasting formats could unlock a cell.
