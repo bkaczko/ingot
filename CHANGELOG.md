@@ -26,6 +26,8 @@
 - A filter's list has only the values in rows the other columns' filters show, as Excel's does.
 - The formula graph is much faster on tall sheets, and shows cells reached through sheet names with accents or in other scripts, a sheet's own names, and names made of other names.
 - Undoing a sheet's new name changes the links in notes back. Renaming one updates Markdown links too, and leaves links shown as code alone.
+- Moving across a sheet of more than 100 columns is much faster.
+- Fixed: a merged cell lost its text, was drawn at the wrong size and couldn't be typed in when its first cell was scrolled far out of view or hidden.
 
 ## 0.3.9
 

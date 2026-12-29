@@ -184,4 +184,54 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 		}, Buffer.from(made).toString("base64"));
 		expect(r).toEqual(["plain", "rgb(255, 255, 0)", "rgb(255, 255, 0)", "rgb(0, 255, 0)", "rgb(0, 255, 0)"]);
 	});
+
+	it("shows a merge whose first row or column is hidden in the rest of it, and types into it there", async function () {
+		const rows = rowsXml({ 1: { A: "Across" }, 3: { A: "Down", C: 1 }, 4: { C: 2 }, 5: { C: 3 } }, { 3: ' hidden="1"' });
+		const data = Buffer.from(await smallBook({ S: `<cols><col min="1" max="1" width="10" hidden="1" customWidth="1"/></cols>${rows}<mergeCells count="2"><mergeCell ref="A1:C1"/><mergeCell ref="B3:B5"/></mergeCells>`.replace('r="A3"', 'r="B3"'), Long: rowsXml({ 1: { A: "Top" }, 1050: { A: "End" } }) })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, data) => {
+			const file = await app.vault.createBinary("Hidden start.xlsx", Uint8Array.from(atob(data), (ch) => ch.charCodeAt(0)).buffer);
+			const until = async <T>(get: () => T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any, el = () => view.contentEl as HTMLElement;
+			const td = (ref: string) => el().querySelector<HTMLElement>(`td[data-ref="${ref}"]`)!;
+			const box = (ref: string) => td(ref)?.querySelector<HTMLElement>(".ingot-merge-box");
+			await until(() => box("B1")?.style.width && box("B4")?.style.width);
+			const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+			const look = () => {
+				const across = box("B1")?.getBoundingClientRect(), down = box("B4")?.getBoundingClientRect();
+				const b1 = td("B1").getBoundingClientRect(), c1 = td("C1").getBoundingClientRect(), b4 = td("B4").getBoundingClientRect(), b5 = td("B5").getBoundingClientRect();
+				return [box("B1")?.innerText.trim(), box("B4")?.innerText.trim(), !!across && near(across.left, b1.left) && near(across.right, c1.right), !!down && near(down.top, b4.top) && near(down.bottom, b5.bottom)];
+			};
+			const before = look();
+			td("C1").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse", button: 0 }));
+			const picked = view.highlight;
+			view.startEdit(view.workbook.sheets[0], "A1", "New");
+			const typing = document.querySelector<HTMLInputElement>(".ingot-input")?.getBoundingClientRect().width ?? 0;
+			document.querySelector(".ingot-input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			await until(() => view.workbook.sheets[0].cells.get("A1")?.value === "New" && box("B1")?.innerText.trim() === "New");
+			await (window as any).__ingotSettle(200);
+			const after = look();
+			// On another sheet, long and with no merges, the same cell is its own.
+			el().querySelectorAll<HTMLElement>(".ingot-tab")[1]!.click();
+			await until(() => td("A1")?.innerText.trim() === "Top");
+			view.startEdit(view.workbook.sheets[1], "B3", "Here");
+			const other = document.querySelector<HTMLElement>(".ingot-input")?.parentElement?.dataset.ref ?? null;
+			document.querySelector(".ingot-input")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+			const saved = await until(() => view.workbook.sheets[1].cells.get("B3")?.value);
+			return { before, picked, typing, after, other, saved };
+		}, data);
+		expect(r.before).toEqual(["Across", "Down", true, true]);
+		expect(r.picked).toBe("A1");
+		expect(r.typing).toBeGreaterThan(20);
+		expect(r.after).toEqual(["New", "Down", true, true]);
+		expect([r.other, r.saved]).toEqual(["B3", "Here"]);
+	});
 });

@@ -95,7 +95,10 @@ const MAX_COLS = 16_384;
 const COL_WINDOW_AT = 100;
 const COL_WINDOW_AT_MOBILE = 40;
 /** Columns drawn either side of the ones in view. */
-const COL_OVERSCAN = 6;
+const COL_OVERSCAN = 8;
+const COL_OVERSCAN_MOBILE = 6;
+/** How few of those can be left on a side before the columns are drawn again: that redraws every row, so not at each one. */
+const COL_FEW_LEFT = 2;
 /** The narrowest a column and the shortest a row are drawn, in pixels, to know how many cells a chart covers. */
 const MIN_COL_PX = 64, MIN_ROW_PX = 20;
 /** Excel's last row. */
@@ -646,6 +649,7 @@ export class XlsxView extends FileView {
 		grid.querySelector<HTMLElement>("table.ingot-grid")?.toggleClass("is-plain", !!sheet.hides?.grid);
 		grid.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!)));
 		if (this.window) this.window.sheet = sheet;
+		this.standMerges(sheet);
 		this.fill(); // rows scrolled to while a cell was being typed in
 		this.applyMarks();
 		this.find?.refresh();
@@ -2156,6 +2160,7 @@ export class XlsxView extends FileView {
 		this.size = { rows, cols };
 		this.frozen = { rows: Math.min(sheet.frozen?.rows ?? 0, rows - 1, 50), cols: Math.min(sheet.frozen?.cols ?? 0, cols - 1, 20) };
 		this.frozenLefts = [];
+		this.standing.clear();
 		this.colWindow = wide ? { first: this.frozen.cols + 1, last: Math.min(cols, this.frozen.cols + (Platform.isMobile ? 12 : 30)) } : null;
 		const thead = table.createEl("thead");
 		this.headRow(thead.createEl("tr"), sheet, rows, cols);
@@ -2169,6 +2174,7 @@ export class XlsxView extends FileView {
 		const body = table.createEl("tbody");
 		if (!windowed) {
 			for (let r = this.frozen.rows + 1; r <= rows; r++) body.appendChild(this.rowEl(sheet, info, r, cols));
+			this.standMerges(sheet);
 		} else {
 			const spacer = () => {
 				const tr = body.createEl("tr", { cls: "ingot-spacer" });
@@ -2242,6 +2248,7 @@ export class XlsxView extends FileView {
 			paintStyle(td, own || top ? { fmt: "General", ...own, fill: top?.fill } as CellStyle : undefined);
 			mergeEdges(td, merge, ref);
 			td.addClass("ingot-merge-cover");
+			td.removeClass("ingot-merge-anchor");
 			td.toggleClass("ingot-commented", false);
 			return;
 		}
@@ -2975,8 +2982,9 @@ export class XlsxView extends FileView {
 			if (!results || this.cond !== now) return;
 			this.cond = { sheet, looks: conditionalLooks(sheet, dxfs, date1904, new Map(jobs.map((j, k) => [j.key, results[k] ?? null]))) };
 			this.gridEl?.querySelectorAll<HTMLElement>("td[data-ref]").forEach((td) => {
-				if (this.editing?.ref !== td.dataset.ref) this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!));
+				if (!td.hasClass("is-editing")) this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!));
 			});
+			this.standMerges(sheet);
 			this.applyMarks();
 		}).catch(() => {
 			// The formula rules stay unshown; nothing else waits on them.
@@ -2994,6 +3002,59 @@ export class XlsxView extends FileView {
 		this.layoutMergesSoon();
 	}
 
+	/** Cells that show a merge's contents because its first cell is hidden or not drawn: each merge's, with its box. */
+	private standing = new Map<string, { td: HTMLElement; box: HTMLElement }>();
+
+	/** Shows the contents of merges whose first cell is hidden, or scrolled too far off to be drawn, from the first of
+	 *  their cells that is: the box lies where it would from the merge's own first cell. */
+	private standMerges(sheet: Sheet): void {
+		const w = this.window, cw = this.colWindow, { rows, cols } = this.frozen;
+		const wanted = new Map<string, { merge: Merge; ref: string }>();
+		for (const m of sheet.merges ?? []) {
+			let r = w && m.r1 > rows ? Math.max(m.r1, w.first) : m.r1, c = cw && m.c1 > cols ? Math.max(m.c1, cw.first) : m.c1;
+			while (r <= m.r2 && sheet.hiddenRows?.has(r)) r++;
+			while (c <= m.c2 && sheet.hiddenCols?.has(c)) c++;
+			if ((r === m.r1 && c === m.c1) || r > m.r2 || c > m.c2) continue;
+			const anchor = `${indexToCol(m.c1)}${m.r1}`;
+			wanted.set(anchor, { merge: { ...m, anchor }, ref: `${indexToCol(c)}${r}` });
+		}
+		for (const [anchor, { td, box }] of this.standing) {
+			if (td.isConnected && box.parentElement === td && wanted.get(anchor)?.ref === td.dataset.ref) {
+				wanted.delete(anchor);
+				continue;
+			}
+			this.standing.delete(anchor);
+			if (!td.isConnected || box.parentElement !== td) continue;
+			td.removeClass("ingot-merge-anchor", "is-highlighted");
+			this.paintCell(td, sheet, sheet.cells.get(td.dataset.ref!));
+		}
+		for (const [anchor, { merge, ref }] of wanted) {
+			const td = this.cellEl(ref), cell = sheet.cells.get(anchor);
+			if (!td || !cell || td.hasClass("is-editing")) continue;
+			const from = createEl("td", { attr: { "data-ref": anchor } });
+			this.paintCell(from, sheet, cell);
+			const box = from.querySelector<HTMLElement>(":scope > .ingot-merge-box");
+			if (!box) continue;
+			const style = this.styleOf(sheet, anchor, cell), border = this.styleOf(sheet, ref, sheet.cells.get(ref))?.border;
+			paintStyle(td, withLook({ fmt: "General", ...style, border } as CellStyle, this.condLook(sheet, anchor)));
+			mergeEdges(td, merge, ref);
+			td.removeClass("ingot-merge-cover");
+			for (const cls of ["ingot-merge-anchor", "ingot-num", "ingot-err", "ingot-uncalculated"]) td.toggleClass(cls, from.hasClass(cls));
+			td.toggleClass("is-highlighted", this.highlight === anchor);
+			td.dataset.merge = from.dataset.merge;
+			td.appendChild(box);
+			if (style?.shrink && !style.wrap && !style.rotate) this.shrinkText(td);
+			this.standing.set(anchor, { td, box });
+		}
+	}
+
+	/** As the grid scrolls: at once, so a merge's contents don't blink. */
+	private placeStanding(sheet: Sheet): void {
+		if (!sheet.merges?.length) return;
+		this.standMerges(sheet);
+		if (this.standing.size) this.layoutMerges();
+	}
+
 	private mergeFrame = 0;
 
 	/** Sizes the boxes of merged cells to the columns and rows they cover, as laid out now. */
@@ -3009,23 +3070,31 @@ export class XlsxView extends FileView {
 		const grid = this.gridEl;
 		const heads = grid?.querySelector("thead tr")?.children;
 		if (!grid || !heads) return;
+		const lefts = this.colWindow ? this.columnLefts() : null;
 		for (const td of Array.from(grid.querySelectorAll<HTMLElement>("td.ingot-merge-anchor"))) {
 			const box = td.querySelector<HTMLElement>(":scope > .ingot-merge-box");
 			const [r1, c1, r2, c2] = (td.dataset.merge ?? "").split(",").map(Number);
 			if (!box || !r1 || !c1 || !r2 || !c2) continue;
-			const first = (heads[c1] as HTMLElement | undefined)?.getBoundingClientRect(), last = (heads[Math.min(c2, heads.length - 1)] as HTMLElement | undefined)?.getBoundingClientRect();
-			const top = td.getBoundingClientRect();
+			const cell = td.getBoundingClientRect(), w = this.window, at = parseA1(td.dataset.ref ?? "");
+			// On a wide sheet not every column has a heading drawn: where they are comes from their widths.
+			const from = this.colBox(heads, lefts, c1), to = this.colBox(heads, lefts, Math.min(c2, (lefts ? lefts.length - 1 : heads.length) - 1));
+			const own = at && this.colBox(heads, lefts, at.col);
+			if (!from || !to || !own || !at) continue;
+			// How far into the merge the cell with the box is: not at all, unless it stands in for the first one.
+			const x = own.left - from.left, y = w && at.row > r1 && r1 > this.frozen.rows ? w.at.top(at.row) - w.at.top(r1) : 0;
+			const top = cell.top - y;
 			let bottom = 0;
 			for (let r = r2; r >= r1 && !bottom; r--) {
 				const tr = grid.querySelector<HTMLElement>(`tr[data-row="${r}"]`);
 				if (tr && tr.getBoundingClientRect().height) bottom = tr.getBoundingClientRect().bottom;
+				if (w && !tr) break;
 			}
 			// Rows of a long sheet that aren't drawn yet are as tall as the grid's usual row.
-			const w = this.window;
-			if (w && !grid.querySelector(`tr[data-row="${r2}"]`)) bottom = top.top + (w.at.top(r2 + 1) - w.at.top(r1));
-			if (!first || !last) continue;
-			box.style.width = `${Math.max(last.right - first.left, top.width)}px`;
-			box.style.height = `${Math.max((bottom || top.bottom) - top.top, top.height)}px`;
+			if (w && !grid.querySelector(`tr[data-row="${r2}"]`)) bottom = top + (w.at.top(r2 + 1) - w.at.top(r1));
+			box.setCssStyles({
+				left: x ? `${-x}px` : "", top: y ? `${-y}px` : "",
+				width: `${Math.max(to.left + to.width - from.left, cell.width)}px`, height: `${Math.max((bottom || cell.bottom) - top, cell.height)}px`,
+			});
 		}
 	}
 
@@ -3096,8 +3165,10 @@ export class XlsxView extends FileView {
 		while (firstInView < w.cols && (lefts[firstInView + 1] ?? Infinity) <= from) firstInView++;
 		let lastInView = firstInView;
 		while (lastInView < w.cols && (lefts[lastInView] ?? Infinity) < to) lastInView++;
-		const first = Math.max(this.frozen.cols + 1, firstInView - COL_OVERSCAN), last = Math.min(w.cols, lastInView + COL_OVERSCAN);
-		if (first === cw.first && last === cw.last) return false;
+		// Before any rows are drawn, only as many columns as this window needs: the guess the grid starts from can be more.
+		if (w.last >= w.first && cw.first <= Math.max(this.frozen.cols + 1, firstInView - COL_FEW_LEFT) && cw.last >= Math.min(w.cols, lastInView + COL_FEW_LEFT)) return false;
+		const over = Platform.isMobile ? COL_OVERSCAN_MOBILE : COL_OVERSCAN;
+		const first = Math.max(this.frozen.cols + 1, firstInView - over), last = Math.min(w.cols, lastInView + over);
 		this.colWindow = { first, last };
 		const table = grid.querySelector<HTMLElement>("table.ingot-grid"), thead = table?.querySelector("thead");
 		const head = thead?.firstElementChild as HTMLElement | null;
@@ -3232,6 +3303,7 @@ export class XlsxView extends FileView {
 		const least = Platform.isMobile ? OVERSCAN : FEW_LEFT;
 		if (w.first <= Math.max(base + 1, firstInView - least) && w.last >= Math.min(w.rows, lastInView + least)) {
 			if (columns) {
+				this.placeStanding(w.sheet);
 				this.paintMarks();
 				this.paintRange();
 				this.placeCharts();
@@ -3261,6 +3333,7 @@ export class XlsxView extends FileView {
 		(w.bottom.firstElementChild as HTMLElement).style.height = `${w.at.top(w.rows + 1) - w.at.top(last + 1)}px`;
 		w.top.toggleClass("is-empty", first === base + 1);
 		w.bottom.toggleClass("is-empty", last === w.rows);
+		this.placeStanding(w.sheet);
 		this.paintMarks();
 		this.paintRange();
 	}
@@ -3452,7 +3525,10 @@ export class XlsxView extends FileView {
 		if (this.editing?.ref === ref) return;
 		this.editing?.finish();
 		if (this.cantChange() || this.refuseLocked(sheet, [ref])) return;
-		const td = this.cellEl(ref);
+		// Scrolled away since it was selected, or a merge's first cell: back to it, as in Excel.
+		const at = parseA1(ref);
+		if (at && !this.cellEl(ref)) this.reveal(at.row, "nearest", at.col);
+		const td = this.standing.get(ref)?.td ?? this.cellEl(ref);
 		if (!td || !this.infoEl) return;
 		if (this.highlight !== ref) this.select(sheet, ref, td, this.infoEl);
 		const file = this.file;
@@ -3771,8 +3847,8 @@ export class XlsxView extends FileView {
 		const merge = mergeOf(sheet, ref);
 		if (merge && merge.anchor !== ref) {
 			ref = merge.anchor;
-			td = this.cellEl(ref) ?? td;
-		}
+			td = this.standing.get(ref)?.td ?? this.cellEl(ref) ?? td;
+		} else if (merge) td = this.standing.get(ref)?.td ?? td;
 		this.gridEl?.querySelectorAll(".is-highlighted").forEach((el) => el.removeClass("is-highlighted"));
 		td.addClass("is-highlighted");
 		this.highlight = ref;
