@@ -26,7 +26,7 @@ import { type CellInput, type Judge, Refused } from "./editing";
 import { fitNumber, headerFor, headerParts, paperSize, partRuns, pieces, spill } from "./print-page";
 import { MAX_COL, MAX_ROW, Shift, moveFormula, parseRefBody, shiftedFrom, transposeFormula, withoutHidden } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
-import { FindBar, FindOptions, Match, replaceAll, replaceRuns } from "./find";
+import { FindBar, FindOptions, Match, inPicture, replaceAll, replaceRuns } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
@@ -4395,6 +4395,11 @@ export class XlsxView extends FileView {
 			}
 		}
 		// A merge that would cut through one that's there can't go in, and pasting only its cells would empty the other's.
+		const whole = across && own ? this.wholeLocked(sheet, own.whole.rows ? "col" : "row", own.whole.rows ? sel.c1 : sel.r1, own.whole.rows ? sel.c1 + cols - 1 : sel.r1 + rows - 1) : undefined;
+		if (whole) {
+			new Notice(`This sheet is protected and ${whole} has locked cells. Unprotect it in Excel to paste there.`);
+			return false;
+		}
 		const reached = across ? { ...area, r2: own.whole.rows ? MAX_ROW : area.r2, c2: own.whole.cols ? MAX_COL : area.c2 } : area;
 		const cut = (m: Rect) => (sheet.merges ?? []).find((x) => x.r1 <= m.r2 && x.r2 >= m.r1 && x.c1 <= m.c2 && x.c2 >= m.c1 && (x.r1 < m.r1 || x.r2 > m.r2 || x.c1 < m.c1 || x.c2 > m.c2));
 		const cuts = merges.map(cut).find((x) => x) ?? (onto || contentsOnly || own?.cut ? undefined : cut(reached));
@@ -4440,6 +4445,13 @@ export class XlsxView extends FileView {
 			};
 			if (!make || isCsv(file)) return false;
 			if (this.cantChange() || this.refuseProtected(sheet, "formatCells", "change formats")) return false;
+			// Formats can be allowed on locked cells, but not taking the lock off with them.
+			const looks = this.workbook?.styles ?? [];
+			const opens = [...styles].find(([ref, style]) => looks[style]?.unlocked && this.lockedCell(sheet, [ref]))?.[0];
+			if (opens) {
+				new Notice(`${opens} is locked on a protected sheet, and these formats would unlock it. Unprotect the sheet in Excel first.`);
+				return false;
+			}
 			this.refocus = true;
 			await this.plugin.editor.replace(file, make).catch((e: Error) => new Notice(`Couldn't paste: ${e.message}`));
 			return true;
@@ -4514,6 +4526,12 @@ export class XlsxView extends FileView {
 		// Whole columns take what refers to all of them along, unless they're put where they can't be whole.
 		const r2 = own.whole.rows && sel.r1 === 1 ? MAX_ROW : own.r1 + own.cells.length - 1;
 		const c2 = own.whole.cols && sel.c1 === 1 ? MAX_COL : own.c1 + own.cells[0]!.length - 1;
+		const axis = r2 === MAX_ROW ? "col" as const : c2 === MAX_COL ? "row" as const : null;
+		const whole = axis && (axis === "col" ? this.wholeLocked(from, axis, own.c1, c2) ?? this.wholeLocked(sheet, axis, sel.c1, sel.c1 + c2 - own.c1) : this.wholeLocked(from, axis, own.r1, r2) ?? this.wholeLocked(sheet, axis, sel.r1, sel.r1 + r2 - own.r1));
+		if (whole) {
+			new Notice(`A sheet here is protected and ${whole} has locked cells. Unprotect it in Excel to move them.`);
+			return false;
+		}
 		const move: CellMove = { sheet: own.sheet, from: { r1: own.r1, c1: own.c1, r2, c2 }, toSheet: sheet.name, row: sel.r1, col: sel.c1 };
 		this.refocus = true;
 		const done = this.keepDrafts(sheet, [...pasted.values()]);
@@ -4667,6 +4685,22 @@ export class XlsxView extends FileView {
 			const style = sheet.cells.get(ref)?.style ?? this.emptyStyle(sheet, ref);
 			return !styles[style]?.unlocked;
 		});
+	}
+
+	/** On a protected sheet, the first whole column (or row) from `from` to `to` with a locked cell, empty ones too. */
+	private wholeLocked(sheet: Sheet, axis: "row" | "col", from: number, to: number): string | undefined {
+		const p = sheet.protection;
+		if (!p) return undefined;
+		const styles = this.workbook?.styles ?? [], held = new Map<number, number[]>();
+		for (const [ref, v] of [...sheet.cells.entries(), ...(sheet.blank?.entries() ?? [])]) {
+			const pos = parseA1(ref), n = pos && (axis === "row" ? pos.row : pos.col);
+			if (!n || n < from || n > to) continue;
+			const list = held.get(n), style = typeof v === "number" ? v : v.style ?? 0;
+			if (list) list.push(style);
+			else held.set(n, [style]);
+		}
+		for (let n = from; n <= to; n++) if (!wholeLineUnlocked(p, axis, n, held.get(n) ?? [], (s) => !!styles[s]?.unlocked)) return axis === "row" ? `row ${n}` : `column ${indexToCol(n)}`;
+		return undefined;
 	}
 
 	/** Refuses, with a notice, to change locked cells on a protected sheet. */
@@ -5695,6 +5729,7 @@ export class XlsxView extends FileView {
 					const inputs: CellInput[] = [];
 					for (const ref of refs) {
 						const cell = sheet.cells.get(ref);
+						if (inPicture(cell)) continue;
 						// Text stays text, even when what's left of it looks like a number.
 						const text = typeof cell?.value === "string" && !cell.formula ? cell.value : null;
 						const before = text ?? this.shownForEdit(cell);

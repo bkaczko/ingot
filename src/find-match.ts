@@ -1,6 +1,6 @@
 // Find and replace in a workbook: matches what cells show and the formulas behind them, on every sheet, in reading
 // order (sheet by sheet, row by row).
-import type { Workbook } from "./xlsx";
+import type { Cell, Workbook } from "./xlsx";
 import { parseA1 } from "./xlsx";
 
 export interface Match {
@@ -41,6 +41,9 @@ export function findPattern(query: string, o: FindOptions = {}, global = false):
 	return new RegExp(o.wholeCell ? `^(?:${body})$` : body, `${o.matchCase ? "" : "i"}${global ? "g" : ""}`);
 }
 
+/** Whether a cell holds a picture, which the file keeps as #VALUE! with the picture behind it. */
+export const inPicture = (cell: Cell | undefined): boolean => !!cell?.vm && !cell.formula && cell.value === "#VALUE!";
+
 /** Cells whose shown text or formula has `query` in it (or is it, with `wholeCell`). */
 export function findAll(wb: Workbook, query: string, o: FindOptions = {}): Match[] {
 	const pattern = findPattern(query, o);
@@ -50,6 +53,7 @@ export function findAll(wb: Workbook, query: string, o: FindOptions = {}): Match
 		if (o.sheet !== undefined && o.sheet !== i) return;
 		const here: Match[] = [];
 		for (const [ref, cell] of s.cells) {
+			if (inPicture(cell)) continue;
 			const f = cell.formula ? o.shown?.(cell.formula) ?? `=${cell.formula}` : "";
 			const hit = pattern.test(cell.text) || (!!f && pattern.test(f)) || (!!f && !o.wholeCell && pattern.test(f.slice(1))) || (typeof cell.value === "string" && pattern.test(cell.value));
 			if (!hit) continue;
@@ -57,7 +61,7 @@ export function findAll(wb: Workbook, query: string, o: FindOptions = {}): Match
 			if (p) here.push({ sheet: i, ref, row: p.row, col: p.col });
 		}
 		here.sort((a, b) => a.row - b.row || a.col - b.col);
-		out.push(...here);
+		for (const m of here) out.push(m);
 	});
 	return out;
 }

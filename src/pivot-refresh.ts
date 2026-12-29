@@ -130,10 +130,14 @@ export function groupReader(cacheFields: El[], date1904: boolean) {
 	});
 	// Empty cells and those with empty text are one item, unless the cache tells them apart.
 	const emptyText = own.map((items) => items.some((it) => it.localName === "s" && !it.getAttribute("v")));
+	// Which item of a grouped field a value is, looked for once: there can be hundreds of items, and thousands of rows.
+	const places = new Map<string, number>();
 	const groupIndex = (f: number, v: CellValue, error: boolean): number | null => {
 		const g = groups[f]!;
 		if (g.discrete) {
-			const b = own[g.base]!.findIndex((it) => isItem(v, it, date1904, error, emptyText[g.base]));
+			const key = `${g.base}|${typeof v}|${error ? 1 : 0}|${String(v)}`;
+			let b = places.get(key);
+			if (b === undefined) places.set(key, b = own[g.base]!.findIndex((it) => isItem(v, it, date1904, error, emptyText[g.base])));
 			return b < 0 ? null : g.discrete[b] ?? null;
 		}
 		const r = g.range!;
@@ -201,11 +205,12 @@ export function pivotPlan(sheet: string, def: Document, cache: Document, date190
 	const formulas = cacheFields.map((f) => f.getAttribute("formula"));
 	const odd = cacheFields.map((f, i) => formulas[i] !== null || (f.getAttribute("databaseField") === "0" && !groups[i]) || (!!kid(f, "fieldGroup") && !!kid(kid(f, "fieldGroup"), "groupItems") && !groups[i]?.range && !groups[i]?.discrete));
 	const worked = new Set(shared.flatMap((els) => els.filter(isCalcItem)));
+	const groupPlaces = groups.map((g) => g && new Map(g.items.map((it, k) => [it, k])));
 	const is = (f: number, rec: PivotRecord, item: El): boolean => {
 		const g = groups[f];
 		if (worked.size && !rec.worked && worked.has(item)) return false;
 		if (!g) return isItem(rec[f] ?? null, item, date1904, !!rec.errors?.has(f), emptyText[f]);
-		return groupIndex(f, rec[g.base] ?? null, !!rec.errors?.has(g.base)) === g.items.indexOf(item);
+		return groupIndex(f, rec[g.base] ?? null, !!rec.errors?.has(g.base)) === (groupPlaces[f]!.get(item) ?? -1);
 	};
 
 	const pivotFields = kids(kid(root, "pivotFields"), "pivotField");
@@ -1293,12 +1298,24 @@ export async function refreshPivots(bytes: Uint8Array, parseXml: ParseXml, seria
 			const memo = new Map<string, number | string | null>();
 			const ids = new Map<El, number>();
 			const id = (el: El) => { let n = ids.get(el); if (n === undefined) ids.set(el, n = ids.size); return n; };
+			// The rows each item has, found once and not again for every cell.
+			const having = new Map<string, PivotRecord[]>();
+			const rowsOf = (match: [number, El][]): PivotRecord[] => {
+				let least: PivotRecord[] = kept;
+				for (const [f, it] of match) {
+					const key = `${f}:${id(it)}`;
+					let own = having.get(key);
+					if (!own) having.set(key, own = kept.filter((rec) => plan.is(f, rec, it)));
+					if (own.length < least.length) least = own;
+				}
+				return match.length ? least.filter((rec) => match.every(([f, it]) => plan.is(f, rec, it))) : kept;
+			};
 			const valueOf = (c: ValueCell, match: [number, El][]) => {
 				const key = `${c.fld}|${c.fn}|${match.map(([f, it]) => `${f}:${id(it)}`).sort().join(",")}`;
-				if (!memo.has(key)) memo.set(key, summary(c.fld, c.fn, kept.filter((rec) => match.every(([f, it]) => plan.is(f, rec, it)))) as number | string | null);
+				if (!memo.has(key)) memo.set(key, summary(c.fld, c.fn, rowsOf(match)) as number | string | null);
 				return memo.get(key)!;
 			};
-			const failed = failedTotals(plan, (c) => (kept.some((rec) => c.match.every(([f, it]) => plan.is(f, rec, it))) ? valueOf(c, c.match) : null));
+			const failed = failedTotals(plan, (c) => (rowsOf(c.match).length ? valueOf(c, c.match) : null));
 			for (const c of plan.cells) {
 				let v = c.none ? null : c.show ? shownAs(c, c.show, (m) => valueOf(c, m)) : valueOf(c, c.match);
 				if (typeof v !== "string" && !c.show && !c.none) v = failed(c) ?? v;

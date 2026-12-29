@@ -137,7 +137,7 @@ export async function saveResults(data: Uint8Array, edits: CellEdit[], parseXml:
 			c.appendChild(v);
 		}
 		pkg.zip.file(path, serialize(doc));
-		rest.push(...todo.values());
+		for (const e of todo.values()) rest.push(e);
 	}
 	const out = await save(pkg.zip);
 	return rest.length ? applyEdits(out, rest, parseXml, serialize) : out;

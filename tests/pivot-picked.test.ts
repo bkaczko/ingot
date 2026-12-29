@@ -11,8 +11,9 @@ import type { PivotSpec } from "../src/pivot-create";
 import { changePivot, pivotFieldsAt, pivotItemsAt } from "../src/pivot-change";
 import { nextGroupName, withGroup } from "../src/pivot-picked";
 import type { PickedField } from "../src/pivot-picked";
-import { refreshPivots } from "../src/pivot-refresh";
-import { applyNumberFormats } from "../src/styles";
+import { pickPivotSlicer, refreshPivots } from "../src/pivot-refresh";
+import { insertPivotSlicers } from "../src/slicer-insert";
+import { applyCellFormats, applyNumberFormats } from "../src/styles";
 import { pickedGroups } from "./pivot-book";
 
 const parseXml = (s: string) => new DOMParser().parseFromString(s, "text/xml") as unknown as Document;
@@ -244,4 +245,34 @@ void test("an item that's new to a group's filter doesn't stand in the way of th
 	const f = await pivotFieldsAt(next, m.sheet, 4, 1, parseXml);
 	assert.ok(typeof f !== "string", String(f));
 	assert.deepEqual((await steady((await changePivot(next, m.sheet, 4, 1, { ...f.spec, layout: "outline" }, parseXml, serialize)).bytes, m.sheet)).at(-1)!.split("|").at(-1), l.at(-1)!.split("|").at(-1));
+});
+
+test("hundreds of items grouped by hand are refreshed without trying each for every row and cell", async () => {
+	const rows = [["Region", "Kind", "Amt"], ...Array.from({ length: 2000 }, (_, i) => [`Item${(i * 7919) % 200}`, "A", i % 97])];
+	const m = await book({}, rows), items = (await pivotItemsAt(m.bytes, m.sheet, 5, 1, parseXml, serialize))!;
+	const grouped = await changePivot(m.bytes, m.sheet, 5, 1, { groups: withGroup(items, "Top", items.items.slice(0, 3).map((i) => i.key)) }, parseXml, serialize);
+	const b = await applyEdits(grouped.bytes, [{ sheet: S, ref: "L2", value: 1000 }], parseXml, serialize), start = performance.now(), after = await refreshed(b);
+	// It took 25 times as long before.
+	assert.ok(performance.now() - start < 2000);
+	const total = rows.slice(1).reduce((n, r) => n + (r[2] as number), 0) + 1000 - (rows[1]![2] as number);
+	assert.equal((await lines(after, m.sheet)).at(-1), `Grand Total|${total}`);
+});
+
+test("one item's own format stays with it when a slicer leaves only that item for a while", async () => {
+	const m = await book({}, [ROWS[0]!, ...["Centre", "East", "North", "South", "West"].map((r, i) => [r, "A", i + 1])]), named = { change: { color: "#ff0000", bold: true } };
+	const at = (await lines(m.bytes, m.sheet)).findIndex((l) => l.startsWith("North")) + 3;
+	const zip = await JSZip.loadAsync(await applyCellFormats(m.bytes, m.sheet, new Map([[`A${at}`, named]]), parseXml, serialize));
+	const styles = await zip.file("xl/styles.xml")!.async("string"), dxfs = '<dxfs count="1"><dxf><font><b/><color rgb="FFFF0000"/></font></dxf></dxfs>';
+	zip.file("xl/styles.xml", /<dxfs\b[^>]*\/>/.test(styles) ? styles.replace(/<dxfs\b[^>]*\/>/, dxfs) : /<dxfs/.test(styles) ? styles.replace(/<dxfs[\s\S]*?<\/dxfs>/, dxfs) : styles.replace("</cellStyles>", `</cellStyles>${dxfs}`));
+	const items = ["Centre", "East", "North", "South", "West"], path = "xl/pivotTables/pivotTable1.xml";
+	zip.file(path, (await zip.file(path)!.async("string")).replace("</dataFields>", '</dataFields><formats count="1"><format dxfId="0"><pivotArea dataOnly="0" labelOnly="1" fieldPosition="0"><references count="1"><reference field="0" count="1"><x v="2"/></reference></references></pivotArea></format></formats>'));
+	let b = await insertPivotSlicers(await zip.generateAsync({ type: "uint8array" }), m.sheet, 4, 1, [0], parseXml, serialize);
+	const red = async (picked: number[]) => {
+		b = (await pickPivotSlicer(b, "Slicer_Region", picked, parseXml, serialize)).bytes;
+		const wb = await readWorkbook(b, parseXml), cells = wb.sheets.find((s) => s.name === m.sheet)!.cells;
+		return [...cells].filter(([ref, c]) => ref.startsWith("A") && items.includes(String(c.value)) && wb.styles![c.style ?? 0]!.color).map(([, c]) => c.value);
+	};
+	assert.deepEqual(await red([2]), ["North"]);
+	assert.deepEqual(await red([3]), []);
+	assert.deepEqual(await red([0, 1, 2, 3, 4]), ["North"]);
 });

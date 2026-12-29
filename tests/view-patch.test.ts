@@ -142,3 +142,13 @@ test("part of an old array formula pasted on a table goes in as its results", as
 	assert.deepEqual(await pasted(11, 6), { arrays: [], values: [4, 6] });
 	assert.deepEqual((await pasted(20, 6)).arrays, ["F20:F21"]);
 });
+
+test("a whole column can be pasted on a protected sheet only when all of it is unlocked", async () => {
+	const { prototype } = await viewClass();
+	const styles = [{}, { unlocked: true }], sheet = (cols: [number, number, number][], cell: number) => ({ cells: new Map([["A1", { value: 1, style: 1 }], ["A2", { value: 1, style: cell }]]), protection: { allowed: new Set(), rows: new Map(), cols } });
+	const locked = (s: unknown) => prototype.wholeLocked!.call({ workbook: { styles } }, s, "col", 1, 1);
+	assert.equal(locked(sheet([], 1)), "column A");
+	assert.equal(locked(sheet([[1, 1, 1]], 1)), undefined);
+	assert.equal(locked(sheet([[1, 1, 1]], 0)), "column A");
+	assert.equal(locked({ cells: new Map() }), undefined);
+});

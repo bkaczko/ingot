@@ -1,7 +1,7 @@
 // The formats a pivot table keeps with it (Excel's "Preserve cell formatting on update"): each covers an area of it,
 // named by fields and items rather than by cells, so it follows them when the table is laid out again. What the areas
 // cover isn't all written down, so Ingot goes by them only where they give just the formats Excel left in the cells.
-import type { CellFormat, CellStyle, Side } from "./styles";
+import type { CellFormat, FormatChange, CellStyle, Side } from "./styles";
 import type { Layout, PivotLine } from "./pivot-layout";
 
 import type { Workbook } from "./xlsx";
@@ -251,6 +251,17 @@ export function formatChanges(areas: FormatArea[], looks: Look[], s: PivotShape)
 		out.set(at, { change: { ...(fmt !== undefined ? { numFmt: fmt } : {}), ...("bold" in l ? { bold: !!bold } : {}), ...("italic" in l ? { italic: !!italic } : {}), ...("underline" in l ? { underline: !!underline } : {}), ...("strike" in l ? { strike: !!strike } : {}), ...("color" in l ? { color: color ?? null } : {}), ...("fill" in l ? { fill: fill ?? null } : {}), ...("align" in l ? { align: align ?? null } : {}), ...("valign" in l ? { valign: valign ?? null } : {}), ...("wrap" in l ? { wrap: !!wrap } : {}), ...("rotate" in l ? { rotate: rotate ?? null } : {}), ...("indent" in l ? { indent: indent ?? null } : {}), ...(size ? { size } : {}), ...(font ? { font } : {}), ...("unlocked" in l ? { locked: !unlocked } : {}) }, ...(border ? { sides: border } : {}) });
 	}
 	return out;
+}
+
+/** What takes a format kept with a pivot table off a cell again, by the areas that covered it (see coverage), but for what
+ *  `now` gives it. */
+export function withoutFormats(looks: Look[], cover: string, now: string): FormatChange {
+	const of = (c: string) => new Set(c.split(" ").filter(Boolean).flatMap((i) => Object.keys(looks[Number(i)] ?? {}))), had = of(cover), has = of(now);
+	const gone = (k: string) => had.has(k) && !has.has(k);
+	return {
+		...(gone("color") ? { color: null } : {}), ...(gone("fill") ? { fill: null } : {}),
+		...(gone("bold") ? { bold: false } : {}), ...(gone("italic") ? { italic: false } : {}), ...(gone("underline") ? { underline: false } : {}), ...(gone("strike") ? { strike: false } : {}),
+	};
 }
 
 export type FieldTo = (f: number) => { field: number; item: (k: number) => number | null } | null;

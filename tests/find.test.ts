@@ -52,3 +52,11 @@ test("find: formulas are searched as they're shown, in the reader's language", (
 	assert.deepEqual(findAll(wb, "SUM(", { shown }), []);
 	assert.deepEqual(findAll(wb, "SUM(").map((m) => m.ref), ["A1"]);
 });
+
+test("a picture in a cell isn't found as its #VALUE!, and a sheet can have more matches than a call takes arguments", () => {
+	const wb = book([{ A1: "#VALUE!", A2: "#VALUE!" }]);
+	wb.sheets[0]!.cells.get("A1")!.vm = "1";
+	assert.deepEqual(findAll(wb, "value").map((m) => m.ref), ["A2"]);
+	const many = book([Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [`A${i + 1}`, "x"]))]);
+	assert.equal(findAll(many, "x").length, 300_000);
+});

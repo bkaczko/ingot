@@ -46,6 +46,11 @@ export default defineConfig(
 		rules: {
 			'@typescript-eslint/no-misused-promises': 'error',
 			'obsidianmd/prefer-create-el': 'error',
+			// The review's own copy of that rule also warns where the document has another name.
+			'no-restricted-syntax': ['error', {
+				selector: "CallExpression[callee.property.name='createElement'][arguments.length=1]",
+				message: "Use createEl, or newElement for a part's XML.",
+			}],
 		},
 	},
 );

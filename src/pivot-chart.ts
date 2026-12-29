@@ -121,7 +121,7 @@ function matches(doc: Document, s: Shown): boolean {
 /** What a chart showed of a pivot table that its filters have left nothing since: its series and points by the names in it.
  *  Null when they aren't in cells the table would have them in. */
 function drawnBefore(doc: Document, now: Shown): Shown | null {
-	const texts = (el: El | undefined) => { const out: string[] = []; for (const pt of all(el ?? doc.createElement("none"), "pt")) out[num(pt.getAttribute("idx"))] = all(pt, "v")[0]?.textContent ?? ""; return out; };
+	const texts = (el: El | undefined) => { const out: string[] = []; for (const pt of el ? all(el, "pt") : []) out[num(pt.getAttribute("idx"))] = all(pt, "v")[0]?.textContent ?? ""; return out; };
 	const sers = seriesIn(doc), cells = (s: El, part: string) => rectOf((cellsIn(refIn(s, part)) ?? "").replace(/\$/g, ""));
 	const at = sers.map((s) => ({ tx: cells(s, "tx"), cat: cells(s, "cat"), val: cells(s, "val") }));
 	const one = at[0];

@@ -546,7 +546,7 @@ export class WorkbookEditor {
 				const again = new Set((r.changed ?? []).map((c) => `${c.sheet}!${c.ref}`));
 				const fresh = (entry.fresh ?? []).filter((c) => !again.has(`${c.sheet}!${c.ref}`));
 				const results = resultEdits([...fresh, ...(r.changed ?? [])], wb, (s, cell) => s === target.name && typed.has(cell));
-				edits.push(...results.edits);
+				for (const e of results.edits) edits.push(e);
 				stale = results.stale;
 				recalculated = true;
 				if (entry.fresh) {

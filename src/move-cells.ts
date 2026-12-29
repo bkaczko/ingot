@@ -70,9 +70,10 @@ class Mover {
 	 * A formula after the move. `own` is the sheet its references without one meant, `home` the sheet it's on now.
 	 * `over`: a rule's or check's cells, whose relative references stand for a cell further on for each of them; they
 	 * follow only if every one of those was cut. `lost`: a reference to just cells that were pasted over becomes #REF!, as
-	 * in Excel; one that reaches further ends where Excel has it end (see left).
+	 * in Excel; one that reaches further ends where Excel has it end (see left). "kept": a chart's, which reads what's
+	 * there now instead of breaking.
 	 */
-	formula(text: string, own: string, home = own, over?: Rect[], lost = false): string {
+	formula(text: string, own: string, home = own, over?: Rect[], lost: boolean | "kept" = false): string {
 		const at = over?.length ? originOf(over) : null;
 		const reach = at ? { row: Math.max(...over!.map((r) => r.r2)) - at.row, col: Math.max(...over!.map((r) => r.c2)) - at.col } : { row: 0, col: 0 };
 		return mapRefs(text, (t) => {
@@ -82,7 +83,7 @@ class Mover {
 				const all = same(on, this.m.sheet) && inside(area, this.m.from), fixed = !reach.row && !reach.col || (!!p.abs.r1 && !!p.abs.r2 && !!p.abs.c1 && !!p.abs.c2);
 				const left = all ? area : fixed ? this.left(area, same(on, this.m.sheet)) : inside(area, this.to) ? null : area;
 				const prefix = t.sheet === undefined && !same(own, home) ? sheetPrefix(on) : t.prefix;
-				if (!left) return prefix + "#REF!";
+				if (!left) return lost === "kept" ? was : prefix + "#REF!";
 				// Whole columns stay whole, and corners written the other way round (B2:A1) as they are.
 				const by = p.r1 !== undefined && p.r1 <= p.r2! && (left.r1 !== area.r1 || left.r2 !== area.r2), bc = p.c1 !== undefined && p.c1 <= p.c2! && (left.c1 !== area.c1 || left.c2 !== area.c2);
 				if (by || bc) return prefix + refBodyText({ ...p, ...(by ? { r1: left.r1, r2: left.r2 } : {}), ...(bc ? { c1: left.c1, c2: left.c2 } : {}) });
@@ -446,7 +447,7 @@ class Follow {
 		}
 	}
 
-	private follow(el: Element, own: string, home = own, over?: Rect[], lost = !over): void {
+	private follow(el: Element, own: string, home = own, over?: Rect[], lost: boolean | "kept" = !over): void {
 		const was = el.textContent ?? "";
 		const now = was && this.m.formula(was, own, home, over, lost);
 		if (now !== was) el.textContent = now;
@@ -721,7 +722,7 @@ class Follow {
 		for (const path of paths) {
 			if (/^xl\/(?:charts\/chart|chartsheets\/)[^/]*\.xml$/i.test(path)) {
 				const doc = await this.load(path);
-				for (const n of ["f", "sqref"]) for (const f of doc ? all(doc, n) : []) this.follow(f, "\u0000", "\u0000", undefined, false);
+				for (const n of ["f", "sqref"]) for (const f of doc ? all(doc, n) : []) this.follow(f, "\u0000", "\u0000", undefined, "kept");
 			} else if (/^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/i.test(path)) {
 				const doc = await this.load(path);
 				for (const src of doc ? all(doc, "worksheetSource") : []) {

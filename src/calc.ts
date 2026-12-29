@@ -45,6 +45,8 @@ interface OwnCall { fn: string; args: (string | null)[]; row: number; rows: numb
 const OWN_ROUNDS = 60;
 /** The most cells one of their arguments is read from. */
 const OWN_CELLS = 200_000;
+/** A lost reference that still names its sheet or sheets; text in quotes and other sheets' names stay as they are. */
+const LOST_ON_SHEET = /("(?:[^"]|"")*"|'(?:[^']|'')*'(?!'|!#REF!))|(?:'(?:[^']|'')*'|(?:\[\d+\])?[\p{L}\p{N}_.\\?]+(?::[\p{L}\p{N}_.\\?]+)?)!#REF!/gu;
 
 /** The most cells one formula's results are saved to; Excel fills in larger ones as it opens the file. */
 const MOST_FILLED = 20_000;
@@ -395,6 +397,8 @@ export class Calculator {
 		if (this.wb.date1904) formula = dates1904(formula);
 		// The results of a formula that's gone.
 		if (formula.includes("#REF!")) formula = formula.replace(/(?:_xlfn\.)?ANCHORARRAY\(\s*(?:(?:'(?:[^']|'')*'|[\p{L}\p{N}_.]+)!)?#REF!\s*\)/giu, "#REF!");
+		// IronCalc can't read a lost reference with its sheet kept (Data!#REF!), and an answer it can't work out keeps the old one.
+		if (formula.includes("!#REF!")) formula = formula.replace(LOST_ON_SHEET, (m: string, text?: string) => text ?? "#REF!");
 		let f = fromFileFormula(trimRefsForEngine(tableRefs(formula, this.tables, row)));
 		if (this.frozen !== null && sheet !== undefined) f = freezeTime(f, this.frozen);
 		if (f.includes(":")) f = expandSheetRuns(f, this.wb.sheets.map((s) => s.name));

@@ -154,6 +154,10 @@ test("a .fods file saves as a flat file: edits, inserted rows (moving its charts
 	assert.match(text, /chart:values-cell-range-address="Data\.B2:Data\.B6"/);
 	const s = findSheet(await readWorkbook(await odsToXlsx(await fodsToOds(saved), parseXml), parseXml), "Data")!;
 	assert.deepEqual([s.cells.get("B2")?.value, s.cells.get("A4")?.text, s.cells.get("A3")?.text, s.frozen], [100, "Feb", undefined, { rows: 1, cols: 0 }]);
+	// The file's other settings stay.
+	assert.match(new TextDecoder().decode(fods), /config:name="ooo:configuration-settings"/);
+	assert.match(text, /config:name="ooo:configuration-settings"/);
+	assert.equal((text.match(/<office:settings>/g) ?? []).length, 1);
 });
 
 test("a password-protected .xlsb is encrypted as an .xlsx is, and opens once unlocked", async () => {

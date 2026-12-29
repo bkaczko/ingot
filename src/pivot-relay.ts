@@ -6,7 +6,7 @@ import { formatNumber } from "./format";
 import { NO_ITEM, WORDS, keyOf, layoutPivot, lineText, order, orderDown, SUBTOTALS, subtotalsOf, withEmpty, sameNumber, secondsOf, carried } from "./pivot-layout";
 import type { Layout, LayoutField, LayoutOptions, PivotLine, PivotWords, PivotForm } from "./pivot-layout";
 import type { AxisRecords, PivotPlan, PivotRecord } from "./pivot-refresh";
-import { coverage, formatAreas, formatChanges, formatsFit, looksFor } from "./pivot-formats";
+import { coverage, formatAreas, formatChanges, formatsFit, looksFor, withoutFormats } from "./pivot-formats";
 import type { PivotShape } from "./pivot-formats";
 import { dropRules, pivotRules, rulePlaces, rulesFit } from "./pivot-rules";
 import type { CellFormat, FormatChange, Rect } from "./styles";
@@ -568,24 +568,34 @@ export function relayPivot(o: { def: Document; cache: Document; plan: PivotPlan;
 	// The formats kept with it go where their items are now; a cell takes what's under them from cells they covered alike.
 	const over1 = kept?.cover ?? null, areasNow = kept ? formatAreas(root) : null;
 	const newShape = shapeFor({ shape: { ...now, opts: { ...now.opts, rowLeaves, colLeaves } }, layout: next }), over2 = kept && areasNow ? coverage(areasNow, newShape) : null;
-	const seen = new Map<string, Map<number, number>>();
+	const seen = new Map<string, Map<number, number>>(), coverOf = new Map<string, string>();
 	for (let r = 1; r <= layout.height; r++) for (let c = 1; c <= layout.width; c++) for (const is of roles(layout, shape.items, r, c)) for (const role of over1 ? [is, `${over1.get(`${r},${c}`) ?? ""}/${is}`] : [is]) {
 		const by = seen.get(role) ?? new Map<number, number>(), s = styleOf(spot(r, c));
 		// A cell with a value counts before any number of empty ones, which may have no format.
+		// Which formats a style came with, if every cell of the kind that has it did.
+		const has = over1?.get(`${r},${c}`) ?? "", before = coverOf.get(`${role}/${s}`);
+		coverOf.set(`${role}/${s}`, before === undefined || before === has ? has : "");
 		seen.set(role, by.set(s, (by.get(s) ?? 0) + ((sheet.cells.get(spot(r, c))?.value ?? null) === null ? 1 : 1e6)));
 	}
 	const usual = (role: string) => [...(seen.get(role) ?? [])].sort((a, b) => b[1] - a[1])[0];
-	const cells: Relaid["cells"] = new Map();
+	const cells: Relaid["cells"] = new Map(), undone = new Map<string, FormatChange>();
 	for (let r = 1; r <= layout.height; r++) for (let c = 1; c <= layout.width; c++) if (r > next.height || c > next.width) cells.set(spot(r, c), { value: null, style: 0 });
 	for (let r = 1; r <= next.height; r++) for (let c = 1; c <= next.width; c++) {
 		const is = roles(next, now.items, r, c), alike = over2 ? is.map((k) => `${over2.get(`${r},${c}`) ?? ""}/${k}`) : [];
-		const has = [...alike, ...is].map(usual).filter((u) => u !== undefined);
-		cells.set(spot(r, c), { value: null, style: (has.find((u) => u[1] >= 1e6) ?? has[0])?.[0] ?? 0 });
+		const has = [...alike, ...is].flatMap((role) => { const u = usual(role); return u ? [{ role, style: u[0], n: u[1] }] : []; });
+		const as = has.find((u) => u.n >= 1e6) ?? has[0], cover = as && kept ? coverOf.get(`${as.role}/${as.style}`) ?? "" : "", own = over2?.get(`${r},${c}`) ?? "";
+		cells.set(spot(r, c), { value: null, style: as?.style ?? 0 });
+		// Only cells with a format of their own were left to go by: it stays theirs.
+		if (kept && cover && cover !== own) {
+			const change = withoutFormats(kept.looks, cover, own);
+			if (Object.keys(change).length) undone.set(spot(r, c), change);
+		}
 	}
 	for (const cell of next.cells) cells.get(spot(cell.r, cell.c))!.value = cell.value;
 	const formats = kept && areasNow ? new Map([...formatChanges(areasNow, kept.looks, newShape)].map(([at, f]) => { const [r, c] = at.split(",").map(Number); return [spot(r!, c!), f]; })) : null;
 	const ruled = rules.length ? rulePlaces(pivotRules(root)!, newShape, where) : null;
 	const shows = new Map(formats ?? []);
+	for (const [at, change] of undone) { const has = shows.get(at); shows.set(at, { ...has, change: { ...change, ...has?.change } }); }
 	if (dates || (shape.rowOrder.length && !shape.opts.rowLeaves.length) || (shape.colOrder.length && !shape.opts.colLeaves.length)) {
 		// Nor any to take a value's number format or a label's place from.
 		const show = (r: number, c: number, change: FormatChange) => { const at = spot(r, c), has = shows.get(at); shows.set(at, { ...has, change: { ...change, ...has?.change } }); };

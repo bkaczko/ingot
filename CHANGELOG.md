@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a formula on another sheet kept its old result when the cell it reads was deleted, or cells were cut and pasted over it. It shows #REF! now, and what reads it follows.
+- Fixed: on a protected sheet, pasting a whole column took away merged cells, checks and notes in its locked cells, and pasting formats could unlock a cell.
+- Fixed: refreshing or changing a pivot table with hundreds of items, some of them grouped by hand, could freeze Obsidian.
+- Fixed: a format one item of a pivot table has could spread to the others after a slicer showed only that one.
+- A chart's range follows its first or last cell when it's cut and pasted further along, as formulas do. Checked against Excel.
+- .fods: fixed freezing rows or columns, which reset the file's other view settings.
+- Fixed: Find stopped with more than about 100,000 matches on a sheet, and Replace could turn a picture in a cell into text.
+
 ## 0.3.8
 
 - Fixed: changing one group of a pivot table's items cleared the filter on the groups, opened collapsed ones and undid their order. The others now stay as they were.

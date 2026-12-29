@@ -390,7 +390,15 @@ async function freeze(zip: JSZip, sheets: [string, { rows: number; cols: number 
 		doc = null;
 	}
 	if (!doc?.documentElement || doc.documentElement.localName !== "document-settings") {
+		// A flat file (.fods) has its settings in the document itself.
+		const flat = doc?.documentElement?.localName === "document" ? doc.documentElement : null;
+		const had = flat && Array.from(flat.childNodes).find((n) => n.nodeType === 1 && (n as Element).localName === "settings" && (n as Element).namespaceURI === OFFICE);
 		doc = parseXml(`<?xml version="1.0" encoding="UTF-8"?><office:document-settings xmlns:office="${OFFICE}" xmlns:config="${CONFIG}" office:version="1.2"><office:settings/></office:document-settings>`);
+		if (had) {
+			const to = doc.documentElement;
+			for (const a of Array.from(flat.attributes)) if (a.name.startsWith("xmlns:") && !to.hasAttribute(a.name)) to.setAttributeNS(XMLNS, a.name, a.value);
+			to.replaceChild(doc.importNode(had, true), Array.from(to.childNodes).find((n) => n.nodeType === 1)!);
+		}
 		const manifest = await zip.file("META-INF/manifest.xml")?.async("string");
 		if (manifest && !/full-path="settings\.xml"/.test(manifest)) {
 			const m = parseXml(manifest.replace(/^\uFEFF/, ""));

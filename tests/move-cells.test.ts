@@ -156,6 +156,10 @@ test("charts and pivot tables read the cells where they went", async () => {
 	assert.match(await xml("xl/charts/chart1.xml"), /<c:f>T!\$B\$4:\$B\$5<\/c:f>/);
 	assert.match(await xml("xl/pivotCache/pivotCacheDefinition1.xml"), /ref="B4:B5"/);
 	assert.match(await xml("xl/pivotCache/pivotCacheDefinition1.xml"), /sheet="T"/);
+	// A range follows its last cell, as Excel for the web had it; one pasted over whole reads what's there now.
+	const range = async (from: ReturnType<typeof rect>, row: number) => /<c:f>(.*?)<\/c:f>/.exec(await (await cut(book, { sheet: "S", from, toSheet: "S", row, col: 1 })).xml("xl/charts/chart1.xml"))?.[1];
+	assert.equal(await range(rect(2, 1, 2, 1), 5), "S!$A$1:$A$5");
+	assert.equal(await range(rect(8, 1, 9, 1), 1), "S!$A$1:$A$2");
 });
 
 test("a formula that spills moves with what it spilled, and an old array formula can't be cut apart", async () => {

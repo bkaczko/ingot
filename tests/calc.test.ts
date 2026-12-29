@@ -525,3 +525,10 @@ test("an old array formula fills its range with a result smaller than it, and a 
 	assert.deepEqual(at("B1", "B2", "C1"), [10, null, 10]);
 	calc.free();
 });
+
+test("a reference lost on another sheet gives #REF!, and what reads it follows", async () => {
+	const src = await smallBook({ S: rowsXml({ 1: { A: 10 } }), T: rowsXml({ 1: { A: ["S!#REF!*3", 30] }, 2: { A: ["A1+1", 31] }, 3: { A: ["IFERROR('S'!#REF!,-1)", 10] }, 4: { A: ["rate*2", 20] }, 5: { A: ['"S!#REF!"&S!A1', "S!#REF!10"] }, 6: { A: ["'5\" p'!A1&\"S!#REF!\"", "7S!#REF!"] }, 7: { A: ["IFERROR('O''B'!#REF!,-2)", 0] } }), '5&quot; p': rowsXml({ 1: { A: 7 } }) }, { wb: "<definedNames><definedName name=\"rate\">S!#REF!</definedName></definedNames>" });
+	const calc = new Calculator(await readWorkbook(src, parseXml));
+	assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((r) => calc.value("T", `A${r}`)), ["#REF!", "#REF!", -1, "#REF!", "S!#REF!10", "7S!#REF!", -2]);
+	calc.free();
+});
