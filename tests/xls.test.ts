@@ -326,6 +326,14 @@ test("a damaged byte gives a message or the workbook, and never runs out of memo
 		b[at] = to;
 		assert.ok(xlsToXlsx(b).length, name);
 	}
+	// A text with nothing in it, not even its length.
+	assert.throws(() => xlsToXlsx(new Uint8Array([9, 4, 6, 0, 0, 0, 16, 0, 0, 0, 7, 0, 0, 0, 10, 0, 0, 0])), XlsError);
+	// Folders, or sectors, that go round in a circle.
+	for (const [name, at, to] of [["styled.xls", 5064, 2], ["budget.xls", 76, 14]] as const) {
+		const b = new Uint8Array(readFileSync(`tests/fixtures/${name}`));
+		new DataView(b.buffer).setUint32(at, to, true);
+		assert.throws(() => xlsToXlsx(b), XlsError, name);
+	}
 	for (const [name, part, at, to] of [["poi-bug66682.xlsb", "xl/metadata.bin", 37, 51], ["calamine-merge-cells.xlsb", "xl/worksheets/sheet1.bin", 467, 207]] as const) {
 		const zip = await JSZip.loadAsync(readFileSync(`tests/fixtures/${name}`)), d = await zip.file(part)!.async("uint8array");
 		d[at] = to;

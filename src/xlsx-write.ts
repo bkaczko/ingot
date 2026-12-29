@@ -1,6 +1,7 @@
 // Edits cells in an .xlsx file in place. Only the worksheets with edited cells (and, when formulas change, the workbook's
 // calculation settings) are rewritten; every other part of the file is copied as it was, so charts, comments, styles,
 // pivot tables and anything Ingot doesn't understand survive the save.
+import { blockFinder } from "./blocks";
 import type { RichRun } from "./styles";
 import JSZip from "jszip";
 import { escapeText, indexToCol, newElement, parseA1, relsPath, resolveTarget, unescapeText } from "./xlsx";
@@ -382,6 +383,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 	/** The cell metadata of formulas changed along with all their results. */
 	const freed = freeArrays(doc, sheetData, locked, edits);
 	if (freed.size) formulas = true;
+	const lockedAt = blockFinder(locked, (r) => ({ r1: r.r0, c1: r.c0, r2: r.r1, c2: r.c1 })), gone = new Set<Locked>();
 	const colStyles = columnStyles(ws);
 	const styledRows = new Set(children(sheetData, "row").filter((r) => Number(r.getAttribute("s"))).map((r) => Number(r.getAttribute("r"))));
 	/** Whether a place is in a row or column with a format, which a cell without one has to be in the file to go against. */
@@ -390,7 +392,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		const pos = parseA1(e.ref);
 		if (!pos) throw new Error(`"${e.ref}" isn't a cell reference.`);
 		const ref = `${indexToCol(pos.col)}${pos.row}`;
-		const hit = e.resultOnly ? undefined : locked.find((r) => pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
+		const hit = e.resultOnly ? undefined : lockedAt(pos.row, pos.col, (r) => !gone.has(r));
 		// Like Excel, a cell in an old (Ctrl+Shift+Enter) array formula's or a data table's range can't be changed on its own.
 		if (hit && !hit.spill) throw new Error(`${ref} is part of an array formula or data table; edit it in Excel.`);
 		let spilling: string | null = e.formula && !e.legacy ? freed.get(ref) ?? null : null;
@@ -398,7 +400,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 			const top = pos.row === hit.r0 && pos.col === hit.c0;
 			// Delete on a cell a formula spills into does nothing, as in Excel: its value is the formula's.
 			if (!top && e.value === null && !e.formula) continue;
-			locked.splice(locked.indexOf(hit), 1);
+			gone.add(hit);
 			// The values it spilled go. Excel works them out again when it opens the file (Ingot's engine doesn't spill).
 			clearSpill(doc, sheetData, hit, ref, colStyles);
 			if (top) spilling = hit.spill;
@@ -418,7 +420,7 @@ function editSheet(doc: Document, edits: CellEdit[], spillMeta: string | null = 
 		const oldF = child(c, "f");
 		if (e.resultOnly) {
 			// A data table's results are in its cells, with the TABLE formula only on the first; so are an array formula's.
-			const inTable = !oldF && locked.some((r) => (r.f.getAttribute("t") === "dataTable" || r.f.getAttribute("t") === "array") && pos.row >= r.r0 && pos.row <= r.r1 && pos.col >= r.c0 && pos.col <= r.c1);
+			const inTable = !oldF && !!lockedAt(pos.row, pos.col, (r) => !gone.has(r) && ["dataTable", "array"].includes(r.f.getAttribute("t") ?? ""));
 			if (!oldF && !inTable) continue; // the formula is gone; nothing to update
 			for (const n of Array.from(c.childNodes)) if (n !== oldF) c.removeChild(n);
 			c.removeAttribute("t");

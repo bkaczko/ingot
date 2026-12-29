@@ -46,8 +46,8 @@ function mapText(text: string, change: (block: string) => string, code: (block: 
 /** A note's text without its fenced code blocks, where `cell:` is just text. */
 export const withoutFences = (text: string): string => mapText(text, (s) => s, () => "");
 
-/** A note's text with each target in it (`Book.xlsx#Sheet!A1`) put through `fix`, after a sheet got the name `to`. Code that only shows a link is left. */
-export function relinked(text: string, to: string, fix: (spec: string) => string): string {
+/** A note's text with each target in it (`Book.xlsx#Sheet!A1`) put through `fix`, after a sheet got the name `to`. Code that only shows a link is left, and with `cells`, everything but `cell:` values. */
+export function relinked(text: string, to: string, fix: (spec: string) => string, cells = false): string {
 	const markdown = (m: string, target: string) => {
 		const angled = target.startsWith("<"), raw = angled ? target.slice(1, -1) : target, hash = raw.indexOf("#");
 		if (hash < 0 || /^[a-z][\w+.-]*:/i.test(raw)) return m;
@@ -67,7 +67,8 @@ export function relinked(text: string, to: string, fix: (spec: string) => string
 		for (let m = token.exec(block); m; m = token.exec(block)) {
 			out += block.slice(last, m.index);
 			last = token.lastIndex;
-			if (m[2] !== undefined) out += to.includes("|") ? m[0] : m[1]! + fix(m[2]); // a | would start the text to show
+			if (cells && !m[0].startsWith("`")) out += m[0];
+			else if (m[2] !== undefined) out += to.includes("|") ? m[0] : m[1]! + fix(m[2]); // a | would start the text to show
 			else if (m[3] !== undefined) out += markdown(m[0], m[3]);
 			else if (m[0].startsWith("`") && !unclosed.has(m[0].length)) {
 				while (next < runs.length && runs[next]!.at < last) next++;

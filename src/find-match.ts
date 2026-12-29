@@ -1,6 +1,8 @@
 // Find and replace in a workbook: matches what cells show and the formulas behind them, on every sheet, in reading
 // order (sheet by sheet, row by row).
-import type { Cell, Workbook } from "./xlsx";
+import type { Cell, Sheet, Workbook } from "./xlsx";
+import { blockFinder } from "./blocks";
+import { parseRefBody } from "./refs";
 import { parseA1 } from "./xlsx";
 
 export interface Match {
@@ -43,6 +45,26 @@ export function findPattern(query: string, o: FindOptions = {}, global = false):
 
 /** Whether a cell holds a picture, which the file keeps as #VALUE! with the picture behind it. */
 export const inPicture = (cell: Cell | undefined): boolean => !!cell?.vm && !cell.formula && cell.value === "#VALUE!";
+
+/**
+ * Says which cells Replace leaves alone: those an array formula's or data table's results fill, which aren't typed there,
+ * and the formulas of old (Ctrl+Shift+Enter) arrays too, which would lose their range. One in a single cell has none to lose,
+ * but with `old` it's left as well: an Excel file has no way to change it.
+ */
+export function heldCells(sheet: Sheet, old: boolean): (ref: string) => boolean {
+	const blocks: { r1: number; c1: number; r2: number; c2: number; own?: string }[] = [...(sheet.dataTables ?? [])];
+	for (const [ref, c] of sheet.cells) {
+		const b = c.spill && c.formula ? parseRefBody(c.spill) : null;
+		if (!b?.r1 || !b.c1) continue;
+		const r2 = b.r2 ?? b.r1, c2 = b.c2 ?? b.c1, own = c.dynamic || (!old && r2 === b.r1 && c2 === b.c1);
+		if (!own || r2 > b.r1 || c2 > b.c1) blocks.push({ r1: b.r1, c1: b.c1, r2, c2, ...(own ? { own: ref } : {}) });
+	}
+	const at = blockFinder(blocks, (b) => b);
+	return (ref) => {
+		const p = parseA1(ref);
+		return !!p && !!at(p.row, p.col, (b) => b.own !== ref);
+	};
+}
 
 /** Cells whose shown text or formula has `query` in it (or is it, with `wholeCell`). */
 export function findAll(wb: Workbook, query: string, o: FindOptions = {}): Match[] {

@@ -39,3 +39,9 @@ test("a fence or a stray ` ends where its list item, quote or paragraph does, so
 test("a note's text without its code blocks", () => {
 	assert.equal(withoutFences("a\n```\n`cell: x`\n```\nb `cell: y`"), "a\nb `cell: y`");
 });
+
+test("a moved workbook changes only cell values, not links, which Obsidian updates itself", () => {
+	const move = (text: string) => relinked(text, "Money/B.xlsx", (spec) => spec.replace(/^Old\/B/, "Money/B"), true);
+	assert.equal(move("[[Old/B.xlsx#S!A1]] `cell: Old/B.xlsx#S!A1` [r](Old/B.xlsx#S!A1) `[[Old/B.xlsx#S!A1]]`"), "[[Old/B.xlsx#S!A1]] `cell: Money/B.xlsx#S!A1` [r](Old/B.xlsx#S!A1) `[[Old/B.xlsx#S!A1]]`");
+	assert.equal(move("```\n`cell: Old/B.xlsx#S!A1`\n```"), "```\n`cell: Old/B.xlsx#S!A1`\n```");
+});

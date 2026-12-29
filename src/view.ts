@@ -12,9 +12,9 @@ import { MergeError, replaceMerges, setMerge } from "./merge";
 import { type Copied, type CopyExtras, copyExtras, hasExtras, putBlocks } from "./copy-extras";
 import { cantSort, currentRegion, hasHeader, moveRowExtras, sortOrderBy, tableBlock } from "./sort";
 import { SortLevel, SortModal } from "./sort-modal";
-import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, saveFilter, tickedDates } from "./filter";
+import { AutoFilter, ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, rowsForList, saveFilter, tickedDates } from "./filter";
 import { FilterModal } from "./filter-modal";
-import { fillValues, runsOf } from "./fill";
+import { fillValues, isTimeFormat, runsOf } from "./fill";
 import { PastedGrid, readPastedHtml } from "./paste-html";
 import { SparklineGroup, groupScale, sparklineSvg, sparklineValues } from "./sparklines";
 import { Cell, CellComment, CellValue, Hyperlink, PageSetup, Sheet, Workbook, readWorkbook, cellLabels, cellSubpath, colToIndex, findSheet, indexToCol, labelText, parseA1, parseTarget, styleIndex } from "./xlsx";
@@ -26,7 +26,7 @@ import { type CellInput, type Judge, Refused, isHeading } from "./editing";
 import { fitNumber, headerFor, headerParts, paperSize, partRuns, pieces, spill } from "./print-page";
 import { MAX_COL, MAX_ROW, Shift, moveFormula, parseRefBody, shiftedFrom, transposeFormula, withoutHidden } from "./refs";
 import { StructureError, setFrozen, shiftStructure } from "./structure";
-import { FindBar, FindOptions, Match, inPicture, replaceAll, replaceRuns } from "./find";
+import { FindBar, FindOptions, Match, heldCells, inPicture, replaceAll, replaceRuns } from "./find";
 import type IngotPlugin from "./main";
 import { renderLinks } from "./cell-links";
 import { offerGraphAttachments } from "./graph-prompt";
@@ -2384,10 +2384,10 @@ export class XlsxView extends FileView {
 			new Notice("This column has a kind of filter Ingot can't work out. Change that filter in Excel.");
 			return;
 		}
-		const { values, blank } = columnValues(sheet, f, col);
 		const ods = !!this.file && isOdsFile(this.file);
 		// The colours and icons the column's cells show, and whether it has dates, for Excel's filters by them.
 		const looks = this.filterLooks(sheet);
+		const { values, blank } = columnValues(sheet, f, col, rowsForList(sheet, f, col, !!this.workbook?.date1904, this.isDateCell, looks));
 		const fills = new Map<string, string | null>(), fonts = new Map<string, string | null>(), icons = new Map<string, { set: string; id: number | null; glyph?: string; color?: string }>();
 		let dates = false;
 		for (let r = f.range.r1 + 1; r <= f.range.r2; r++) {
@@ -2902,9 +2902,10 @@ export class XlsxView extends FileView {
 	/** Whether a cell's number format shows it as a date, as a filter's date groups need. */
 	private isDateCell = (c: Cell): boolean => isDateFormat(this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "");
 
-	/** Whether a cell's number format shows a day, not only a time or how long something took. */
+	/** Whether a cell's number format shows a date or part of one (its month), not only a time or how long something took. */
 	private isDayCell(c: Cell): boolean {
-		return this.isDateCell(c) && /[yd]/i.test((this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "").replace(/"[^"]*"|\\.|\[[^\]]*\]/g, ""));
+		const fmt = this.workbook?.styles?.[c.style ?? 0]?.fmt ?? "";
+		return this.isDateCell(c) && (/[yd]/i.test(fmt.replace(/"[^"]*"|\\.|\[[^\]]*\]/g, "")) || (!/\[[hms]+\]/i.test(fmt) && !isTimeFormat(fmt)));
 	}
 
 	/** Saves a change to a filter, and the rows it hides, as one undo step. */
@@ -5734,10 +5735,15 @@ export class XlsxView extends FileView {
 				const shown = this.workbook?.sheets[index];
 				if (shown) this.whenFresh(shown, (sheet) => {
 					if (!this.file) return;
-					const inputs: CellInput[] = [];
+					const inputs: CellInput[] = [], held = heldCells(sheet, !isOdsFile(this.file));
+					let skipped = 0;
 					for (const ref of refs) {
 						const cell = sheet.cells.get(ref);
 						if (inPicture(cell)) continue;
+						if (held(ref)) {
+							skipped++;
+							continue;
+						}
 						// Text stays text, even when what's left of it looks like a number.
 						const text = typeof cell?.value === "string" && !cell.formula ? cell.value : null;
 						const before = text ?? this.shownForEdit(cell);
@@ -5746,8 +5752,9 @@ export class XlsxView extends FileView {
 						const rich = text !== null && cell?.rich?.length ? replaceRuns(cell.rich, query, replacement, options) : undefined;
 						if (after !== before) inputs.push({ ref, input: this.fromShown(sheet, ref, after), ...(text !== null ? { value: after } : {}), ...(rich && rich.map((r) => r.text).join("") === after ? { rich } : {}) });
 					}
+					const left = skipped ? `${skipped === 1 ? "1 cell" : `${skipped} cells`} of an array formula or data table can't be changed here.` : "";
 					if (!inputs.length) {
-						new Notice("Nothing to replace: the matches are in what the cells show, not what was typed.");
+						new Notice(left || "Nothing to replace: the matches are in what the cells show, not what was typed.");
 						return;
 					}
 					if (this.cantChange() || this.refuseLocked(sheet, inputs.map((i) => i.ref))) return;
@@ -5761,7 +5768,7 @@ export class XlsxView extends FileView {
 						await editor.editMany(file, sheet.name, others);
 						editor.joinSteps(file.path, step);
 					};
-					void save().then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
+					void save().then(() => new Notice(`Replaced ${inputs.length} ${inputs.length === 1 ? "cell" : "cells"}.${left && ` ${left}`}`), (e: Error) => new Notice(`Couldn't replace: ${e.message}`));
 				});
 			},
 			close: () => {

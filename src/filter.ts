@@ -211,6 +211,17 @@ export function inGroup(parts: number[], g: DateGroupItem): boolean {
 	return true;
 }
 
+/** Whether a date (its parts) is in any of the groups, looked up rather than gone through: a filter can tick thousands of days. */
+function inGroups(groups: DateGroupItem[]): (parts: number[]) => boolean {
+	const keys = new Map<number, Set<string>>(), others: DateGroupItem[] = [];
+	for (const g of groups) {
+		const depth = GROUPS.indexOf(g.grouping) + 1, want = [g.year, g.month, g.day, g.hour, g.minute, g.second].slice(0, depth);
+		if (!depth || want.includes(undefined)) others.push(g);
+		else keys.set(depth, (keys.get(depth) ?? new Set()).add(want.join("-")));
+	}
+	return (parts) => [...keys].some(([depth, set]) => set.has(parts.slice(0, depth).join("-"))) || others.some((g) => inGroup(parts, g));
+}
+
 /** A day as a count, from its year, month and day. */
 const dayCount = (y: number, m: number, d: number) => Math.round(Date.UTC(y, m - 1, d) / 86400000);
 
@@ -253,11 +264,11 @@ const sameColor = (a: string | null | undefined, b: string | null | undefined) =
 /** What a cell shows, as a filter compares it. */
 const shown = (sheet: Sheet, row: number, col: number) => (sheet.cells.get(`${indexToCol(col)}${row}`)?.text ?? "").trim();
 
-/** The values a column's dropdown lists, in order, and whether it has empty cells. */
-export function columnValues(sheet: Sheet, f: AutoFilter, col: number): { values: string[]; blank: boolean } {
+/** The values a column's dropdown lists, in order, and whether it has empty cells: those of all the filter's rows, or of `rows`. */
+export function columnValues(sheet: Sheet, f: AutoFilter, col: number, rows?: number[]): { values: string[]; blank: boolean } {
 	const seen = new Map<string, { text: string; value: unknown }>();
 	let blank = false;
-	for (let row = f.range.r1 + 1; row <= f.range.r2; row++) {
+	for (const row of rows ?? Array.from({ length: Math.max(0, f.range.r2 - f.range.r1) }, (_, i) => f.range.r1 + 1 + i)) {
 		const text = shown(sheet, row, col);
 		if (!text) { blank = true; continue; }
 		if (!seen.has(text.toLowerCase())) seen.set(text.toLowerCase(), { text, value: sheet.cells.get(`${indexToCol(col)}${row}`)?.value });
@@ -269,6 +280,18 @@ export function columnValues(sheet: Sheet, f: AutoFilter, col: number): { values
 		return a.text.localeCompare(b.text, undefined, { sensitivity: "base" });
 	}).map((v) => v.text);
 	return { values, blank };
+}
+
+/** The rows a column's list goes by: those the filters on the other columns show, as in Excel. All of them (undefined) when that can't be worked out. */
+export function rowsForList(sheet: Sheet, f: AutoFilter, col: number, date1904 = false, isDate?: (c: Cell) => boolean, looks?: FilterLooks): number[] | undefined {
+	const others = new Map([...f.columns].filter(([c]) => c !== col));
+	if (!others.size) return undefined;
+	try {
+		return hiddenBy(sheet, { ...f, columns: others }, date1904, isDate, looks).show;
+	} catch (e) {
+		if (e instanceof FilterError) return undefined;
+		throw e;
+	}
 }
 
 /**
@@ -330,13 +353,14 @@ export function hiddenBy(sheet: Sheet, f: AutoFilter, date1904 = false, isDate: 
 		}
 		if ("values" in cf) {
 			const keep = new Set(cf.values.map((v) => v.toLowerCase()));
+			const dated = cf.dates?.length ? inGroups(cf.dates) : null;
 			return (row) => {
 				const text = shown(sheet, row, col);
 				if (!text) return cf.blank;
 				if (keep.has(text.toLowerCase())) return true;
 				const c = cell(row, col);
 				const v = c?.value;
-				return !!cf.dates?.length && typeof v === "number" && isDate(c!) && cf.dates.some((g) => inGroup(dateParts(v, date1904), g));
+				return !!dated && typeof v === "number" && isDate(c!) && dated(dateParts(v, date1904));
 			};
 		}
 		if ("custom" in cf) return (row) => (cf.and ? cf.custom.every((c) => meets(cell(row, col), c)) : cf.custom.some((c) => meets(cell(row, col), c)));

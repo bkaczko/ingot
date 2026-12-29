@@ -9,6 +9,11 @@ const SHEETJS = [
 	['while((w=__readUInt8(this, this.l + size++))!==0)', 'while((w=__readUInt8(this, this.l + size++)))'],
 	['while((w=__readUInt16LE(this,this.l +size))!==0)', 'while((w=__readUInt16LE(this,this.l +size)))'],
 	['var dwSizeStrRun = data.read_shift(4);\n', 'var dwSizeStrRun = Math.min(data.read_shift(4), Math.max(0, data.length - data.l) >> 2);\n'],
+	['for(i = 0; i != size; ++i)', 'for(i = 0; i < size; ++i)'],
+	// A file's sectors, and its folders, that go round in a circle.
+	['for(j=start; j>=0;) {', 'for(j=start; j>=0 && !chkd[j];) {'],
+	['for(; j < q.length; ++j) {\n', 'for(; j < q.length; ++j) {\n\t\tif(j > pl * pl + pl) throw new Error("endless folders");\n'],
+	['if(j != dad[j]) do {', 'var hops = 0; if(j != dad[j]) do {\n\t\t\tif(++hops > pl) throw new Error("endless folders");'],
 ];
 
 // echarts-gl, which draws 3-D charts, imports ECharts' and zrender's files without the ".js" that their package

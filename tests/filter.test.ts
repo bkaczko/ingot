@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "fs";
 import JSZip from "jszip";
 import { DOMParser, XMLSerializer } from "@xmldom/xmldom";
-import { ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, inPeriod, meets, readAutoFilter, saveFilter, tickedDates } from "../src/filter";
+import { ColumnFilter, FilterError, FilterLooks, columnValues, hiddenBy, inPeriod, meets, readAutoFilter, rowsForList, saveFilter, tickedDates } from "../src/filter";
 import { smallBook } from "./small-book";
 import type { Cell, Sheet } from "../src/xlsx";
 import { readWorkbook } from "../src/xlsx";
@@ -61,6 +61,23 @@ const sheetOf = (rows: (string | number | null)[][], fmt?: (v: number) => string
 	}));
 	return { name: "S", rows: rows.length, cols: 3, cells } as unknown as Sheet;
 };
+
+test("a column's list has the values in the rows the other columns' filters show, as Excel's", () => {
+	const sheet = sheetOf([["Fruit", "Size"], ["Apple", "S"], ["Pear", "M"], ["Plum", "S"], ["Kiwi", "L"], ["Apple", "M"], [null, "L"]]);
+	const range = { r1: 1, c1: 1, r2: 7, c2: 2 };
+	const list = (col: number, columns: [number, ColumnFilter][]) => {
+		const f = { range, columns: new Map(columns) };
+		return columnValues(sheet, f, col, rowsForList(sheet, f, col));
+	};
+	const fruit: [number, ColumnFilter] = [1, { values: ["Apple", "Pear"], blank: false }], small: [number, ColumnFilter] = [2, { values: ["S"], blank: false }];
+	assert.deepEqual(list(2, [fruit]), { values: ["M", "S"], blank: false });
+	// Its own filter doesn't shorten its list.
+	assert.deepEqual(list(1, [fruit]), { values: ["Apple", "Kiwi", "Pear", "Plum"], blank: true });
+	assert.deepEqual(list(1, [fruit, small]), { values: ["Apple", "Plum"], blank: false });
+	assert.deepEqual(list(1, [[2, { values: ["L"], blank: false }]]), { values: ["Kiwi"], blank: true });
+	// A filter Ingot can't work out leaves the whole list.
+	assert.equal(list(1, [[2, { other: true } as unknown as ColumnFilter]]).values.length, 4);
+});
 
 test("conditions, top 10, average and date groups work out which rows show, as Excel does", () => {
 	const sheet = sheetOf([["Name", "Amount"], ["Apple pie", 120], ["apricot", 45], ["Banana", 300], ["Cherry", 80], [null, 10], ["Date", "n/a"]]);

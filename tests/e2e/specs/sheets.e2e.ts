@@ -348,6 +348,7 @@ describe("Sheet tabs", function () {
 				// Sort Z to A from Jan's button.
 				td("B1").querySelector<HTMLElement>(".ingot-filter-btn")!.click();
 				await (window as any).__ingotSettle(400);
+				out.others = document.querySelectorAll(".ingot-filter-item").length;
 				modalButton("Sort Z to A").click();
 				await settle();
 				const s = await sheet();
@@ -365,6 +366,8 @@ describe("Sheet tabs", function () {
 		expect(r.buttons).toEqual(["A1", "B1", "C1", "D1", "E1"]);
 		expect(r.listed).toEqual(["(Select all)", "Food", "Fun", "Rent"]);
 		expect(r.hidden).toEqual([3]);
+		// The next column's list leaves out the hidden row's value: (Select all) and two more.
+		expect(r.others).toBe(3);
 		expect(r.active).toBe(true);
 		expect(r.rowGone).toBe(true);
 		expect(r.sorted).toEqual(["Rent", "Food", "Fun"]);
@@ -435,6 +438,167 @@ describe("Sheet tabs", function () {
 		expect(r.right).toEqual([6, 8]);
 		expect(r.errors).toEqual([]);
 	});
+	it("a moved workbook's cell values and links in one note are both updated, and nothing else in it changes", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const p = (plugins as any).ingot, wait = (ms: number) => (window as any).__ingotSettle(ms), vault = app.vault as any;
+			const was = vault.getConfig("alwaysUpdateLinks"), out: Record<string, string> = {};
+			try {
+				for (const always of [true, false]) {
+					vault.setConfig("alwaysUpdateLinks", always);
+					const dir = always ? "A" : "B";
+					await app.vault.createFolder(dir);
+					await app.vault.createFolder(`${dir} much longer folder`);
+					const file = await app.vault.createBinary(`${dir}/Both${dir}.xlsx`, Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+					const at = `${dir}/Both${dir}.xlsx#Budget!D2`;
+					const note = await app.vault.create(`Both ${dir}.md`, `Total \`cell: ${at}\` today.\n\nSee [[${at}]] and \`cell: ${at}\` here, [[${at}|x]] too.\n`);
+					for (let t = 0; t < 100 && !((p.noteRefs.refsFor(file.path, "Budget", "Budget") as Map<string, string[]>).size && app.metadataCache.getFileCache(note)?.links?.length === 2); t++) await wait(100);
+					await wait(500);
+					const moved = app.fileManager.renameFile(file, `${dir} much longer folder/Both${dir}.xlsx`);
+					if (!always) {
+						// Obsidian asks first; "Just once" updates the links this time.
+						let ask: HTMLElement | undefined;
+						for (let t = 0; t < 50 && !ask; t++) {
+							await wait(100);
+							ask = [...document.querySelectorAll<HTMLElement>(".modal button")].find((b) => /once/i.test(b.innerText));
+						}
+						out.asked = String(!!ask);
+						out.before = String((await app.vault.read(note)).includes(`cell: ${at}`));
+						ask?.click();
+					}
+					await moved;
+					for (let t = 0; t < 50 && (await app.vault.read(note)).includes(`cell: ${dir}/`); t++) await wait(100);
+					await wait(300);
+					out[dir] = await app.vault.read(note);
+				}
+			} finally {
+				vault.setConfig("alwaysUpdateLinks", was);
+			}
+			return out;
+		}, book);
+		for (const dir of ["A", "B"]) {
+			const cell = `\`cell: ${dir} much longer folder/Both${dir}.xlsx#Budget!D2\``;
+			// Obsidian writes a link its own way: by path or by name.
+			expect((r[dir] ?? "").replace(/\[\[[^\]|]*Both[AB]\.xlsx#Budget!D2/g, "[[LINK")).toBe(`Total ${cell} today.\n\nSee [[LINK]] and ${cell} here, [[LINK|x]] too.\n`);
+		}
+		expect([r.asked, r.before]).toEqual(["true", "true"]);
+	});
+
+	it("Replace all changes the rest and leaves an array formula's cells", async function () {
+		const zip = await JSZip.loadAsync(readFileSync("tests/fixtures/openpyxl-budget.xlsx"));
+		const path = "xl/worksheets/sheet1.xml", xml = await zip.file(path)!.async("string");
+		zip.file(path, xml.replace("</sheetData>", '<row r="40"><c r="A40"><f t="array" ref="A40:A41">B40:B41*70</f><v>70</v></c><c r="B40"><v>1</v></c><c r="C40"><v>70</v></c></row><row r="41"><c r="A41"><v>140</v></c><c r="B41"><v>2</v></c><c r="C41"><v>705</v></c></row></sheetData>'));
+		const book = await zip.generateAsync({ type: "base64" });
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const p = (plugins as any).ingot, wait = (ms: number) => (window as any).__ingotSettle(ms);
+			const file = await app.vault.createBinary("Arrays.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			await app.workspace.openLinkText("Arrays.xlsx", "", false);
+			const leaf = ".workspace-leaf.mod-active";
+			for (let t = 0; t < 100 && !document.querySelector(`${leaf} td[data-ref="A1"]`); t++) await wait(100);
+			document.querySelector<HTMLElement>(`${leaf} .ingot-grid`)!.focus();
+			document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ...(window as any).__ingotMod, bubbles: true }));
+			await wait(200);
+			const [find, put] = [...document.querySelectorAll<HTMLInputElement>(`${leaf} .ingot-find-input`)];
+			find!.value = "70";
+			find!.dispatchEvent(new Event("input"));
+			await wait(200);
+			put!.value = "9";
+			[...document.querySelectorAll<HTMLButtonElement>(`${leaf} .ingot-find button`)].find((b) => b.innerText === "Replace all")!.click();
+			await wait(300);
+			await p.editor.idle();
+			await wait(300);
+			const said = () => [...document.querySelectorAll<HTMLElement>(".notice")].map((n) => n.textContent ?? "").find((t) => t.includes("Replaced")) ?? "";
+			for (let t = 0; t < 50 && !said(); t++) await wait(100);
+			const cells = (await p.workbooks.get(file)).sheets[0].cells;
+			return { formula: cells.get("A40").formula, C: [cells.get("C40").value, cells.get("C41").value], notice: said() };
+		}, book);
+		expect(r.formula).toBe("B40:B41*70");
+		expect(r.C).toEqual([9, 95]);
+		expect(r.notice).toContain("1 cell of an array formula or data table can't be changed here.");
+	});
+
+	it("moving a workbook, or a folder with it and a note, updates cell values in notes", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const bytes = Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)), p = (plugins as any).ingot;
+			const until = async <T>(get: () => Promise<T> | T, ms = 10000): Promise<T> => {
+				for (let t = 0; t < ms; t += 100) {
+					const v = await get();
+					if (v) return v;
+					await (window as any).__ingotSettle(100);
+				}
+				return get();
+			};
+			await app.vault.createFolder("Old");
+			await app.vault.createFolder("New");
+			const file = await app.vault.createBinary("Old/Mine.xlsx", bytes.buffer);
+			const seen: string[] = [];
+			const ref = app.vault.on("rename", (f: any, was: string) => seen.push(`${was} > ${f.path}`));
+			const text = "`cell: Old/Mine.xlsx#Budget!D2` and `cell: Mine.xlsx#Budget!B2`\n\n```\n`cell: Old/Mine.xlsx#Budget!D2`\n```\n";
+			const note = await app.vault.create("Old/Points.md", text);
+			const points = () => (p.noteRefs.refsFor(file.path, "Budget", "Budget") as Map<string, string[]>).size;
+			await until(() => points() === 2);
+			// Moved: the path follows, the name on its own still finds it.
+			await app.fileManager.renameFile(file, "New/Mine.xlsx");
+			await until(async () => (await app.vault.read(note)).includes("New/Mine"));
+			const moved = await app.vault.read(note);
+			await until(() => points() === 2);
+			// Renamed: both follow.
+			await app.fileManager.renameFile(file, "New/Yours.xlsx");
+			await until(async () => (await app.vault.read(note)).includes("cell: Yours"));
+			const renamed = await app.vault.read(note);
+			await until(() => points() === 2);
+			// The note and the workbook moved at once, with their folder.
+			await app.fileManager.renameFile(note, "New/Points.md");
+			await until(() => points() === 2);
+			await app.fileManager.renameFile(app.vault.getFolderByPath("New")!, "Newer");
+			await until(async () => (await app.vault.read(note)).includes("Newer/"));
+			const folder = await app.vault.read(note);
+			const marked = await until(() => points() === 2);
+			app.vault.offref(ref);
+			if (!marked) throw new Error(`Not found after the folder moved: ${seen.join(", ")} ${JSON.stringify([...p.noteRefs.byNote])}`);
+			return { moved, renamed, folder, marked, at: note.path };
+		}, book);
+		const fence = "\n\n```\n`cell: Old/Mine.xlsx#Budget!D2`\n```\n";
+		expect(r).toEqual({
+			moved: "`cell: New/Mine.xlsx#Budget!D2` and `cell: Mine.xlsx#Budget!B2`" + fence,
+			renamed: "`cell: New/Yours.xlsx#Budget!D2` and `cell: Yours.xlsx#Budget!B2`" + fence,
+			folder: "`cell: Newer/Yours.xlsx#Budget!D2` and `cell: Yours.xlsx#Budget!B2`" + fence,
+			marked: true, at: "Newer/Points.md",
+		});
+	});
+
+	it("cell values keep their workbooks when two swap names, another takes a name, or the note moves", async function () {
+		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
+		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {
+			const p = (plugins as any).ingot, wait = (ms: number) => (window as any).__ingotSettle(ms), files = app.fileManager;
+			for (const dir of ["Swap", "Swap/P", "Swap/Q"]) await app.vault.createFolder(dir);
+			const make = (path: string) => app.vault.createBinary(`Swap/${path}`, Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const one = await make("One.xlsx"), two = await make("Two.xlsx"), mine = await make("P/Own.xlsx"), other = await make("Q/Other.xlsx");
+			const note = await app.vault.create("Swap/P/Swap.md", "`cell: One.xlsx#Budget!A1` `cell: Two.xlsx#Budget!B1` `cell: Own.xlsx#Budget!C1`\n");
+			const points = (file: { path: string }) => [...(p.noteRefs.refsFor(file.path, "Budget", "Budget") as Map<string, string[]>).keys()].join();
+			const settled = async (text: string) => {
+				for (let t = 0; t < 100 && !((await app.vault.read(note)).includes(text) && points(one) === "A1" && points(two) === "B1" && points(mine) === "C1"); t++) await wait(100);
+				await wait(700);
+				return { text: (await app.vault.read(note)).trim(), points: [one, two, mine, other].map(points) };
+			};
+			await settled("One.xlsx");
+			await Promise.all([files.renameFile(one, "Swap/Three.xlsx"), files.renameFile(two, "Swap/One.xlsx"), files.renameFile(one, "Swap/Two.xlsx")]);
+			const swapped = await settled("cell: Two.xlsx#Budget!A1");
+			// Now the name on its own could be either.
+			await files.renameFile(other, "Swap/Q/Own.xlsx");
+			await wait(1000);
+			await files.renameFile(note, "Swap/Q/Swap.md");
+			const moved = await settled("cell: Swap/P/Own.xlsx#Budget!C1");
+			return { swapped, moved };
+		}, book);
+		const swap = "`cell: Two.xlsx#Budget!A1` `cell: One.xlsx#Budget!B1`", points = ["A1", "B1", "C1", ""];
+		expect(r).toEqual({
+			swapped: { text: `${swap} \`cell: Own.xlsx#Budget!C1\``, points },
+			moved: { text: `${swap} \`cell: Swap/P/Own.xlsx#Budget!C1\``, points },
+		});
+	});
+
 	it("pastes cells from another app with their formats and merged cells", async function () {
 		const book = readFileSync("tests/fixtures/openpyxl-budget.xlsx").toString("base64");
 		const r = await browser.executeObsidian(async ({ app, plugins }, book) => {

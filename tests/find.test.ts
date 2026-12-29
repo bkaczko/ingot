@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findAll, replaceAll } from "../src/find-match";
+import { findAll, heldCells, replaceAll } from "../src/find-match";
 import { LOCALES, localInput } from "../src/locale";
 import type { Workbook } from "../src/xlsx";
 
@@ -59,4 +59,19 @@ test("a picture in a cell isn't found as its #VALUE!, and a sheet can have more 
 	assert.deepEqual(findAll(wb, "value").map((m) => m.ref), ["A2"]);
 	const many = book([Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [`A${i + 1}`, "x"]))]);
 	assert.equal(findAll(many, "x").length, 300_000);
+});
+
+test("replace leaves the cells of array formulas and data tables alone", () => {
+	const cell = (value: number, more = {}) => ({ value, text: String(value), ...more });
+	const sheet = {
+		cells: new Map(Object.entries({
+			A1: cell(1, { formula: "B1:B2*2", spill: "A1:A2" }), A2: cell(2), A3: cell(3),
+			C1: cell(1, { formula: "SEQUENCE(3)", spill: "C1:C3", dynamic: true }), C2: cell(2), C4: cell(4),
+			E1: cell(1, { formula: "SUM(B1:B2*2)", spill: "E1" }), H6: cell(6),
+		})),
+		dataTables: [{ r1: 5, c1: 7, r2: 7, c2: 9, input1: "A1", twoD: true, row: false }],
+	} as unknown as Workbook["sheets"][number];
+	const held = (old: boolean) => ["A1", "A2", "A3", "C1", "C2", "C4", "E1", "H6", "J6"].filter(heldCells(sheet, old));
+	assert.deepEqual(held(true), ["A1", "A2", "C2", "E1", "H6"]);
+	assert.deepEqual(held(false), ["A1", "A2", "C2", "H6"]);
 });

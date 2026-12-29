@@ -342,11 +342,14 @@ export default class IngotPlugin extends Plugin {
 				this.editor.rename(oldPath, f.path);
 				renameUnsaved(this.app, oldPath, f.path);
 				this.links.remove(oldPath);
+				if (f instanceof TFile) this.noteRefs.moveWorkbook(oldPath, f);
 				rescanNotes();
 			}
 			refresh(f);
-			this.noteRefs.remove(oldPath);
-			if (f instanceof TFile && f.extension === "md") void this.noteRefs.scan(f);
+			if (f instanceof TFile && f.extension === "md") {
+				this.noteRefs.renameNote(oldPath, f);
+				void this.noteRefs.scan(f);
+			} else this.noteRefs.remove(oldPath);
 		}));
 		this.registerEvent(this.app.vault.on("delete", (f) => {
 			if (isSheetPath(f.path)) {

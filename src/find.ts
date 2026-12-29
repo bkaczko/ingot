@@ -4,7 +4,7 @@ import type { Workbook } from "./xlsx";
 import { FindOptions, Match, findAll } from "./find-match";
 
 export type { FindOptions, Match } from "./find-match";
-export { findAll, findPattern, inPicture, replaceAll, replaceRuns } from "./find-match";
+export { findAll, findPattern, heldCells, inPicture, replaceAll, replaceRuns } from "./find-match";
 
 export interface FindHost {
 	workbook(): Workbook | null;

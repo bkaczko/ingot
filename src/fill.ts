@@ -37,7 +37,7 @@ function sameCase(like: string, word: string): string {
 const isDateFormat = (fmt?: string) => !!fmt && /[dmyhs]/i.test(fmt.replace(/"[^"]*"|\[[^\]]*\]|\\./g, "")) && !/^general$/i.test(fmt);
 
 /** Whether a date format shows only a time, whose "m" is minutes: "h:mm", "[h]:mm:ss", "mm:ss". */
-function isTimeFormat(fmt?: string): boolean {
+export function isTimeFormat(fmt?: string): boolean {
 	if (!isDateFormat(fmt)) return false;
 	const plain = fmt!.replace(/"[^"]*"|\\.|am\/pm|a\/p/gi, "").replace(/\[([hms]+)\]/gi, "$1").replace(/\[[^\]]*\]/g, "");
 	return !/[dy]/i.test(plain) && !/m/i.test(plain.replace(/h+[^a-z]*m+|m+[^a-z]*s+/gi, ""));
