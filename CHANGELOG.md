@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.10
 
 - Fixed: a formula in an older file that uses a whole column or range where one cell goes, such as =VLOOKUP(A:A,…) or =IF(A1:A9>0,…), could show the wrong result once it was worked out again, edited or sorted. It takes the cell in its own row now, as Excel does.
 - Fixed: a table column's new heading couldn't be used in a formula until the file was opened again, and a column with @ in its name broke the table's totals.
