@@ -20,6 +20,78 @@ describe("as in Excel", function () {
 		await obsidianPage.resetVault();
 	});
 
+	it("draws only the rows in view of a big sheet, wrapping text in the heights the file sets", async function () {
+		const styles = STYLES.replace('<cellXfs count="2">', '<cellXfs count="3">').replace("</cellXfs>", '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1"/></xf></cellXfs>');
+		const long = "Words that go on for much longer than one line of a column this wide, and then some more of them";
+		const cells = (r: number) => "BCDEFGHIJKLMNO".split("").map((c) => `<c r="${c}${r}"><v>${r}</v></c>`).join("");
+		const sheet = (wrapped: string, rows: number) => `<cols><col min="1" max="1" width="20" customWidth="1"/></cols><sheetData>${Array.from({ length: rows }, (_, i) => `<row r="${i + 1}"${i % 9 ? "" : wrapped}>${i % 9 ? "" : `<c r="A${i + 1}" s="2" t="inlineStr"><is><t>${long}</t></is></c>`}${cells(i + 1)}</row>`).join("")}</sheetData>`;
+		const bytes = await smallBook({ Set: sheet(' ht="33" customHeight="1"', 250), Grows: sheet("", 120) }, {
+			wbRels: [["rId9", "styles", "styles.xml"]], parts: { "xl/styles.xml": styles },
+			types: '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+		});
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const file = await app.vault.createBinary("Big.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const el = (leaf.view as any).contentEl as HTMLElement, settle = (window as any).__ingotSettle;
+			const row = (r: number) => el.querySelector<HTMLElement>(`tr[data-row="${r}"]`);
+			const lines = (r: number) => {
+				const td = row(r)!.querySelector<HTMLElement>("td")!, range = document.createRange();
+				range.selectNodeContents(td);
+				return new Set(Array.from(range.getClientRects()).filter((b) => b.width > 1).map((b) => Math.round(b.top))).size;
+			};
+			for (let i = 0; i < 100 && !row(10); i++) await settle(50);
+			await settle(300);
+			const set = { cells: el.querySelectorAll(".ingot-grid td").length < 3000, height: Math.round(row(10)!.offsetHeight), lines: lines(10) > 1 };
+			const grid = el.querySelector<HTMLElement>(".ingot-grid-wrap")!;
+			grid.scrollTop = 200 * row(3)!.offsetHeight;
+			await settle(400);
+			const box = grid.getBoundingClientRect(), shown = Array.from(grid.querySelectorAll<HTMLElement>("tbody tr[data-row]")).filter((t) => t.getBoundingClientRect().bottom > box.top + 60 && t.getBoundingClientRect().top < box.bottom);
+			const far = Number(shown[0]?.dataset.row) > 150;
+			Array.from(el.querySelectorAll<HTMLElement>(".ingot-tab")).find((t) => t.textContent?.includes("Grows"))!.click();
+			for (let i = 0; i < 100 && row(10)?.querySelector("td")?.textContent === "" ; i++) await settle(50);
+			await settle(400);
+			return { set, far, grows: row(10)!.offsetHeight > row(11)!.offsetHeight * 1.5 };
+		}, Buffer.from(bytes).toString("base64"));
+		console.log(JSON.stringify(r));
+		expect(r).toEqual({ set: { cells: true, height: 44, lines: true }, far: true, grows: true });
+	});
+
+	it("shows whole the numbers that Excel fits in a column, in line with their heading", async function () {
+		const styles = STYLES.replace('<cellXfs count="2">', '<cellXfs count="3">').replace("</cellXfs>", '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="right"/></xf></cellXfs>');
+		const rows = rowsXml({ 2: { A: 1234 }, 3: { A: 123456 }, 4: { A: 12345678 }, 5: { A: -1234.56 }, 6: { B: 123456789012 }, 7: { A: 0.333333333333333 }, 8: { A: 1234567.891 } }).replace("<sheetData>", '<sheetData><row r="1"><c r="A1" s="2" t="inlineStr"><is><t>Total</t></is></c></row>');
+		// 9.14 is Excel's own width for a column, 64 pixels, which holds 8 digits.
+		const bytes = await smallBook({ S: `<cols><col min="1" max="1" width="9.140625" customWidth="1"/><col min="2" max="2" width="5" customWidth="1"/></cols>${rows}` }, {
+			wbRels: [["rId9", "styles", "styles.xml"]], parts: { "xl/styles.xml": styles },
+			types: '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+		});
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const file = await app.vault.createBinary("Narrow.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const td = (ref: string) => (leaf.view as any).contentEl.querySelector(`td[data-ref=${ref}]`) as HTMLElement;
+			for (let i = 0; i < 100 && td("A4")?.textContent !== "12345678"; i++) await (window as any).__ingotSettle(50);
+			await (window as any).__ingotSettle(400);
+			const box = (ref: string) => {
+				const range = document.createRange();
+				range.selectNodeContents(td(ref));
+				return range.getBoundingClientRect();
+			};
+			const size = (ref: string) => parseFloat(getComputedStyle(td(ref)).fontSize);
+			return {
+				width: Math.round(td("A4").getBoundingClientRect().width),
+				cut: ["A2", "A3", "A4", "A5", "B6"].map((ref) => td(ref).scrollWidth > td(ref).clientWidth),
+				usual: size("A2") === size("A1"), least: size("A4") / size("A2"), tooLong: size("B6") === size("A2"),
+				rounded: [/^0\.3{4,8}$/.test(td("A7").textContent!), /^(1234567\.9|1234568)$/.test(td("A8").textContent!), td("A7").scrollWidth <= td("A7").clientWidth],
+				inLine: ["A2", "A3", "A4", "A5", "A7"].every((ref) => Math.abs(box(ref).right - box("A1").right) < 1),
+			};
+		}, Buffer.from(bytes).toString("base64"));
+		console.log(JSON.stringify(r));
+		await browser.saveScreenshot(`.e2e-output/narrow-${String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop")}.png`);
+		expect(r).toEqual({ width: r.width, cut: [false, false, false, false, true], usual: true, least: r.least, tooLong: true, rounded: [true, true, true], inLine: true });
+		expect(r.least).toBeGreaterThan(0.7);
+	});
+
 	it("fills cells with a formula's results, checks by formula, formats a whole column, shrinks text to fit", async function () {
 		const r = await browser.executeObsidian(async ({ app }, book) => {
 			const file = await app.vault.createBinary("Excel.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);

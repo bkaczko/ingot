@@ -92,8 +92,7 @@ export const VIEW_TYPE_XLSX = "ingot-xlsx";
 /** Excel's last column. */
 const MAX_COLS = 16_384;
 /** Sheets wider than this draw only the columns in view (and the rows in view), and redraw them as the grid scrolls. */
-const COL_WINDOW_AT = 100;
-const COL_WINDOW_AT_MOBILE = 40;
+const COL_WINDOW_AT = 40;
 /** Columns drawn either side of the ones in view. */
 const COL_OVERSCAN = 8;
 const COL_OVERSCAN_MOBILE = 6;
@@ -107,6 +106,13 @@ const MAX_ROWS = 1_048_576;
 const WINDOW_AT = 1000;
 /** Phones and tablets scroll a big table slowly, so there a shorter sheet is drawn a stretch at a time too. */
 const WINDOW_AT_MOBILE = 200;
+/**
+ * So do sheets with more cells than this. With an older Obsidian installer (Chromium 120), Obsidian's styles make each cell
+ * take over 60 KB, again each time it's restyled: 13,000 cells drawn at once crashed it.
+ */
+const WINDOW_AT_CELLS = 2000;
+/** One with rows that grow to fit what's in them, their height not in the file, is drawn whole up to this many: rows in view only are all one height. */
+const WINDOW_AT_CELLS_GROWING = 4000;
 /** Rows drawn above and below the ones in view, so a fast scroll doesn't show blank space. */
 const OVERSCAN = 30;
 /** How few of those can be left on a side before more are drawn, on a computer. */
@@ -271,6 +277,8 @@ export class XlsxView extends FileView {
 	private refocus = false;
 	/** Notes pointing at cells of the sheet on screen, keyed by cell reference. */
 	private marks = new Map<string, string[]>();
+	/** Whether the sheet on screen is drawn a stretch at a time. */
+	private partly = false;
 	/** On long sheets, which rows are drawn. */
 	private window: RowWindow | null = null;
 	/** On a wide sheet, the columns drawn now (past the frozen ones); null when every column is drawn. */
@@ -2133,15 +2141,25 @@ export class XlsxView extends FileView {
 		return table.offsetTop + w.headH + w.at.top(row);
 	}
 
+	/** Whether a row with no height in the file is drawn taller than the others, for text that wraps, is turned or is large. */
+	private rowsGrow(sheet: Sheet): boolean {
+		for (const [ref, cell] of sheet.cells) {
+			const s = cell.text ? this.styleOf(sheet, ref, cell) : undefined;
+			if ((s?.wrap || s?.rotate || (s?.size && s.baseSize && s.size > s.baseSize * 1.1)) && !sheet.heights?.has(parseA1(ref)?.row ?? 0)) return true;
+		}
+		return false;
+	}
+
 	private renderGrid(sheet: Sheet, info: HTMLElement): void {
 		// A margin of empty cells past the data, to type into.
 		const { rows, cols } = this.gridSize(sheet);
-		const wide = cols > (Platform.isMobile ? COL_WINDOW_AT_MOBILE : COL_WINDOW_AT);
-		const windowed = wide || rows > (Platform.isMobile ? WINDOW_AT_MOBILE : WINDOW_AT);
+		const wide = cols > COL_WINDOW_AT;
+		const windowed = wide || rows > (Platform.isMobile ? WINDOW_AT_MOBILE : WINDOW_AT) || rows * cols > WINDOW_AT_CELLS_GROWING || (rows * cols > WINDOW_AT_CELLS && !this.rowsGrow(sheet));
 		this.zoom = this.zoomOf(sheet);
 		this.headings = this.headingsOf(sheet);
 		this.gridEl!.setCssProps({ "--ingot-zoom": String(this.zoom) });
 		const table = this.gridEl!.createEl("table", { cls: "ingot-grid" });
+		this.partly = windowed;
 		if (windowed) table.addClass("is-windowed");
 		table.toggleClass("is-plain", !!sheet.hides?.grid);
 		// The headings keep their cells, with no room taken: rows, columns and frozen panes are placed by them.
@@ -2207,7 +2225,8 @@ export class XlsxView extends FileView {
 			tr.style.setProperty("--ingot-top", `${top}px`);
 			top += tr.getBoundingClientRect().height;
 		}
-		grid.style.setProperty("--ingot-head", `${top}px`);
+		// Keeps a cell scrolled into view clear of these. Not as variables, which would style every cell again.
+		grid.style.scrollPaddingTop = `${top}px`;
 		if (this.window && top) this.window.headH = top;
 		const heads = thead.firstElementChild ? Array.from(thead.firstElementChild.children) as HTMLElement[] : [];
 		let left = heads[0]?.getBoundingClientRect().width ?? 0;
@@ -2216,7 +2235,7 @@ export class XlsxView extends FileView {
 			this.frozenLefts[c] = left;
 			left += heads[c]?.getBoundingClientRect().width ?? 0;
 		}
-		grid.style.setProperty("--ingot-side", `${this.frozen.cols ? left : heads[0]?.getBoundingClientRect().width ?? 0}px`);
+		grid.style.scrollPaddingLeft = `${this.frozen.cols ? left : heads[0]?.getBoundingClientRect().width ?? 0}px`;
 		if (!this.frozen.cols) return;
 		for (const tr of Array.from(grid.querySelectorAll("tr"))) this.pinColumns(tr);
 	}
@@ -2294,24 +2313,42 @@ export class XlsxView extends FileView {
 		const own = this.styleOf(sheet, ref, cell);
 		turnText(td, own?.rotate);
 		if (own?.shrink && !own.wrap && !own.rotate) this.shrinkText(td);
+		else if (typeof cell.value === "number" && !merge && !own?.wrap && !own?.rotate && this.tooWide(sheet, ref, td.textContent ?? "", own)) {
+			const general = !look?.fmt && (own?.fmt ?? "General") === "General" && /[.,]\d+$/.test(cell.text);
+			this.shrinkText(td, LEAST_NUMBER, general ? { text: cell.text, value: cell.value } : undefined);
+		}
 		if (merge) this.mergeBox(td, merge);
+		else if (own?.wrap && !own.rotate && this.partly && td.firstChild) {
+			// Where only the rows in view are drawn, wrapped text is cut off at its row's height, so the row keeps it.
+			const box = createDiv({ cls: "ingot-wrap-box" });
+			while (td.firstChild) box.appendChild(td.firstChild);
+			td.appendChild(box);
+		}
 		this.filterButton(td, sheet, ref);
 		this.sparkline(td, sheet, ref);
 		if (ref === this.fillCorner()) this.addFillHandle(td);
 	}
 
-	/** Cells set to Shrink to fit that are waiting to be measured, all at once when the grid next draws. */
-	private shrinking = new Set<HTMLElement>();
+	/** Whether a number may not fit its column, whose width is made for Excel's narrower digits: worth measuring. */
+	private tooWide(sheet: Sheet, ref: string, text: string, own?: CellStyle): boolean {
+		// A width the file doesn't set is guessed from what's in the column, so it fits.
+		const width = sheet.widths?.get(parseA1(ref)?.col ?? 0) ?? sheet.defaultWidth;
+		return !!width && text.length * charPx() * (own?.size && own.baseSize ? own.size / own.baseSize : 1) + 6 > width;
+	}
 
-	/** Makes a cell's text small enough to fit its width, as Excel does with Shrink to fit. */
-	private shrinkText(td: HTMLElement): void {
-		this.shrinking.add(td);
+	/** Cells whose text is to fit that are waiting to be measured, all at once when the grid next draws, and how small it may get. */
+	private shrinking = new Map<HTMLElement, { least: number; round?: { text: string; value: number } }>();
+
+	/** Makes a cell's text small enough to fit its width, as Excel does with Shrink to fit; left as it is if that's less than `least` of its size. A number without a format (`round`) loses decimals first, as in Excel. */
+	private shrinkText(td: HTMLElement, least = 0, round?: { text: string; value: number }): void {
+		this.shrinking.set(td, { least, ...(round ? { round } : {}) });
 		if (this.shrinking.size > 1) return;
 		// Merged cells' boxes are given their size as the grid draws, so theirs are measured just after.
 		window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
-			const cells = [...this.shrinking].filter((el) => el.isConnected);
+			const waiting = [...this.shrinking].filter(([el]) => el.isConnected), cells = waiting.map(([el]) => el);
 			this.shrinking.clear();
-			const sizes = cells.map((el) => {
+			const texts: [Node, string][] = [];
+			const sizes = waiting.map(([el, { least, round }]) => {
 				const box = el.querySelector<HTMLElement>(".ingot-merge-box") ?? el, host = el.querySelector<HTMLElement>(".ingot-merge-text") ?? el;
 				const shown = Array.from(host.childNodes).filter((n) => !(n.instanceOf(HTMLElement) && n.matches(".ingot-fill-handle, .ingot-filter-btn")));
 				if (!shown.length) return null;
@@ -2320,8 +2357,19 @@ export class XlsxView extends FileView {
 				range.setEndAfter(shown.at(-1)!);
 				const need = range.getBoundingClientRect().width;
 				const room = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-				return need > room + 0.5 && room > 0 ? Math.floor(parseFloat(getComputedStyle(el).fontSize) * Math.max(0.05, room / need) * 100) / 100 : null;
+				if (need <= room + 0.5 || room <= 0) return null;
+				let by = room / need;
+				const node = round && shown.find((n) => n.nodeType === 3 && n.nodeValue === round.text);
+				if (node) {
+					const fit = fitNumber(round.text, need, room, round.value, true, 0.85);
+					if (/^-?[\d.,]+$/.test(fit.text)) {
+						texts.push([node, fit.text]);
+						by = fit.size ?? 1;
+					}
+				}
+				return by < 1 && by >= least ? Math.floor(parseFloat(getComputedStyle(el).fontSize) * Math.max(0.05, by) * 100) / 100 : null;
 			});
+			for (const [node, text] of texts) node.nodeValue = text;
 			cells.forEach((el, i) => { if (sizes[i] !== null) el.setCssStyles({ fontSize: `${sizes[i]!}px` }); });
 		}));
 	}
@@ -6445,6 +6493,9 @@ const widthCache = new WeakMap<Sheet, number[]>();
 /** How wide a digit is in the grid's text, about, with a little to spare: phones and tablets show cells in larger text. */
 const charPx = (): number => (Platform.isMobile ? 9.5 : 8.5);
 
+/** The least of its size a number is shown at to fit its column; one that needs less is cut off. */
+const LEAST_NUMBER = 0.7;
+
 function columnWidths(sheet: Sheet, cols: number): number[] {
 	const cached = widthCache.get(sheet);
 	if (cached?.length === cols) return cached;
@@ -6597,6 +6648,7 @@ function paintStyle(td: HTMLElement, s: CellStyle | undefined): void {
 	st.fontStyle = s?.italic ? "italic" : "";
 	st.textDecoration = [s?.underline ? "underline" : "", s?.strike ? "line-through" : ""].filter(Boolean).join(" ");
 	st.textAlign = s?.align ?? "";
+	for (const side of ["left", "center", "right"]) td.toggleClass(`ingot-${side}`, s?.align === side);
 	st.verticalAlign = s?.valign === "center" ? "middle" : s?.valign ?? "";
 	td.toggleClass("ingot-valign-top", s?.valign === "top");
 	td.toggleClass("ingot-valign-center", s?.valign === "center");

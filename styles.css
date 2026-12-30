@@ -59,9 +59,6 @@
 	flex: 1;
 	min-height: 0;
 	overflow: auto;
-	/* Keeps a cell scrolled into view clear of the pinned header rows and columns. */
-	scroll-padding-top: var(--ingot-head, 0);
-	scroll-padding-left: var(--ingot-side, 0);
 }
 
 /* Sizes in the grid follow its zoom (--ingot-zoom, 1 for 100%); columns and rows with set sizes are scaled as they're drawn. */
@@ -122,6 +119,26 @@
 	text-align: right;
 }
 
+/* A column as wide as Excel makes it has little room to spare beside a number: a cell aligned right keeps none on its left. */
+.ingot-grid td.ingot-num,
+.ingot-grid td.ingot-right,
+.ingot-grid td.ingot-num > .ingot-merge-box,
+.ingot-grid td.ingot-right > .ingot-merge-box {
+	padding-left: calc(1px * var(--ingot-zoom, 1));
+	padding-right: calc(4px * var(--ingot-zoom, 1));
+}
+
+.ingot-grid td.ingot-num.ingot-left,
+.ingot-grid td.ingot-num.ingot-left > .ingot-merge-box {
+	padding-left: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
+	padding-right: calc(1px * var(--ingot-zoom, 1));
+}
+
+.ingot-grid td.ingot-num.ingot-center,
+.ingot-grid td.ingot-num.ingot-center > .ingot-merge-box {
+	padding-right: calc(1px * var(--ingot-zoom, 1));
+}
+
 .ingot-grid td.ingot-err {
 	color: var(--text-error);
 }
@@ -172,7 +189,7 @@
 }
 
 .ingot-grid td.ingot-indent-right {
-	padding-right: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
+	padding-right: calc((4px + var(--ingot-indent, 0px)) * var(--ingot-zoom, 1));
 }
 
 /* A merge's text sits at the bottom, as in Excel, unless it's set to the top or middle. */
@@ -189,7 +206,7 @@
 	padding-left: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
 }
 .ingot-grid td.ingot-indent-right > .ingot-merge-box {
-	padding-right: calc(var(--ingot-pad-x) + var(--ingot-indent, 0px) * var(--ingot-zoom, 1));
+	padding-right: calc((4px + var(--ingot-indent, 0px)) * var(--ingot-zoom, 1));
 }
 
 .ingot-turned {
@@ -743,9 +760,16 @@
 	overflow-wrap: anywhere;
 }
 
-/* A long sheet's rows are drawn only near the screen, placed by their heights, so wrapped text stays on one line there. */
+
+/* A big sheet's rows are drawn only near the screen, placed by their heights: wrapped text stays on one line there, or in its row's height if it has one. */
 .ingot-grid.is-windowed td.ingot-wrap {
 	white-space: nowrap;
+}
+
+.ingot-grid tr.ingot-sized > td.ingot-wrap > .ingot-wrap-box {
+	max-height: max(1.3em, calc(var(--ingot-row-h) - 5px * var(--ingot-zoom, 1)));
+	overflow: hidden;
+	white-space: normal;
 }
 
 .ingot-format {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: numbers that Excel shows whole could be cut off in Ingot, in columns as wide as Excel makes them. Numbers have more of the column's width now, and one that's still a little too wide is shown a little smaller. Long decimals are rounded to fit, as in Excel.
+- Fixed: with an older Obsidian installer, a workbook with several big sheets could use so much memory that Obsidian crashed. Sheets of more than about 2,000 cells draw only the rows in view now, which also opens them faster.
+- Fixed: on long sheets, wrapped text was shown on one line. It fills its row's height now.
+
 ## 0.3.10
 
 - Fixed: a formula in an older file that uses a whole column or range where one cell goes, such as =VLOOKUP(A:A,…) or =IF(A1:A9>0,…), could show the wrong result once it was worked out again, edited or sorted. It takes the cell in its own row now, as Excel does.
