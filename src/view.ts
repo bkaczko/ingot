@@ -3617,11 +3617,13 @@ export class XlsxView extends FileView {
 		const original = initial === undefined ? input.value : content;
 		if (initial !== undefined) input.value = initial;
 		// The text box lies over the cell, which keeps its size, so the columns don't shift as an edit starts and ends.
+		if (mergeOf(sheet, ref)) this.layoutMerges(); // it may only just have been scrolled to
 		const size = td.getBoundingClientRect();
 		const merged = td.querySelector<HTMLElement>(":scope > .ingot-merge-box"), grid = this.gridEl;
 		if (merged && grid) {
 			// Over the whole merge, or as much of it as fits on screen.
-			const width = Math.min(merged.offsetWidth + merged.offsetLeft, grid.clientWidth - (parseFloat(grid.style.scrollPaddingLeft) || 0));
+			const before = td.hasClass("is-frozen-col") ? size.left - grid.getBoundingClientRect().left : parseFloat(grid.style.scrollPaddingLeft) || 0;
+			const width = Math.min(merged.offsetWidth + merged.offsetLeft, grid.clientWidth - before);
 			const height = Math.min(merged.offsetHeight + merged.offsetTop, grid.clientHeight / 3);
 			input.setCssStyles({ width: `${Math.max(width, size.width)}px`, [lines > 1 ? "minHeight" : "height"]: `${Math.max(height, size.height)}px` });
 		}

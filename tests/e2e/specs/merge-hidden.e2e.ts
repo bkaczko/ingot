@@ -119,6 +119,50 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 		expect(await saved.file("xl/worksheets/sheet1.xml")!.async("string")).toMatch(/<row r="2"[^>]*hidden="1"/);
 	});
 
+	it("shows a merge where frozen rows and columns cross, and types in all of it, also when it was scrolled away", async function () {
+		const rows = Object.fromEntries(Array.from({ length: 400 }, (_, i) => [i + 1, { F: i + 1 } as Record<string, string | number>]));
+		rows[2]!.A = "Title";
+		rows[20]!.A = "Tall";
+		const book = await smallBook({ S: `<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="4" topLeftCell="C5" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>${rowsXml(rows)}<mergeCells count="2"><mergeCell ref="A2:B4"/><mergeCell ref="A20:B300"/></mergeCells>` });
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const settle = (ms: number) => (window as any).__ingotSettle(ms);
+			const file = await app.vault.createBinary("Crossing.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any, el = view.contentEl as HTMLElement;
+			const box = (ref: string) => el.querySelector<HTMLElement>(`td[data-ref=${ref}] > .ingot-merge-box`);
+			for (let t = 0; t < 100 && !box("A2")?.style.width; t++) await settle(100);
+			// The merge's own cell is on top all over it, not the cells it covers.
+			const onTop = (over: HTMLElement, owner: Element) => {
+				const at = over.getBoundingClientRect();
+				return [0.1, 0.5, 0.9].every((y) => [0.1, 0.5, 0.9].every((x) => owner.contains(document.elementFromPoint(at.left + at.width * x, at.top + at.height * y))));
+			};
+			box("A2")!.style.pointerEvents = "auto"; // it lets the mouse through, which would hide it from elementFromPoint
+			const out: Record<string, unknown> = { shown: onTop(box("A2")!, box("A2")!) };
+			box("A2")!.style.pointerEvents = "";
+			const type = async (ref: string) => {
+				const whole = ref === "A2" ? box(ref)!.getBoundingClientRect() : null;
+				view.startEdit(view.currentSheet(), ref);
+				await settle(100);
+				const input = el.querySelector<HTMLInputElement>(".ingot-input")!, at = input.getBoundingClientRect();
+				const got = { onTop: onTop(input, input), width: Math.round(at.width), height: Math.round(at.height), whole: !whole || (Math.abs(whole.width - at.width) <= 2 && Math.abs(whole.height - at.height) <= 2) };
+				input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+				await settle(300);
+				return got;
+			};
+			out.title = await type("A2");
+			view.gridEl.scrollTop = view.gridEl.scrollHeight * 0.9;
+			await settle(500);
+			out.gone = !el.querySelector("td[data-ref=A20]");
+			out.tall = await type("A20");
+			out.row = el.querySelector("td[data-ref=F20]")!.getBoundingClientRect().height;
+			return out;
+		}, Buffer.from(book).toString("base64")) as any;
+		console.log(JSON.stringify(r));
+		expect([r.shown, r.title.onTop, r.title.whole, r.gone]).toEqual([true, true, true, true]);
+		expect(r.tall.height).toBeGreaterThan(3 * r.row);
+	});
+
 	it("pastes merged cells without touching rows a filter hides or what formats cover, and copies a column on its own", async function () {
 		const rows = rowsXml({
 			1: { A: "Title" }, 2: { A: 1, B: 2, C: 3 }, 3: { A: 4, B: 5, C: 6 },

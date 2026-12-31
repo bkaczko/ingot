@@ -1229,8 +1229,14 @@
 .ingot-grid thead td.ingot-merge-anchor:not(.is-frozen-col) {
 	z-index: 3;
 }
-.ingot-grid td.ingot-merge-anchor.is-frozen-col {
+.ingot-grid td.ingot-merge-anchor.is-frozen-col,
+.ingot-grid td.is-editing.is-frozen-col {
 	z-index: 4;
+}
+/* Where frozen rows and columns cross, the cells beside it are higher too. */
+.ingot-grid thead td.ingot-merge-anchor.is-frozen-col,
+.ingot-grid thead td.is-editing.is-frozen-col {
+	z-index: 6;
 }
 
 /* Undo and redo on phones and tablets, left of the format and actions buttons. */
