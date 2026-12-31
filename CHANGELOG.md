@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: on iPhones, iPads and Macs, numbers made smaller to fit their column could still be cut off.
+- Fixed: a merged cell is typed in across its whole size, not only its first cell's, and its fill handle sits at its corner.
+
 ## 0.3.11
 
 - Fixed: numbers that Excel shows whole could be cut off in Ingot, in columns as wide as Excel makes them. Numbers have more of the column's width now, and one that's still a little too wide is shown a little smaller. Long decimals are rounded to fit, as in Excel.

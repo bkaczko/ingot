@@ -2348,7 +2348,7 @@ export class XlsxView extends FileView {
 			const waiting = [...this.shrinking].filter(([el]) => el.isConnected), cells = waiting.map(([el]) => el);
 			this.shrinking.clear();
 			const texts: [Node, string][] = [];
-			const sizes = waiting.map(([el, { least, round }]) => {
+			const measure = (el: HTMLElement) => {
 				const box = el.querySelector<HTMLElement>(".ingot-merge-box") ?? el, host = el.querySelector<HTMLElement>(".ingot-merge-text") ?? el;
 				const shown = Array.from(host.childNodes).filter((n) => !(n.instanceOf(HTMLElement) && n.matches(".ingot-fill-handle, .ingot-filter-btn")));
 				if (!shown.length) return null;
@@ -2357,7 +2357,16 @@ export class XlsxView extends FileView {
 				range.setEndAfter(shown.at(-1)!);
 				const need = range.getBoundingClientRect().width;
 				const room = box.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-				if (need <= room + 0.5 || room <= 0) return null;
+				// Half a pixel to spare: clientWidth is rounded, and Safari cuts text off for less.
+				return need > room && room > 0 ? { shown, need, room: room - 0.5, size: parseFloat(getComputedStyle(el).fontSize) } : null;
+			};
+			const smaller = (size: number, by: number) => Math.floor(size * Math.max(0.05, by) * 100) / 100;
+			const usual = cells.map((el) => ({ set: el.style.fontSize, size: 0 }));
+			let sizes = waiting.map(([el, { least, round }], i) => {
+				const over = measure(el);
+				if (!over) return null;
+				const { shown, need, room } = over;
+				usual[i]!.size = over.size;
 				let by = room / need;
 				const node = round && shown.find((n) => n.nodeType === 3 && n.nodeValue === round.text);
 				if (node) {
@@ -2367,10 +2376,22 @@ export class XlsxView extends FileView {
 						by = fit.size ?? 1;
 					}
 				}
-				return by < 1 && by >= least ? Math.floor(parseFloat(getComputedStyle(el).fontSize) * Math.max(0.05, by) * 100) / 100 : null;
+				return by >= least ? (by < 1 ? smaller(over.size, by) : over.size) : null;
 			});
 			for (const [node, text] of texts) node.nodeValue = text;
-			cells.forEach((el, i) => { if (sizes[i] !== null) el.setCssStyles({ fontSize: `${sizes[i]!}px` }); });
+			// A smaller font isn't narrower by as much (Apple's spaces its letters wider), so what's still too wide is measured again.
+			for (let pass = 0; pass < 3 && sizes.some((n) => n !== null); pass++) {
+				cells.forEach((el, i) => { if (sizes[i] !== null) el.setCssStyles({ fontSize: `${sizes[i]!}px` }); });
+				sizes = sizes.map((n, i) => {
+					const over = n === null ? null : measure(cells[i]!);
+					return over && smaller(over.size, over.room / over.need);
+				});
+				sizes.forEach((n, i) => {
+					if (n === null || n >= usual[i]!.size * waiting[i]![1].least) return;
+					cells[i]!.setCssStyles({ fontSize: usual[i]!.set });
+					sizes[i] = null;
+				});
+			}
 		}));
 	}
 
@@ -3143,6 +3164,7 @@ export class XlsxView extends FileView {
 				left: x ? `${-x}px` : "", top: y ? `${-y}px` : "",
 				width: `${Math.max(to.left + to.width - from.left, cell.width)}px`, height: `${Math.max((bottom || cell.bottom) - top, cell.height)}px`,
 			});
+			this.cornerOfMerge(td);
 		}
 	}
 
@@ -3596,6 +3618,13 @@ export class XlsxView extends FileView {
 		if (initial !== undefined) input.value = initial;
 		// The text box lies over the cell, which keeps its size, so the columns don't shift as an edit starts and ends.
 		const size = td.getBoundingClientRect();
+		const merged = td.querySelector<HTMLElement>(":scope > .ingot-merge-box"), grid = this.gridEl;
+		if (merged && grid) {
+			// Over the whole merge, or as much of it as fits on screen.
+			const width = Math.min(merged.offsetWidth + merged.offsetLeft, grid.clientWidth - (parseFloat(grid.style.scrollPaddingLeft) || 0));
+			const height = Math.min(merged.offsetHeight + merged.offsetTop, grid.clientHeight / 3);
+			input.setCssStyles({ width: `${Math.max(width, size.width)}px`, [lines > 1 ? "minHeight" : "height"]: `${Math.max(height, size.height)}px` });
+		}
 		td.empty();
 		td.setCssStyles({ minWidth: `${size.width}px`, height: `${size.height}px` });
 		td.addClass("is-editing");
@@ -4083,6 +4112,13 @@ export class XlsxView extends FileView {
 		if (td) this.addFillHandle(td);
 	}
 
+	/** Moves the fill handle in a merge's first cell to the corner of the whole merge. */
+	private cornerOfMerge(td: HTMLElement): void {
+		const box = td.querySelector<HTMLElement>(":scope > .ingot-merge-box"), handle = td.querySelector<HTMLElement>(":scope > .ingot-fill-handle");
+		if (!box?.style.width || !handle) return;
+		handle.setCssStyles({ right: `${td.clientWidth - box.offsetLeft - box.offsetWidth}px`, bottom: `${td.clientHeight - box.offsetTop - box.offsetHeight}px` });
+	}
+
 	/** The cell the fill handle sits on: the selection's bottom-right one; null when nothing can be filled. */
 	private fillCorner(): string | null {
 		const sel = this.selection();
@@ -4097,6 +4133,7 @@ export class XlsxView extends FileView {
 		td.querySelector(".ingot-fill-handle")?.remove();
 		td.addClass("ingot-fill-corner");
 		const handle = ownDrag(td.createDiv({ cls: "ingot-fill-handle", attr: { "aria-label": "Drag to fill" } }));
+		this.cornerOfMerge(td);
 		handle.addEventListener("click", (e) => e.stopPropagation());
 		handle.addEventListener("dblclick", (e) => {
 			e.stopPropagation();

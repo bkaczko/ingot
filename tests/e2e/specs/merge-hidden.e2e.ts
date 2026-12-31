@@ -61,6 +61,14 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 			td("B1")!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerType: "mouse", button: 0 }));
 			await (window as any).__ingotSettle(200);
 			out.selected = view.highlight;
+			// The fill handle is at the merge's corner, not its first cell's, and the text box covers the merge.
+			const whole = td("A1")!.querySelector(".ingot-merge-box")!.getBoundingClientRect(), dot = td("A1")!.querySelector(".ingot-fill-handle")!.getBoundingClientRect();
+			out.corner = Math.abs(dot.right - whole.right) <= 2 && Math.abs(dot.bottom - whole.bottom) <= 2;
+			view.startEdit(view.workbook.sheets[0], "A1");
+			const over = el().querySelector<HTMLInputElement>(".ingot-input")!;
+			out.covers = Math.abs(over.getBoundingClientRect().width - whole.width) <= 2;
+			over.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+			await (window as any).__ingotSettle(200);
 			// A second tap, still not on the merge's first cell, edits it on a phone or tablet.
 			const tap = (type: string) => td("B1")!.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerType: "touch", button: 0 }));
 			tap("pointerdown");
@@ -92,6 +100,7 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 		expect(r.colCWidth).toBeLessThanOrEqual(1);
 		expect(r.tabs).toEqual(["Budget"]);
 		expect(r.selected).toBe("A1");
+		expect([r.corner, r.covers]).toEqual([true, true]);
 		expect(r.row2Hidden).toBe(true);
 		expect(r.subtotal).toBe("20");
 		const mobile = !String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop").startsWith("desktop");

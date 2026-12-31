@@ -78,17 +78,25 @@ describe("as in Excel", function () {
 				return range.getBoundingClientRect();
 			};
 			const size = (ref: string) => parseFloat(getComputedStyle(td(ref)).fontSize);
-			return {
+			const shown = {
 				width: Math.round(td("A4").getBoundingClientRect().width),
 				cut: ["A2", "A3", "A4", "A5", "B6"].map((ref) => td(ref).scrollWidth > td(ref).clientWidth),
 				usual: size("A2") === size("A1"), least: size("A4") / size("A2"), tooLong: size("B6") === size("A2"),
 				rounded: [/^0\.3{4,8}$/.test(td("A7").textContent!), /^(1234567\.9|1234568)$/.test(td("A8").textContent!), td("A7").scrollWidth <= td("A7").clientWidth],
 				inLine: ["A2", "A3", "A4", "A5", "A7"].every((ref) => Math.abs(box(ref).right - box("A1").right) < 1),
 			};
+			// Apple's font doesn't narrow as much as it shrinks: like letters a set distance apart.
+			(leaf.view as any).contentEl.querySelector(".ingot-grid").style.letterSpacing = "2px";
+			for (const ref of ["A4", "A5"]) {
+				td(ref).style.fontSize = "";
+				(leaf.view as any).shrinkText(td(ref), 0.5);
+			}
+			await (window as any).__ingotSettle(400);
+			return { ...shown, spaced: [size("A4") < size("A2"), ...["A4", "A5"].map((ref) => box(ref).width <= td(ref).clientWidth - 4)] };
 		}, Buffer.from(bytes).toString("base64"));
 		console.log(JSON.stringify(r));
 		await browser.saveScreenshot(`.e2e-output/narrow-${String((browser.requestedCapabilities as Record<string, unknown>)["ingot:device"] ?? "desktop")}.png`);
-		expect(r).toEqual({ width: r.width, cut: [false, false, false, false, true], usual: true, least: r.least, tooLong: true, rounded: [true, true, true], inLine: true });
+		expect(r).toEqual({ width: r.width, cut: [false, false, false, false, true], usual: true, least: r.least, tooLong: true, rounded: [true, true, true], inLine: true, spaced: [true, true, true] });
 		expect(r.least).toBeGreaterThan(0.7);
 	});
 
