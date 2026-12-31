@@ -4,6 +4,7 @@
 
 - Fixed: the text of a merged cell where frozen rows and frozen columns cross was hidden, in the sheet and while typing in it.
 - Fixed: typing in a merged cell that was scrolled out of view, or in frozen columns on a phone, used a text box smaller than the cell.
+- Fixed: a merged cell that starts in frozen rows or columns and ends past them covered other cells as the sheet scrolled.
 
 ## 0.3.12
 

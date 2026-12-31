@@ -1677,6 +1677,10 @@ export class XlsxView extends FileView {
 			void this.paste(sheet, evt.clipboardData?.getData("text/plain") ?? "", evt.clipboardData?.getData("text/html") ?? "");
 		});
 		wrap.addEventListener("scroll", () => {
+			if (this.crossing && !this.crossFrame) this.crossFrame = window.requestAnimationFrame(() => {
+				this.crossFrame = 0;
+				this.layoutMerges(true);
+			});
 			if (this.pending || !this.window) return;
 			this.pending = true;
 			window.requestAnimationFrame(() => {
@@ -3135,8 +3139,13 @@ export class XlsxView extends FileView {
 		});
 	}
 
-	private layoutMerges(): void {
-		const grid = this.gridEl;
+	/** Whether a merge starts in the frozen rows or columns and ends past them: it gets smaller as the rest scrolls away under them. */
+	private crossing = false;
+	private crossFrame = 0;
+
+	private layoutMerges(onlyCrossing = false): void {
+		const grid = this.gridEl, { rows, cols } = this.frozen;
+		if (!onlyCrossing) this.crossing = false;
 		const heads = grid?.querySelector("thead tr")?.children;
 		if (!grid || !heads) return;
 		const lefts = this.colWindow ? this.columnLefts() : null;
@@ -3144,11 +3153,17 @@ export class XlsxView extends FileView {
 			const box = td.querySelector<HTMLElement>(":scope > .ingot-merge-box");
 			const [r1, c1, r2, c2] = (td.dataset.merge ?? "").split(",").map(Number);
 			if (!box || !r1 || !c1 || !r2 || !c2) continue;
-			const cell = td.getBoundingClientRect(), w = this.window, at = parseA1(td.dataset.ref ?? "");
+			const at = parseA1(td.dataset.ref ?? "");
+			if (!at) continue;
+			// The cell with the box counts, not the merge's first: that may be hidden, and the box in one that scrolls.
+			const past = at.row <= rows && r2 > rows, across = at.col <= cols && c2 > cols;
+			if (past || across) this.crossing = true;
+			else if (onlyCrossing) continue;
+			const cell = td.getBoundingClientRect(), w = this.window;
 			// On a wide sheet not every column has a heading drawn: where they are comes from their widths.
 			const from = this.colBox(heads, lefts, c1), to = this.colBox(heads, lefts, Math.min(c2, (lefts ? lefts.length - 1 : heads.length) - 1));
-			const own = at && this.colBox(heads, lefts, at.col);
-			if (!from || !to || !own || !at) continue;
+			const own = this.colBox(heads, lefts, at.col);
+			if (!from || !to || !own) continue;
 			// How far into the merge the cell with the box is: not at all, unless it stands in for the first one.
 			const x = own.left - from.left, y = w && at.row > r1 && r1 > this.frozen.rows ? w.at.top(at.row) - w.at.top(r1) : 0;
 			const top = cell.top - y;
@@ -3159,10 +3174,18 @@ export class XlsxView extends FileView {
 				if (w && !tr) break;
 			}
 			// Rows of a long sheet that aren't drawn yet are as tall as the grid's usual row.
-			if (w && !grid.querySelector(`tr[data-row="${r2}"]`)) bottom = top + (w.at.top(r2 + 1) - w.at.top(r1));
+			const drawn = !w || !!grid.querySelector(`tr[data-row="${r2}"]`);
+			if (!drawn) bottom = top + (w.at.top(r2 + 1) - w.at.top(r1));
+			let right = to.left + to.width;
+			const last = across ? this.colBox(heads, lefts, cols) : null;
+			if (last) right = Math.max(right - grid.scrollLeft, last.left + last.width);
+			if (past) {
+				bottom = bottom - (drawn ? 0 : grid.scrollTop);
+				for (let r = r1; r <= rows; r++) bottom = Math.max(bottom, this.cellEl(`${indexToCol(at.col)}${r}`)?.getBoundingClientRect().bottom ?? 0);
+			}
 			box.setCssStyles({
 				left: x ? `${-x}px` : "", top: y ? `${-y}px` : "",
-				width: `${Math.max(to.left + to.width - from.left, cell.width)}px`, height: `${Math.max((bottom || cell.bottom) - top, cell.height)}px`,
+				width: `${Math.max(right - from.left, cell.width)}px`, height: `${Math.max((bottom || cell.bottom) - top, cell.height)}px`,
 			});
 			this.cornerOfMerge(td);
 		}

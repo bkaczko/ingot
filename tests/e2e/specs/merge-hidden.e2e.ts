@@ -163,6 +163,69 @@ describe("merged cells and hidden rows, columns and sheets", function () {
 		expect(r.tall.height).toBeGreaterThan(3 * r.row);
 	});
 
+	it("makes a merge that ends past the frozen rows and columns smaller as the sheet scrolls, so it covers nothing else", async function () {
+		const book = async (count: number) => {
+			const rows = Object.fromEntries(Array.from({ length: count }, (_, i) => [i + 1, { H: i + 1, ...(i > 5 ? { A: `a${i + 1}` } : {}) } as Record<string, string | number>]));
+			rows[2]!.A = "Tall";
+			rows[1]!.A = "Wide";
+			return Buffer.from(await smallBook({ S: `<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="3" topLeftCell="C4" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>${rowsXml(rows)}<mergeCells count="2"><mergeCell ref="A1:F1"/><mergeCell ref="A2:B6"/></mergeCells>` })).toString("base64");
+		};
+		for (const count of [60, 3000]) {
+			const r = await browser.executeObsidian(async ({ app }, book, name) => {
+				const settle = (ms: number) => (window as any).__ingotSettle(ms);
+				const file = await app.vault.createBinary(name, Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+				const leaf = app.workspace.getLeaf(false);
+				await leaf.openFile(file);
+				const view = leaf.view as any, el = view.contentEl as HTMLElement, grid = () => view.gridEl as HTMLElement;
+				const rect = (ref: string) => el.querySelector<HTMLElement>(`td[data-ref=${ref}]`)!.getBoundingClientRect();
+				const box = (ref: string) => el.querySelector<HTMLElement>(`td[data-ref=${ref}] > .ingot-merge-box`)!;
+				for (let t = 0; t < 100 && !box("A2")?.style.width; t++) await settle(100);
+				const near = (a: number, b: number) => Math.abs(a - b) <= 2;
+				const size = (ref: string) => box(ref).getBoundingClientRect();
+				const whole = () => [near(size("A1").right, rect("F1").right), near(size("A2").bottom, rect("A6").bottom)];
+				const out: Record<string, unknown> = { before: whole() };
+				grid().scrollTop = 30;
+				grid().scrollLeft = 40;
+				await settle(300);
+				out.partly = whole();
+				grid().scrollTop = 400;
+				grid().scrollLeft = grid().scrollWidth;
+				await settle(500);
+				out.gone = [near(size("A1").right, Math.max(rect("B1").right, rect("F1").right)), near(size("A2").bottom, rect("A3").bottom)];
+				grid().scrollTop = 0;
+				grid().scrollLeft = 0;
+				await settle(500);
+				out.back = whole();
+				return out;
+			}, await book(count), `Crossing ${count}.xlsx`);
+			console.log(JSON.stringify(r));
+			expect(r).toEqual({ before: [true, true], partly: [true, true], gone: [true, true], back: [true, true] });
+		}
+	});
+
+	it("keeps a merge whole as the sheet scrolls when the frozen rows or columns it starts in are hidden", async function () {
+		const rows = rowsXml(Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [i + 1, { H: i + 1, ...(i === 0 ? { F: "Tall" } : i === 2 ? { A: "Wide" } : {}) } as Record<string, string | number>])), { 1: ' hidden="1"' });
+		const book = Buffer.from(await smallBook({ S: `<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols><col min="1" max="1" width="12" hidden="1" customWidth="1"/><col min="2" max="12" width="30" customWidth="1"/></cols>${rows}<mergeCells count="2"><mergeCell ref="F1:F2000"/><mergeCell ref="A3:D3"/></mergeCells>` })).toString("base64");
+		const r = await browser.executeObsidian(async ({ app }, book) => {
+			const settle = (ms: number) => (window as any).__ingotSettle(ms);
+			const file = await app.vault.createBinary("Hidden frozen.xlsx", Uint8Array.from(atob(book), (ch) => ch.charCodeAt(0)).buffer);
+			const leaf = app.workspace.getLeaf(false);
+			await leaf.openFile(file);
+			const view = leaf.view as any, el = view.contentEl as HTMLElement;
+			const box = (ref: string) => el.querySelector<HTMLElement>(`td[data-ref=${ref}] > .ingot-merge-box`);
+			for (let t = 0; t < 100 && !(box("F2")?.style.width && box("B3")?.style.width); t++) await settle(100);
+			const sizes = () => [box("F2")!.getBoundingClientRect().height, box("B3")!.getBoundingClientRect().width].map(Math.round);
+			const before = sizes(), grid = view.gridEl as HTMLElement;
+			grid.scrollTop = 40;
+			grid.scrollLeft = 60;
+			await settle(400);
+			return { before, after: sizes(), scrolled: [grid.scrollTop, grid.scrollLeft].map(Math.round) };
+		}, book);
+		console.log(JSON.stringify(r));
+		expect(r.scrolled).toEqual([40, 60]);
+		r.after.forEach((n, i) => expect(Math.abs(n - r.before[i]!)).toBeLessThanOrEqual(2));
+	});
+
 	it("pastes merged cells without touching rows a filter hides or what formats cover, and copies a column on its own", async function () {
 		const rows = rowsXml({
 			1: { A: "Title" }, 2: { A: 1, B: 2, C: 3 }, 3: { A: 4, B: 5, C: 6 },
