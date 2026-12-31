@@ -2,6 +2,7 @@
 // the mobile layout at phone and tablet sizes. Run: npm run build && npm run e2e
 // E2E_QUICK=1 runs only latest desktop and one phone; E2E_ONLY picks configurations by name. Screenshot comparisons run only on macOS, outside CI, since fonts
 // render differently on each system.
+import { mkdirSync } from "fs";
 import * as path from "path";
 import { installSettle } from "./tests/e2e/settle.js";
 
@@ -59,6 +60,8 @@ export const config: WebdriverIO.Config = {
 	reporters: ["obsidian"],
 	cacheDir,
 	mochaOpts: { ui: "bdd", timeout: 120000 },
+	// Tests save screenshots here, and a fresh checkout doesn't have it.
+	onPrepare: () => { mkdirSync(".e2e-output", { recursive: true }); },
 	// Hooks use the helpers too, so they go in before each of them as well.
 	beforeHook: async () => installSettle(),
 	beforeTest: async () => installSettle(),
