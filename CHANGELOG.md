@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.12
 
 - Fixed: on iPhones, iPads and Macs, numbers made smaller to fit their column could still be cut off.
 - Fixed: a merged cell is typed in across its whole size, not only its first cell's, and its fill handle sits at its corner.
