@@ -59,6 +59,8 @@ export class FormulaGraphView extends ItemView {
 	private positions = new Map<string, { x: number; y: number }>();
 	private view = { x: 0, y: 0, k: 1 };
 	private frame = 0;
+	/** The window `frame` was asked of. */
+	private frameWin: Window = window;
 	/** Set once the user pans or zooms; until then, resizing the pane refits the picture. */
 	private moved = false;
 	private shownKey = "";
@@ -116,6 +118,14 @@ export class FormulaGraphView extends ItemView {
 		const resize = new ResizeObserver(() => this.resize());
 		resize.observe(wrap);
 		this.register(() => resize.disconnect());
+		// The window it was in may never draw the next step, and the new one's screen can be sharper.
+		this.registerEvent(this.app.workspace.on("layout-change", () => {
+			if (this.frameWin === this.contentEl.win) return;
+			this.frameWin.cancelAnimationFrame(this.frame);
+			this.frameWin = this.contentEl.win;
+			this.resize();
+			if (this.sim && !this.still) this.animate();
+		}));
 		this.registerEvent(this.app.workspace.on("css-change", () => {
 			this.readColors();
 			this.draw();
@@ -136,7 +146,7 @@ export class FormulaGraphView extends ItemView {
 
 	async onClose(): Promise<void> {
 		this.sim?.stop();
-		window.cancelAnimationFrame(this.frame);
+		this.frameWin.cancelAnimationFrame(this.frame);
 	}
 
 	/** Reads the workbook and rebuilds the graph. */
@@ -266,14 +276,15 @@ export class FormulaGraphView extends ItemView {
 	}
 
 	private animate(): void {
-		window.cancelAnimationFrame(this.frame);
+		this.frameWin.cancelAnimationFrame(this.frame);
+		const win = this.frameWin = this.contentEl.win;
 		const step = () => {
 			if (!this.sim) return;
 			this.sim.tick();
 			this.draw();
-			if (this.sim.alpha() > this.sim.alphaMin()) this.frame = window.requestAnimationFrame(step);
+			if (this.sim.alpha() > this.sim.alphaMin()) this.frame = win.requestAnimationFrame(step);
 		};
-		this.frame = window.requestAnimationFrame(step);
+		this.frame = win.requestAnimationFrame(step);
 	}
 
 	/** Zooms and pans so every node is on screen. */
@@ -292,7 +303,7 @@ export class FormulaGraphView extends ItemView {
 	}
 
 	private resize(): void {
-		const ratio = window.devicePixelRatio || 1;
+		const ratio = this.contentEl.win.devicePixelRatio || 1;
 		const w = this.canvas.parentElement!.clientWidth, h = this.canvas.parentElement!.clientHeight;
 		this.canvas.width = Math.round(w * ratio);
 		this.canvas.height = Math.round(h * ratio);
@@ -353,7 +364,7 @@ export class FormulaGraphView extends ItemView {
 	private draw(): void {
 		const { ctx, canvas, view, colors } = this;
 		if (!ctx) return;
-		const ratio = window.devicePixelRatio || 1;
+		const ratio = this.contentEl.win.devicePixelRatio || 1;
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
 		ctx.clearRect(0, 0, canvas.width, canvas.height);
 		ctx.setTransform(ratio * view.k, 0, 0, ratio * view.k, ratio * view.x, ratio * view.y);

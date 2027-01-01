@@ -411,6 +411,8 @@ export class XlsxView extends FileView {
 
 	async onOpen(): Promise<void> {
 		this.registerKeys();
+		// What was to be drawn at the next frame of the window the sheet was in may never be, once it's moved to another.
+		this.registerEvent(this.app.workspace.on("layout-change", () => this.drawWaiting()));
 		this.addAction("search", "Find and replace", () => this.openFind());
 		this.addAction("waypoints", "Show formula graph", () => {
 			if (this.file) void this.plugin.showGraph(this.file);
@@ -1677,18 +1679,18 @@ export class XlsxView extends FileView {
 			void this.paste(sheet, evt.clipboardData?.getData("text/plain") ?? "", evt.clipboardData?.getData("text/html") ?? "");
 		});
 		wrap.addEventListener("scroll", () => {
-			if (this.crossing && !this.crossFrame) this.crossFrame = window.requestAnimationFrame(() => {
+			if (this.crossing && !this.crossFrame) this.crossFrame = wrap.win.requestAnimationFrame(() => {
 				this.crossFrame = 0;
 				this.layoutMerges(true);
 			});
 			if (this.pending || !this.window) return;
 			this.pending = true;
-			window.requestAnimationFrame(() => {
+			// The window the sheet is in: the main one draws nothing while it's hidden, which a pop-out needn't be.
+			wrap.win.requestAnimationFrame(() => {
 				this.pending = false;
 				this.fill();
 			});
 		}, { passive: true });
-		this.registerDomEvent(window, "pointerup", () => { this.dragging = false; });
 		// A press anywhere else on the grid lets a picked chart or picture go.
 		wrap.addEventListener("pointerdown", (evt) => {
 			if (this.pickedKey && !(evt.target as HTMLElement | null)?.closest?.(".ingot-charts .is-movable")) this.pickObject(null);
@@ -2348,7 +2350,9 @@ export class XlsxView extends FileView {
 		this.shrinking.set(td, { least, ...(round ? { round } : {}) });
 		if (this.shrinking.size > 1) return;
 		// Merged cells' boxes are given their size as the grid draws, so theirs are measured just after.
-		window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+		// Not the cell's own window: one no longer in the sheet can belong to a window that's closed.
+		const win = this.contentEl.win;
+		win.requestAnimationFrame(() => win.requestAnimationFrame(() => {
 			const waiting = [...this.shrinking].filter(([el]) => el.isConnected), cells = waiting.map(([el]) => el);
 			this.shrinking.clear();
 			const texts: [Node, string][] = [];
@@ -3128,6 +3132,21 @@ export class XlsxView extends FileView {
 		if (this.standing.size) this.layoutMerges();
 	}
 
+	/** Draws, or asks again for, all that waits for a frame. */
+	private drawWaiting(): void {
+		if (this.pending) {
+			this.pending = false;
+			this.fill();
+		}
+		if (this.mergeFrame || this.crossFrame) {
+			this.mergeFrame = this.crossFrame = 0;
+			this.layoutMergesSoon();
+		}
+		const waiting = [...this.shrinking];
+		this.shrinking.clear();
+		for (const [td, { least, round }] of waiting) this.shrinkText(td, least, round);
+	}
+
 	private mergeFrame = 0;
 
 	/** Sizes the boxes of merged cells to the columns and rows they cover, as laid out now. */
@@ -3340,6 +3359,7 @@ export class XlsxView extends FileView {
 				else {
 					this.select(this.live(sheet), ref, td, info);
 					this.dragging = true;
+					td.win.addEventListener("pointerup", () => { this.dragging = false; }, { once: true, capture: true });
 				}
 			});
 			// The tap is taken as the finger lifts rather than from the click that usually follows: Obsidian on an iPhone
